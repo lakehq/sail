@@ -71,7 +71,7 @@ pub fn are_functions_resolved(graph: &PlanGraph) -> bool {
     if !graph.is_valid_storage() {
         return false;
     }
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable.len()
             && reachable[i]
@@ -121,7 +121,7 @@ fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
     if let Some(target) = dml_delete_or_update_target(graph) {
         return are_relation_subtree_expressions_decorrelated(graph, target);
     }
-    let reachable_expressions = graph.reachable_expressions();
+    let reachable_expressions = graph.reachable_analyzed_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable_expressions.len()
             && reachable_expressions[i]
@@ -170,17 +170,18 @@ pub fn are_effects_planned(graph: &PlanGraph) -> bool {
     if !graph.is_valid_storage() {
         return false;
     }
-    match graph.root() {
-        PlanRoot::Relation(_) => true,
-        PlanRoot::Command(command_id) => match graph.command(command_id) {
-            Some(command) => {
-                command.schema.is_ready()
-                    && command.effect.is_ready()
-                    && command.placement.is_ready()
-            }
-            None => false,
-        },
+    let reachable = graph.reachable_commands();
+    for (i, command) in graph.commands().iter().enumerate() {
+        if i < reachable.len()
+            && reachable[i]
+            && !(command.schema.is_ready()
+                && command.effect.is_ready()
+                && command.placement.is_ready())
+        {
+            return false;
+        }
     }
+    true
 }
 
 fn are_relations_input_syntax_valid(graph: &PlanGraph) -> bool {
@@ -251,7 +252,7 @@ fn has_no_wildcard_items(items: &[SelectItem]) -> bool {
 }
 
 fn are_expressions_desugared(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable.len() && reachable[i] && !is_expression_desugared(expression) {
             return false;

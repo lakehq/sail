@@ -157,32 +157,15 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                 } else {
                     visited_commands[cmd_idx] = true;
                     if let Some(command) = graph.command(command_id) {
-                        match &command.kind {
-                            CommandKind::Explain { target } => {
-                                current = *target;
+                        if let CommandKind::Explain { target, .. } = &command.kind {
+                            current = *target;
+                        } else {
+                            let mut inputs = Vec::new();
+                            command.push_input_relations(&mut inputs);
+                            for input in inputs {
+                                seed_relation_demand(graph, input, demanded);
                             }
-                            CommandKind::ShowString { input, .. }
-                            | CommandKind::HtmlString { input, .. } => {
-                                seed_relation_demand(graph, *input, demanded);
-                                done = true;
-                            }
-                            CommandKind::Action { inputs, .. } => {
-                                for &input in inputs {
-                                    seed_relation_demand(graph, input, demanded);
-                                }
-                                done = true;
-                            }
-                            CommandKind::Dml(dml) => {
-                                let mut inputs = Vec::new();
-                                dml.push_input_relations(&mut inputs);
-                                for input in inputs {
-                                    seed_relation_demand(graph, input, demanded);
-                                }
-                                done = true;
-                            }
-                            CommandKind::Noop => {
-                                done = true;
-                            }
+                            done = true;
                         }
                     } else {
                         done = true;

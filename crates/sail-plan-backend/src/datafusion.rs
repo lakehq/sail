@@ -75,10 +75,25 @@ pub fn compute_plan_output_schema(
                 CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
                     arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
                 ]))),
-                CommandKind::Action { site, .. } => {
-                    if lease.site_builder(site.0).is_none() {
+                CommandKind::Explain { .. } | CommandKind::Noop => match &command.schema {
+                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        schema,
+                    )?)),
+                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                },
+                CommandKind::Dml(_)
+                | CommandKind::Session(_)
+                | CommandKind::Catalog(_)
+                | CommandKind::Write(_)
+                | CommandKind::Procedure(_)
+                | CommandKind::Maintenance(_) => {
+                    if let Some(site) = command.site()
+                        && lease.site_builder(site.0).is_none()
+                    {
                         return Err(PlanBackendError::MissingBinding(format!(
-                            "command action site builder {} missing from execution lease",
+                            "command site builder {} missing from execution lease",
                             site.0
                         )));
                     }
@@ -91,37 +106,6 @@ pub fn compute_plan_output_schema(
                         Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
                     }
                 }
-                CommandKind::Dml(dml) => {
-                    match dml {
-                        DmlCommand::Delete { site, .. }
-                        | DmlCommand::Update { site, .. }
-                        | DmlCommand::Merge { site, .. } => {
-                            if lease.site_builder(site.0).is_none() {
-                                return Err(PlanBackendError::MissingBinding(format!(
-                                    "DML command site builder {} missing from execution lease",
-                                    site.0
-                                )));
-                            }
-                        }
-                        DmlCommand::ScopedExpressions { .. } => {}
-                    }
-                    match &command.schema {
-                        Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
-                            graph.symbols(),
-                            graph.data_types(),
-                            schema,
-                        )?)),
-                        Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
-                    }
-                }
-                CommandKind::Explain { .. } | CommandKind::Noop => match &command.schema {
-                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
-                        graph.symbols(),
-                        graph.data_types(),
-                        schema,
-                    )?)),
-                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
-                },
             }
         }
     }
@@ -169,25 +153,34 @@ pub async fn build_execution_plan_for_optimization(
     let relation_count = graph.relations().len();
     let reachable_relations = if let PlanRoot::Command(command_id) = graph.root()
         && let Some(command) = graph.command(command_id)
-        && let CommandKind::Dml(dml) = &command.kind
     {
-        match dml {
-            DmlCommand::Delete { .. } | DmlCommand::Update { .. } => vec![false; relation_count],
-            DmlCommand::Merge { source, .. } => {
-                let mut mask = vec![false; relation_count];
-                let mut stack = vec![*source];
-                while let Some(rel_id) = stack.pop() {
-                    let idx = rel_id.0 as usize;
-                    if idx < mask.len() && !mask[idx] {
-                        mask[idx] = true;
-                        if let Some(rel) = graph.relation(rel_id) {
-                            rel.kind.push_inputs(&mut stack);
+        match &command.kind {
+            CommandKind::Dml(dml) => match dml {
+                DmlCommand::Delete { .. } | DmlCommand::Update { .. } => {
+                    vec![false; relation_count]
+                }
+                DmlCommand::Merge { source, .. } => {
+                    let mut mask = vec![false; relation_count];
+                    let mut stack = vec![*source];
+                    while let Some(rel_id) = stack.pop() {
+                        let idx = rel_id.0 as usize;
+                        if idx < mask.len() && !mask[idx] {
+                            mask[idx] = true;
+                            if let Some(rel) = graph.relation(rel_id) {
+                                rel.kind.push_inputs(&mut stack);
+                            }
                         }
                     }
+                    mask
                 }
-                mask
-            }
-            DmlCommand::ScopedExpressions { .. } => graph.reachable_relations(),
+                DmlCommand::ScopedExpressions { .. } => graph.reachable_relations(),
+            },
+            CommandKind::Catalog(
+                sail_plan_core::graph::CatalogCommand::CreateView { .. }
+                | sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
+                | sail_plan_core::graph::CatalogCommand::DescribeQuery { .. },
+            ) => vec![false; relation_count],
+            _ => graph.reachable_relations(),
         }
     } else {
         graph.reachable_relations()
@@ -478,22 +471,46 @@ pub async fn build_execution_plan_for_optimization(
                     let child = restore_user_facing_schema(graph, *input, child)?;
                     build_show_string_execution_plan(child, *num_rows, *truncate, false, true)?
                 }
-                CommandKind::Action { site, inputs, .. } => {
-                    let child_plans = inputs
-                        .iter()
-                        .map(|id| {
-                            let child = built
-                                .get(id.0 as usize)
-                                .and_then(|p| p.clone())
-                                .ok_or_else(|| {
-                                    PlanBackendError::Admission(format!(
-                                        "missing input {} for command action",
-                                        id.0
-                                    ))
-                                })?;
-                            restore_user_facing_schema(graph, *id, child)
-                        })
-                        .collect::<PlanBackendResult<Vec<_>>>()?;
+                CommandKind::Session(_)
+                | CommandKind::Catalog(_)
+                | CommandKind::Write(_)
+                | CommandKind::Procedure(_)
+                | CommandKind::Maintenance(_) => {
+                    let site = command.site().ok_or_else(|| {
+                        PlanBackendError::Admission(format!(
+                            "missing site for native command {}",
+                            command_id.0
+                        ))
+                    })?;
+                    let skip_inputs = matches!(
+                        &command.kind,
+                        CommandKind::Catalog(
+                            sail_plan_core::graph::CatalogCommand::CreateView { .. }
+                                | sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
+                                | sail_plan_core::graph::CatalogCommand::DescribeQuery { .. },
+                        )
+                    );
+                    let child_plans = if skip_inputs {
+                        Vec::new()
+                    } else {
+                        let mut inputs = Vec::new();
+                        command.push_input_relations(&mut inputs);
+                        inputs
+                            .iter()
+                            .map(|id| {
+                                let child = built
+                                    .get(id.0 as usize)
+                                    .and_then(|p| p.clone())
+                                    .ok_or_else(|| {
+                                        PlanBackendError::Admission(format!(
+                                            "missing input {} for command {}",
+                                            id.0, command_id.0
+                                        ))
+                                    })?;
+                                restore_user_facing_schema(graph, *id, child)
+                            })
+                            .collect::<PlanBackendResult<Vec<_>>>()?
+                    };
                     let builder = lease.site_builder(site.0).ok_or_else(|| {
                         PlanBackendError::MissingBinding(format!(
                             "missing pinned builder for command site {}",

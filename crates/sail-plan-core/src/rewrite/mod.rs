@@ -5,7 +5,19 @@ mod predicate;
 mod relation;
 
 use crate::error::PlanResult;
-use crate::graph::{DmlExprScope, ExpressionId, PlanGraph};
+use crate::graph::{CommandExprScope, CommandId, DmlExprScope, ExpressionId, PlanGraph};
+
+/// Rewriter for expressions attached directly to any native `Command` node.
+pub trait CommandExprRewriter {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        command_id: CommandId,
+        expr: ExpressionId,
+        scope: CommandExprScope,
+        allow_default_keyword: bool,
+    ) -> PlanResult<ExpressionId>;
+}
 
 /// Rewriter for expressions attached directly to a native `CommandKind::Dml`.
 pub trait DmlExprRewriter {

@@ -7,5 +7,5 @@ mod steps;
 pub use crate::schedule::markers::{AnalyzedPlan, PhysicalPlan};
 pub use crate::schedule::pipeline::{
     PlanningOutput, PlanningProgress, PlanningState, PlanningStep, ScheduleMode, advance, cancel,
-    resume, start, start_observable,
+    resume, start, start_from_analyzed, start_from_analyzed_observable, start_observable,
 };

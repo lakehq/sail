@@ -8,5 +8,8 @@ mod simplify_predicates;
 
 pub use crate::logical::optimize_projections::OptimizeProjections;
 pub use crate::logical::push_down_filter::PushDownFilter;
-pub use crate::logical::rewrite_subqueries::RewriteSubqueries;
+pub use crate::logical::rewrite_subqueries::{
+    PreparedSubqueryBinding, PreparedSubqueryFunctions, PreparedSystemCallSpec, RewriteSubqueries,
+    SubqueryPreparedCallKind, prepare_subquery_rewrite_calls,
+};
 pub use crate::logical::simplify_predicates::SimplifyPredicates;

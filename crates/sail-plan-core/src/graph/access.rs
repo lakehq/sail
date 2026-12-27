@@ -239,6 +239,11 @@ impl PlanGraph {
         self.commands.get(id.0 as usize)
     }
 
+    pub fn command_expression_target_schema(&self, id: CommandId) -> Option<RelationSchema> {
+        let cmd = self.command(id)?;
+        cmd.expression_target_schema.clone()
+    }
+
     pub fn command_mut(&mut self, id: CommandId) -> Option<&mut Command> {
         self.commands.get_mut(id.0 as usize)
     }
@@ -256,30 +261,26 @@ impl PlanGraph {
                 Some(command) => match command.placement {
                     crate::graph::Deferred::Ready(placement) => placement,
                     crate::graph::Deferred::Pending(_) => match &command.kind {
-                        crate::graph::CommandKind::Action { .. } => {
+                        crate::graph::CommandKind::Explain { .. }
+                        | crate::graph::CommandKind::Noop => crate::graph::TaskPlacement::Driver,
+                        crate::graph::CommandKind::ShowString { .. }
+                        | crate::graph::CommandKind::HtmlString { .. } => {
+                            crate::graph::TaskPlacement::Worker
+                        }
+                        crate::graph::CommandKind::Dml(
+                            crate::graph::DmlCommand::ScopedExpressions { .. },
+                        ) => crate::graph::TaskPlacement::Driver,
+                        crate::graph::CommandKind::Dml(_)
+                        | crate::graph::CommandKind::Session(_)
+                        | crate::graph::CommandKind::Catalog(_)
+                        | crate::graph::CommandKind::Write(_)
+                        | crate::graph::CommandKind::Procedure(_)
+                        | crate::graph::CommandKind::Maintenance(_) => {
                             if command.requires_driver_handle {
                                 crate::graph::TaskPlacement::Driver
                             } else {
                                 crate::graph::TaskPlacement::Worker
                             }
-                        }
-                        crate::graph::CommandKind::Explain { .. }
-                        | crate::graph::CommandKind::Noop => crate::graph::TaskPlacement::Driver,
-                        crate::graph::CommandKind::Dml(dml) => match dml {
-                            crate::graph::DmlCommand::ScopedExpressions { .. } => {
-                                crate::graph::TaskPlacement::Driver
-                            }
-                            _ => {
-                                if command.requires_driver_handle {
-                                    crate::graph::TaskPlacement::Driver
-                                } else {
-                                    crate::graph::TaskPlacement::Worker
-                                }
-                            }
-                        },
-                        crate::graph::CommandKind::ShowString { .. }
-                        | crate::graph::CommandKind::HtmlString { .. } => {
-                            crate::graph::TaskPlacement::Worker
                         }
                     },
                 },

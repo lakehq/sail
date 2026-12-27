@@ -53,4 +53,30 @@ impl PlanError {
             | Self::NotImplemented { origin } => origin,
         }
     }
+
+    /// Stable portable classification code independent of frontend message formatting.
+    #[cfg(not(lean))]
+    pub const fn code(&self) -> &'static str {
+        match *self {
+            Self::InvalidStorage { .. } => "INTERNAL_PLAN_STORAGE",
+            Self::InvalidIndex { .. } => "INVALID_PLAN_INDEX",
+            Self::CycleDetected { .. } => "PLAN_CYCLE_DETECTED",
+            Self::ResourceLimit { .. } => "PLAN_RESOURCE_LIMIT",
+            Self::InvalidGraph { .. } => "INVALID_PLAN_GRAPH",
+            Self::UnsupportedSyntax { .. } => "UNSUPPORTED_SYNTAX",
+            Self::UnresolvedColumn { .. } => "UNRESOLVED_COLUMN",
+            Self::AmbiguousColumn { .. } => "AMBIGUOUS_REFERENCE",
+            Self::UnresolvedSource { .. } => "TABLE_OR_VIEW_NOT_FOUND",
+            Self::UnresolvedSnapshot { .. } => "UNRESOLVED_SNAPSHOT",
+            Self::UnresolvedFunction { .. } => "UNRESOLVED_ROUTINE",
+            Self::InvalidArity { .. } => "WRONG_NUM_ARGS",
+            Self::TypeMismatch { .. } => "DATATYPE_MISMATCH",
+            Self::InvalidPredicate { .. } => "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+            Self::InvalidProjection { .. } => "INVALID_PROJECTION",
+            Self::InvalidResponse { .. } => "INVALID_PLANNING_RESPONSE",
+            Self::ConstraintViolation { .. } => "PLAN_CONSTRAINT_VIOLATION",
+            Self::InvalidFragment { .. } => "INVALID_PLAN_FRAGMENT",
+            Self::NotImplemented { .. } => "UNSUPPORTED_FEATURE",
+        }
+    }
 }

@@ -9,10 +9,10 @@ use sail_plan_core::graph::{
     ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Expression,
     ExpressionId, ExpressionKind, Field, Filter, FunctionCall, Generate, GetStructField, Join,
     JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId, LateralJoin, Limit,
-    Metadata, MonotonicId, Origin, PlanGraph, PlanRoot, Project, Relation, RelationExtension,
-    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot,
-    SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail,
-    TypedValue, UnaryOperator, Value, Values, WindowItem, WindowRelation,
+    Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension, RelationId,
+    RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom,
+    SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue,
+    UnaryOperator, Value, Values, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -22,7 +22,8 @@ use sail_plan_core::rewrite::{
 use sail_plan_macro::rule;
 
 use crate::analysis::dml::{
-    DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
+    CommandExprRewriter, combine_relation_schemas, command_dml_relations, command_primary_input,
+    reachable_commands_with_expressions, rewrite_command_expressions,
 };
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
@@ -57,7 +58,7 @@ impl ResolveColumns {
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let float64_type = graph.add_data_type(DataType::Float64)?;
         let utf8_type = graph.add_data_type(DataType::Utf8)?;
-        let dml_root = root_dml_relations(&graph);
+        let cmd_ids = reachable_commands_with_expressions(&graph);
         let mut rewriter = ResolveColumnsRelationRewriter {
             case_sensitive,
             allow_deferred_outer: has_subqueries,
@@ -68,36 +69,14 @@ impl ResolveColumns {
             float64_type,
             utf8_type,
         };
-        let graph = if let Some((cmd_id, orig_target, orig_source)) = dml_root {
+        let graph = if !cmd_ids.is_empty() {
             let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
-            let mapped_target =
-                require_mapped_relation(mapped.as_slice(), orig_target, Origin::none())?;
-            let target_schema = graph
-                .require_relation_schema(mapped_target, Origin::none())?
-                .clone();
-            let source_schema = match orig_source {
-                Some(src) => {
-                    let mapped_src =
-                        require_mapped_relation(mapped.as_slice(), src, Origin::none())?;
-                    Some(
-                        graph
-                            .require_relation_schema(mapped_src, Origin::none())?
-                            .clone(),
-                    )
-                }
-                None => None,
-            };
-            let combined_schema = match &source_schema {
-                Some(src) => combine_relation_schemas(&target_schema, src),
-                None => target_schema.clone(),
-            };
-            let mut dml_rewriter = ResolveColumnsDmlExprRewriter {
-                rel_rewriter: &rewriter,
-                target_schema,
-                source_schema,
-                combined_schema,
-            };
-            rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+            resolve_columns_in_commands(
+                &mut graph,
+                &rewriter,
+                mapped.as_slice(),
+                cmd_ids.as_slice(),
+            )?;
             set_mapped_relation_root(&mut graph, mapped.as_slice())?;
             graph.compact()?
         } else {
@@ -110,7 +89,92 @@ impl ResolveColumns {
     }
 }
 
-struct ResolveColumnsDmlExprRewriter<'a> {
+fn resolve_columns_in_commands(
+    graph: &mut PlanGraph,
+    rewriter: &ResolveColumnsRelationRewriter,
+    mapped: &[Option<RelationId>],
+    cmd_ids: &[sail_plan_core::graph::CommandId],
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < cmd_ids.len() {
+        let cmd_id = cmd_ids[i];
+        let (target_schema, source_schema, combined_schema) =
+            build_command_column_schemas(graph, mapped, cmd_id)?;
+        let mut cmd_rewriter = ResolveColumnsCommandExprRewriter {
+            rel_rewriter: rewriter,
+            target_schema,
+            source_schema,
+            combined_schema,
+        };
+        rewrite_command_expressions(graph, cmd_id, &mut cmd_rewriter)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn resolve_command_target_schema(
+    target: Option<RelationSchema>,
+    input: &Option<RelationSchema>,
+) -> RelationSchema {
+    if let Some(s) = target {
+        return s;
+    }
+    if let Some(s) = input {
+        return s.clone();
+    }
+    RelationSchema::new(Vec::new())
+}
+
+fn build_command_column_schemas(
+    graph: &PlanGraph,
+    mapped: &[Option<RelationId>],
+    cmd_id: sail_plan_core::graph::CommandId,
+) -> PlanResult<(RelationSchema, Option<RelationSchema>, RelationSchema)> {
+    if let Some((orig_target, orig_source)) = command_dml_relations(graph, cmd_id) {
+        let mapped_target = require_mapped_relation(mapped, orig_target, Origin::none())?;
+        let target_schema = graph
+            .require_relation_schema(mapped_target, Origin::none())?
+            .clone();
+        let source_schema = match orig_source {
+            Some(src) => {
+                let mapped_src = require_mapped_relation(mapped, src, Origin::none())?;
+                Some(
+                    graph
+                        .require_relation_schema(mapped_src, Origin::none())?
+                        .clone(),
+                )
+            }
+            None => None,
+        };
+        let combined_schema = match &source_schema {
+            Some(src) => combine_relation_schemas(&target_schema, src),
+            None => target_schema.clone(),
+        };
+        return Ok((target_schema, source_schema, combined_schema));
+    }
+    let input_schema = match command_primary_input(graph, cmd_id) {
+        Some(inp) => {
+            let mapped_inp = require_mapped_relation(mapped, inp, Origin::none())?;
+            Some(
+                graph
+                    .require_relation_schema(mapped_inp, Origin::none())?
+                    .clone(),
+            )
+        }
+        None => None,
+    };
+    let target_schema = resolve_command_target_schema(
+        graph.command_expression_target_schema(cmd_id),
+        &input_schema,
+    );
+    let combined_schema = match &input_schema {
+        Some(src) => combine_relation_schemas(&target_schema, src),
+        None => target_schema.clone(),
+    };
+    Ok((target_schema, input_schema, combined_schema))
+}
+
+struct ResolveColumnsCommandExprRewriter<'a> {
     rel_rewriter: &'a ResolveColumnsRelationRewriter,
     target_schema: RelationSchema,
     source_schema: Option<RelationSchema>,
@@ -150,7 +214,7 @@ fn is_unshadowed_dml_default_expr(
     if shadowed { None } else { Some(expr.origin) }
 }
 
-impl ResolveColumnsDmlExprRewriter<'_> {
+impl ResolveColumnsCommandExprRewriter<'_> {
     fn resolve_with_schema(
         &self,
         graph: &mut PlanGraph,
@@ -193,32 +257,45 @@ impl ResolveColumnsDmlExprRewriter<'_> {
         &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
-        scope: DmlExprScope,
+        scope: sail_plan_core::graph::CommandExprScope,
         allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         match scope {
-            DmlExprScope::Target => {
-                self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
+            sail_plan_core::graph::CommandExprScope::Scalar => {
+                let empty_schema = RelationSchema::new(Vec::new());
+                self.resolve_with_schema(graph, expr, &empty_schema, false)
             }
-            DmlExprScope::Source => {
-                if let Some(src) = &self.source_schema {
-                    return self.resolve_with_schema(graph, expr, src, allow_default);
+            sail_plan_core::graph::CommandExprScope::TargetTable => {
+                self.resolve_with_schema(graph, expr, &self.target_schema, false)
+            }
+            sail_plan_core::graph::CommandExprScope::TargetAndInput { .. } => {
+                self.resolve_with_schema(graph, expr, &self.combined_schema, false)
+            }
+            sail_plan_core::graph::CommandExprScope::Dml(dml_scope) => match dml_scope {
+                DmlExprScope::Target => {
+                    self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
                 }
-                self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
-            }
-            DmlExprScope::TargetAndSource => {
-                self.resolve_with_schema(graph, expr, &self.combined_schema, allow_default)
-            }
+                DmlExprScope::Source => {
+                    if let Some(src) = &self.source_schema {
+                        return self.resolve_with_schema(graph, expr, src, allow_default);
+                    }
+                    self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
+                }
+                DmlExprScope::TargetAndSource => {
+                    self.resolve_with_schema(graph, expr, &self.combined_schema, allow_default)
+                }
+            },
         }
     }
 }
 
-impl DmlExprRewriter for ResolveColumnsDmlExprRewriter<'_> {
+impl CommandExprRewriter for ResolveColumnsCommandExprRewriter<'_> {
     fn rewrite_expr(
         &mut self,
         graph: &mut PlanGraph,
+        _command_id: sail_plan_core::graph::CommandId,
         expr: ExpressionId,
-        scope: DmlExprScope,
+        scope: sail_plan_core::graph::CommandExprScope,
         allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         self.rewrite_for_scope(graph, expr, scope, allow_default)
@@ -271,10 +348,11 @@ fn graph_has_lambda(graph: &PlanGraph) -> bool {
 
 fn collect_all_root_expressions(graph: &PlanGraph) -> Vec<ExpressionId> {
     let mut roots = Vec::new();
-    if let PlanRoot::Command(cmd_id) = graph.root()
-        && let Some(command) = graph.command(cmd_id)
-    {
-        command.push_expressions(&mut roots);
+    let reachable_commands = graph.reachable_commands();
+    for (i, command) in graph.commands().iter().enumerate() {
+        if i < reachable_commands.len() && reachable_commands[i] {
+            crate::analysis::dml::push_analyzed_command_expressions(command, &mut roots);
+        }
     }
     let relations = graph.relations();
     let mut r = 0;
@@ -3947,7 +4025,7 @@ fn has_reachable_lateral_join(graph: &PlanGraph) -> bool {
 }
 
 fn has_reachable_subquery_expression(graph: &PlanGraph) -> bool {
-    let reachable_exprs = graph.reachable_expressions();
+    let reachable_exprs = graph.reachable_analyzed_expressions();
     let exprs = graph.expressions();
     let mut found = false;
     let mut i = 0;
@@ -4047,7 +4125,7 @@ fn bind_outer_refs_in_project_items(
 }
 
 fn verify_no_unresolved_columns(graph: &PlanGraph) -> PlanResult<()> {
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     for (i, expr) in graph.expressions().iter().enumerate() {
         if i < reachable.len()
             && reachable[i]

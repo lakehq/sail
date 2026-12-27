@@ -31,8 +31,1512 @@ noncomputable section
 
 namespace sail_plan_optimizer
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 26:9-26:14
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone.clone
+  (self : logical.rewrite_subqueries.SubqueryPreparedCallKind) :
+  RustM logical.rewrite_subqueries.SubqueryPreparedCallKind
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 26:9-26:14 -/
+@[reducible]
+impl_def
+  logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone :
+  core.clone.Clone logical.rewrite_subqueries.SubqueryPreparedCallKind := {
+  clone :=
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::cmp::PartialEq<sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind> for sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind}::eq]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 26:22-26:31
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCmpPartialEqSubqueryPreparedCallKind.eq
+  (self : logical.rewrite_subqueries.SubqueryPreparedCallKind)
+  (other : logical.rewrite_subqueries.SubqueryPreparedCallKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::cmp::PartialEq<sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind> for sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 26:22-26:31 -/
+@[reducible]
+impl_def
+  logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCmpPartialEqSubqueryPreparedCallKind
+  : core.cmp.PartialEq logical.rewrite_subqueries.SubqueryPreparedCallKind
+  logical.rewrite_subqueries.SubqueryPreparedCallKind := {
+  eq :=
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCmpPartialEqSubqueryPreparedCallKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCmpPartialEqSubqueryPreparedCallKind
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSystemCallSpec}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 38:9-38:14
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.PreparedSystemCallSpec.Insts.CoreCloneClone.clone
+  (self : logical.rewrite_subqueries.PreparedSystemCallSpec) :
+  RustM logical.rewrite_subqueries.PreparedSystemCallSpec
+  := do
+  let spck ←
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone.clone
+      self.kind
+  let s ← alloc.string.String.Insts.CoreCloneClone.clone self.name
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
+      (sail_plan_core.graph.data_type.DataType × Bool)) self.argument_types
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_window
+  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.is_generator
+  let dt ←
+    sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone
+      self.expected_return_type
+  let b3 ← core.Bool.Insts.CoreCloneClone.clone self.expected_nullable
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok
+    {
+      kind := spck,
+      «name» := s,
+      argument_types := v,
+      is_distinct := b,
+      is_window := b1,
+      is_generator := b2,
+      expected_return_type := dt,
+      expected_nullable := b3,
+      origin := o
+    }
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSystemCallSpec}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 38:9-38:14 -/
+@[reducible]
+impl_def logical.rewrite_subqueries.PreparedSystemCallSpec.Insts.CoreCloneClone
+  : core.clone.Clone logical.rewrite_subqueries.PreparedSystemCallSpec := {
+  clone :=
+    logical.rewrite_subqueries.PreparedSystemCallSpec.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    logical.rewrite_subqueries.PreparedSystemCallSpec.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryBinding}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 53:9-53:14
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.PreparedSubqueryBinding.Insts.CoreCloneClone.clone
+  (self : logical.rewrite_subqueries.PreparedSubqueryBinding) :
+  RustM logical.rewrite_subqueries.PreparedSubqueryBinding
+  := do
+  let spck ←
+    logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCloneClone.clone
+      self.kind
+  let efb ←
+    sail_plan_core.graph.resources.ExternalFunctionBinding.Insts.CoreCloneClone.clone
+      self.binding
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok { kind := spck, binding := efb, origin := o }
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryBinding}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 53:9-53:14 -/
+@[reducible]
+impl_def
+  logical.rewrite_subqueries.PreparedSubqueryBinding.Insts.CoreCloneClone :
+  core.clone.Clone logical.rewrite_subqueries.PreparedSubqueryBinding := {
+  clone :=
+    logical.rewrite_subqueries.PreparedSubqueryBinding.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    logical.rewrite_subqueries.PreparedSubqueryBinding.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}::clone]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 62:9-62:14
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreCloneClone.clone
+  (self : logical.rewrite_subqueries.PreparedSubqueryFunctions) :
+  RustM logical.rewrite_subqueries.PreparedSubqueryFunctions
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      logical.rewrite_subqueries.PreparedSubqueryBinding.Insts.CoreCloneClone
+      self.bindings
+  ok { bindings := v }
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 62:9-62:14 -/
+@[reducible]
+impl_def
+  logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreCloneClone :
+  core.clone.Clone logical.rewrite_subqueries.PreparedSubqueryFunctions := {
+  clone :=
+    logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::default::Default for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}::default]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 62:16-62:23
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreDefaultDefault.default
+  : RustM logical.rewrite_subqueries.PreparedSubqueryFunctions := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreDefaultDefault.default
+      logical.rewrite_subqueries.PreparedSubqueryBinding
+  ok { bindings := v }
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::default::Default for sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 62:16-62:23 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreDefaultDefault
+  : core.default.Default logical.rewrite_subqueries.PreparedSubqueryFunctions
+  := {
+  default :=
+    logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreDefaultDefault.default
+}
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}::find]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 71:8-78:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.PreparedSubqueryFunctions.find_loop.body
+  (self : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (kind : logical.rewrite_subqueries.SubqueryPreparedCallKind) (i : Std.Usize)
+  :
+  RustM (ControlFlow Std.Usize (core.option.Option
+    logical.rewrite_subqueries.PreparedSubqueryBinding))
+  := do
+  let i1 ← alloc.vec.Vec.len self.bindings
+  if i < i1
+  then
+    let psb ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        logical.rewrite_subqueries.PreparedSubqueryBinding) self.bindings i
+    let b ←
+      logical.rewrite_subqueries.SubqueryPreparedCallKind.Insts.CoreCmpPartialEqSubqueryPreparedCallKind.eq
+        psb.kind kind
+    if b
+    then ok (done (core.option.Option.Some psb))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}::find]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 71:8-78:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.PreparedSubqueryFunctions.find_loop
+  (self : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (kind : logical.rewrite_subqueries.SubqueryPreparedCallKind) (i : Std.Usize)
+  :
+  RustM (core.option.Option logical.rewrite_subqueries.PreparedSubqueryBinding)
+  := do
+  loop
+    (fun i1 =>
+      logical.rewrite_subqueries.PreparedSubqueryFunctions.find_loop.body self
+      kind i1)
+    i
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions}::find]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 69:4-78:5 -/
+@[reducible]
+def logical.rewrite_subqueries.PreparedSubqueryFunctions.find
+  (self : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (kind : logical.rewrite_subqueries.SubqueryPreparedCallKind) :
+  RustM (core.option.Option logical.rewrite_subqueries.PreparedSubqueryBinding)
+  := do
+  logical.rewrite_subqueries.PreparedSubqueryFunctions.find_loop self kind
+    0#usize
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_subquery_roots_from_exprs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 264:4-285:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.collect_subquery_roots_from_exprs_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+  sail_plan_core.graph.origin.Origin)) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    (alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin))) (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin)))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done out)
+  | core.option.Option.Some id =>
+    let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
+    match o1 with
+    | core.option.Option.None => ok (cont (stack1, out))
+    | core.option.Option.Some expr =>
+      match expr.kind with
+      | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery subquery
+        =>
+        let out1 ← alloc.vec.Vec.push out (subquery, false, expr.origin)
+        ok (cont (stack1, out1))
+      | sail_plan_core.graph.expression.ExpressionKind.Exists subquery _ =>
+        let out1 ← alloc.vec.Vec.push out (subquery, true, expr.origin)
+        ok (cont (stack1, out1))
+      | sail_plan_core.graph.expression.ExpressionKind.InSubquery expression
+        subquery _ =>
+        let out1 ← alloc.vec.Vec.push out (subquery, false, expr.origin)
+        let stack2 ← alloc.vec.Vec.push stack1 expression
+        ok (cont (stack2, out1))
+      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+        =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, out))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_subquery_roots_from_exprs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 264:4-285:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.collect_subquery_roots_from_exprs_loop
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+  sail_plan_core.graph.origin.Origin)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin))
+  := do
+  loop
+    (fun (stack1, out1) =>
+      logical.rewrite_subqueries.collect_subquery_roots_from_exprs_loop.body
+      graph1 stack1 out1)
+    (stack, out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_subquery_roots_from_exprs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 258:0-286:1 -/
+def logical.rewrite_subqueries.collect_subquery_roots_from_exprs
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (roots : Slice sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+  sail_plan_core.graph.origin.Origin)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin))
+  := do
+  let stack ←
+    alloc.slice.Slice.to_vec
+      sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone roots
+  logical.rewrite_subqueries.collect_subquery_roots_from_exprs_loop stack
+    graph1 out
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2556:4-2563:1 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
+  (target : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len existing
+  if i < i1
+  then
+    let (ei, _) ← Slice.index_usize existing i
+    let b ← sail_plan_core.graph.compare.exprs_equal_bound graph1 ei target
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2556:4-2563:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.agg_grouping_contains_expr_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
+  (target : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
+      graph1 existing target i1)
+    i
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2550:0-2563:1 -/
+@[reducible]
+def logical.rewrite_subqueries.agg_grouping_contains_expr
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
+  (target : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  logical.rewrite_subqueries.agg_grouping_contains_expr_loop graph1 existing
+    target 0#usize
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2573:12-2576:13 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body
+  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
+    × Bool)))
+  := do
+  let i ← alloc.vec.Vec.len items
+  if j < i
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.ExpressionId) items j
+    let out1 ← alloc.vec.Vec.push out (ei, true)
+    let j1 ← j + 1#usize
+    ok (cont (out1, j1))
+  else ok (done out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2573:12-2576:13 -/
+@[rust_loop]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0
+  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (j : Std.Usize) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  loop
+    (fun (out1, j1) =>
+      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body items
+      out1 j1)
+    (out, j)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2573:12-2576:13 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body
+  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
+    × Bool)))
+  := do
+  let i ← alloc.vec.Vec.len items
+  if j < i
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.id.ExpressionId) items j
+    let out1 ← alloc.vec.Vec.push out (ei, true)
+    let j1 ← j + 1#usize
+    ok (cont (out1, j1))
+  else ok (done out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2573:12-2576:13 -/
+@[rust_loop]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1
+  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (j : Std.Usize) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  loop
+    (fun (out1, j1) =>
+      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body items
+      out1 j1)
+    (out, j)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2583:16-2589:17 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (set : Slice sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
+    × Bool)))
+  := do
+  let i ← core.slice.Slice.len set
+  if j < i
+  then
+    let candidate ← Slice.index_usize set j
+    let s ← alloc.vec.Vec.as_slice out
+    let b ←
+      logical.rewrite_subqueries.agg_grouping_contains_expr graph1 s candidate
+    let out1 ← if b
+                 then ok out
+                 else alloc.vec.Vec.push out (candidate, true)
+    let j1 ← j + 1#usize
+    ok (cont (out1, j1))
+  else ok (done out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 3:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2583:16-2589:17 -/
+@[rust_loop]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (set : Slice sail_plan_core.graph.id.ExpressionId) (j : Std.Usize) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  loop
+    (fun (out1, j1) =>
+      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
+      graph1 set out1 j1)
+    (out, j)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2580:12-2591:13 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (s : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
+    × Bool)))
+  := do
+  let i ← alloc.vec.Vec.len sets
+  if s < i
+  then
+    let v ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (alloc.vec.Vec
+        sail_plan_core.graph.id.ExpressionId)) sets s
+    let set ← alloc.vec.Vec.as_slice v
+    let out1 ←
+      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
+        graph1 out set 0#usize
+    let s1 ← s + 1#usize
+    ok (cont (out1, s1))
+  else ok (done out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 2:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2580:12-2591:13 -/
+@[rust_loop]
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (s : Std.Usize) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  loop
+    (fun (out1, s1) =>
+      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
+      graph1 sets out1 s1)
+    (out, s)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2565:0-2594:1 -/
+def logical.rewrite_subqueries.append_agg_grouping_set_exprs
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (gs : sail_plan_core.graph.expression.GroupingSetExpr)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  match gs with
+  | sail_plan_core.graph.expression.GroupingSetExpr.Rollup items =>
+    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0 items out
+      0#usize
+  | sail_plan_core.graph.expression.GroupingSetExpr.Cube items =>
+    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1 items out
+      0#usize
+  | sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets sets =>
+    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2 graph1 sets
+      out 0#usize
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_set_clone]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2540:0-2548:1 -/
+def logical.rewrite_subqueries.agg_grouping_set_clone
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option sail_plan_core.graph.expression.GroupingSetExpr)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
+  match o with
+  | core.option.Option.None => ok core.option.Option.None
+  | core.option.Option.Some e =>
+    match e.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet gs =>
+      let gse ←
+        sail_plan_core.graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
+          gs
+      ok (core.option.Option.Some gse)
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok core.option.Option.None
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2599:4-2610:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.flatten_agg_grouping_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
+    × Bool)))
+  := do
+  let i1 ← core.slice.Slice.len grouping
+  if i < i1
+  then
+    let g ← Slice.index_usize grouping i
+    let o ← logical.rewrite_subqueries.agg_grouping_set_clone graph1 g
+    let out1 ←
+      match o with
+      | core.option.Option.None => alloc.vec.Vec.push out (g, false)
+      | core.option.Option.Some gs =>
+        logical.rewrite_subqueries.append_agg_grouping_set_exprs graph1 gs out
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2599:4-2610:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.flatten_agg_grouping_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
+  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  loop
+    (fun (out1, i1) =>
+      logical.rewrite_subqueries.flatten_agg_grouping_loop.body graph1 grouping
+      out1 i1)
+    (out, i)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2596:0-2612:1 -/
+def logical.rewrite_subqueries.flatten_agg_grouping
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
+  := do
+  let out ← alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Bool)
+  logical.rewrite_subqueries.flatten_agg_grouping_loop graph1 grouping out
+    0#usize
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6709:16-6716:17 -/
+@[rust_loop_body]
+def
+  logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0.body
+  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  (any_non_empty : Bool) (has_empty : Bool) (s : Std.Usize) :
+  RustM (ControlFlow (Bool × Bool × Std.Usize) (Bool × Bool))
+  := do
+  let i ← alloc.vec.Vec.len sets
+  if s < i
+  then
+    let v ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (alloc.vec.Vec
+        sail_plan_core.graph.id.ExpressionId)) sets s
+    let b ← alloc.vec.Vec.is_empty v
+    let (any_non_empty1, has_empty1) ←
+      if b
+      then ok (any_non_empty, true)
+      else ok (true, has_empty)
+    let s1 ← s + 1#usize
+    ok (cont (any_non_empty1, has_empty1, s1))
+  else ok (done (any_non_empty, has_empty))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6709:16-6716:17 -/
+@[rust_loop]
+def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
+  (any_non_empty : Bool)
+  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  (has_empty : Bool) (s : Std.Usize) :
+  RustM (Bool × Bool)
+  := do
+  loop
+    (fun (any_non_empty1, has_empty1, s1) =>
+      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0.body
+      sets any_non_empty1 has_empty1 s1)
+    (any_non_empty, has_empty, s)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6699:4-6726:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
+  (all_have_empty : Bool) (any_non_empty : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Bool × Std.Usize) (Bool × Bool))
+  := do
+  let i1 ← core.slice.Slice.len grouping
+  if i < i1
+  then
+    let ei ← Slice.index_usize grouping i
+    let o ← logical.rewrite_subqueries.agg_grouping_set_clone graph1 ei
+    match o with
+    | core.option.Option.None =>
+      let i2 ← i + 1#usize
+      ok (cont (false, any_non_empty, i2))
+    | core.option.Option.Some gse =>
+      match gse with
+      | sail_plan_core.graph.expression.GroupingSetExpr.Rollup items =>
+        let b ← alloc.vec.Vec.is_empty items
+        let any_non_empty1 ← if b
+                               then ok any_non_empty
+                               else ok true
+        let i2 ← i + 1#usize
+        ok (cont (all_have_empty, any_non_empty1, i2))
+      | sail_plan_core.graph.expression.GroupingSetExpr.Cube items =>
+        let b ← alloc.vec.Vec.is_empty items
+        let any_non_empty1 ← if b
+                               then ok any_non_empty
+                               else ok true
+        let i2 ← i + 1#usize
+        ok (cont (all_have_empty, any_non_empty1, i2))
+      | sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets sets =>
+        let (any_non_empty1, has_empty) ←
+          logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
+            any_non_empty sets false 0#usize
+        let all_have_empty1 ←
+          if has_empty
+          then ok all_have_empty
+          else ok false
+        let i2 ← i + 1#usize
+        ok (cont (all_have_empty1, any_non_empty1, i2))
+  else ok (done (all_have_empty, any_non_empty))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6699:4-6726:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
+  (all_have_empty : Bool) (any_non_empty : Bool) (i : Std.Usize) :
+  RustM (Bool × Bool)
+  := do
+  loop
+    (fun (all_have_empty1, any_non_empty1, i1) =>
+      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
+      graph1 grouping all_have_empty1 any_non_empty1 i1)
+    (all_have_empty, any_non_empty, i)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6689:0-6732:1 -/
+def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM (Bool × Bool × Std.Usize)
+  := do
+  let b ← core.slice.Slice.is_empty grouping
+  if b
+  then ok (false, false, 0#usize)
+  else
+    let (all_have_empty, any_non_empty) ←
+      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
+        graph1 grouping true false 0#usize
+    if all_have_empty
+    then
+      let flat ←
+        logical.rewrite_subqueries.flatten_agg_grouping graph1 grouping
+      let i ← alloc.vec.Vec.len flat
+      ok (true, any_non_empty, i)
+    else ok (false, false, 0#usize)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_mixed_grouping_set_hit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 166:0-177:1 -/
+def logical.rewrite_subqueries.is_mixed_grouping_set_hit
+  (has_empty : Bool) (any_non_empty : Bool) (gs_width : Std.Usize) :
+  RustM Bool
+  := do
+  if has_empty
+  then
+    if any_non_empty
+    then if gs_width = 0#usize
+         then ok false
+         else ok (gs_width <= 62#usize)
+    else ok false
+  else ok false
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::inspect_relation_for_prepared_calls]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 179:0-230:1 -/
+def logical.rewrite_subqueries.inspect_relation_for_prepared_calls
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (rel_id : sail_plan_core.graph.id.RelationId) (is_exists : Bool)
+  (sub_origin : sail_plan_core.graph.origin.Origin)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  RustM (((core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin)) × (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId))
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.relation graph1 rel_id
+  match o with
+  | core.option.Option.None =>
+    ok ((core.option.Option.None, core.option.Option.None,
+      core.option.Option.None), stack)
+  | core.option.Option.Some rel =>
+    let stack1 ←
+      sail_plan_core.graph.relation.RelationKind.push_inputs rel.kind stack
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Join _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
+      let s ← alloc.vec.Vec.as_slice agg.grouping
+      let (has_empty, any_non_empty, gs_width) ←
+        logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty graph1
+          s
+      let b ←
+        logical.rewrite_subqueries.is_mixed_grouping_set_hit has_empty
+          any_non_empty gs_width
+      if b
+      then
+        ok ((core.option.Option.Some rel.origin, core.option.Option.Some
+          rel.origin, core.option.Option.None), stack1)
+      else
+        ok ((core.option.Option.None, core.option.Option.None,
+          core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Sort sort =>
+      let b ← core.option.Option.is_some sort.fetch
+      if b
+      then
+        ok ((core.option.Option.None, core.option.Option.None,
+          core.option.Option.Some sub_origin), stack1)
+      else
+        ok ((core.option.Option.None, core.option.Option.None,
+          core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Limit limit =>
+      let has_skip ←
+        match limit.resolved_skip with
+        | core.option.Option.None => ok false
+        | core.option.Option.Some s => ok (s > 0#u64)
+      let b ← core.option.Option.is_some limit.skip
+      let has_skip1 ← if b
+                        then ok true
+                        else ok has_skip
+      let b1 ← core.option.Option.is_some limit.fetch
+      let has_fetch ←
+        if b1
+        then ok true
+        else core.option.Option.is_some limit.resolved_fetch
+      let count_hit ←
+        if is_exists
+        then
+          if has_skip1
+          then ok (core.option.Option.Some sub_origin)
+          else ok core.option.Option.None
+        else ok core.option.Option.None
+      if has_fetch
+      then
+        ok ((count_hit, core.option.Option.None, core.option.Option.Some
+          sub_origin), stack1)
+      else
+        if has_skip1
+        then
+          ok ((count_hit, core.option.Option.None, core.option.Option.Some
+            sub_origin), stack1)
+        else
+          ok ((count_hit, core.option.Option.None, core.option.Option.None),
+            stack1)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok ((core.option.Option.None, core.option.Option.None,
+        core.option.Option.None), stack1)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::merge_origin]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 159:0-164:1 -/
+def logical.rewrite_subqueries.merge_origin
+  (existing : core.option.Option sail_plan_core.graph.origin.Origin)
+  (candidate : core.option.Option sail_plan_core.graph.origin.Origin) :
+  RustM (core.option.Option sail_plan_core.graph.origin.Origin)
+  := do
+  match existing with
+  | core.option.Option.None => ok candidate
+  | core.option.Option.Some _ => ok existing
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scan_subquery_root_for_prepared_calls]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 244:4-255:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (is_exists : Bool)
+  (sub_origin : sail_plan_core.graph.origin.Origin)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (count_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (grouping_id_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (row_number_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (visited : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) × (alloc.vec.Vec
+    Bool)) ((core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin)))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None =>
+    ok (done (count_origin, grouping_id_origin, row_number_origin))
+  | core.option.Option.Some rel_id =>
+    let idx ← lift (UScalar.cast .Usize rel_id)
+    let i ← alloc.vec.Vec.len visited
+    if idx < i
+    then
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+      if b
+      then
+        ok (cont (stack1, count_origin, grouping_id_origin, row_number_origin,
+          visited))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+        let ((c_hit, g_hit, r_hit), stack2) ←
+          logical.rewrite_subqueries.inspect_relation_for_prepared_calls graph1
+            rel_id is_exists sub_origin stack1
+        let count_origin1 ←
+          logical.rewrite_subqueries.merge_origin count_origin c_hit
+        let grouping_id_origin1 ←
+          logical.rewrite_subqueries.merge_origin grouping_id_origin g_hit
+        let row_number_origin1 ←
+          logical.rewrite_subqueries.merge_origin row_number_origin r_hit
+        let visited1 := index_mut_back true
+        ok (cont (stack2, count_origin1, grouping_id_origin1,
+          row_number_origin1, visited1))
+    else
+      ok (cont (stack1, count_origin, grouping_id_origin, row_number_origin,
+        visited))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scan_subquery_root_for_prepared_calls]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 244:4-255:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls_loop
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (graph1 : sail_plan_core.graph.PlanGraph) (is_exists : Bool)
+  (sub_origin : sail_plan_core.graph.origin.Origin)
+  (count_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (grouping_id_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (row_number_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (visited : alloc.vec.Vec Bool) :
+  RustM ((core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin))
+  := do
+  loop
+    (fun (stack1, count_origin1, grouping_id_origin1, row_number_origin1,
+      visited1) =>
+      logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls_loop.body
+      graph1 is_exists sub_origin stack1 count_origin1 grouping_id_origin1
+      row_number_origin1 visited1)
+    (stack, count_origin, grouping_id_origin, row_number_origin, visited)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::scan_subquery_root_for_prepared_calls]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 232:0-256:1 -/
+def logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls
+  (graph1 : sail_plan_core.graph.PlanGraph) (rel_count : Std.Usize)
+  (sub_root : sail_plan_core.graph.id.RelationId) (is_exists : Bool)
+  (sub_origin : sail_plan_core.graph.origin.Origin)
+  (count_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (grouping_id_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (row_number_origin : core.option.Option sail_plan_core.graph.origin.Origin) :
+  RustM ((core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin))
+  := do
+  let visited ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false rel_count
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ sub_root ] : Array
+      sail_plan_core.graph.id.RelationId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls_loop ret
+    graph1 is_exists sub_origin count_origin grouping_id_origin
+    row_number_origin visited
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepare_subquery_rewrite_calls]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 90:4-100:5
+    Visibility: public -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop0.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  sail_plan_core.graph.relation.Relation))
+  (subquery_roots : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool
+  × sail_plan_core.graph.origin.Origin)) :
+  RustM (ControlFlow ((core.iter.adapters.enumerate.Enumerate
+    (core.slice.iter.Iter sail_plan_core.graph.relation.Relation)) ×
+    (alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin))) (alloc.vec.Vec
+    (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin)))
+  := do
+  let (o, iter1) ←
+    core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
+      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+      sail_plan_core.graph.relation.Relation) iter
+  match o with
+  | core.option.Option.None => ok (done subquery_roots)
+  | core.option.Option.Some p =>
+    let (i, relation) := p
+    let i1 ← alloc.vec.Vec.len reachable
+    if i >= i1
+    then ok (cont (iter1, subquery_roots))
+    else
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) reachable i
+      if b
+      then
+        let (subquery_roots1, rk) ←
+          match relation.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Project _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin lateral =>
+            do
+            let subquery_roots2 ←
+              alloc.vec.Vec.push subquery_roots (lateral.right, false,
+                relation.origin)
+            ok (subquery_roots2, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            ok (subquery_roots, relation.kind)
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            ok (subquery_roots, relation.kind)
+        let exprs ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+        let exprs1 ←
+          sail_plan_core.graph.relation.RelationKind.push_root_expressions rk
+            exprs
+        let s ← alloc.vec.Vec.as_slice exprs1
+        let subquery_roots2 ←
+          logical.rewrite_subqueries.collect_subquery_roots_from_exprs graph1 s
+            subquery_roots1
+        ok (cont (iter1, subquery_roots2))
+      else ok (cont (iter1, subquery_roots))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepare_subquery_rewrite_calls]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 90:4-100:5
+    Visibility: public -/
+@[rust_loop]
+def logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop0
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  sail_plan_core.graph.relation.Relation))
+  (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (subquery_roots : alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool
+  × sail_plan_core.graph.origin.Origin)) :
+  RustM (alloc.vec.Vec (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin))
+  := do
+  loop
+    (fun (iter1, subquery_roots1) =>
+      logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop0.body
+      graph1 reachable iter1 subquery_roots1)
+    (iter, subquery_roots)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepare_subquery_rewrite_calls]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 103:4-114:5
+    Visibility: public -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop1.body
+  (graph1 : sail_plan_core.graph.PlanGraph) (rel_count : Std.Usize)
+  (iter : alloc.vec.into_iter.IntoIter (sail_plan_core.graph.id.RelationId ×
+  Bool × sail_plan_core.graph.origin.Origin))
+  (count_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (grouping_id_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (row_number_origin : core.option.Option sail_plan_core.graph.origin.Origin) :
+  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
+    (sail_plan_core.graph.id.RelationId × Bool ×
+    sail_plan_core.graph.origin.Origin)) × (core.option.Option
+    sail_plan_core.graph.origin.Origin) × (core.option.Option
+    sail_plan_core.graph.origin.Origin) × (core.option.Option
+    sail_plan_core.graph.origin.Origin)) ((core.option.Option
+    sail_plan_core.graph.origin.Origin) × (core.option.Option
+    sail_plan_core.graph.origin.Origin) × (core.option.Option
+    sail_plan_core.graph.origin.Origin)))
+  := do
+  let (o, iter1) ←
+    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
+  match o with
+  | core.option.Option.None =>
+    ok (done (count_origin, grouping_id_origin, row_number_origin))
+  | core.option.Option.Some t =>
+    let (sub_root, is_exists, sub_origin) := t
+    let (count_origin1, grouping_id_origin1, row_number_origin1) ←
+      logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls graph1
+        rel_count sub_root is_exists sub_origin count_origin grouping_id_origin
+        row_number_origin
+    ok (cont (iter1, count_origin1, grouping_id_origin1, row_number_origin1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepare_subquery_rewrite_calls]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 103:4-114:5
+    Visibility: public -/
+@[rust_loop]
+def logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop1
+  (iter : alloc.vec.into_iter.IntoIter (sail_plan_core.graph.id.RelationId ×
+  Bool × sail_plan_core.graph.origin.Origin))
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (count_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (grouping_id_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (row_number_origin : core.option.Option sail_plan_core.graph.origin.Origin)
+  (rel_count : Std.Usize) :
+  RustM ((core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin) ×
+    (core.option.Option sail_plan_core.graph.origin.Origin))
+  := do
+  loop
+    (fun (iter1, count_origin1, grouping_id_origin1, row_number_origin1) =>
+      logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop1.body
+      graph1 rel_count iter1 count_origin1 grouping_id_origin1
+      row_number_origin1)
+    (iter, count_origin, grouping_id_origin, row_number_origin)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepare_subquery_rewrite_calls]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 83:0-157:1
+    Visibility: public -/
+def logical.rewrite_subqueries.prepare_subquery_rewrite_calls
+  (graph1 : sail_plan_core.graph.PlanGraph) :
+  RustM (alloc.vec.Vec logical.rewrite_subqueries.PreparedSystemCallSpec)
+  := do
+  let reachable ←
+    sail_plan_core.graph.compact.PlanGraph.reachable_relations graph1
+  let subquery_roots ←
+    alloc.vec.Vec.new (sail_plan_core.graph.id.RelationId × Bool ×
+      sail_plan_core.graph.origin.Origin)
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  let i ← core.slice.Slice.iter s
+  let iter ←
+    core.iter.traits.iterator.Iterator.enumerate.default
+      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+      sail_plan_core.graph.relation.Relation) i
+  let subquery_roots1 ←
+    logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop0 iter graph1
+      reachable subquery_roots
+  let s1 ← sail_plan_core.graph.access.PlanGraph.relations graph1
+  let rel_count ← core.slice.Slice.len s1
+  let iter1 ←
+    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+      subquery_roots1
+  let (count_origin, grouping_id_origin, row_number_origin) ←
+    logical.rewrite_subqueries.prepare_subquery_rewrite_calls_loop1 iter1
+      graph1 core.option.Option.None core.option.Option.None
+      core.option.Option.None rel_count
+  let specs ←
+    alloc.vec.Vec.new logical.rewrite_subqueries.PreparedSystemCallSpec
+  let specs1 ←
+    match count_origin with
+    | core.option.Option.None => ok specs
+    | core.option.Option.Some origin =>
+      do
+      let s2 ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "count")
+      let y ←
+        lift (Std.Array.to_slice
+          (Array.make 1#usize [
+             (sail_plan_core.graph.data_type.DataType.Boolean, true)
+             ] : Array (sail_plan_core.graph.data_type.DataType × Bool)
+          1#usize))
+      let ret ← alloc.slice.Slice.into_vec y
+      alloc.vec.Vec.push specs
+        ({
+           kind :=
+             logical.rewrite_subqueries.SubqueryPreparedCallKind.CountBoolean,
+           «name» := s2,
+           argument_types := ret,
+           is_distinct := false,
+           is_window := false,
+           is_generator := false,
+           expected_return_type :=
+             sail_plan_core.graph.data_type.DataType.Int64,
+           expected_nullable := false,
+           origin
+         } : logical.rewrite_subqueries.PreparedSystemCallSpec)
+  let specs2 ←
+    match grouping_id_origin with
+    | core.option.Option.None => ok specs1
+    | core.option.Option.Some origin =>
+      do
+      let s2 ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+          "grouping_id")
+      let v ←
+        alloc.vec.Vec.new (sail_plan_core.graph.data_type.DataType × Bool)
+      alloc.vec.Vec.push specs1
+        ({
+           kind :=
+             logical.rewrite_subqueries.SubqueryPreparedCallKind.GroupingId,
+           «name» := s2,
+           argument_types := v,
+           is_distinct := false,
+           is_window := false,
+           is_generator := false,
+           expected_return_type :=
+             sail_plan_core.graph.data_type.DataType.Int64,
+           expected_nullable := false,
+           origin
+         } : logical.rewrite_subqueries.PreparedSystemCallSpec)
+  match row_number_origin with
+  | core.option.Option.None => ok specs2
+  | core.option.Option.Some origin =>
+    let s2 ←
+      alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr
+        "row_number")
+    let v ←
+      alloc.vec.Vec.new (sail_plan_core.graph.data_type.DataType × Bool)
+    alloc.vec.Vec.push specs2
+      ({
+         kind := logical.rewrite_subqueries.SubqueryPreparedCallKind.RowNumber,
+         «name» := s2,
+         argument_types := v,
+         is_distinct := false,
+         is_window := true,
+         is_generator := false,
+         expected_return_type := sail_plan_core.graph.data_type.DataType.Int32,
+         expected_nullable := false,
+         origin
+       } : logical.rewrite_subqueries.PreparedSystemCallSpec)
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.preserves
@@ -43,7 +1547,7 @@ def
   ok true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.ensures
@@ -59,18 +1563,24 @@ def
     if b1
     then
       let b2 ←
-        sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
           graph1
       if b2
       then
-        sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
+        let b3 ←
+          sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+            graph1
+        if b3
+        then
+          sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+            graph1
+        else ok false
       else ok false
     else ok false
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.requires
@@ -97,7 +1607,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_rn_range_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8191:0-8281:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8572:0-8662:1 -/
 def logical.rewrite_subqueries.build_rn_range_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -637,192 +2147,403 @@ def logical.rewrite_subqueries.build_rn_range_filter
         sail_plan_core.error.PlanError) residual
     ok (r1, graph2)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::add_pending_system_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6736:0-6773:1 -/
-def logical.rewrite_subqueries.add_pending_system_call
-  (graph1 : sail_plan_core.graph.PlanGraph) («name» : Str)
-  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-  (field_name : sail_plan_core.graph.id.SymbolId)
-  (field_type : sail_plan_core.graph.id.DataTypeId) (nullable : Bool)
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::read_prepared_arg_meta]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7057:0-7076:1 -/
+def logical.rewrite_subqueries.read_prepared_arg_meta
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_expr : sail_plan_core.graph.id.ExpressionId)
+  (default_name : sail_plan_core.graph.id.SymbolId) :
+  RustM (sail_plan_core.graph.id.SymbolId × Bool ×
+    sail_plan_core.graph.expression.ExpressionProperties)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 arg_expr
+  match o with
+  | core.option.Option.None =>
+    let ep ← sail_plan_core.graph.expression.ExpressionProperties.pure_total
+    ok (default_name, true, ep)
+  | core.option.Option.Some expr =>
+    let («name», nullable) ←
+      match expr.field with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (default_name, true)
+      | sail_plan_core.graph.deferred.Deferred.Ready f =>
+        ok (f.name, f.nullable)
+    match expr.properties with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      let props ←
+        sail_plan_core.graph.expression.ExpressionProperties.pure_total
+      ok («name», nullable, props)
+    | sail_plan_core.graph.deferred.Deferred.Ready p =>
+      ok («name», nullable, p)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::coerce_prepared_argument]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7078:0-7108:1 -/
+def logical.rewrite_subqueries.coerce_prepared_argument
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arg_expr : sail_plan_core.graph.id.ExpressionId)
+  (target_type : core.option.Option sail_plan_core.graph.id.DataTypeId)
+  (default_name : sail_plan_core.graph.id.SymbolId) (ansi : Bool)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  let (r, graph2) ←
-    sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 «name»
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let (r1, graph3) ←
-      sail_plan_core.graph.builder.PlanGraph.allocate_site_id graph2
-    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-    match cf1 with
-    | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let y ←
-        lift (Std.Array.to_slice (Array.make 1#usize [ val ] : Array
-          sail_plan_core.graph.id.SymbolId 1#usize))
-      let ret ← alloc.slice.Slice.into_vec y
-      let v ← alloc.vec.Vec.new sail_plan_core.graph.expression.SortOrderExpr
-      let fic ←
-        sail_plan_core.graph.expression.FunctionInvocationCapabilities.unknown
-      let v1 ←
-        alloc.vec.Vec.new (core.option.Option
-          sail_plan_core.graph.value.TypedValue)
-      let f ←
-        sail_plan_core.graph.data_type.Field.new field_name field_type nullable
-      let ep ←
-        sail_plan_core.graph.expression.ExpressionProperties.pure_total
-      sail_plan_core.graph.builder.PlanGraph.add_expression graph3
+  match target_type with
+  | core.option.Option.None => ok (core.result.Result.Ok arg_expr, graph1)
+  | core.option.Option.Some target_type1 =>
+    let (arg_name_sym, arg_nullable, arg_props) ←
+      logical.rewrite_subqueries.read_prepared_arg_meta graph1 arg_expr
+        default_name
+    let f ←
+      sail_plan_core.graph.data_type.Field.new arg_name_sym target_type1
+        arg_nullable
+    if arg_props.fallible
+    then
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph1
         {
           kind :=
-            (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
+            (sail_plan_core.graph.expression.ExpressionKind.Cast
               {
-                site := val1,
-                function :=
-                  (sail_plan_core.graph.deferred.Deferred.Pending
-                    {
-                      «name» := ret,
-                      inline_id := core.option.Option.None,
-                      inline_is_aggregate := false,
-                      is_distinct := false,
-                      is_user_defined := false,
-                      is_internal := (core.option.Option.Some true),
-                      ignore_nulls := core.option.Option.None,
-                      filter := core.option.Option.None,
-                      order_by := v,
-                      capabilities :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready fic)
-                    }),
-                arguments,
-                argument_constants := v1,
-                is_distinct := false,
-                ignore_nulls := core.option.Option.None,
-                filter := core.option.Option.None,
-                order_by := v
+                expression := arg_expr,
+                target_type := target_type1,
+                naming := sail_plan_core.graph.expression.CastNaming.Cast,
+                is_try := false
               }),
           field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-          properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+          properties :=
+            (sail_plan_core.graph.deferred.Deferred.Ready arg_props),
           origin
         }
+    else
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+        {
+          kind :=
+            (sail_plan_core.graph.expression.ExpressionKind.Cast
+              {
+                expression := arg_expr,
+                target_type := target_type1,
+                naming := sail_plan_core.graph.expression.CastNaming.Cast,
+                is_try := false
+              }),
+          field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+          properties :=
+            (sail_plan_core.graph.deferred.Deferred.Ready
+              { arg_props with fallible := ansi }),
+          origin
+        }
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::apply_prepared_argument_coercions]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7123:4-7140:1 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.apply_prepared_argument_coercions_loop.body
+  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
+  (origin : sail_plan_core.graph.origin.Origin)
+  (default_name : sail_plan_core.graph.id.SymbolId) (ansi : Bool)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument) × Std.Usize)
+    ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i1 ← alloc.vec.Vec.len arguments
+  if i < i1
+  then
+    let ca ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.expression.CallArgument) arguments i
+    let i2 ← core.slice.Slice.len coercions
+    let target_type ←
+      if i < i2
+      then Slice.index_usize coercions i
+      else ok core.option.Option.None
+    let (r, graph2) ←
+      logical.rewrite_subqueries.coerce_prepared_argument graph1 ca.expression
+        target_type default_name ansi origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { ca with expression := val }
+      let i3 ← i + 1#usize
+      ok (cont (graph2, out1, i3))
     | core.ops.control_flow.ControlFlow.Break residual =>
-      let r2 ←
+      let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r2, graph3)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-    ok (r1, graph2)
+          (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph2))
+  else ok (done (core.result.Result.Ok out, graph1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::apply_prepared_argument_coercions]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7123:4-7140:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.apply_prepared_argument_coercions_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
+  (origin : sail_plan_core.graph.origin.Origin)
+  (default_name : sail_plan_core.graph.id.SymbolId) (ansi : Bool)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, out1, i1) =>
+      logical.rewrite_subqueries.apply_prepared_argument_coercions_loop.body
+      arguments coercions origin default_name ansi graph2 out1 i1)
+    (graph1, out, i)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::apply_prepared_argument_coercions]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7110:0-7140:1 -/
+def logical.rewrite_subqueries.apply_prepared_argument_coercions
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.expression.CallArgument)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let b ← core.slice.Slice.is_empty coercions
+  if b
+  then ok (core.result.Result.Ok arguments, graph1)
+  else
+    let (r, graph2) ←
+      sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 (toStr
+        "cast")
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let pc ← sail_plan_core.graph.access.PlanGraph.context graph2
+      let i ← alloc.vec.Vec.len arguments
+      let out ←
+        alloc.vec.Vec.with_capacity
+          sail_plan_core.graph.expression.CallArgument i
+      logical.rewrite_subqueries.apply_prepared_argument_coercions_loop graph2
+        arguments coercions origin val pc.semantic.ansi_mode out 0#usize
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph2)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::add_prepared_system_call]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7017:0-7055:1 -/
+def logical.rewrite_subqueries.add_prepared_system_call
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (kind : logical.rewrite_subqueries.SubqueryPreparedCallKind)
+  (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
+  (field_name : sail_plan_core.graph.id.SymbolId)
+  (expected_return_type : sail_plan_core.graph.data_type.DataType)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.DataTypeId × Bool) sail_plan_core.error.PlanError)
+    × sail_plan_core.graph.PlanGraph)
+  := do
+  let o ←
+    logical.rewrite_subqueries.PreparedSubqueryFunctions.find prepared kind
+  match o with
+  | core.option.Option.None =>
+    ok (core.result.Result.Err
+      (sail_plan_core.error.PlanError.ConstraintViolation origin), graph1)
+  | core.option.Option.Some entry =>
+    let (r, graph2) ←
+      sail_plan_core.graph.expr_fragment.PlanGraph.import_external_function_binding
+        graph1 entry.binding origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let actual_return_type ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph2
+          val.return_field.data_type
+      let b ←
+        core.cmp.PartialEq.ne.default
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+          (core.Shared1A.Insts.CoreCmpPartialEqShared0B
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType))
+          actual_return_type (core.option.Option.Some expected_return_type)
+      if b
+      then
+        ok (core.result.Result.Err (sail_plan_core.error.PlanError.TypeMismatch
+          origin), graph2)
+      else
+        let s ← alloc.vec.Vec.as_slice val.coercions
+        let (r1, graph3) ←
+          logical.rewrite_subqueries.apply_prepared_argument_coercions graph2
+            arguments s origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let (r2, graph4) ←
+            sail_plan_core.graph.builder.PlanGraph.allocate_site_id graph3
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let v ←
+              alloc.vec.Vec.new sail_plan_core.graph.expression.SortOrderExpr
+            let f ←
+              sail_plan_core.graph.data_type.Field.new field_name
+                val.return_field.data_type val.return_field.nullable
+            let (r3, graph5) ←
+              sail_plan_core.graph.builder.PlanGraph.add_expression graph4
+                {
+                  kind :=
+                    (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
+                      {
+                        site := val2,
+                        function :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            val.function_id),
+                        arguments := val1,
+                        argument_constants := val.argument_constants,
+                        is_distinct := false,
+                        ignore_nulls := core.option.Option.None,
+                        filter := core.option.Option.None,
+                        order_by := v
+                      }),
+                  field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                  properties :=
+                    (sail_plan_core.graph.deferred.Deferred.Ready
+                      val.properties),
+                  origin
+                }
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              ok (core.result.Result.Ok (val3, val.return_field.data_type,
+                val.return_field.nullable), graph5)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (sail_plan_core.graph.id.ExpressionId ×
+                  sail_plan_core.graph.id.DataTypeId × Bool)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r4, graph5)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (sail_plan_core.graph.id.ExpressionId ×
+                sail_plan_core.graph.id.DataTypeId × Bool)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph4)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (sail_plan_core.graph.id.ExpressionId ×
+              sail_plan_core.graph.id.DataTypeId × Bool)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r2, graph3)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.id.ExpressionId ×
+          sail_plan_core.graph.id.DataTypeId × Bool)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_row_number_window_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8137:0-8189:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8518:0-8570:1 -/
 def logical.rewrite_subqueries.build_row_number_window_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
   (partition_by : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (sort_order : Slice sail_plan_core.graph.expression.SortOrderExpr)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.Attribute) sail_plan_core.error.PlanError)
     × sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph2) ←
-    sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-      sail_plan_core.graph.data_type.DataType.Int32
+    sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 (toStr
+      "__sail_corr_rn")
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
+    let v ← alloc.vec.Vec.new sail_plan_core.graph.expression.CallArgument
     let (r1, graph3) ←
-      sail_plan_core.graph.builder.PlanGraph.intern_symbol graph2 (toStr
-        "__sail_corr_rn")
+      logical.rewrite_subqueries.add_prepared_system_call graph2 prepared
+        logical.rewrite_subqueries.SubqueryPreparedCallKind.RowNumber v val
+        sail_plan_core.graph.data_type.DataType.Int32 origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let v ← alloc.vec.Vec.new sail_plan_core.graph.expression.CallArgument
+      let (call_expr, rn_type, rn_nullable) := val1
+      let v1 ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+      let v2 ←
+        alloc.slice.Slice.to_vec
+          sail_plan_core.graph.expression.SortOrderExpr.Insts.CoreCloneClone
+          sort_order
+      let f ←
+        sail_plan_core.graph.data_type.Field.new val rn_type rn_nullable
+      let ep ←
+        sail_plan_core.graph.expression.ExpressionProperties.pure_total
       let (r2, graph4) ←
-        logical.rewrite_subqueries.add_pending_system_call graph3 (toStr
-          "row_number") v val1 val false origin
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph3
+          {
+            kind :=
+              (sail_plan_core.graph.expression.ExpressionKind.Window
+                {
+                  function := call_expr,
+                  spec :=
+                    (sail_plan_core.graph.expression.WindowSpec.Inline
+                      v1
+                      partition_by
+                      v2
+                      core.option.Option.None)
+                }),
+            field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+            properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+            origin
+          }
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let v1 ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
-        let v2 ←
-          alloc.slice.Slice.to_vec
-            sail_plan_core.graph.expression.SortOrderExpr.Insts.CoreCloneClone
-            sort_order
-        let f ← sail_plan_core.graph.data_type.Field.new val1 val false
-        let ep ←
-          sail_plan_core.graph.expression.ExpressionProperties.pure_total
         let (r3, graph5) ←
-          sail_plan_core.graph.builder.PlanGraph.add_expression graph4
-            {
-              kind :=
-                (sail_plan_core.graph.expression.ExpressionKind.Window
-                  {
-                    function := val2,
-                    spec :=
-                      (sail_plan_core.graph.expression.WindowSpec.Inline
-                        v1
-                        partition_by
-                        v2
-                        core.option.Option.None)
-                  }),
-              field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-              properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
-              origin
-            }
+          sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph4
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let out_attrs ←
+            alloc.vec.Vec.Insts.CoreCloneClone.clone
+              sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone
+              input_schema.attributes
+          let a ←
+            sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone
+              { id := val3, field := f }
+          let out_attrs1 ← alloc.vec.Vec.push out_attrs a
+          let y ←
+            lift (Std.Array.to_slice
+              (Array.make 1#usize [ { expression := val2, «alias» := val } ]
+              : Array sail_plan_core.graph.relation.window.WindowItem 1#usize))
+          let ret ← alloc.slice.Slice.into_vec y
+          let rs ←
+            sail_plan_core.graph.data_type.RelationSchema.new out_attrs1
           let (r4, graph6) ←
-            sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph5
+            sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph5
+              {
+                kind :=
+                  (sail_plan_core.graph.relation.RelationKind.Window
+                    { input, items := ret }),
+                schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+                origin
+              }
           let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let out_attrs ←
-              alloc.vec.Vec.Insts.CoreCloneClone.clone
-                sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone
-                input_schema.attributes
-            let a ←
-              sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone
-                { id := val4, field := f }
-            let out_attrs1 ← alloc.vec.Vec.push out_attrs a
-            let y ←
-              lift (Std.Array.to_slice
-                (Array.make 1#usize [
-                   { expression := val3, «alias» := val1 }
-                   ] : Array sail_plan_core.graph.relation.window.WindowItem
-                1#usize))
-            let ret ← alloc.slice.Slice.into_vec y
-            let rs ←
-              sail_plan_core.graph.data_type.RelationSchema.new out_attrs1
-            let (r5, graph7) ←
-              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
-                graph6
-                {
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Window
-                      { input, items := ret }),
-                  schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
-                  origin
-                }
-            let cf5 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-            match cf5 with
-            | core.ops.control_flow.ControlFlow.Continue val5 =>
-              ok (core.result.Result.Ok (val5, { id := val4, field := f }),
-                graph7)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r6 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (sail_plan_core.graph.id.RelationId ×
-                  sail_plan_core.graph.data_type.Attribute)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r6, graph7)
+            ok (core.result.Result.Ok (val4, { id := val3, field := f }),
+              graph6)
           | core.ops.control_flow.ControlFlow.Break residual =>
             let r5 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -862,7 +2583,7 @@ def logical.rewrite_subqueries.build_row_number_window_relation
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4217:4-4229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4498:4-4510:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1036,7 +2757,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
         ok (cont (stack2, saw_col))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4217:4-4229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4498:4-4510:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1051,7 +2772,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop
     (stack, saw_col)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4214:0-4229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4495:0-4510:1 -/
 def logical.rewrite_subqueries.expr_uses_only_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -1065,7 +2786,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema
   logical.rewrite_subqueries.expr_uses_only_schema_loop ret graph1 schema false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_extract_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4173:0-4212:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4454:0-4493:1 -/
 def logical.rewrite_subqueries.try_extract_equi_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -1273,7 +2994,7 @@ def logical.rewrite_subqueries.try_extract_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4161:4-4167:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4442:4-4448:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_join_equi_keys_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1306,7 +3027,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop.body
       ok (cont (iter1, equi_keys1, residuals))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4161:4-4167:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4442:4-4448:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_join_equi_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -1325,7 +3046,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop
     (iter, equi_keys, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4146:0-4171:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4427:0-4452:1 -/
 def logical.rewrite_subqueries.split_join_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (filter : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -1381,7 +3102,7 @@ def logical.rewrite_subqueries.split_join_equi_keys
       ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::combine_optional_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4283:0-4308:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4564:0-4589:1 -/
 def logical.rewrite_subqueries.combine_optional_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -1431,7 +3152,7 @@ def logical.rewrite_subqueries.combine_optional_filters
         ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1465,7 +3186,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1478,7 +3199,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1512,7 +3233,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1525,7 +3246,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop2.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1559,7 +3280,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop2
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1572,7 +3293,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop3.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1606,7 +3327,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop3
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1619,7 +3340,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop4.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1653,7 +3374,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop4
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1666,7 +3387,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop5.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1700,7 +3421,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop5
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1713,7 +3434,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop6.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1747,7 +3468,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop6
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1760,7 +3481,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop7.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1794,7 +3515,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop7
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1807,7 +3528,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop8.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1841,7 +3562,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop8
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1854,7 +3575,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop9.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1888,7 +3609,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop9
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1901,7 +3622,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop10.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1935,7 +3656,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop10
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1948,7 +3669,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop11.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1982,7 +3703,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop11
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1995,7 +3716,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop12.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2029,7 +3750,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4322:12-4332:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4603:12-4613:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop12
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2042,7 +3763,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop13.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2076,7 +3797,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4333:12-4343:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4614:12-4624:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop13
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2089,7 +3810,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4310:0-4347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4591:0-4628:1 -/
 def logical.rewrite_subqueries.build_join_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -2230,7 +3951,7 @@ def logical.rewrite_subqueries.build_join_schema
     sail_plan_core.graph.data_type.RelationSchema.new attrs2
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4122:4-4126:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4403:4-4407:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.contains_attr_id_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -2252,7 +3973,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop.body
     else ok (cont (iter1, seen))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4122:4-4126:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4403:4-4407:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.contains_attr_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -2265,7 +3986,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop
     (iter, seen)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4120:0-4128:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4401:0-4409:1 -/
 def logical.rewrite_subqueries.contains_attr_id
   (list : Slice sail_plan_core.graph.id.AttributeId)
   (target : sail_plan_core.graph.id.AttributeId) :
@@ -2277,7 +3998,7 @@ def logical.rewrite_subqueries.contains_attr_id
   logical.rewrite_subqueries.contains_attr_id_loop iter target false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4133:4-4142:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4414:4-4423:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2387,7 +4108,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
       ok (cont (stack3, out1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4133:4-4142:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4414:4-4423:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -2402,7 +4123,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
     (stack, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4130:0-4144:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4411:0-4425:1 -/
 def logical.rewrite_subqueries.collect_resolved_column_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -2416,7 +4137,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs
     out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3457:4-3462:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3736:4-3741:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop.body
@@ -2444,7 +4165,7 @@ def
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3457:4-3462:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3736:4-3741:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2459,7 +4180,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3449:0-3464:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3728:0-3743:1 -/
 def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -2473,7 +4194,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema
     schema all out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4263:4-4280:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4544:4-4561:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -2663,7 +4384,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4262:0-4281:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4543:0-4562:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -2674,7 +4395,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4255:0-4258:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4536:0-4539:1 -/
 def logical.rewrite_subqueries.convert_outer_refs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -2688,7 +4409,7 @@ def logical.rewrite_subqueries.convert_outer_refs
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4249:4-4253:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4530:4-4534:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2719,7 +4440,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4249:4-4253:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4530:4-4534:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2736,7 +4457,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4244:0-4253:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4525:0-4534:1 -/
 def logical.rewrite_subqueries.convert_outer_refs_list
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -2753,7 +4474,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list
   logical.rewrite_subqueries.convert_outer_refs_list_loop iter graph1 out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::can_defer_corr_materialization_across]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3349:0-3363:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3628:0-3642:1 -/
 def logical.rewrite_subqueries.can_defer_corr_materialization_across
   (wrapper : logical.rewrite_subqueries.OuterFilterWrapper) : RustM Bool := do
   match wrapper with
@@ -2801,7 +4522,7 @@ def logical.rewrite_subqueries.can_defer_corr_materialization_across
     ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3369:4-3371:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3648:4-3650:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0.body
@@ -2824,7 +4545,7 @@ def
   else ok (done cut)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3369:4-3371:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3648:4-3650:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -2838,7 +4559,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0
     cut
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3374:4-3380:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3653:4-3659:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1.body
@@ -2872,7 +4593,7 @@ def
       ok (cont (iter1, above, below1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3374:4-3380:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3653:4-3659:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1
   (iter : core.iter.adapters.enumerate.Enumerate (alloc.vec.into_iter.IntoIter
@@ -2889,7 +4610,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1
     (iter, above, below)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3365:0-3382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3644:0-3661:1 -/
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper) :
   RustM ((alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper) ×
@@ -2918,7 +4639,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window
     iter cut1 above below
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::normalize_float_to_string_cast_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3178:0-3252:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3457:0-3531:1 -/
 def logical.rewrite_subqueries.normalize_float_to_string_cast_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -3419,7 +5140,7 @@ def logical.rewrite_subqueries.normalize_float_to_string_cast_expr
       ok (core.result.Result.Ok expr_id, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4233:4-4242:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4514:4-4523:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3514,7 +5235,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4233:4-4242:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4514:4-4523:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -3528,7 +5249,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop
     stack
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4231:0-4242:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4512:0-4523:1 -/
 def logical.rewrite_subqueries.expression_has_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -3541,7 +5262,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref
   logical.rewrite_subqueries.expression_has_outer_ref_loop ret graph1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_bare_resolved_column]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3171:0-3176:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3450:0-3455:1 -/
 def logical.rewrite_subqueries.is_bare_resolved_column
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -3604,7 +5325,7 @@ def logical.rewrite_subqueries.is_bare_resolved_column
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::match_complex_inner_corr_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3141:0-3169:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3420:0-3448:1 -/
 def logical.rewrite_subqueries.match_complex_inner_corr_eq
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjunct : sail_plan_core.graph.id.ExpressionId) :
@@ -3779,7 +5500,7 @@ def logical.rewrite_subqueries.match_complex_inner_corr_eq
       sail_plan_core.graph.expression.BinaryOperator × Bool) residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1295:4-1310:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1574:4-1589:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_passthrough_select_items_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -3835,7 +5556,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items_loop.body
       ok (done (r1, graph2, items, attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1295:4-1310:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1574:4-1589:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_passthrough_select_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -3855,7 +5576,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items_loop
     (iter, graph1, items, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1288:0-1310:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1567:0-1589:1 -/
 def logical.rewrite_subqueries.append_passthrough_select_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -3874,7 +5595,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items
     origin items attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3326:8-3335:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3605:8-3614:9 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0.body
   (extra_exprs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -3908,7 +5629,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0.body
   else ok (done (items, attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3326:8-3335:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3605:8-3614:9 -/
 @[rust_loop]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0
   (extra_exprs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -3926,7 +5647,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0
     (items, attrs, k)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3265:4-3347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3544:4-3626:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0.body
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -4174,7 +5895,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3265:4-3347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3544:4-3626:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4200,7 +5921,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0
     (graph1, extra_exprs, rewritten_conjuncts, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3254:0-3347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3533:0-3626:1 -/
 def logical.rewrite_subqueries.materialize_complex_corr_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -4224,7 +5945,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys
     rewritten_conjuncts 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3126:4-3136:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3405:4-3415:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop.body
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -4269,7 +5990,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3126:4-3136:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3405:4-3415:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -4282,7 +6003,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3124:0-3136:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3403:0-3415:1 -/
 @[reducible]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -4291,7 +6012,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window
   logical.rewrite_subqueries.wrappers_have_agg_or_window_loop wrappers 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2789:4-2792:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3068:4-3071:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_tail_schema_attrs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4315,7 +6036,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2789:4-2792:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3068:4-3071:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_tail_schema_attrs_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4331,7 +6052,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs_loop
     (attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2775:0-2794:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3054:0-3073:1 -/
 def logical.rewrite_subqueries.append_tail_schema_attrs
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4353,7 +6074,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs
   sail_plan_core.graph.data_type.RelationSchema.new attrs1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2595:4-2597:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2874:4-2876:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_window_partitions_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -4372,7 +6093,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop0.body
     ok (cont (iter1, new_part1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2595:4-2597:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2874:4-2876:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_window_partitions_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -4386,7 +6107,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop0
     (iter, new_part)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2598:4-2600:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2877:4-2879:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_window_partitions_loop1.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -4405,7 +6126,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop1.body
     ok (cont (iter1, new_part1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2598:4-2600:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2877:4-2879:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_window_partitions_loop1
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -4419,7 +6140,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop1
     (iter, new_part)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2571:0-2615:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2850:0-2894:1 -/
 def logical.rewrite_subqueries.prepend_window_partitions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -4546,7 +6267,7 @@ def logical.rewrite_subqueries.prepend_window_partitions
         ok (core.result.Result.Ok expr_id, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2524:4-2532:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2803:4-2811:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
   (extra_partition_exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -4584,7 +6305,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2524:4-2532:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2803:4-2811:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4603,7 +6324,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop
     (iter, graph1, new_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2518:0-2532:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2797:0-2811:1 -/
 def logical.rewrite_subqueries.rewrite_window_items_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
@@ -4623,7 +6344,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr
     extra_partition_exprs new_items
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2504:4-2516:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2783:4-2795:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4682,7 +6403,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2504:4-2516:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2783:4-2795:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_window_corr_exprs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -4702,7 +6423,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs_loop
     (iter, graph1, extra_partition_exprs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2497:0-2516:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2776:0-2795:1 -/
 def logical.rewrite_subqueries.collect_window_corr_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4721,7 +6442,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs
     current_schema w_origin extra_partition_exprs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2558:4-2561:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2837:4-2840:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4745,7 +6466,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body
   else ok (done next_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2558:4-2561:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2837:4-2840:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4761,7 +6482,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
     (next_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2534:0-2569:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2813:0-2848:1 -/
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (win : sail_plan_core.graph.relation.window.WindowRelation)
@@ -4841,7 +6562,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2476:4-2495:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2755:4-2774:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4915,7 +6636,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
     else ok (cont (iter1, graph1, proj, proj_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2476:4-2495:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2755:4-2774:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -4936,7 +6657,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
     (iter, graph1, proj, proj_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2468:0-2495:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2747:0-2774:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_proj
   (graph1 : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -4956,7 +6677,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj
     proj_schema current_schema w_origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_proj_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2442:0-2466:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2721:0-2745:1 -/
 def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -5006,7 +6727,7 @@ def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2404:4-2417:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2683:4-2696:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop.body
   (to_add : Slice sail_plan_core.graph.data_type.Attribute)
@@ -5060,7 +6781,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop.body
   else ok (done (core.result.Result.Ok (), graph1, agg, agg_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2404:4-2417:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2683:4-2696:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5080,7 +6801,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop
     (graph1, agg, agg_schema, idx)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2393:0-2417:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2672:0-2696:1 -/
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -5097,7 +6818,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg
     agg_schema to_add w_origin idx
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2387:4-2390:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2666:4-2669:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_attrs_to_vec_loop.body
   (src : Slice sail_plan_core.graph.data_type.Attribute)
@@ -5118,7 +6839,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec_loop.body
   else ok (done dst)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2387:4-2390:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2666:4-2669:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_attrs_to_vec_loop
   (dst : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -5131,7 +6852,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec_loop
     (dst, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2385:0-2391:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2664:0-2670:1 -/
 @[reducible]
 def logical.rewrite_subqueries.append_attrs_to_vec
   (dst : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -5141,7 +6862,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec
   logical.rewrite_subqueries.append_attrs_to_vec_loop dst src 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2360:4-2383:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2639:4-2662:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop.body
   (existing_flat : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -5234,7 +6955,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop.body
   else ok (done (core.result.Result.Ok prefix_attrs, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2360:4-2383:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2639:4-2662:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5252,7 +6973,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop
     (graph1, prefix_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2354:0-2383:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2633:0-2662:1 -/
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (existing_flat : Slice (sail_plan_core.graph.id.ExpressionId × Bool)) :
@@ -5267,7 +6988,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs
     existing_flat prefix_attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2342:4-2350:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2621:4-2629:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_missing_corr_attrs_loop.body
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5306,7 +7027,7 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs_loop.body
   else ok (done to_add)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2342:4-2350:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2621:4-2629:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_missing_corr_attrs_loop
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5323,7 +7044,7 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs_loop
     (to_add, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2335:0-2352:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2614:0-2631:1 -/
 def logical.rewrite_subqueries.collect_missing_corr_attrs
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5334,368 +7055,8 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs
   logical.rewrite_subqueries.collect_missing_corr_attrs_loop agg_schema
     current_schema inner_corr_attrs to_add 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2277:4-2284:1 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
-  (target : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize Bool)
-  := do
-  let i1 ← core.slice.Slice.len existing
-  if i < i1
-  then
-    let (ei, _) ← Slice.index_usize existing i
-    let b ← sail_plan_core.graph.compare.exprs_equal_bound graph1 ei target
-    if b
-    then ok (done true)
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else ok (done false)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2277:4-2284:1 -/
-@[rust_loop]
-def logical.rewrite_subqueries.agg_grouping_contains_expr_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
-  (target : sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
-  RustM Bool
-  := do
-  loop
-    (fun i1 => logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
-      graph1 existing target i1)
-    i
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2271:0-2284:1 -/
-@[reducible]
-def logical.rewrite_subqueries.agg_grouping_contains_expr
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (existing : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
-  (target : sail_plan_core.graph.id.ExpressionId) :
-  RustM Bool
-  := do
-  logical.rewrite_subqueries.agg_grouping_contains_expr_loop graph1 existing
-    target 0#usize
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2294:12-2297:13 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body
-  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (j : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
-    × Bool)))
-  := do
-  let i ← alloc.vec.Vec.len items
-  if j < i
-  then
-    let ei ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.ExpressionId) items j
-    let out1 ← alloc.vec.Vec.push out (ei, true)
-    let j1 ← j + 1#usize
-    ok (cont (out1, j1))
-  else ok (done out)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2294:12-2297:13 -/
-@[rust_loop]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0
-  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (j : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  loop
-    (fun (out1, j1) =>
-      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body items
-      out1 j1)
-    (out, j)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2294:12-2297:13 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body
-  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (j : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
-    × Bool)))
-  := do
-  let i ← alloc.vec.Vec.len items
-  if j < i
-  then
-    let ei ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-        sail_plan_core.graph.id.ExpressionId) items j
-    let out1 ← alloc.vec.Vec.push out (ei, true)
-    let j1 ← j + 1#usize
-    ok (cont (out1, j1))
-  else ok (done out)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2294:12-2297:13 -/
-@[rust_loop]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1
-  (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (j : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  loop
-    (fun (out1, j1) =>
-      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body items
-      out1 j1)
-    (out, j)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2304:16-2310:17 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (set : Slice sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (j : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
-    × Bool)))
-  := do
-  let i ← core.slice.Slice.len set
-  if j < i
-  then
-    let candidate ← Slice.index_usize set j
-    let s ← alloc.vec.Vec.as_slice out
-    let b ←
-      logical.rewrite_subqueries.agg_grouping_contains_expr graph1 s candidate
-    let out1 ← if b
-                 then ok out
-                 else alloc.vec.Vec.push out (candidate, true)
-    let j1 ← j + 1#usize
-    ok (cont (out1, j1))
-  else ok (done out)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2304:16-2310:17 -/
-@[rust_loop]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (set : Slice sail_plan_core.graph.id.ExpressionId) (j : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  loop
-    (fun (out1, j1) =>
-      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
-      graph1 set out1 j1)
-    (out, j)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2301:12-2312:13 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (s : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
-    × Bool)))
-  := do
-  let i ← alloc.vec.Vec.len sets
-  if s < i
-  then
-    let v ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (alloc.vec.Vec
-        sail_plan_core.graph.id.ExpressionId)) sets s
-    let set ← alloc.vec.Vec.as_slice v
-    let out1 ←
-      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
-        graph1 out set 0#usize
-    let s1 ← s + 1#usize
-    ok (cont (out1, s1))
-  else ok (done out)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2301:12-2312:13 -/
-@[rust_loop]
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (s : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  loop
-    (fun (out1, s1) =>
-      logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
-      graph1 sets out1 s1)
-    (out, s)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2286:0-2315:1 -/
-def logical.rewrite_subqueries.append_agg_grouping_set_exprs
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (gs : sail_plan_core.graph.expression.GroupingSetExpr)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool)) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  match gs with
-  | sail_plan_core.graph.expression.GroupingSetExpr.Rollup items =>
-    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0 items out
-      0#usize
-  | sail_plan_core.graph.expression.GroupingSetExpr.Cube items =>
-    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1 items out
-      0#usize
-  | sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets sets =>
-    logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2 graph1 sets
-      out 0#usize
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_set_clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2261:0-2269:1 -/
-def logical.rewrite_subqueries.agg_grouping_set_clone
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (id : sail_plan_core.graph.id.ExpressionId) :
-  RustM (core.option.Option sail_plan_core.graph.expression.GroupingSetExpr)
-  := do
-  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
-  match o with
-  | core.option.Option.None => ok core.option.Option.None
-  | core.option.Option.Some e =>
-    match e.kind with
-    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet gs =>
-      let gse ←
-        sail_plan_core.graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
-          gs
-      ok (core.option.Option.Some gse)
-    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-      ok core.option.Option.None
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2320:4-2331:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.flatten_agg_grouping_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    Bool)) × Std.Usize) (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId
-    × Bool)))
-  := do
-  let i1 ← core.slice.Slice.len grouping
-  if i < i1
-  then
-    let g ← Slice.index_usize grouping i
-    let o ← logical.rewrite_subqueries.agg_grouping_set_clone graph1 g
-    let out1 ←
-      match o with
-      | core.option.Option.None => alloc.vec.Vec.push out (g, false)
-      | core.option.Option.Some gs =>
-        logical.rewrite_subqueries.append_agg_grouping_set_exprs graph1 gs out
-    let i2 ← i + 1#usize
-    ok (cont (out1, i2))
-  else ok (done out)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2320:4-2331:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.flatten_agg_grouping_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
-  (out : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  (i : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  loop
-    (fun (out1, i1) =>
-      logical.rewrite_subqueries.flatten_agg_grouping_loop.body graph1 grouping
-      out1 i1)
-    (out, i)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2317:0-2333:1 -/
-def logical.rewrite_subqueries.flatten_agg_grouping
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
-  := do
-  let out ← alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Bool)
-  logical.rewrite_subqueries.flatten_agg_grouping_loop graph1 grouping out
-    0#usize
-
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2419:0-2440:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2698:0-2719:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -5767,7 +7128,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_agg
         ok (r1, graph2, agg, agg_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_agg_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2235:0-2259:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2514:0-2538:1 -/
 def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -5817,7 +7178,7 @@ def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2624:4-2773:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2903:4-3052:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
   (inner_corr_attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -6199,7 +7560,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2624:4-2773:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2903:4-3052:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6217,7 +7578,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
     (wrappers, graph1, rebuilt, current_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2617:0-2773:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2896:0-3052:1 -/
 @[reducible]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6232,7 +7593,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
     rebuilt current_schema inner_corr_attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_from_outer_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3384:0-3447:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3663:0-3726:1 -/
 def logical.rewrite_subqueries.rebuild_from_outer_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6461,7 +7822,7 @@ def logical.rewrite_subqueries.rebuild_from_outer_conjuncts
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3072:4-3080:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3351:4-3359:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6492,7 +7853,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop.body
   else ok (done (inner, outer))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3072:4-3080:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3351:4-3359:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6510,7 +7871,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop
     (inner, outer, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3065:0-3081:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3344:0-3360:1 -/
 @[reducible]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6524,7 +7885,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts
     inner outer 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_found_filter_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3083:0-3122:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3362:0-3401:1 -/
 def logical.rewrite_subqueries.strip_found_filter_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6609,7 +7970,7 @@ def logical.rewrite_subqueries.strip_found_filter_site
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_found_join_cond_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2908:0-2949:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3187:0-3228:1 -/
 def logical.rewrite_subqueries.strip_found_join_cond_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -6704,7 +8065,7 @@ def logical.rewrite_subqueries.strip_found_join_cond_site
         ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_has_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3500:0-3508:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3779:0-3787:1 -/
 def logical.rewrite_subqueries.join_condition_has_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -6719,7 +8080,7 @@ def logical.rewrite_subqueries.join_condition_has_outer_ref
       logical.rewrite_subqueries.expression_has_outer_ref graph1 f
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::RelationContainsOuterRefVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1390:4-1411:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1669:4-1690:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
@@ -11117,7 +12478,7 @@ def
         sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::RelationContainsOuterRefVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1389:0-1412:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1668:0-1691:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
@@ -11128,7 +12489,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1414:0-1418:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1693:0-1697:1 -/
 def logical.rewrite_subqueries.relation_contains_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -11142,7 +12503,7 @@ def logical.rewrite_subqueries.relation_contains_outer_ref
   ok visitor.found
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_join_for_unwrap]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1489:0-1520:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1768:0-1799:1 -/
 def logical.rewrite_subqueries.classify_join_for_unwrap
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -11231,7 +12592,7 @@ def logical.rewrite_subqueries.classify_join_for_unwrap
     ok logical.rewrite_subqueries.JoinUnwrapDir.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_unwrap_join_step]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3485:0-3498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3764:0-3777:1 -/
 def logical.rewrite_subqueries.classify_unwrap_join_step
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -11366,7 +12727,7 @@ def logical.rewrite_subqueries.classify_unwrap_join_step
       ok logical.rewrite_subqueries.UnwrapJoinStep.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1532:4-1639:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1811:4-1918:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11630,7 +12991,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   else ok (done (core.result.Result.Ok (wrappers, found_site)))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1532:4-1639:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1811:4-1918:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11650,7 +13011,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
     (wrappers, current, visited, found_site, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1522:0-1639:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1801:0-1918:1 -/
 def logical.rewrite_subqueries.unwrap_subquery_to_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -11668,7 +13029,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter
     wrappers subquery visited core.option.Option.None true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_single_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2951:0-2986:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3230:0-3265:1 -/
 def logical.rewrite_subqueries.strip_outer_filter_single_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -11709,7 +13070,7 @@ def logical.rewrite_subqueries.strip_outer_filter_single_site
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::CorrelatedSiteCounter}::visit]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2810:8-2815:9
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3089:8-3094:9
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -11740,7 +13101,7 @@ def
   else ok (done self)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::CorrelatedSiteCounter}::visit]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2810:8-2815:9
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3089:8-3094:9
     Visibility: public -/
 @[rust_loop]
 def
@@ -11758,7 +13119,7 @@ def
     (self, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::CorrelatedSiteCounter}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2801:4-2817:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3080:4-3096:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.CorrelatedSiteCounter.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
@@ -11781,7 +13142,7 @@ def
     sail_plan_core.rewrite.expression.WalkControl.Continue, self1)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::CorrelatedSiteCounter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2800:0-2818:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3079:0-3097:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.CorrelatedSiteCounter.Insts.Sail_plan_coreRewriteRelationRelationVisitor
@@ -11792,7 +13153,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::count_correlated_sites]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2820:0-2824:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3099:0-3103:1 -/
 def logical.rewrite_subqueries.count_correlated_sites
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -11806,7 +13167,7 @@ def logical.rewrite_subqueries.count_correlated_sites
   ok counter.sites
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2879:4-2905:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3158:4-3184:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_outer_filter_leaf_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -11864,7 +13225,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf_loop.body
   else ok (done (core.result.Result.Ok (current, combined_outer), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2879:4-2905:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3158:4-3184:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_outer_filter_leaf_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11885,7 +13246,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf_loop
     (graph1, current, combined_outer, remaining_sites)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2869:0-2905:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3148:0-3184:1 -/
 def logical.rewrite_subqueries.strip_outer_filter_leaf
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -11902,7 +13263,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf
     and_name origin subquery core.option.Option.None remaining_sites
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2988:0-3063:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3267:0-3342:1 -/
 def logical.rewrite_subqueries.strip_outer_filter_once
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -12082,7 +13443,7 @@ def logical.rewrite_subqueries.strip_outer_filter_once
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2841:4-2867:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3120:4-3146:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_outer_filter_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -12140,7 +13501,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop.body
   else ok (done (core.result.Result.Ok (current, combined_outer), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2841:4-2867:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3120:4-3146:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_outer_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12161,7 +13522,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop
     (graph1, current, combined_outer, remaining_sites)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2831:0-2867:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3110:0-3146:1 -/
 def logical.rewrite_subqueries.strip_outer_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -12178,7 +13539,7 @@ def logical.rewrite_subqueries.strip_outer_filter
     and_name origin subquery core.option.Option.None remaining_sites
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8113:4-8115:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8493:4-8495:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -12197,7 +13558,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop.body
     ok (cont (iter1, partition_by1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8113:4-8115:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8493:4-8495:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -12211,7 +13572,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop
     (iter, partition_by)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8083:0-8135:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8462:0-8516:1 -/
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (inner : sail_plan_core.graph.id.RelationId)
@@ -12220,6 +13581,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
   (offset : Std.U64) (fetch : core.option.Option Std.U64)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
   (and_name : sail_plan_core.graph.id.SymbolId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (core.option.Option
     (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
@@ -12274,7 +13636,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
               let (r3, graph4) ←
                 logical.rewrite_subqueries.build_row_number_window_relation
                   graph3 clean_inner clean_schema partition_by1 sort_order
-                  origin
+                  prepared origin
               let cf3 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
               match cf3 with
@@ -12331,7 +13693,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8026:4-8072:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8405:4-8451:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.extract_top_limit_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12572,7 +13934,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort_loop.body
   else ok (done (cur, sort_order, offset, fetch, has_limit_or_sort))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8026:4-8072:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8405:4-8451:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.extract_top_limit_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12593,7 +13955,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort_loop
     (cur, sort_order, offset, fetch, has_limit_or_sort, visited, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8018:0-8080:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8397:0-8459:1 -/
 def logical.rewrite_subqueries.extract_top_limit_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -12612,7 +13974,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort
     }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7916:4-7932:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8293:4-8309:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_attribute_passthrough_items_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12663,7 +14025,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items_loop.body
   else ok (done (core.result.Result.Ok items, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7916:4-7932:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8293:4-8309:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_attribute_passthrough_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12682,7 +14044,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items_loop
     (graph1, items, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7909:0-7932:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8286:0-8309:1 -/
 def logical.rewrite_subqueries.build_attribute_passthrough_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12698,7 +14060,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items
     attrs origin items 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_lateral_join_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7804:0-7907:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8179:0-8284:1 -/
 def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -12708,6 +14070,7 @@ def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
   (lateral_condition : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
   (and_name : sail_plan_core.graph.id.SymbolId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (core.option.Option
     sail_plan_core.graph.id.RelationId) sail_plan_core.error.PlanError) ×
@@ -12735,7 +14098,7 @@ def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
           let (r1, graph2) ←
             logical.rewrite_subqueries.try_lower_correlated_limit_subquery
               graph1 top.inner left_schema s top.offset core.option.Option.None
-              boolean_type and_name origin
+              boolean_type and_name prepared origin
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -12990,7 +14353,7 @@ def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
           let (r1, graph2) ←
             logical.rewrite_subqueries.try_lower_correlated_limit_subquery
               graph1 top.inner left_schema s top.offset top.fetch boolean_type
-              and_name origin
+              and_name prepared origin
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -13118,7 +14481,7 @@ def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::resolve_join_out_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7496:0-7506:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7869:0-7879:1 -/
 def logical.rewrite_subqueries.resolve_join_out_schema
   (orig_schema_deferred : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.data_type.RelationSchema Unit)
@@ -13133,7 +14496,7 @@ def logical.rewrite_subqueries.resolve_join_out_schema
   | sail_plan_core.graph.deferred.Deferred.Ready s => ok s
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 70:4-81:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 337:4-348:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expressions_contain_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -13278,7 +14641,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 70:4-81:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 337:4-348:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expressions_contain_subquery_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -13292,7 +14655,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery_loop
     stack
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 68:0-81:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 335:0-348:1 -/
 def logical.rewrite_subqueries.expressions_contain_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -13304,7 +14667,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery
   logical.rewrite_subqueries.expressions_contain_subquery_loop stack graph1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7467:4-7486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7840:4-7859:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -13381,7 +14744,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop.body
       ok (cont (iter1, graph1, kept_equi1, extra_filters))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7467:4-7486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7840:4-7859:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -13403,7 +14766,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop
     (iter, graph1, kept_equi, extra_filters)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7459:0-7486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7832:0-7859:1 -/
 def logical.rewrite_subqueries.split_subquery_join_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -13426,7 +14789,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys
     boolean_type origin kept_equi extra_filters
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_to_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7410:0-7424:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7783:0-7797:1 -/
 def logical.rewrite_subqueries.project_to_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -13463,7 +14826,7 @@ def logical.rewrite_subqueries.project_to_attributes
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_scalar_final_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8771:0-8814:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9152:0-9195:1 -/
 def logical.rewrite_subqueries.build_inequality_scalar_final_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouped : sail_plan_core.graph.id.RelationId)
@@ -13563,7 +14926,7 @@ def logical.rewrite_subqueries.build_inequality_scalar_final_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_scalar_val_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8702:0-8769:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9083:0-9150:1 -/
 def logical.rewrite_subqueries.build_inequality_scalar_val_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -13962,7 +15325,7 @@ def logical.rewrite_subqueries.build_inequality_scalar_val_expr
           ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_present_not_null]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8596:0-8617:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8977:0-8998:1 -/
 def logical.rewrite_subqueries.build_inequality_present_not_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
@@ -14010,7 +15373,7 @@ def logical.rewrite_subqueries.build_inequality_present_not_null
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_present_marker_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8522:0-8567:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8903:0-8948:1 -/
 def logical.rewrite_subqueries.append_present_marker_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -14155,7 +15518,7 @@ def logical.rewrite_subqueries.append_present_marker_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshExprColumnsFromSchema<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8396:4-8419:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8777:4-8800:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -14366,7 +15729,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshExprColumnsFromSchema<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8395:0-8420:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8776:0-8801:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -14377,7 +15740,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_columns_from_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8422:0-8429:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8803:0-8810:1 -/
 def logical.rewrite_subqueries.refresh_expr_columns_from_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -14392,7 +15755,7 @@ def logical.rewrite_subqueries.refresh_expr_columns_from_schema
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_agg_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8431:0-8468:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8812:0-8849:1 -/
 def logical.rewrite_subqueries.attach_filter_to_agg_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -14567,7 +15930,7 @@ def logical.rewrite_subqueries.attach_filter_to_agg_expr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8481:4-8498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8862:4-8879:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -14610,7 +15973,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop.body
   else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8481:4-8498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8862:4-8879:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14633,7 +15996,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8470:0-8498:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8851:0-8879:1 -/
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -14654,7 +16017,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3517:4-3528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3796:4-3807:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_grouping_col_exprs_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -14706,7 +16069,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs_loop.body
       ok (done (r1, graph2, grouping, agg_attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3517:4-3528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3796:4-3807:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_grouping_col_exprs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -14726,7 +16089,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs_loop
     (iter, graph1, grouping, agg_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3510:0-3528:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3789:0-3807:1 -/
 def logical.rewrite_subqueries.append_grouping_col_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -14745,7 +16108,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs
     grouping agg_attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_joined_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8620:0-8700:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9001:0-9081:1 -/
 def logical.rewrite_subqueries.build_inequality_joined_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_with_rid : sail_plan_core.graph.id.RelationId)
@@ -14910,7 +16273,7 @@ def logical.rewrite_subqueries.build_inequality_joined_agg
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_outer_with_rid]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8569:0-8594:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8950:0-8975:1 -/
 def logical.rewrite_subqueries.build_inequality_outer_with_rid
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -14994,7 +16357,7 @@ def logical.rewrite_subqueries.build_inequality_outer_with_rid
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScopedOuterRefToColumnRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4631:4-4652:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4912:4-4933:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ScopedOuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -15195,7 +16558,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScopedOuterRefToColumnRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4630:0-4653:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4911:0-4934:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ScopedOuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -15206,7 +16569,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4655:0-4665:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4936:0-4946:1 -/
 def logical.rewrite_subqueries.convert_outer_refs_in_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -15225,7 +16588,7 @@ def logical.rewrite_subqueries.convert_outer_refs_in_schema
   else ok (core.result.Result.Ok root, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_optional_outer_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8500:0-8520:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8881:0-8901:1 -/
 def logical.rewrite_subqueries.convert_optional_outer_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_opt : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -15265,7 +16628,7 @@ def logical.rewrite_subqueries.convert_optional_outer_expr
     else ok (core.result.Result.Ok (true, expr_opt), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1708:4-1711:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1987:4-1990:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_struct_field_types_loop.body
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -15283,7 +16646,7 @@ def logical.rewrite_subqueries.push_struct_field_types_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1708:4-1711:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1987:4-1990:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_struct_field_types_loop
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -15297,7 +16660,7 @@ def logical.rewrite_subqueries.push_struct_field_types_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1706:0-1712:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1985:0-1991:1 -/
 @[reducible]
 def logical.rewrite_subqueries.push_struct_field_types
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -15307,7 +16670,7 @@ def logical.rewrite_subqueries.push_struct_field_types
   logical.rewrite_subqueries.push_struct_field_types_loop fields stack 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1718:4-1747:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1997:4-2026:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.data_type_contains_map_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15462,7 +16825,7 @@ def logical.rewrite_subqueries.data_type_contains_map_loop.body
               ok (cont (stack1, visited1, found))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1718:4-1747:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1997:4-2026:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.data_type_contains_map_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15477,7 +16840,7 @@ def logical.rewrite_subqueries.data_type_contains_map_loop
     (stack, visited, found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1714:0-1749:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1993:0-2028:1 -/
 def logical.rewrite_subqueries.data_type_contains_map
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -15494,7 +16857,7 @@ def logical.rewrite_subqueries.data_type_contains_map
     false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8382:4-8389:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8763:4-8770:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.schema_contains_map_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15518,7 +16881,7 @@ def logical.rewrite_subqueries.schema_contains_map_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8382:4-8389:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8763:4-8770:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.schema_contains_map_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15531,7 +16894,7 @@ def logical.rewrite_subqueries.schema_contains_map_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8380:0-8389:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8761:0-8770:1 -/
 @[reducible]
 def logical.rewrite_subqueries.schema_contains_map
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15541,7 +16904,7 @@ def logical.rewrite_subqueries.schema_contains_map
   logical.rewrite_subqueries.schema_contains_map_loop graph1 schema 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_single_project_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8323:0-8331:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8704:0-8712:1 -/
 def logical.rewrite_subqueries.extract_single_project_expr
   (items : Slice sail_plan_core.graph.expression.SelectItem) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -15560,7 +16923,7 @@ def logical.rewrite_subqueries.extract_single_project_expr
       ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8296:4-8319:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8677:4-8700:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15701,7 +17064,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop.body
   else ok (done cur)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8296:4-8319:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8677:4-8700:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15716,7 +17079,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop
     (cur, visited, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8292:0-8321:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8673:0-8702:1 -/
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (start : sail_plan_core.graph.id.RelationId) :
@@ -15729,7 +17092,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort
     visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_inequality_scalar_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8333:0-8378:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8714:0-8759:1 -/
 def logical.rewrite_subqueries.unwrap_inequality_scalar_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -16033,7 +17396,7 @@ def logical.rewrite_subqueries.unwrap_inequality_scalar_agg
       logical.rewrite_subqueries.InequalityScalarAggSpec residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_inequality_scalar_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8816:0-8900:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9197:0-9281:1 -/
 def logical.rewrite_subqueries.try_lower_inequality_scalar_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -16268,7 +17631,7 @@ def logical.rewrite_subqueries.try_lower_inequality_scalar_aggregate
       else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_scalar_subquery_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7935:0-8008:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8312:0-8387:1 -/
 def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : sail_plan_core.graph.id.RelationId)
@@ -16277,6 +17640,7 @@ def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
   (top : logical.rewrite_subqueries.TopLimitSortInfo) (orig_nullable : Bool)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
   (and_name : sail_plan_core.graph.id.SymbolId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (core.option.Option
     (sail_plan_core.graph.id.RelationId ×
@@ -16294,7 +17658,7 @@ def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
         let (r, graph2) ←
           logical.rewrite_subqueries.try_lower_correlated_limit_subquery graph1
             top.inner left_schema s top.offset core.option.Option.None
-            boolean_type and_name origin
+            boolean_type and_name prepared origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -16444,7 +17808,7 @@ def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
         let (r, graph2) ←
           logical.rewrite_subqueries.try_lower_correlated_limit_subquery graph1
             top.inner left_schema s top.offset top.fetch boolean_type and_name
-            origin
+            prepared origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -16557,7 +17921,7 @@ def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::effective_subquery_after_top_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7726:0-7732:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8099:0-8105:1 -/
 def logical.rewrite_subqueries.effective_subquery_after_top_sort
   (subquery : sail_plan_core.graph.id.RelationId)
   (top : logical.rewrite_subqueries.TopLimitSortInfo) :
@@ -16574,7 +17938,7 @@ def logical.rewrite_subqueries.effective_subquery_after_top_sort
   else ok subquery
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7085:4-7108:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7455:4-7478:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop.body
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -16649,7 +18013,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop.body
   else ok (done (core.result.Result.Ok final_equi, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7085:4-7108:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7455:4-7478:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16669,7 +18033,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop
     (graph1, final_equi, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7077:0-7108:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7447:0-7478:1 -/
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -16687,7 +18051,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys
     outer_attrs domain_attrs origin final_equi 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::finish_empty_gs_scalar_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7341:0-7380:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7714:0-7753:1 -/
 def logical.rewrite_subqueries.finish_empty_gs_scalar_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -16799,7 +18163,7 @@ def logical.rewrite_subqueries.finish_empty_gs_scalar_join
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_domain_present_marker]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7198:0-7245:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7568:0-7615:1 -/
 def logical.rewrite_subqueries.attach_domain_present_marker
   (graph1 : sail_plan_core.graph.PlanGraph)
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -16944,7 +18308,7 @@ def logical.rewrite_subqueries.attach_domain_present_marker
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7052:4-7075:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7422:4-7445:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_domain_projection_items_loop.body
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -17034,7 +18398,7 @@ def logical.rewrite_subqueries.build_domain_projection_items_loop.body
       domain_attr_ids, mapping), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7052:4-7075:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7422:4-7445:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_domain_projection_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17061,7 +18425,7 @@ def logical.rewrite_subqueries.build_domain_projection_items_loop
     (graph1, domain_items, domain_attrs, domain_attr_ids, mapping, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7042:0-7075:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7412:0-7445:1 -/
 def logical.rewrite_subqueries.build_domain_projection_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -17089,7 +18453,7 @@ def logical.rewrite_subqueries.build_domain_projection_items
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6628:4-6633:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6909:4-6914:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lookup_attr_mapping_loop.body
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -17118,7 +18482,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6628:4-6633:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6909:4-6914:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lookup_attr_mapping_loop
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -17135,7 +18499,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping_loop
     (target, found, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6622:0-6635:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6903:0-6916:1 -/
 @[reducible]
 def logical.rewrite_subqueries.lookup_attr_mapping
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -17147,7 +18511,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping
     core.option.Option.None 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefRemapRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6600:4-6619:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6881:4-6900:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OuterRefRemapRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -17346,7 +18710,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefRemapRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6599:0-6620:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6880:0-6901:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OuterRefRemapRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -17357,7 +18721,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_seeded_empty_gs_base]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7119:0-7196:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7489:0-7566:1 -/
 def logical.rewrite_subqueries.build_seeded_empty_gs_base
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -17616,7 +18980,7 @@ def logical.rewrite_subqueries.build_seeded_empty_gs_base
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_empty_gs_rows]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6948:0-7033:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7318:0-7403:1 -/
 def logical.rewrite_subqueries.filter_empty_gs_rows
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_rel : sail_plan_core.graph.id.RelationId)
@@ -17916,7 +19280,7 @@ def logical.rewrite_subqueries.filter_empty_gs_rows
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshColumnNullabilityRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6780:4-6802:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7147:4-7169:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RefreshColumnNullabilityRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -18138,7 +19502,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshColumnNullabilityRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6779:0-6803:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7146:0-7170:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RefreshColumnNullabilityRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -18149,7 +19513,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6812:4-6818:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7179:4-7185:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.refresh_expr_list_nullability_loop.body
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -18184,7 +19548,7 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6812:4-6818:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7179:4-7185:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.refresh_expr_list_nullability_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18202,7 +19566,7 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6805:0-6818:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7172:0-7185:1 -/
 def logical.rewrite_subqueries.refresh_expr_list_nullability
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -18218,9 +19582,10 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability
     schema out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_present_count_and_gid_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6695:0-6734:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6976:0-7015:1 -/
 def logical.rewrite_subqueries.build_present_count_and_gid_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (present_col : sail_plan_core.graph.id.ExpressionId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (sail_plan_core.graph.id.ExpressionId ×
@@ -18230,70 +19595,59 @@ def logical.rewrite_subqueries.build_present_count_and_gid_exprs
     × sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph2) ←
-    sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-      sail_plan_core.graph.data_type.DataType.Int64
+    sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 (toStr
+      "__sail_domain_present_cnt")
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
+    let y ←
+      lift (Std.Array.to_slice
+        (Array.make 1#usize [
+           { «name» := core.option.Option.None, expression := present_col }
+           ] : Array sail_plan_core.graph.expression.CallArgument 1#usize))
+    let ret ← alloc.slice.Slice.into_vec y
     let (r1, graph3) ←
-      sail_plan_core.graph.builder.PlanGraph.intern_symbol graph2 (toStr
-        "__sail_domain_present_cnt")
+      logical.rewrite_subqueries.add_prepared_system_call graph2 prepared
+        logical.rewrite_subqueries.SubqueryPreparedCallKind.CountBoolean ret
+        val sail_plan_core.graph.data_type.DataType.Int64 origin
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let y ←
-        lift (Std.Array.to_slice
-          (Array.make 1#usize [
-             { «name» := core.option.Option.None, expression := present_col }
-             ] : Array sail_plan_core.graph.expression.CallArgument 1#usize))
-      let ret ← alloc.slice.Slice.into_vec y
+      let (cnt_expr, cnt_type, cnt_nullable) := val1
       let (r2, graph4) ←
-        logical.rewrite_subqueries.add_pending_system_call graph3 (toStr
-          "count") ret val1 val false origin
+        sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph3
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let f ←
+          sail_plan_core.graph.data_type.Field.new val cnt_type cnt_nullable
         let (r3, graph5) ←
-          sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph4
+          sail_plan_core.graph.builder.PlanGraph.intern_symbol graph4 (toStr
+            "__sail_domain_empty_gid")
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let f ← sail_plan_core.graph.data_type.Field.new val1 val false
+          let v ←
+            alloc.vec.Vec.new sail_plan_core.graph.expression.CallArgument
           let (r4, graph6) ←
-            sail_plan_core.graph.builder.PlanGraph.intern_symbol graph5 (toStr
-              "__sail_domain_empty_gid")
+            logical.rewrite_subqueries.add_prepared_system_call graph5 prepared
+              logical.rewrite_subqueries.SubqueryPreparedCallKind.GroupingId v
+              val3 sail_plan_core.graph.data_type.DataType.Int64 origin
           let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let v ←
-              alloc.vec.Vec.new sail_plan_core.graph.expression.CallArgument
+            let (gid_expr, gid_type, gid_nullable) := val4
             let (r5, graph7) ←
-              logical.rewrite_subqueries.add_pending_system_call graph6 (toStr
-                "grouping_id") v val4 val false origin
+              sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
+                graph6
             let cf5 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
             match cf5 with
             | core.ops.control_flow.ControlFlow.Continue val5 =>
-              let (r6, graph8) ←
-                sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
-                  graph7
-              let cf6 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-              match cf6 with
-              | core.ops.control_flow.ControlFlow.Continue val6 =>
-                let f1 ←
-                  sail_plan_core.graph.data_type.Field.new val4 val false
-                ok (core.result.Result.Ok (val2, { id := val3, field := f },
-                  val5, { id := val6, field := f1 }), graph8)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r7 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (sail_plan_core.graph.id.ExpressionId ×
-                    sail_plan_core.graph.data_type.Attribute ×
-                    sail_plan_core.graph.id.ExpressionId ×
-                    sail_plan_core.graph.data_type.Attribute)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r7, graph8)
+              let f1 ←
+                sail_plan_core.graph.data_type.Field.new val3 gid_type
+                  gid_nullable
+              ok (core.result.Result.Ok (cnt_expr, { id := val2, field := f },
+                gid_expr, { id := val5, field := f1 }), graph7)
             | core.ops.control_flow.ControlFlow.Break residual =>
               let r6 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -18353,7 +19707,7 @@ def logical.rewrite_subqueries.build_present_count_and_gid_exprs
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_count_aggregate_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 861:0-873:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1139:0-1151:1 -/
 def logical.rewrite_subqueries.is_count_aggregate_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -18431,7 +19785,7 @@ def logical.rewrite_subqueries.is_count_aggregate_expr
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_count_star_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6637:0-6658:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6918:0-6939:1 -/
 def logical.rewrite_subqueries.is_count_star_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -18609,7 +19963,7 @@ def logical.rewrite_subqueries.is_count_star_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6668:4-6693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6949:4-6974:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop.body
   (agg_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -18817,7 +20171,7 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6668:4-6693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6949:4-6974:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18836,7 +20190,7 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6660:0-6693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6941:0-6974:1 -/
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -18852,131 +20206,8 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col
   logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop graph1
     agg_exprs present_col origin out 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6428:16-6435:17 -/
-@[rust_loop_body]
-def
-  logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0.body
-  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (any_non_empty : Bool) (has_empty : Bool) (s : Std.Usize) :
-  RustM (ControlFlow (Bool × Bool × Std.Usize) (Bool × Bool))
-  := do
-  let i ← alloc.vec.Vec.len sets
-  if s < i
-  then
-    let v ←
-      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (alloc.vec.Vec
-        sail_plan_core.graph.id.ExpressionId)) sets s
-    let b ← alloc.vec.Vec.is_empty v
-    let (any_non_empty1, has_empty1) ←
-      if b
-      then ok (any_non_empty, true)
-      else ok (true, has_empty)
-    let s1 ← s + 1#usize
-    ok (cont (any_non_empty1, has_empty1, s1))
-  else ok (done (any_non_empty, has_empty))
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6428:16-6435:17 -/
-@[rust_loop]
-def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
-  (any_non_empty : Bool)
-  (sets : alloc.vec.Vec (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
-  (has_empty : Bool) (s : Std.Usize) :
-  RustM (Bool × Bool)
-  := do
-  loop
-    (fun (any_non_empty1, has_empty1, s1) =>
-      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0.body
-      sets any_non_empty1 has_empty1 s1)
-    (any_non_empty, has_empty, s)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6418:4-6445:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
-  (all_have_empty : Bool) (any_non_empty : Bool) (i : Std.Usize) :
-  RustM (ControlFlow (Bool × Bool × Std.Usize) (Bool × Bool))
-  := do
-  let i1 ← core.slice.Slice.len grouping
-  if i < i1
-  then
-    let ei ← Slice.index_usize grouping i
-    let o ← logical.rewrite_subqueries.agg_grouping_set_clone graph1 ei
-    match o with
-    | core.option.Option.None =>
-      let i2 ← i + 1#usize
-      ok (cont (false, any_non_empty, i2))
-    | core.option.Option.Some gse =>
-      match gse with
-      | sail_plan_core.graph.expression.GroupingSetExpr.Rollup items =>
-        let b ← alloc.vec.Vec.is_empty items
-        let any_non_empty1 ← if b
-                               then ok any_non_empty
-                               else ok true
-        let i2 ← i + 1#usize
-        ok (cont (all_have_empty, any_non_empty1, i2))
-      | sail_plan_core.graph.expression.GroupingSetExpr.Cube items =>
-        let b ← alloc.vec.Vec.is_empty items
-        let any_non_empty1 ← if b
-                               then ok any_non_empty
-                               else ok true
-        let i2 ← i + 1#usize
-        ok (cont (all_have_empty, any_non_empty1, i2))
-      | sail_plan_core.graph.expression.GroupingSetExpr.GroupingSets sets =>
-        let (any_non_empty1, has_empty) ←
-          logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
-            any_non_empty sets false 0#usize
-        let all_have_empty1 ←
-          if has_empty
-          then ok all_have_empty
-          else ok false
-        let i2 ← i + 1#usize
-        ok (cont (all_have_empty1, any_non_empty1, i2))
-  else ok (done (all_have_empty, any_non_empty))
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6418:4-6445:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId)
-  (all_have_empty : Bool) (any_non_empty : Bool) (i : Std.Usize) :
-  RustM (Bool × Bool)
-  := do
-  loop
-    (fun (all_have_empty1, any_non_empty1, i1) =>
-      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
-      graph1 grouping all_have_empty1 any_non_empty1 i1)
-    (all_have_empty, any_non_empty, i)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6408:0-6451:1 -/
-def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
-  RustM (Bool × Bool × Std.Usize)
-  := do
-  let b ← core.slice.Slice.is_empty grouping
-  if b
-  then ok (false, false, 0#usize)
-  else
-    let (all_have_empty, any_non_empty) ←
-      logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
-        graph1 grouping true false 0#usize
-    if all_have_empty
-    then
-      let flat ←
-        logical.rewrite_subqueries.flatten_agg_grouping graph1 grouping
-      let i ← alloc.vec.Vec.len flat
-      ok (true, any_non_empty, i)
-    else ok (false, false, 0#usize)
-
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_aggregate_wrapper]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6868:0-6946:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7237:0-7316:1 -/
 def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -18986,8 +20217,9 @@ def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
   (domain_attr_ids : Slice sail_plan_core.graph.id.AttributeId)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId) (handled_empty_gs : Bool)
-  :
+  (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (handled_empty_gs : Bool) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.data_type.RelationSchema)
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph × Bool)
@@ -19061,7 +20293,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
                   then
                     let (r4, graph6) ←
                       logical.rewrite_subqueries.build_present_count_and_gid_exprs
-                        graph5 val2 w_origin
+                        graph5 prepared val2 w_origin
                     let cf4 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                     match cf4 with
@@ -19210,12 +20442,13 @@ def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
     ok (r1, graph2, handled_empty_gs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6830:4-6865:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7198:4-7234:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
   (domain_attr_ids : Slice sail_plan_core.graph.id.AttributeId)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rebuilt : sail_plan_core.graph.id.RelationId)
@@ -19273,7 +20506,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
       let (r, graph2, handled_empty_gs1) ←
         logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper graph1
           agg agg_schema w_origin rebuilt current_schema domain_attr_ids
-          present_attr boolean_type handled_empty_gs
+          present_attr boolean_type prepared handled_empty_gs
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -19695,7 +20928,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6830:4-6865:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7198:4-7234:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -19704,20 +20937,21 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
   (domain_attr_ids : Slice sail_plan_core.graph.id.AttributeId)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId) (handled_empty_gs : Bool)
-  :
+  (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
+  (handled_empty_gs : Bool) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   loop
     (fun (wrappers1, graph2, rebuilt1, current_schema1, handled_empty_gs1) =>
       logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
-      domain_attr_ids present_attr boolean_type wrappers1 graph2 rebuilt1
-      current_schema1 handled_empty_gs1)
+      domain_attr_ids present_attr boolean_type prepared wrappers1 graph2
+      rebuilt1 current_schema1 handled_empty_gs1)
     (wrappers, graph1, rebuilt, current_schema, handled_empty_gs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6820:0-6865:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7187:0-7234:1 -/
 @[reducible]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19726,15 +20960,17 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
   (domain_attr_ids : Slice sail_plan_core.graph.id.AttributeId)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId) :
+  (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop wrappers graph1
-    rebuilt current_schema domain_attr_ids present_attr boolean_type false
+    rebuilt current_schema domain_attr_ids present_attr boolean_type prepared
+    false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6586:4-6591:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6867:4-6872:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.attrs_contain_id_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -19759,7 +20995,7 @@ def logical.rewrite_subqueries.attrs_contain_id_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6586:4-6591:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6867:4-6872:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.attrs_contain_id_loop
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -19774,7 +21010,7 @@ def logical.rewrite_subqueries.attrs_contain_id_loop
     (target, found, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6583:0-6593:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6864:0-6874:1 -/
 @[reducible]
 def logical.rewrite_subqueries.attrs_contain_id
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -19784,7 +21020,7 @@ def logical.rewrite_subqueries.attrs_contain_id
   logical.rewrite_subqueries.attrs_contain_id_loop attrs target false 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::CollectOuterAttrsVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6558:8-6573:9
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6839:8-6854:9
     Visibility: public -/
 def
   logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -19920,7 +21156,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::CollectOuterAttrsVisitor<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6557:4-6574:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6838:4-6855:5 -/
 @[reducible]
 def
   logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -19932,7 +21168,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6548:0-6581:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6829:0-6862:1 -/
 def logical.rewrite_subqueries.collect_outer_ref_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -19947,7 +21183,7 @@ def logical.rewrite_subqueries.collect_outer_ref_attributes
   ok visitor.out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_int_or_bool_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6497:0-6508:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6778:0-6789:1 -/
 def logical.rewrite_subqueries.is_int_or_bool_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -19996,7 +21232,7 @@ def logical.rewrite_subqueries.is_int_or_bool_type_id
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_utf8_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6489:0-6494:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6770:0-6775:1 -/
 def logical.rewrite_subqueries.is_utf8_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -20045,7 +21281,7 @@ def logical.rewrite_subqueries.is_utf8_type_id
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_is_direct_or_injective_cast_to_string]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6510:0-6527:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6791:0-6808:1 -/
 def logical.rewrite_subqueries.expr_is_direct_or_injective_cast_to_string
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -20115,7 +21351,7 @@ def logical.rewrite_subqueries.expr_is_direct_or_injective_cast_to_string
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6531:4-6546:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6812:4-6827:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20327,7 +21563,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6531:4-6546:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6812:4-6827:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20341,7 +21577,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6529:0-6546:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6810:0-6827:1 -/
 @[reducible]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20352,7 +21588,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq
     outer_conj 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6479:4-6486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6760:4-6767:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_generate_loop.body
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -20396,7 +21632,7 @@ def logical.rewrite_subqueries.wrappers_have_generate_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6479:4-6486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6760:4-6767:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_generate_loop
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -20409,7 +21645,7 @@ def logical.rewrite_subqueries.wrappers_have_generate_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6477:0-6486:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6758:0-6767:1 -/
 @[reducible]
 def logical.rewrite_subqueries.wrappers_have_generate
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -20418,7 +21654,7 @@ def logical.rewrite_subqueries.wrappers_have_generate
   logical.rewrite_subqueries.wrappers_have_generate_loop wrappers 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrapper_has_empty_grouping_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6453:0-6462:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6734:0-6743:1 -/
 def logical.rewrite_subqueries.wrapper_has_empty_grouping_set
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrapper : logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -20449,7 +21685,7 @@ def logical.rewrite_subqueries.wrapper_has_empty_grouping_set
     ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6468:4-6475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6749:4-6756:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20497,7 +21733,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6468:4-6475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6749:4-6756:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20512,7 +21748,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6464:0-6475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6745:0-6756:1 -/
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -20523,7 +21759,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set
     wrappers i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_empty_grouping_set_scalar_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7247:0-7338:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7618:0-7711:1 -/
 def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -20531,6 +21767,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
   (subquery : sail_plan_core.graph.id.RelationId)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
   (and_name : sail_plan_core.graph.id.SymbolId) (orig_nullable : Bool)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (core.option.Option
     (sail_plan_core.graph.id.RelationId ×
@@ -20643,7 +21880,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
                                 logical.rewrite_subqueries.rebuild_empty_gs_wrappers
                                   graph3 wrappers val4.seeded_base
                                   val4.seeded_schema s6 val4.present_attr
-                                  boolean_type
+                                  boolean_type prepared
                               let cf5 ←
                                 core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                   r5
@@ -20714,7 +21951,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
                                   logical.rewrite_subqueries.rebuild_empty_gs_wrappers
                                     graph4 wrappers val5.seeded_base
                                     val5.seeded_schema s6 val5.present_attr
-                                    boolean_type
+                                    boolean_type prepared
                                 let cf6 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r6
@@ -20809,7 +22046,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
                                   logical.rewrite_subqueries.rebuild_empty_gs_wrappers
                                     graph3 wrappers val4.seeded_base
                                     val4.seeded_schema s6 val4.present_attr
-                                    boolean_type
+                                    boolean_type prepared
                                 let cf5 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r5
@@ -20880,7 +22117,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
                                     logical.rewrite_subqueries.rebuild_empty_gs_wrappers
                                       graph4 wrappers val5.seeded_base
                                       val5.seeded_schema s6 val5.present_attr
-                                      boolean_type
+                                      boolean_type prepared
                                   let cf6 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r6
@@ -20964,7 +22201,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4968:36-4968:74 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5249:36-5249:74 -/
 def
   logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure.Insts.CoreOpsFunctionFnOnceTupleExpressionIdBool.call_once
   (c : logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure)
@@ -20974,7 +22211,7 @@ def
   logical.rewrite_subqueries.expression_has_outer_ref c tupled_args
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4968:36-4968:74 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5249:36-5249:74 -/
 @[reducible]
 def
   logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure.Insts.CoreOpsFunctionFnOnceTupleExpressionIdBool
@@ -20986,7 +22223,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4681:4-4730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4962:4-5011:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21238,7 +22475,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop.body
           ok (done r1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4681:4-4730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4962:4-5011:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21264,7 +22501,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop
     (cur, filter_pred, proj_items, proj_schema, visited, is_one_row, done1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4669:0-4730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4950:0-5011:1 -/
 def logical.rewrite_subqueries.unwrap_one_row_project_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -21282,7 +22519,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation
     core.option.Option.None visited false false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4952:0-5032:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5233:0-5313:1 -/
 def logical.rewrite_subqueries.try_lower_one_row_scalar_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -21868,7 +23105,7 @@ def logical.rewrite_subqueries.try_lower_one_row_scalar_subquery
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::normalize_in_timestamp_zone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2181:0-2187:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2460:0-2466:1 -/
 def logical.rewrite_subqueries.normalize_in_timestamp_zone
   (zone : sail_plan_core.graph.data_type.TimestampZone) :
   RustM sail_plan_core.graph.data_type.TimestampZone
@@ -21881,7 +23118,7 @@ def logical.rewrite_subqueries.normalize_in_timestamp_zone
   else ok sail_plan_core.graph.data_type.TimestampZone.Local
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_string_other_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2208:0-2233:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2487:0-2512:1 -/
 def logical.rewrite_subqueries.common_in_subquery_string_other_type
   (other : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -21983,7 +23220,7 @@ def logical.rewrite_subqueries.common_in_subquery_string_other_type
     ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::max_in_time_unit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2199:0-2206:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2478:0-2485:1 -/
 def logical.rewrite_subqueries.max_in_time_unit
   (a : sail_plan_core.graph.data_type.TimeUnit)
   (b : sail_plan_core.graph.data_type.TimeUnit) :
@@ -22024,7 +23261,7 @@ def logical.rewrite_subqueries.max_in_time_unit
     ok sail_plan_core.graph.data_type.TimeUnit.Nanosecond
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::combine_in_timestamp_zones]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2189:0-2197:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2468:0-2476:1 -/
 def logical.rewrite_subqueries.combine_in_timestamp_zones
   (z1 : sail_plan_core.graph.data_type.TimestampZone)
   (z2 : sail_plan_core.graph.data_type.TimestampZone) :
@@ -22056,19 +23293,19 @@ def logical.rewrite_subqueries.combine_in_timestamp_zones
     else ok sail_plan_core.graph.data_type.TimestampZone.Local
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_in_date_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2139:0-2141:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2418:0-2420:1 -/
 def logical.rewrite_subqueries.is_in_date_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   sail_plan_core.graph.data_type.DataType.is_date dt
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_in_string_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2135:0-2137:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2414:0-2416:1 -/
 def logical.rewrite_subqueries.is_in_string_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   sail_plan_core.graph.data_type.DataType.is_string dt
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_string_temporal_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2143:0-2179:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2422:0-2458:1 -/
 def logical.rewrite_subqueries.common_in_subquery_string_temporal_type
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -22175,7 +23412,7 @@ def logical.rewrite_subqueries.common_in_subquery_string_temporal_type
               (sail_plan_core.graph.data_type.DataType.Timestamp unit zone))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::signed_int_from_rank]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2076:0-2083:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2355:0-2362:1 -/
 def logical.rewrite_subqueries.signed_int_from_rank
   (rank : Std.U8) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -22190,7 +23427,7 @@ def logical.rewrite_subqueries.signed_int_from_rank
   | _ => ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_in_scalar]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2063:0-2074:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2342:0-2353:1 -/
 def logical.rewrite_subqueries.classify_in_scalar
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM logical.rewrite_subqueries.InScalarClass
@@ -22270,7 +23507,7 @@ def logical.rewrite_subqueries.classify_in_scalar
     ok logical.rewrite_subqueries.InScalarClass.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::int_decimal_precision]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1962:0-1970:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2241:0-2249:1 -/
 def logical.rewrite_subqueries.int_decimal_precision
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option Std.U8)
@@ -22347,7 +23584,7 @@ def logical.rewrite_subqueries.int_decimal_precision
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_decimal_in_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1938:0-1960:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2217:0-2239:1 -/
 def logical.rewrite_subqueries.common_decimal_in_type
   (p1 : Std.U8) (s1 : Std.I8) (p2 : Std.U8) (s2 : Std.I8) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -22386,7 +23623,7 @@ def logical.rewrite_subqueries.common_decimal_in_type
       max_scale))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_scalar_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2085:0-2133:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2364:0-2412:1 -/
 def logical.rewrite_subqueries.common_in_subquery_scalar_type
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -22521,7 +23758,7 @@ def logical.rewrite_subqueries.common_in_subquery_scalar_type
         right ansi_mode
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_scalar_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1751:0-1778:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2030:0-2057:1 -/
 def logical.rewrite_subqueries.common_in_subquery_scalar_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -22590,7 +23827,7 @@ def logical.rewrite_subqueries.common_in_subquery_scalar_type_id
                 ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1792:4-1816:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2071:4-2095:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.common_struct_fields_scalar_loop.body
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -22690,7 +23927,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1792:4-1816:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2071:4-2095:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.common_struct_fields_scalar_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22709,7 +23946,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar_loop
     (graph1, out, i, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1780:0-1816:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2059:0-2095:1 -/
 def logical.rewrite_subqueries.common_struct_fields_scalar
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -22730,7 +23967,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar
       left_fields right_fields ansi_mode out 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_type_l2]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1818:0-1898:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2097:0-2177:1 -/
 def logical.rewrite_subqueries.common_in_subquery_type_l2
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -23053,7 +24290,7 @@ def logical.rewrite_subqueries.common_in_subquery_type_l2
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1912:4-1936:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2191:4-2215:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.common_struct_fields_l2_loop.body
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -23153,7 +24390,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1912:4-1936:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2191:4-2215:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.common_struct_fields_l2_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23172,7 +24409,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2_loop
     (graph1, out, i, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1900:0-1936:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2179:0-2215:1 -/
 def logical.rewrite_subqueries.common_struct_fields_l2
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -23193,7 +24430,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2
       right_fields ansi_mode out 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1972:0-2052:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2251:0-2331:1 -/
 def logical.rewrite_subqueries.common_in_subquery_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -23516,7 +24753,7 @@ def logical.rewrite_subqueries.common_in_subquery_type_id
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_key_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1686:0-1704:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1965:0-1983:1 -/
 def logical.rewrite_subqueries.wrap_key_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -23544,7 +24781,7 @@ def logical.rewrite_subqueries.wrap_key_cast
     }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::coerce_in_subquery_key_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1641:0-1684:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1920:0-1963:1 -/
 def logical.rewrite_subqueries.coerce_in_subquery_key_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs : sail_plan_core.graph.id.ExpressionId)
@@ -23703,7 +24940,7 @@ def logical.rewrite_subqueries.coerce_in_subquery_key_pair
                   ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4587:4-4605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4868:4-4886:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop.body
   (lhs_parts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -23767,7 +25004,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop.body
   else ok (done (core.result.Result.Ok pairs, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4587:4-4605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4868:4-4886:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -23787,7 +25024,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop
     (graph1, pairs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4578:0-4605:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4859:0-4886:1 -/
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_parts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -23805,7 +25042,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop
     lhs_parts sub_attrs origin n pairs 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_struct_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4466:0-4483:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4747:0-4764:1 -/
 def logical.rewrite_subqueries.is_struct_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -23879,7 +25116,7 @@ def logical.rewrite_subqueries.is_struct_function_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4537:4-4540:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4818:4-4821:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.struct_call_arg_exprs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -23900,7 +25137,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4537:4-4540:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4818:4-4821:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.struct_call_arg_exprs_loop
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -23913,7 +25150,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4527:0-4542:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4808:0-4823:1 -/
 def logical.rewrite_subqueries.struct_call_arg_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) :
@@ -24007,7 +25244,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs
   else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4495:4-4525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4776:4-4806:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop.body
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (lhs_nullable : Bool)
@@ -24133,7 +25370,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4495:4-4525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4776:4-4806:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24153,7 +25390,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4485:0-4525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4766:0-4806:1 -/
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (lhs_nullable : Bool)
@@ -24171,7 +25408,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs
     lhs_expr lhs_nullable fields utf8_type origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_in_lhs_tuple_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4544:0-4576:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4825:0-4857:1 -/
 def logical.rewrite_subqueries.extract_in_lhs_tuple_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (expected_len : Std.Usize)
@@ -24573,7 +25810,7 @@ def logical.rewrite_subqueries.extract_in_lhs_tuple_exprs
                 graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4607:0-4624:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4888:0-4905:1 -/
 def logical.rewrite_subqueries.build_in_subquery_key_pairs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId)
@@ -24607,7 +25844,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_pair_predicate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3619:0-3685:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3898:0-3964:1 -/
 def logical.rewrite_subqueries.build_join_pair_predicate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pair : sail_plan_core.graph.relation.join.JoinKeyPair) (null_aware : Bool)
@@ -24778,7 +26015,7 @@ def logical.rewrite_subqueries.build_join_pair_predicate
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3697:4-3715:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3976:4-3994:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   (pairs : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -24845,7 +26082,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   else ok (done (core.result.Result.Ok acc, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3697:4-3715:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3976:4-3994:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24865,7 +26102,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop
     (graph1, acc, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3687:0-3715:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3966:0-3994:1 -/
 @[reducible]
 def logical.rewrite_subqueries.conjoin_pair_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -24882,7 +26119,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs
     null_aware boolean_type and_name origin 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_marker_check_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1312:0-1358:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1591:0-1637:1 -/
 def logical.rewrite_subqueries.build_marker_check_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mark_attr : sail_plan_core.graph.data_type.Attribute) (negated : Bool)
@@ -24971,7 +26208,7 @@ def logical.rewrite_subqueries.build_marker_check_expr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_exists_marker_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1231:0-1286:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1510:0-1565:1 -/
 def logical.rewrite_subqueries.build_exists_marker_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (sub : sail_plan_core.graph.id.RelationId)
@@ -25132,7 +26369,7 @@ def logical.rewrite_subqueries.build_exists_marker_relation
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_one_subquery_equi_key]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1175:0-1205:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1454:0-1484:1 -/
 def logical.rewrite_subqueries.project_one_subquery_equi_key
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pair : sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -25204,7 +26441,7 @@ def logical.rewrite_subqueries.project_one_subquery_equi_key
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_subquery_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1216:4-1229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1495:4-1508:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.project_subquery_equi_keys_loop.body
   (sub : sail_plan_core.graph.id.RelationId)
@@ -25276,7 +26513,7 @@ def logical.rewrite_subqueries.project_subquery_equi_keys_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_subquery_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1216:4-1229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1495:4-1508:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.project_subquery_equi_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -25298,7 +26535,7 @@ def logical.rewrite_subqueries.project_subquery_equi_keys_loop
     (iter, graph1, items, attrs, new_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_subquery_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1207:0-1229:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1486:0-1508:1 -/
 def logical.rewrite_subqueries.project_subquery_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (sub : sail_plan_core.graph.id.RelationId)
@@ -25324,7 +26561,7 @@ def logical.rewrite_subqueries.project_subquery_equi_keys
     origin items attrs new_keys
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_in_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1126:12-1128:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1405:12-1407:13 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery_loop.body
@@ -25345,7 +26582,7 @@ def
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_in_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1126:12-1128:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1405:12-1407:13 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery_loop
@@ -25361,7 +26598,7 @@ def
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1078:4-1172:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1357:4-1451:5 -/
 def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
   (self : logical.rewrite_subqueries.ScalarSubqueryExtractor)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -26102,7 +27339,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
     ok (r1, self, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_value_exists_with_offset]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3718:0-3904:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3997:0-4184:1 -/
 def logical.rewrite_subqueries.lower_value_exists_with_offset
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -26113,6 +27350,7 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
   (residual_filter : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (offset : Std.U64) (negated : Bool) (nullable : Bool)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
@@ -26354,8 +27592,11 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
                                   1#usize))
                               let ret ← alloc.slice.Slice.into_vec y
                               let (r14, graph16) ←
-                                logical.rewrite_subqueries.add_pending_system_call
-                                  graph15 (toStr "count") ret val11 val false
+                                logical.rewrite_subqueries.add_prepared_system_call
+                                  graph15 prepared
+                                  logical.rewrite_subqueries.SubqueryPreparedCallKind.CountBoolean
+                                  ret val11
+                                  sail_plan_core.graph.data_type.DataType.Int64
                                   origin
                               let cf14 ←
                                 core.result.Result.Insts.CoreOpsTry_traitTry.branch
@@ -26363,6 +27604,8 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
                               match cf14 with
                               | core.ops.control_flow.ControlFlow.Continue
                                 val12 =>
+                                let (count_call, cnt_type, cnt_nullable) :=
+                                  val12
                                 let (r15, graph17) ←
                                   sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
                                     graph16
@@ -26374,7 +27617,7 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
                                   val13 =>
                                   let f3 ←
                                     sail_plan_core.graph.data_type.Field.new
-                                      val11 val false
+                                      val11 cnt_type cnt_nullable
                                   let a1 ←
                                     sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone
                                       { id := val13, field := f3 }
@@ -26385,7 +27628,8 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
                                       agg_attrs2
                                   let y1 ←
                                     lift (Std.Array.to_slice
-                                      (Array.make 1#usize [ val12 ] : Array
+                                      (Array.make 1#usize [ count_call ] :
+                                      Array
                                       sail_plan_core.graph.id.ExpressionId
                                       1#usize))
                                   let ret1 ← alloc.slice.Slice.into_vec y1
@@ -26765,7 +28009,7 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3588:4-3615:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3867:4-3894:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -26913,7 +28157,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
             ok (cont (cur, visited1, true, result))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3588:4-3615:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3867:4-3894:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -26928,7 +28172,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
     (cur, visited, done1, result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3583:0-3617:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3862:0-3896:1 -/
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -26941,7 +28185,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
     rel_id visited false false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3540:4-3579:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3819:4-3858:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27113,7 +28357,7 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop.body
   else ok (done (cur, offset, zero_limit))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3540:4-3579:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3819:4-3858:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27128,7 +28372,7 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop
     (cur, offset, zero_limit, visited, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3530:0-3581:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3809:0-3860:1 -/
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -27145,7 +28389,7 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort
   ok (core.result.Result.Ok (cur, offset, zero_limit))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_exists]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 926:4-1076:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1204:4-1355:5 -/
 def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_exists
   (self : logical.rewrite_subqueries.ScalarSubqueryExtractor)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -27771,7 +29015,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_exists
                       logical.rewrite_subqueries.lower_value_exists_with_offset
                         graph3 self.current left_schema clean_sub sub_schema
                         equi_keys residual_filter exists_offset negated
-                        nullable self.boolean_type origin
+                        nullable self.boolean_type self.prepared origin
                     let cf5 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                     match cf5 with
@@ -28267,7 +29511,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_exists
     ok (r1, self, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::remap_subquery_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 918:0-923:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1196:0-1201:1 -/
 def logical.rewrite_subqueries.remap_subquery_relation
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -28285,7 +29529,7 @@ def logical.rewrite_subqueries.remap_subquery_relation
     | core.option.Option.Some remapped => ok remapped
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_zero_on_null_i64]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 875:0-916:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1153:0-1194:1 -/
 def logical.rewrite_subqueries.wrap_zero_on_null_i64
   (graph1 : sail_plan_core.graph.PlanGraph)
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -28455,7 +29699,7 @@ def logical.rewrite_subqueries.wrap_zero_on_null_i64
       ok (core.result.Result.Ok col_expr, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 829:4-857:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1107:4-1135:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28608,7 +29852,7 @@ def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop.body
             ok (cont (cur, visited1, true, is_count))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 829:4-857:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1107:4-1135:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28623,7 +29867,7 @@ def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop
     (cur, visited, done1, is_count)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 824:0-859:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1102:0-1137:1 -/
 def logical.rewrite_subqueries.is_zero_on_empty_count_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -28636,7 +29880,7 @@ def logical.rewrite_subqueries.is_zero_on_empty_count_subquery
     visited false false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 661:4-821:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 937:4-1099:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -28766,7 +30010,7 @@ def
           let (r2, graph3) ←
             logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
               graph2 self.current left_schema subquery1 self.boolean_type
-              self.and_name orig_nullable expression.origin
+              self.and_name orig_nullable self.prepared expression.origin
           let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -28803,7 +30047,7 @@ def
                     logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
                       graph3 self.current left_schema first_attr top
                       orig_nullable self.boolean_type self.and_name
-                      expression.origin
+                      self.prepared expression.origin
                   let cf4 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                   match cf4 with
@@ -29309,7 +30553,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 660:0-822:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 936:0-1100:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -29320,7 +30564,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_scalar_subqueries_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 631:4-650:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 905:4-925:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -29345,7 +30589,8 @@ def
           current,
           mapped_rels := mapped,
           boolean_type := self.boolean_type,
-          and_name := self.and_name
+          and_name := self.and_name,
+          prepared := self.prepared
         }
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -29361,7 +30606,7 @@ def
   else ok (core.result.Result.Ok (current, root), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_boolean_data_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4368:0-4370:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4649:0-4651:1 -/
 def logical.rewrite_subqueries.is_boolean_data_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt : sail_plan_core.graph.id.DataTypeId) :
@@ -29410,7 +30655,7 @@ def logical.rewrite_subqueries.is_boolean_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_boolean_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4349:0-4360:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4630:0-4641:1 -/
 def logical.rewrite_subqueries.extract_boolean_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -29561,7 +30806,7 @@ def logical.rewrite_subqueries.extract_boolean_literal
       Bool residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_unwrap_boolean_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4372:0-4431:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4653:0-4712:1 -/
 def logical.rewrite_subqueries.step_unwrap_boolean_in_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : sail_plan_core.graph.id.ExpressionId) (flip : Bool) :
@@ -29770,7 +31015,7 @@ def logical.rewrite_subqueries.step_unwrap_boolean_in_subquery
       ok logical.rewrite_subqueries.UnwrapInSubqueryStep.Stop
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4442:4-4462:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4723:4-4743:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29818,7 +31063,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4442:4-4462:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4723:4-4743:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29836,7 +31081,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop
     (current, flip, found, visited, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4433:0-4464:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4714:0-4745:1 -/
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -29850,7 +31095,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter
     expr_id false core.option.Option.None visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_negated_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1440:0-1457:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1719:0-1736:1 -/
 def logical.rewrite_subqueries.classify_negated_filter_conjunct
   (kind : sail_plan_core.graph.expression.ExpressionKind) :
   RustM logical.rewrite_subqueries.FilterConjunctKind
@@ -29927,7 +31172,7 @@ def logical.rewrite_subqueries.classify_negated_filter_conjunct
     ok logical.rewrite_subqueries.FilterConjunctKind.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1459:0-1487:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1738:0-1766:1 -/
 def logical.rewrite_subqueries.classify_filter_conjunct
   (graph1 : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.expression.ExpressionKind)
@@ -30082,7 +31327,7 @@ def logical.rewrite_subqueries.classify_filter_conjunct
       logical.rewrite_subqueries.FilterConjunctKind.Other)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_false_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7382:0-7408:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7755:0-7781:1 -/
 def logical.rewrite_subqueries.wrap_false_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -30154,7 +31399,7 @@ def logical.rewrite_subqueries.wrap_false_filter
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7776:4-7778:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8151:4-8153:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -30174,7 +31419,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0.body
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7776:4-7778:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8151:4-8153:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0
   (iter : alloc.vec.into_iter.IntoIter
@@ -30189,7 +31434,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7776:4-7778:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8151:4-8153:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -30209,7 +31454,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1.body
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7776:4-7778:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8151:4-8153:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1
   (iter : alloc.vec.into_iter.IntoIter
@@ -30224,7 +31469,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7735:0-7801:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8108:0-8176:1 -/
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -30234,6 +31479,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
   (top : logical.rewrite_subqueries.TopLimitSortInfo) (negated : Bool)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
   (and_name : sail_plan_core.graph.id.SymbolId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (core.option.Option
     sail_plan_core.graph.id.RelationId) sail_plan_core.error.PlanError) ×
@@ -30250,7 +31496,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
         let (r, graph2) ←
           logical.rewrite_subqueries.try_lower_correlated_limit_subquery graph1
             top.inner left_schema s top.offset core.option.Option.None
-            boolean_type and_name origin
+            boolean_type and_name prepared origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -30356,7 +31602,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
         let (r, graph2) ←
           logical.rewrite_subqueries.try_lower_correlated_limit_subquery graph1
             top.inner left_schema s top.offset top.fetch boolean_type and_name
-            origin
+            prepared origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -30440,7 +31686,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_in_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 556:12-558:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 827:12-829:13 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_in_subquery_loop.body
@@ -30461,7 +31707,7 @@ def
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_in_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 556:12-558:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 827:12-829:13 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_in_subquery_loop
@@ -30477,7 +31723,7 @@ def
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 498:4-582:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 768:4-853:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_in_subquery
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -30512,7 +31758,7 @@ def
       let (r2, graph2) ←
         logical.rewrite_subqueries.try_handle_in_subquery_top_limit graph1 left
           left_schema lhs_expr orig_sub_schema top negated self.boolean_type
-          self.and_name origin
+          self.and_name self.prepared origin
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -30700,7 +31946,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_exists_with_offset]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3907:0-4118:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4187:0-4399:1 -/
 def logical.rewrite_subqueries.lower_exists_with_offset
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -30711,6 +31957,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
   (residual_filter : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (offset : Std.U64) (negated : Bool)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -30952,8 +32199,11 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                   1#usize))
                               let ret ← alloc.slice.Slice.into_vec y
                               let (r14, graph16) ←
-                                logical.rewrite_subqueries.add_pending_system_call
-                                  graph15 (toStr "count") ret val11 val false
+                                logical.rewrite_subqueries.add_prepared_system_call
+                                  graph15 prepared
+                                  logical.rewrite_subqueries.SubqueryPreparedCallKind.CountBoolean
+                                  ret val11
+                                  sail_plan_core.graph.data_type.DataType.Int64
                                   origin
                               let cf14 ←
                                 core.result.Result.Insts.CoreOpsTry_traitTry.branch
@@ -30961,6 +32211,8 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                               match cf14 with
                               | core.ops.control_flow.ControlFlow.Continue
                                 val12 =>
+                                let (count_call, cnt_type, cnt_nullable) :=
+                                  val12
                                 let (r15, graph17) ←
                                   sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
                                     graph16
@@ -30972,7 +32224,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                   val13 =>
                                   let f3 ←
                                     sail_plan_core.graph.data_type.Field.new
-                                      val11 val false
+                                      val11 cnt_type cnt_nullable
                                   let a2 ←
                                     sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone
                                       { id := val13, field := f3 }
@@ -30983,7 +32235,8 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                       agg_attrs2
                                   let y1 ←
                                     lift (Std.Array.to_slice
-                                      (Array.make 1#usize [ val12 ] : Array
+                                      (Array.make 1#usize [ count_call ] :
+                                      Array
                                       sail_plan_core.graph.id.ExpressionId
                                       1#usize))
                                   let ret1 ← alloc.slice.Slice.into_vec y1
@@ -31069,6 +32322,9 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         val16 =>
+                                        let f4 ←
+                                          sail_plan_core.graph.data_type.Field.new
+                                            val11 val false
                                         let (r19, graph21) ←
                                           sail_plan_core.graph.builder.PlanGraph.add_expression
                                             graph20
@@ -31083,7 +32339,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                                   }),
                                               field :=
                                                 (sail_plan_core.graph.deferred.Deferred.Ready
-                                                  f3),
+                                                  f4),
                                               properties :=
                                                 (sail_plan_core.graph.deferred.Deferred.Ready
                                                   ep),
@@ -31104,7 +32360,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                             else
                                               ok
                                                 sail_plan_core.graph.expression.BinaryOperator.GreaterThan
-                                          let f4 ←
+                                          let f5 ←
                                             sail_plan_core.graph.data_type.Field.new
                                               val11 boolean_type false
                                           let (r20, graph22) ←
@@ -31118,7 +32374,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
                                                     val17),
                                                 field :=
                                                   (sail_plan_core.graph.deferred.Deferred.Ready
-                                                    f4),
+                                                    f5),
                                                 properties :=
                                                   (sail_plan_core.graph.deferred.Deferred.Ready
                                                     ep),
@@ -31374,7 +32630,7 @@ def logical.rewrite_subqueries.lower_exists_with_offset
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_exists_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 377:4-454:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 646:4-724:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_exists_subquery
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -31450,7 +32706,7 @@ def
                   logical.rewrite_subqueries.lower_exists_with_offset graph3
                     left left_schema clean_sub right_schema equi_keys
                     residual_filter exists_offset negated self.boolean_type
-                    origin
+                    self.prepared origin
                 else
                   let kind ←
                     if negated
@@ -31518,7 +32774,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_single_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 339:4-375:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 608:4-644:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_single_filter_conjunct
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -31604,7 +32860,7 @@ def
     ok (r, graph2, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 331:8-337:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 600:8-606:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts_loop.body
@@ -31644,7 +32900,7 @@ def
       ok (done (r1, graph2, residuals1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 331:8-337:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 600:8-606:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts_loop
@@ -31666,7 +32922,7 @@ def
     (iter, graph1, current, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 322:4-337:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 591:4-606:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -31687,7 +32943,7 @@ def
     iter self graph1 current mapped residuals origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_join_with_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7587:4-7723:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7960:4-8096:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_join_with_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -32426,7 +33682,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7518:8-7533:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7891:8-7906:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries_loop.body
@@ -32471,7 +33727,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7518:8-7533:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7891:8-7906:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries_loop
@@ -32494,7 +33750,7 @@ def
     (iter, graph1, current, new_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7509:4-7533:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7882:4-7906:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -32518,7 +33774,7 @@ def
     iter self graph1 current mapped origin new_items
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7490:4-7493:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7863:4-7866:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_tail_attributes_loop.body
   (src : Slice sail_plan_core.graph.data_type.Attribute)
@@ -32539,7 +33795,7 @@ def logical.rewrite_subqueries.append_tail_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7490:4-7493:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7863:4-7866:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_tail_attributes_loop
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -32552,7 +33808,7 @@ def logical.rewrite_subqueries.append_tail_attributes_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7488:0-7494:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7861:0-7867:1 -/
 @[reducible]
 def logical.rewrite_subqueries.append_tail_attributes
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -32562,7 +33818,7 @@ def logical.rewrite_subqueries.append_tail_attributes
   logical.rewrite_subqueries.append_tail_attributes_loop out src start
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7450:4-7457:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7823:4-7830:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.window_items_contain_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32583,7 +33839,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7450:4-7457:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7823:4-7830:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.window_items_contain_subquery_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32598,7 +33854,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7448:0-7457:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7821:0-7830:1 -/
 @[reducible]
 def logical.rewrite_subqueries.window_items_contain_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32609,7 +33865,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_with_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7535:4-7585:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7908:4-7958:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_with_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -32737,7 +33993,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7439:4-7446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7819:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32762,7 +34018,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop0.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7439:4-7446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7819:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32777,7 +34033,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop0
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7439:4-7446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7819:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32802,7 +34058,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop1.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7439:4-7446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7819:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32817,7 +34073,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop1
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7426:0-7446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7799:0-7819:1 -/
 def logical.rewrite_subqueries.join_condition_contains_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (condition : sail_plan_core.graph.deferred.Deferred
@@ -32843,7 +34099,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery
           graph1 cond.equi_keys 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6147:59-6147:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6428:59-6428:73 -/
 def
   logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool.call_once
   (c : logical.rewrite_subqueries.wrap_optional_not.closure)
@@ -32853,7 +34109,7 @@ def
   ok tupled_args.nullable
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6147:59-6147:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6428:59-6428:73 -/
 @[reducible]
 def
   logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool
@@ -32865,7 +34121,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6136:0-6157:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6417:0-6438:1 -/
 def logical.rewrite_subqueries.wrap_optional_not
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId) (negate : Bool)
@@ -32910,7 +34166,7 @@ def logical.rewrite_subqueries.wrap_optional_not
   else ok (core.result.Result.Ok expr, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInSubqueryVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5039:4-5050:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5320:4-5331:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -32978,7 +34234,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInSubqueryVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5038:0-5051:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5319:0-5332:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -32989,7 +34245,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5053:0-5057:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5334:0-5338:1 -/
 def logical.rewrite_subqueries.expressions_contain_in_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -33002,7 +34258,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery
   ok visitor.found
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_push_not_eval]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6259:0-6406:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6540:0-6687:1 -/
 def logical.rewrite_subqueries.step_push_not_eval
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) (negate : Bool)
@@ -35226,7 +36482,7 @@ def logical.rewrite_subqueries.step_push_not_eval
       ok (core.result.Result.Ok (), graph1, active, stack, results1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_into_in_subquery_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6200:4-6256:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6481:4-6537:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_not_into_in_subquery_expr_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -35379,7 +36635,7 @@ def logical.rewrite_subqueries.push_not_into_in_subquery_expr_loop.body
                 ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_into_in_subquery_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6200:4-6256:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6481:4-6537:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_not_into_in_subquery_expr_loop
   (stack : alloc.vec.Vec logical.rewrite_subqueries.PushNotTask)
@@ -35399,7 +36655,7 @@ def logical.rewrite_subqueries.push_not_into_in_subquery_expr_loop
     (stack, graph1, results, active)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_into_in_subquery_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6187:0-6256:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6468:0-6537:1 -/
 def logical.rewrite_subqueries.push_not_into_in_subquery_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -35423,7 +36679,7 @@ def logical.rewrite_subqueries.push_not_into_in_subquery_expr
     boolean_type and_name origin results active
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::apply_fold_op]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5094:0-5117:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5375:0-5398:1 -/
 def logical.rewrite_subqueries.apply_fold_op
   (op : logical.rewrite_subqueries.FoldOp)
   (value : logical.rewrite_subqueries.FoldedConst) :
@@ -35466,7 +36722,7 @@ def logical.rewrite_subqueries.apply_fold_op
       ok logical.rewrite_subqueries.FoldedConst.Unknown
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_i64_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5072:0-5085:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5353:0-5366:1 -/
 def logical.rewrite_subqueries.extract_i64_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -35620,7 +36876,7 @@ def logical.rewrite_subqueries.extract_i64_literal
       Std.I64 residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5125:4-5217:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5406:4-5498:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.fold_simple_const_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36093,7 +37349,7 @@ def logical.rewrite_subqueries.fold_simple_const_loop0.body
             ok (cont (cur, visited1, ops, result, true))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5125:4-5217:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5406:4-5498:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.fold_simple_const_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36110,7 +37366,7 @@ def logical.rewrite_subqueries.fold_simple_const_loop0
     (cur, visited, ops, result, done1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5218:4-5220:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5499:4-5501:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.fold_simple_const_loop1.body
   (ops : alloc.vec.Vec logical.rewrite_subqueries.FoldOp)
@@ -36127,7 +37383,7 @@ def logical.rewrite_subqueries.fold_simple_const_loop1.body
     ok (cont (ops1, result1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5218:4-5220:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5499:4-5501:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.fold_simple_const_loop1
   (ops : alloc.vec.Vec logical.rewrite_subqueries.FoldOp)
@@ -36140,7 +37396,7 @@ def logical.rewrite_subqueries.fold_simple_const_loop1
     (ops, result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5119:0-5222:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5400:0-5503:1 -/
 def logical.rewrite_subqueries.fold_simple_const
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -36156,7 +37412,7 @@ def logical.rewrite_subqueries.fold_simple_const
   logical.rewrite_subqueries.fold_simple_const_loop1 ops1 result
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5902:4-5912:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6183:4-6193:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36195,7 +37451,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop.body
   else ok (done (single, multi))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5902:4-5912:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6183:4-6193:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36211,7 +37467,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop
     (single, multi, k)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5895:0-5914:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6176:0-6195:1 -/
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mapped_args : Slice sail_plan_core.graph.expression.CallArgument) :
@@ -36225,7 +37481,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg
   else ok single
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5880:4-5893:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6161:4-6174:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.map_call_arguments_loop.body
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -36261,7 +37517,7 @@ def logical.rewrite_subqueries.map_call_arguments_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5880:4-5893:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6161:4-6174:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.map_call_arguments_loop
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -36279,7 +37535,7 @@ def logical.rewrite_subqueries.map_call_arguments_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5873:0-5893:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6154:0-6174:1 -/
 def logical.rewrite_subqueries.map_call_arguments
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -36295,7 +37551,7 @@ def logical.rewrite_subqueries.map_call_arguments
     out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::literal_values_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5764:0-5777:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6045:0-6058:1 -/
 def logical.rewrite_subqueries.literal_values_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ValueId)
@@ -36322,7 +37578,7 @@ def logical.rewrite_subqueries.literal_values_equal
           graph.value.Value.Insts.CoreCmpPartialEqValue.eq x y
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5347:4-5367:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5628:4-5648:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_alias_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36463,7 +37719,7 @@ def logical.rewrite_subqueries.strip_alias_expr_loop.body
   else ok (done expr_id)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5347:4-5367:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5628:4-5648:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_alias_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36478,7 +37734,7 @@ def logical.rewrite_subqueries.strip_alias_expr_loop
     (expr_id, visited, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5344:0-5369:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5625:0-5650:1 -/
 def logical.rewrite_subqueries.strip_alias_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -36490,7 +37746,7 @@ def logical.rewrite_subqueries.strip_alias_expr
   logical.rewrite_subqueries.strip_alias_expr_loop graph1 expr_id visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5261:4-5272:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5542:4-5553:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -36558,7 +37814,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5260:0-5273:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5541:0-5554:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -36569,7 +37825,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_contains_inner_col]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5275:0-5279:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5556:0-5560:1 -/
 def logical.rewrite_subqueries.expr_contains_inner_col
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -36582,7 +37838,7 @@ def logical.rewrite_subqueries.expr_contains_inner_col
   ok visitor.found
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5287:4-5293:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5568:4-5574:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36616,7 +37872,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5287:4-5293:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5568:4-5574:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -36631,7 +37887,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop
     (ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5281:0-5295:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5562:0-5576:1 -/
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pred : sail_plan_core.graph.id.ExpressionId) :
@@ -36645,7 +37901,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr
   | core.result.Result.Err _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5297:0-5315:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5578:0-5596:1 -/
 def logical.rewrite_subqueries.relation_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -36705,7 +37961,7 @@ def logical.rewrite_subqueries.relation_has_only_outer_only_corr
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::OnlyOuterOnlyCorrVisitor}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5322:4-5333:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5603:4-5614:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
@@ -36729,7 +37985,7 @@ def
       { all_outer_only := false })
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::OnlyOuterOnlyCorrVisitor}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5321:0-5334:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5602:0-5615:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
@@ -36740,7 +37996,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::subquery_has_only_outer_only_corr_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5336:0-5342:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5617:0-5623:1 -/
 def logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
@@ -36754,7 +38010,7 @@ def logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters
   ok visitor.all_outer_only
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_expr_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5599:0-5711:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5880:0-5992:1 -/
 def logical.rewrite_subqueries.step_expr_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
@@ -36984,7 +38240,7 @@ def logical.rewrite_subqueries.step_expr_equiv
           ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5464:12-5474:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5745:12-5755:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_join_cond_pairs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -37027,7 +38283,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs_loop.body
   else ok (done (stack, ok1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5464:12-5474:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5745:12-5755:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_join_cond_pairs_loop
   (stack : alloc.vec.Vec logical.rewrite_subqueries.EquivTask)
@@ -37043,7 +38299,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5452:0-5489:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5733:0-5770:1 -/
 def logical.rewrite_subqueries.push_join_cond_pairs
   (a : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.relation.join.JoinCondition
@@ -37089,7 +38345,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs
           else ok (false, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5424:0-5435:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5705:0-5716:1 -/
 def logical.rewrite_subqueries.push_select_item_pair
   (a : sail_plan_core.graph.expression.SelectItem)
   (b : sail_plan_core.graph.expression.SelectItem)
@@ -37112,7 +38368,7 @@ def logical.rewrite_subqueries.push_select_item_pair
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5443:4-5448:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5724:4-5729:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_select_item_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -37141,7 +38397,7 @@ def logical.rewrite_subqueries.push_select_item_pairs_loop.body
   else ok (done (ok1, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5443:4-5448:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5724:4-5729:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_select_item_pairs_loop
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -37157,7 +38413,7 @@ def logical.rewrite_subqueries.push_select_item_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5437:0-5450:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5718:0-5731:1 -/
 def logical.rewrite_subqueries.push_select_item_pairs
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
@@ -37173,7 +38429,7 @@ def logical.rewrite_subqueries.push_select_item_pairs
       0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5398:4-5401:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5679:4-5682:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_expr_slice_pairs_loop.body
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -37196,7 +38452,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5398:4-5401:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5679:4-5682:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_expr_slice_pairs_loop
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -37212,7 +38468,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5388:0-5403:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5669:0-5684:1 -/
 def logical.rewrite_subqueries.push_expr_slice_pairs
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
@@ -37230,7 +38486,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs
     ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5415:4-5420:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5696:4-5701:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_values_row_pairs_loop.body
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -37261,7 +38517,7 @@ def logical.rewrite_subqueries.push_values_row_pairs_loop.body
   else ok (done (ok1, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5415:4-5420:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5696:4-5701:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_values_row_pairs_loop
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -37277,7 +38533,7 @@ def logical.rewrite_subqueries.push_values_row_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5405:0-5422:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5686:0-5703:1 -/
 def logical.rewrite_subqueries.push_values_row_pairs
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (b : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -37293,7 +38549,7 @@ def logical.rewrite_subqueries.push_values_row_pairs
       0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_rel_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5491:0-5597:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5772:0-5878:1 -/
 def logical.rewrite_subqueries.step_rel_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.id.RelationId)
@@ -37533,7 +38789,7 @@ def logical.rewrite_subqueries.step_rel_equiv
             ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5718:4-5760:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5999:4-6041:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.exprs_membership_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37636,7 +38892,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv_loop.body
   else ok (done matched)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5718:4-5760:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5999:4-6041:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.exprs_membership_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37652,7 +38908,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv_loop
     (stack, active_exprs, active_rels, matched)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5713:0-5762:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5994:0-6043:1 -/
 def logical.rewrite_subqueries.exprs_membership_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
@@ -37677,7 +38933,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv
     active_exprs active_rels true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_is_non_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5371:0-5379:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5652:0-5660:1 -/
 def logical.rewrite_subqueries.expr_is_non_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -37692,7 +38948,7 @@ def logical.rewrite_subqueries.expr_is_non_volatile
     | sail_plan_core.graph.deferred.Deferred.Ready p => ok (¬ p.volatile)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5789:4-5795:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6070:4-6076:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.all_case_branches_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37728,7 +38984,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5789:4-5795:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6070:4-6076:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.all_case_branches_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37745,7 +39001,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv_loop
     (ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5779:0-5797:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6060:0-6078:1 -/
 def logical.rewrite_subqueries.all_case_branches_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -37762,7 +39018,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_expr_boolean]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5059:0-5064:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5340:0-5345:1 -/
 def logical.rewrite_subqueries.is_expr_boolean
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -37776,7 +39032,7 @@ def logical.rewrite_subqueries.is_expr_boolean
     logical.rewrite_subqueries.is_boolean_data_type graph1 field.data_type
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5811:4-5829:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6092:4-6110:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.simplify_case_in_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37830,7 +39086,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr_loop.body
   else ok (done (branches, fallback))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5811:4-5829:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6092:4-6110:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.simplify_case_in_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -37851,7 +39107,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr_loop
     (branches, fallback, i, stopped)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5799:0-5850:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6080:0-6131:1 -/
 def logical.rewrite_subqueries.simplify_case_in_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -37928,7 +39184,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr
         }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_if_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5240:0-5254:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5521:0-5535:1 -/
 def logical.rewrite_subqueries.is_if_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
@@ -37953,7 +39209,7 @@ def logical.rewrite_subqueries.is_if_function_call
         core.str.Str.eq_ignore_ascii_case «name» (toStr "if")
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_coalesce_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5224:0-5238:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5505:0-5519:1 -/
 def logical.rewrite_subqueries.is_coalesce_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
@@ -37978,7 +39234,7 @@ def logical.rewrite_subqueries.is_coalesce_function_call
         core.str.Str.eq_ignore_ascii_case «name» (toStr "coalesce")
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_function_call_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5954:0-6000:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6235:0-6281:1 -/
 def logical.rewrite_subqueries.simplify_in_function_call_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -38222,7 +39478,7 @@ def logical.rewrite_subqueries.simplify_in_function_call_arm
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6126:4-6129:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6407:4-6410:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -38242,7 +39498,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop.body
   else ok (done roots)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6126:4-6129:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6407:4-6410:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -38258,7 +39514,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop
     (roots, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6119:0-6134:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6400:0-6415:1 -/
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -38281,7 +39537,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case
   logical.rewrite_subqueries.expressions_contain_in_subquery graph1 s
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5863:4-5871:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6144:4-6152:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.map_case_when_then_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -38333,7 +39589,7 @@ def logical.rewrite_subqueries.map_case_when_then_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5863:4-5871:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6144:4-6152:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.map_case_when_then_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -38352,7 +39608,7 @@ def logical.rewrite_subqueries.map_case_when_then_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5856:0-5871:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6137:0-6152:1 -/
 def logical.rewrite_subqueries.map_case_when_then
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -38370,7 +39626,7 @@ def logical.rewrite_subqueries.map_case_when_then
     out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_case_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5916:0-5952:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6197:0-6233:1 -/
 def logical.rewrite_subqueries.simplify_in_case_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (case : sail_plan_core.graph.expression.CaseExpression)
@@ -38454,7 +39710,7 @@ def logical.rewrite_subqueries.simplify_in_case_arm
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::SimplifyInPredicateRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6003:4-6116:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6284:4-6397:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -39180,7 +40436,7 @@ def
       ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::SimplifyInPredicateRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6002:0-6117:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6283:0-6398:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -39191,7 +40447,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_predicate_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6159:0-6167:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6440:0-6448:1 -/
 def logical.rewrite_subqueries.simplify_in_predicate_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -39207,7 +40463,7 @@ def logical.rewrite_subqueries.simplify_in_predicate_expr
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_single_one_row_select_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4755:0-4802:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5036:0-5083:1 -/
 def logical.rewrite_subqueries.convert_single_one_row_select_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -39342,7 +40598,7 @@ def logical.rewrite_subqueries.convert_single_one_row_select_item
     ok (core.result.Result.Ok si, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4741:4-4753:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5022:4-5034:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.convert_one_row_select_items_loop.body
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -39381,7 +40637,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4741:4-4753:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5022:4-5034:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.convert_one_row_select_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -39403,7 +40659,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4732:0-4753:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5013:0-5034:1 -/
 def logical.rewrite_subqueries.convert_one_row_select_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -39422,7 +40678,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items
     left_schema nullable_wrap_pred origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4925:4-4927:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5206:4-5208:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -39442,7 +40698,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop.body
     ok (cont (iter1, proj_items1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4925:4-4927:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5206:4-5208:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -39457,7 +40713,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop
     (iter, proj_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4906:0-4950:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5187:0-5231:1 -/
 def logical.rewrite_subqueries.lower_one_row_lateral_inner
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -39562,7 +40818,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4885:4-4887:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5166:4-5168:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -39582,7 +40838,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0.body
     ok (cont (iter1, proj_items1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4885:4-4887:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5166:4-5168:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0
   (iter : alloc.vec.into_iter.IntoIter
@@ -39597,7 +40853,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0
     (iter, proj_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4889:4-4894:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5170:4-5175:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1.body
   (right_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -39623,7 +40879,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1.body
   else ok (done out_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4889:4-4894:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5170:4-5175:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1
   (right_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -39638,7 +40894,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1
     (out_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4865:0-4904:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5146:0-5185:1 -/
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -39715,7 +40971,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_lateral_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4805:0-4863:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5086:0-5144:1 -/
 def logical.rewrite_subqueries.try_lower_one_row_lateral_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -40003,7 +41259,7 @@ def logical.rewrite_subqueries.try_lower_one_row_lateral_join
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3468:4-3475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3747:4-3754:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.sort_orders_contain_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40024,7 +41280,7 @@ def logical.rewrite_subqueries.sort_orders_contain_subquery_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3468:4-3475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3747:4-3754:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.sort_orders_contain_subquery_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40039,7 +41295,7 @@ def logical.rewrite_subqueries.sort_orders_contain_subquery_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3466:0-3475:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3745:0-3754:1 -/
 @[reducible]
 def logical.rewrite_subqueries.sort_orders_contain_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -40049,8 +41305,581 @@ def logical.rewrite_subqueries.sort_orders_contain_subquery
   logical.rewrite_subqueries.sort_orders_contain_subquery_loop graph1 orders
     0#usize
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_seeded_rand_primitive]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9311:0-9325:1 -/
+def logical.rewrite_subqueries.is_seeded_rand_primitive
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (fn_id : sail_plan_core.graph.id.FunctionId) :
+  RustM Bool
+  := do
+  let pr ← sail_plan_core.graph.access.PlanGraph.resources graph1
+  let o ← sail_plan_core.graph.resources.PlanResources.function pr fn_id
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some fn_def =>
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph1
+    let o1 ←
+      sail_plan_core.graph.symbol.SymbolTable.get st fn_def.primitive.name
+    match o1 with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some prim_name =>
+      let b ←
+        core.str.Str.eq_ignore_ascii_case prim_name (toStr "spark.scalar.rand")
+      if b
+      then ok true
+      else
+        core.str.Str.eq_ignore_ascii_case prim_name (toStr
+          "spark.scalar.random")
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_constant_int64_seed]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9285:4-9309:1 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.extract_constant_int64_seed_loop.body
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) (depth : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.id.ExpressionId × Std.Usize)
+    (core.option.Option Std.I64))
+  := do
+  if depth < 8#usize
+  then
+    let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
+    let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val.kind with
+      | sail_plan_core.graph.expression.ExpressionKind.Literal tv =>
+        let cf1 ←
+          core.option.Option.Insts.CoreOpsTry_traitTry.branch tv.value
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let vs ← sail_plan_core.graph.access.PlanGraph.values graph1
+          let o1 ← sail_plan_core.graph.value.ValueStore.get vs val1
+          let cf2 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            match val2 with
+            | sail_plan_core.graph.value.Value.Boolean _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Int8 v =>
+              let i ← core.I64.Insts.CoreConvertFromI8.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.Int16 v =>
+              let i ← core.I64.Insts.CoreConvertFromI16.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.Int32 v =>
+              let i ← core.I64.Insts.CoreConvertFromI32.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.Int64 v =>
+              ok (done (core.option.Option.Some v))
+            | sail_plan_core.graph.value.Value.UInt8 v =>
+              let i ← core.I64.Insts.CoreConvertFromU8.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.UInt16 v =>
+              let i ← core.I64.Insts.CoreConvertFromU16.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.UInt32 v =>
+              let i ← core.I64.Insts.CoreConvertFromU32.from v
+              ok (done (core.option.Option.Some i))
+            | sail_plan_core.graph.value.Value.UInt64 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Float16Bits _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Float32Bits _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Float64Bits _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Decimal128 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Decimal256 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Utf8 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Binary _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Date32 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Date64 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Time32 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Time64 _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Timestamp _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Duration _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.IntervalYearMonth _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.IntervalDayTime _ _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.IntervalMonthDayNano _ _ _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.List _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Struct _ =>
+              ok (done core.option.Option.None)
+            | sail_plan_core.graph.value.Value.Map _ _ =>
+              ok (done core.option.Option.None)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let o2 ←
+              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                Std.I64 residual
+            ok (done o2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let o1 ←
+            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+              Std.I64 residual
+          ok (done o1)
+      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Cast cast =>
+        if cast.is_try
+        then ok (done core.option.Option.None)
+        else let depth1 ← depth + 1#usize
+             ok (cont (cast.expression, depth1))
+      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+        =>
+        ok (done core.option.Option.None)
+      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+        ok (done core.option.Option.None)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let o1 ←
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+          Std.I64 residual
+      ok (done o1)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_constant_int64_seed]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9285:4-9309:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.extract_constant_int64_seed_loop
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) (depth : Std.Usize) :
+  RustM (core.option.Option Std.I64)
+  := do
+  loop
+    (fun (expr_id1, depth1) =>
+      logical.rewrite_subqueries.extract_constant_int64_seed_loop.body graph1
+      expr_id1 depth1)
+    (expr_id, depth)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_constant_int64_seed]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9283:0-9309:1 -/
+@[reducible]
+def logical.rewrite_subqueries.extract_constant_int64_seed
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option Std.I64)
+  := do
+  logical.rewrite_subqueries.extract_constant_int64_seed_loop graph1 expr_id
+    0#usize
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::match_seeded_rand_call]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9327:0-9352:1 -/
+def logical.rewrite_subqueries.match_seeded_rand_call
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option (Std.I64 × sail_plan_core.graph.data_type.Field ×
+    sail_plan_core.graph.origin.Origin))
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph1 expr_id
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val.field with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.deferred.Deferred.Ready f =>
+      let field ←
+        sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone f
+      match val.kind with
+      | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+        match call.function with
+        | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+          ok core.option.Option.None
+        | sail_plan_core.graph.deferred.Deferred.Ready fn_id =>
+          let i ← alloc.vec.Vec.len call.arguments
+          if i != 1#usize
+          then ok core.option.Option.None
+          else
+            let b ← core.option.Option.is_some call.filter
+            if b
+            then ok core.option.Option.None
+            else
+              let b1 ← alloc.vec.Vec.is_empty call.order_by
+              if b1
+              then
+                let ca ←
+                  alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                    (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                    sail_plan_core.graph.expression.CallArgument)
+                    call.arguments 0#usize
+                let b2 ←
+                  logical.rewrite_subqueries.is_seeded_rand_primitive graph1
+                    fn_id
+                if b2
+                then
+                  let o1 ←
+                    logical.rewrite_subqueries.extract_constant_int64_seed
+                      graph1 ca.expression
+                  let cf1 ←
+                    core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    ok (core.option.Option.Some (val1, field, val.origin))
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                      (Std.I64 × sail_plan_core.graph.data_type.Field ×
+                      sail_plan_core.graph.origin.Origin) residual
+                else ok core.option.Option.None
+              else ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+        =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+        ok core.option.Option.None
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      (Std.I64 × sail_plan_core.graph.data_type.Field ×
+      sail_plan_core.graph.origin.Origin) residual
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::stage_seeded_rand_item]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9354:0-9414:1 -/
+def logical.rewrite_subqueries.stage_seeded_rand_item
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (current : sail_plan_core.graph.id.RelationId)
+  (item : sail_plan_core.graph.expression.SelectItem)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.expression.SelectItem) sail_plan_core.error.PlanError)
+    × sail_plan_core.graph.PlanGraph)
+  := do
+  match item with
+  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
+    metadata =>
+    let matched ←
+      logical.rewrite_subqueries.match_seeded_rand_call graph1 expression
+    match matched with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok (current, item), graph1)
+    | core.option.Option.Some t =>
+      let (seed, field, expr_origin) := t
+      let r ←
+        sail_plan_core.graph.access.PlanGraph.require_relation_schema graph1
+          current origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let schema ←
+          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+            val
+        let (r1, graph2) ←
+          sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 (toStr
+            "__sail_staged_rand")
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let staged_field ←
+            sail_plan_core.graph.data_type.Field.new val1 field.data_type false
+          let s ←
+            core.array.Array.as_slice (Array.make 1#usize [ staged_field ])
+          let (r2, graph3) ←
+            sail_plan_core.graph.builder.PlanGraph.allocate_attributes graph2 s
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let a ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                sail_plan_core.graph.data_type.Attribute) val2 0#usize
+            let attr ←
+              sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone
+                a
+            let v ← alloc.vec.Vec.push schema.attributes attr
+            let (r3, graph4) ←
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph3
+                {
+                  kind :=
+                    (sail_plan_core.graph.relation.RelationKind.SeededRandom
+                      { input := current, column_name := val1, seed }),
+                  schema :=
+                    (sail_plan_core.graph.deferred.Deferred.Ready
+                      { schema with attributes := v }),
+                  origin := expr_origin
+                }
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let (r4, graph5) ←
+                sail_plan_core.graph.builder.PlanGraph.add_expression graph4
+                  {
+                    kind :=
+                      (sail_plan_core.graph.expression.ExpressionKind.Column
+                        (sail_plan_core.graph.expression.ColumnReference.Resolved
+                        attr.id)),
+                    field :=
+                      (sail_plan_core.graph.deferred.Deferred.Ready field),
+                    properties :=
+                      (sail_plan_core.graph.deferred.Deferred.Ready
+                        {
+                          volatile := false,
+                          fallible := false,
+                          constant := false
+                        }),
+                    origin := expr_origin
+                  }
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                ok (core.result.Result.Ok (val3,
+                  sail_plan_core.graph.expression.SelectItem.Expression val4
+                  «alias» metadata), graph5)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (sail_plan_core.graph.id.RelationId ×
+                    sail_plan_core.graph.expression.SelectItem)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r5, graph5)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (sail_plan_core.graph.id.RelationId ×
+                  sail_plan_core.graph.expression.SelectItem)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r4, graph4)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (sail_plan_core.graph.id.RelationId ×
+                sail_plan_core.graph.expression.SelectItem)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (sail_plan_core.graph.id.RelationId ×
+              sail_plan_core.graph.expression.SelectItem)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (sail_plan_core.graph.id.RelationId ×
+            sail_plan_core.graph.expression.SelectItem)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+  | sail_plan_core.graph.expression.SelectItem.Wildcard _ _ _ =>
+    ok (core.result.Result.Ok (current, item), graph1)
+  | sail_plan_core.graph.expression.SelectItem.Regex _ _ =>
+    ok (core.result.Result.Ok (current, item), graph1)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::stage_unconditional_seeded_randoms_in_items]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9423:4-9429:1 -/
+@[rust_loop_body]
+def
+  logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items_loop.body
+  (origin : sail_plan_core.graph.origin.Origin)
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_core.graph.expression.SelectItem)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (current : sail_plan_core.graph.id.RelationId)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
+    sail_plan_core.graph.expression.SelectItem) ×
+    sail_plan_core.graph.PlanGraph × sail_plan_core.graph.id.RelationId ×
+    (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem))
+    ((core.result.Result (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
+    sail_plan_core.graph.expression.SelectItem))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
+  match o with
+  | core.option.Option.None =>
+    ok (done (core.result.Result.Ok (current, out), graph1))
+  | core.option.Option.Some item =>
+    let (r, graph2) ←
+      logical.rewrite_subqueries.stage_seeded_rand_item graph1 current item
+        origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (next, rewritten) := val
+      let out1 ← alloc.vec.Vec.push out rewritten
+      ok (cont (iter1, graph2, next, out1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
+          sail_plan_core.graph.expression.SelectItem))
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph2))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::stage_unconditional_seeded_randoms_in_items]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9423:4-9429:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items_loop
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_core.graph.expression.SelectItem)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (current : sail_plan_core.graph.id.RelationId)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (out : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
+    (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph2, current1, out1) =>
+      logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items_loop.body
+      origin iter1 graph2 current1 out1)
+    (iter, graph1, current, out)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::stage_unconditional_seeded_randoms_in_items]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 9416:0-9429:1 -/
+def logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (current : sail_plan_core.graph.id.RelationId)
+  (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
+    (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← alloc.vec.Vec.len items
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
+  let iter ←
+    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+      items
+  logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items_loop
+    iter graph1 current origin out
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_item_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 602:4-629:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 876:4-903:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_item_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -40089,7 +41918,7 @@ def
     ok (core.result.Result.Ok (current, item), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 593:8-600:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 867:8-874:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop.body
@@ -40133,7 +41962,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 593:8-600:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 867:8-874:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop
@@ -40156,7 +41985,7 @@ def
     (iter, graph1, current, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 584:4-600:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 855:4-874:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -40169,17 +41998,31 @@ def
     (alloc.vec.Vec sail_plan_core.graph.expression.SelectItem))
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  let i ← alloc.vec.Vec.len items
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
-  let iter ←
-    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
-      items
-  logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop
-    iter self graph1 current mapped origin out
+  let (r, graph2) ←
+    logical.rewrite_subqueries.stage_unconditional_seeded_randoms_in_items
+      graph1 current items origin
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (staged_input, staged_items) := val
+    let i ← alloc.vec.Vec.len staged_items
+    let out ←
+      alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.SelectItem i
+    let iter ←
+      alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+        staged_items
+    logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop
+      iter self graph2 staged_input mapped origin out
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (sail_plan_core.graph.id.RelationId × (alloc.vec.Vec
+        sail_plan_core.graph.expression.SelectItem)) (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_sort_orders_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 483:8-496:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 753:8-766:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_sort_orders_subqueries_loop.body
@@ -40223,7 +42066,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_sort_orders_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 483:8-496:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 753:8-766:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_sort_orders_subqueries_loop
@@ -40246,7 +42089,7 @@ def
     (iter, graph1, current, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_sort_orders_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 474:4-496:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 744:4-766:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_sort_orders_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -40269,7 +42112,7 @@ def
     iter self graph1 current mapped origin out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_expr_list_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 465:8-472:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 735:8-742:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_expr_list_subqueries_loop.body
@@ -40312,7 +42155,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_expr_list_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 465:8-472:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 735:8-742:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_expr_list_subqueries_loop
@@ -40334,7 +42177,7 @@ def
     (iter, graph1, current, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_expr_list_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 456:4-472:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 726:4-742:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_expr_list_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -40357,7 +42200,7 @@ def
     iter self graph1 current mapped origin out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 89:4-318:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 357:4-587:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -40984,7 +42827,7 @@ def
               let (r4, graph3) ←
                 logical.rewrite_subqueries.try_handle_lateral_join_top_limit
                   graph2 val left_schema val1 lateral.kind lateral.condition
-                  self.boolean_type self.and_name relation.origin
+                  self.boolean_type self.and_name self.prepared relation.origin
               let cf4 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
               match cf4 with
@@ -41221,7 +43064,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 88:0-319:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 356:0-588:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -41232,7 +43075,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 53:4-66:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 320:4-333:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -41346,7 +43189,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 53:4-66:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 320:4-333:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -41361,7 +43204,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop
     iter
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 51:0-66:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 318:0-333:1 -/
 def logical.rewrite_subqueries.has_any_subquery_or_lateral
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -41376,7 +43219,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral
     reachable
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 36:4-48:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 302:4-315:5 -/
 def logical.rewrite_subqueries.RewriteSubqueries.run
   (self : logical.rewrite_subqueries.RewriteSubqueries)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -41398,10 +43241,13 @@ def logical.rewrite_subqueries.RewriteSubqueries.run
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let psf ←
+          logical.rewrite_subqueries.PreparedSubqueryFunctions.Insts.CoreCloneClone.clone
+            self.prepared
         let (r2, _) ←
           sail_plan_core.rewrite.relation.rewrite_relations
             logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
-            graph3 { boolean_type := val, and_name := val1 }
+            graph3 { boolean_type := val, and_name := val1, prepared := psf }
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -41421,7 +43267,7 @@ def logical.rewrite_subqueries.RewriteSubqueries.run
   else sail_plan_core.graph.compact.PlanGraph.compact graph1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.apply
@@ -41433,7 +43279,7 @@ def
   logical.rewrite_subqueries.RewriteSubqueries.run self graph1
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule logical.rewrite_subqueries.RewriteSubqueries := {
@@ -41448,7 +43294,7 @@ def logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleApplicable
@@ -41468,7 +43314,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -41482,7 +43328,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -41495,8 +43341,22 @@ def
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.rewrite_subqueries.RewriteSubqueries M
+  sail_plan_core.constraint.syntax.FunctionsResolved := {
+  RuleInst :=
+    logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -41510,7 +43370,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 27:0-32:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDecorrelated
@@ -41524,7 +43384,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2054:9-2054:14
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2333:9-2333:14
     Visibility: public -/
 def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone.clone
   (self : logical.rewrite_subqueries.InScalarClass) :
@@ -41533,7 +43393,7 @@ def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2054:9-2054:14 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2333:9-2333:14 -/
 @[reducible]
 impl_def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone :
   core.clone.Clone logical.rewrite_subqueries.InScalarClass := {

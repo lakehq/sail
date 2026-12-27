@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use datafusion::arrow::datatypes::{DataType, Field};
-pub use sail_common::spec::{ColumnChange, CreateTableMode};
+pub use sail_common::table::{ColumnChange, CreateTableMode};
 use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
@@ -232,7 +232,7 @@ pub struct DropTemporaryViewOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum AlterTableOptions {
     AlterSnapshotReference {
-        operation: sail_common::spec::SnapshotReferenceOperation,
+        operation: sail_common::table::SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -260,7 +260,7 @@ pub enum AlterTableOptions {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::spec::ColumnChange<DataType>>,
+        changes: Vec<sail_common::table::ColumnChange<DataType>>,
         #[serde(default)]
         case_sensitive: bool,
     },

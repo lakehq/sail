@@ -493,7 +493,7 @@ fn build_physical_expression_inner(
                 .and_then(|e| match &e.field {
                     Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
                         let key = graph.symbols().get(entry.key)?;
-                        if key == sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY {
+                        if key == sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY {
                             graph.symbols().get(entry.value).map(str::to_owned)
                         } else {
                             None
@@ -504,7 +504,7 @@ fn build_physical_expression_inner(
                 .or_else(|| {
                     child.return_field(schema.as_ref()).ok().and_then(|f| {
                         f.metadata()
-                            .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                            .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
                             .cloned()
                     })
                 });
@@ -2332,12 +2332,12 @@ fn build_physical_cast_with_interval_meta(
                 let months = wrap_scalar_udf_call(udf, vec![child], schema)?;
                 let is_year_end = source_interval_meta
                     .as_deref()
-                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok())
+                    .and_then(|v| sail_common::metadata::SparkIntervalMetadata::from_json(v).ok())
                     .is_some_and(|meta| {
                         matches!(
                             meta,
-                            sail_common::spec::SparkIntervalMetadata::YearMonth {
-                                end_field: sail_common::spec::YearMonthIntervalField::Year,
+                            sail_common::metadata::SparkIntervalMetadata::YearMonth {
+                                end_field: sail_common::metadata::YearMonthIntervalField::Year,
                                 ..
                             }
                         )
@@ -2406,8 +2406,8 @@ fn build_physical_cast_with_interval_meta(
             ) => {
                 let target_meta = target_field
                     .metadata()
-                    .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok());
+                    .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .and_then(|v| sail_common::metadata::SparkIntervalMetadata::from_json(v).ok());
                 let udf = datafusion_expr::ScalarUDF::from(
                     sail_function::scalar::datetime::interval::YearMonthInterval::new(
                         target_meta,
@@ -2424,8 +2424,8 @@ fn build_physical_cast_with_interval_meta(
             ) => {
                 let target_meta = target_field
                     .metadata()
-                    .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok());
+                    .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .and_then(|v| sail_common::metadata::SparkIntervalMetadata::from_json(v).ok());
                 let udf = datafusion_expr::ScalarUDF::from(
                     sail_function::scalar::datetime::interval::DayTimeInterval::new(
                         target_meta,

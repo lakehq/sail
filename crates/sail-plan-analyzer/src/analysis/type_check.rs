@@ -10,7 +10,7 @@ use sail_plan_core::graph::{
     Distinct, DmlExprScope, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field,
     Filter, FunctionCall, Generate, GetStructField, GroupingSetExpr, InListExpression, Join,
     JoinCondition, JoinKeyPair, JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin,
-    LikeExpression, Limit, Metadata, MonotonicId, Origin, PlanGraph, PlanRoot, Project, Relation,
+    LikeExpression, Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation,
     RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
     Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
     SparkPartitionId, SymbolId, Tail, TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values,
@@ -24,7 +24,8 @@ use sail_plan_core::rewrite::{
 use sail_plan_macro::rule;
 
 use crate::analysis::dml::{
-    DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
+    CommandExprRewriter, combine_relation_schemas, command_dml_relations, command_primary_input,
+    reachable_commands_with_expressions, rewrite_command_expressions,
 };
 use crate::analysis::helpers::{
     remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
@@ -109,52 +110,65 @@ fn relation_subtree_has_pending_function(graph: &PlanGraph, root: RelationId) ->
     found
 }
 
-fn run_type_check_graph(
-    mut graph: PlanGraph,
-    rewriter: &mut TypeCheckRelationRewriter,
-) -> PlanResult<PlanGraph> {
-    if let Some((cmd_id, orig_target, orig_source)) = root_dml_relations(&graph) {
-        let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
-        let mapped_target =
-            require_mapped_relation(mapped.as_slice(), orig_target, Origin::none())?;
-        let mapped_source = match orig_source {
-            Some(src) => Some(require_mapped_relation(
-                mapped.as_slice(),
-                src,
-                Origin::none(),
-            )?),
-            None => None,
+fn command_inputs_have_pending_fn(
+    graph: &PlanGraph,
+    mapped: &[Option<RelationId>],
+    inputs: &[RelationId],
+) -> PlanResult<bool> {
+    let mut i = 0usize;
+    let mut found = false;
+    while i < inputs.len() && !found {
+        let mapped_inp = require_mapped_relation(mapped, inputs[i], Origin::none())?;
+        if relation_subtree_has_pending_function(graph, mapped_inp) {
+            found = true;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn type_check_commands(
+    graph: &mut PlanGraph,
+    rewriter: &TypeCheckRelationRewriter,
+    mapped: &[Option<RelationId>],
+    cmd_ids: &[sail_plan_core::graph::CommandId],
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < cmd_ids.len() {
+        let cmd_id = cmd_ids[i];
+        let inputs_have_pending_fn = if !rewriter.strict {
+            let mut inputs = Vec::new();
+            if let Some(cmd) = graph.command(cmd_id) {
+                cmd.push_input_relations(&mut inputs);
+            }
+            command_inputs_have_pending_fn(graph, mapped, inputs.as_slice())?
+        } else {
+            false
         };
-        let inputs_have_pending_fn = !rewriter.strict
-            && (relation_subtree_has_pending_function(&graph, mapped_target)
-                || match mapped_source {
-                    Some(ms) => relation_subtree_has_pending_function(&graph, ms),
-                    None => false,
-                });
         if !inputs_have_pending_fn {
-            let target_schema = graph
-                .require_relation_schema(mapped_target, Origin::none())?
-                .clone();
-            let source_schema = match mapped_source {
-                Some(mapped_src) => Some(
-                    graph
-                        .require_relation_schema(mapped_src, Origin::none())?
-                        .clone(),
-                ),
-                None => None,
-            };
-            let combined_schema = match &source_schema {
-                Some(src) => combine_relation_schemas(&target_schema, src),
-                None => target_schema.clone(),
-            };
-            let mut dml_rewriter = TypeCheckDmlExprRewriter {
+            let (target_schema, source_schema, combined_schema) =
+                build_command_type_check_schemas(graph, mapped, cmd_id)?;
+            let mut cmd_rewriter = TypeCheckCommandExprRewriter {
                 rel_rewriter: rewriter,
                 target_schema,
                 source_schema,
                 combined_schema,
             };
-            rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+            rewrite_command_expressions(graph, cmd_id, &mut cmd_rewriter)?;
         }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn run_type_check_graph(
+    mut graph: PlanGraph,
+    rewriter: &mut TypeCheckRelationRewriter,
+) -> PlanResult<PlanGraph> {
+    let cmd_ids = reachable_commands_with_expressions(&graph);
+    if !cmd_ids.is_empty() {
+        let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
+        type_check_commands(&mut graph, rewriter, mapped.as_slice(), cmd_ids.as_slice())?;
         set_mapped_relation_root(&mut graph, mapped.as_slice())?;
         graph.compact()
     } else {
@@ -162,46 +176,122 @@ fn run_type_check_graph(
     }
 }
 
-struct TypeCheckDmlExprRewriter<'a> {
+fn resolve_command_target_schema(
+    target: Option<RelationSchema>,
+    input: &Option<RelationSchema>,
+) -> RelationSchema {
+    if let Some(s) = target {
+        return s;
+    }
+    if let Some(s) = input {
+        return s.clone();
+    }
+    RelationSchema::new(Vec::new())
+}
+
+fn build_command_type_check_schemas(
+    graph: &PlanGraph,
+    mapped: &[Option<RelationId>],
+    cmd_id: sail_plan_core::graph::CommandId,
+) -> PlanResult<(RelationSchema, Option<RelationSchema>, RelationSchema)> {
+    if let Some((orig_target, orig_source)) = command_dml_relations(graph, cmd_id) {
+        let mapped_target = require_mapped_relation(mapped, orig_target, Origin::none())?;
+        let target_schema = graph
+            .require_relation_schema(mapped_target, Origin::none())?
+            .clone();
+        let source_schema = match orig_source {
+            Some(src) => {
+                let mapped_src = require_mapped_relation(mapped, src, Origin::none())?;
+                Some(
+                    graph
+                        .require_relation_schema(mapped_src, Origin::none())?
+                        .clone(),
+                )
+            }
+            None => None,
+        };
+        let combined_schema = match &source_schema {
+            Some(src) => combine_relation_schemas(&target_schema, src),
+            None => target_schema.clone(),
+        };
+        return Ok((target_schema, source_schema, combined_schema));
+    }
+    let input_schema = match command_primary_input(graph, cmd_id) {
+        Some(inp) => {
+            let mapped_inp = require_mapped_relation(mapped, inp, Origin::none())?;
+            Some(
+                graph
+                    .require_relation_schema(mapped_inp, Origin::none())?
+                    .clone(),
+            )
+        }
+        None => None,
+    };
+    let target_schema = resolve_command_target_schema(
+        graph.command_expression_target_schema(cmd_id),
+        &input_schema,
+    );
+    let combined_schema = match &input_schema {
+        Some(src) => combine_relation_schemas(&target_schema, src),
+        None => target_schema.clone(),
+    };
+    Ok((target_schema, input_schema, combined_schema))
+}
+
+struct TypeCheckCommandExprRewriter<'a> {
     rel_rewriter: &'a TypeCheckRelationRewriter,
     target_schema: RelationSchema,
     source_schema: Option<RelationSchema>,
     combined_schema: RelationSchema,
 }
 
-impl TypeCheckDmlExprRewriter<'_> {
+impl TypeCheckCommandExprRewriter<'_> {
     fn rewrite_for_scope(
         &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
-        scope: DmlExprScope,
+        scope: sail_plan_core::graph::CommandExprScope,
     ) -> PlanResult<ExpressionId> {
         match scope {
-            DmlExprScope::Target => {
+            sail_plan_core::graph::CommandExprScope::Scalar => {
+                let empty_schema = RelationSchema::new(Vec::new());
                 self.rel_rewriter
-                    .type_check_expression(graph, expr, &self.target_schema)
+                    .type_check_expression(graph, expr, &empty_schema)
             }
-            DmlExprScope::Source => {
-                if let Some(src) = &self.source_schema {
-                    return self.rel_rewriter.type_check_expression(graph, expr, src);
+            sail_plan_core::graph::CommandExprScope::TargetTable => self
+                .rel_rewriter
+                .type_check_expression(graph, expr, &self.target_schema),
+            sail_plan_core::graph::CommandExprScope::TargetAndInput { .. } => self
+                .rel_rewriter
+                .type_check_expression(graph, expr, &self.combined_schema),
+            sail_plan_core::graph::CommandExprScope::Dml(dml_scope) => match dml_scope {
+                DmlExprScope::Target => {
+                    self.rel_rewriter
+                        .type_check_expression(graph, expr, &self.target_schema)
                 }
-                self.rel_rewriter
-                    .type_check_expression(graph, expr, &self.target_schema)
-            }
-            DmlExprScope::TargetAndSource => {
-                self.rel_rewriter
-                    .type_check_expression(graph, expr, &self.combined_schema)
-            }
+                DmlExprScope::Source => {
+                    if let Some(src) = &self.source_schema {
+                        return self.rel_rewriter.type_check_expression(graph, expr, src);
+                    }
+                    self.rel_rewriter
+                        .type_check_expression(graph, expr, &self.target_schema)
+                }
+                DmlExprScope::TargetAndSource => {
+                    self.rel_rewriter
+                        .type_check_expression(graph, expr, &self.combined_schema)
+                }
+            },
         }
     }
 }
 
-impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
+impl CommandExprRewriter for TypeCheckCommandExprRewriter<'_> {
     fn rewrite_expr(
         &mut self,
         graph: &mut PlanGraph,
+        _command_id: sail_plan_core::graph::CommandId,
         expr: ExpressionId,
-        scope: DmlExprScope,
+        scope: sail_plan_core::graph::CommandExprScope,
         _allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         self.rewrite_for_scope(graph, expr, scope)
@@ -272,11 +362,14 @@ fn propagate_ready_in_place(graph: &mut PlanGraph) {
         );
         r += 1;
     }
-    if let PlanRoot::Command(cmd_id) = graph.root() {
-        let mut cmd_exprs = Vec::new();
-        if let Some(cmd) = graph.command(cmd_id) {
-            cmd.push_expressions(&mut cmd_exprs);
+    let reachable_commands = graph.reachable_commands();
+    let mut cmd_exprs = Vec::new();
+    for (i, cmd) in graph.commands().iter().enumerate() {
+        if i < reachable_commands.len() && reachable_commands[i] {
+            crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut cmd_exprs);
         }
+    }
+    if !cmd_exprs.is_empty() {
         propagate_exprs_in_place(
             graph,
             cmd_exprs.as_slice(),
@@ -499,7 +592,7 @@ fn needs_full_propagate_pass(graph: &PlanGraph) -> bool {
 }
 
 fn any_reachable_expr_needs_full_propagate(graph: &PlanGraph) -> bool {
-    let reachable_exprs = graph.reachable_expressions();
+    let reachable_exprs = graph.reachable_analyzed_expressions();
     let expressions = graph.expressions();
     let mut i = 0usize;
     while i < expressions.len() {
@@ -2500,7 +2593,15 @@ impl TypeCheckRelationRewriter {
         };
         let left_properties = require_expression_properties(graph, left, origin)?;
         let right_properties = require_expression_properties(graph, right, origin)?;
-        let mut properties = left_properties.combine(right_properties);
+        let mut properties = match operator {
+            BinaryOperator::And if matches!(literal_bool_state(graph, left), Some(Some(false))) => {
+                left_properties
+            }
+            BinaryOperator::Or if matches!(literal_bool_state(graph, left), Some(Some(true))) => {
+                left_properties
+            }
+            _ => left_properties.combine(right_properties),
+        };
         properties.fallible = properties.fallible || extra_fallible;
         graph.add_expression(Expression {
             kind: ExpressionKind::Binary {
@@ -3204,14 +3305,21 @@ impl TypeCheckRelationRewriter {
         // unified function binder. Re-combine with mapped children so wrapped volatile/fallible
         // arguments always propagate to the enclosing call.
         if let (Deferred::Ready(field), Deferred::Ready(props)) = (existing_field, existing_props) {
-            if graph.resources().function(function_id).is_none() {
+            let Some(fn_def) = graph.resources().function(function_id) else {
                 return Err(PlanError::UnresolvedFunction { origin });
-            }
+            };
+            let fn_options = fn_def.options;
             let remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
             let mut volatile = props.volatile;
-            let mut fallible = props.fallible;
-            let mut constant = props.constant && !props.volatile;
+            if !fn_options.deterministic {
+                volatile = true;
+            }
+            let mut fallible = props.fallible || fn_options.fallible;
+            let mut constant = props.constant && fn_options.foldable && fn_options.deterministic;
+            if volatile {
+                constant = false;
+            }
             for arg in &remapped_args {
                 if let Some(arg_expr) = graph.expression(arg.expression)
                     && let Deferred::Ready(p) = arg_expr.properties
@@ -3238,10 +3346,13 @@ impl TypeCheckRelationRewriter {
                 fallible = fallible || p.fallible;
                 constant = constant && p.constant;
             }
+            if volatile {
+                constant = false;
+            }
             let combined_props = ExpressionProperties {
                 volatile,
                 fallible,
-                constant: constant && !volatile,
+                constant,
             };
             return graph.add_expression(Expression {
                 kind: ExpressionKind::FunctionCall(FunctionCall {
@@ -4406,6 +4517,18 @@ fn wrap_cast(
     })
 }
 
+fn literal_bool_state(graph: &PlanGraph, id: ExpressionId) -> Option<Option<bool>> {
+    let expr = graph.expression(id)?;
+    let tv = expr.kind.as_literal()?;
+    match tv.value {
+        None => Some(None),
+        Some(value_id) => match graph.value(value_id) {
+            Some(sail_plan_core::graph::Value::Boolean(b)) => Some(Some(*b)),
+            _ => None,
+        },
+    }
+}
+
 fn combine_case_properties(
     graph: &PlanGraph,
     operand: Option<ExpressionId>,
@@ -4417,17 +4540,42 @@ fn combine_case_properties(
     if let Some(op) = operand {
         let op_props = require_expression_properties(graph, op, origin)?;
         props = props.combine(op_props);
+        let mut i = 0usize;
+        while i < when_then.len() {
+            let (when_expr, then_expr) = when_then[i];
+            let when_props = require_expression_properties(graph, when_expr, origin)?;
+            props = props.combine(when_props);
+            let then_props = require_expression_properties(graph, then_expr, origin)?;
+            props = props.combine(then_props);
+            i += 1;
+        }
+        if let Some(el) = else_expr {
+            let el_props = require_expression_properties(graph, el, origin)?;
+            props = props.combine(el_props);
+        }
+        return Ok(props);
     }
+    let mut always_matched = false;
     let mut i = 0usize;
-    while i < when_then.len() {
+    while i < when_then.len() && !always_matched {
         let (when_expr, then_expr) = when_then[i];
         let when_props = require_expression_properties(graph, when_expr, origin)?;
         props = props.combine(when_props);
-        let then_props = require_expression_properties(graph, then_expr, origin)?;
-        props = props.combine(then_props);
+        match literal_bool_state(graph, when_expr) {
+            Some(Some(true)) => {
+                let then_props = require_expression_properties(graph, then_expr, origin)?;
+                props = props.combine(then_props);
+                always_matched = true;
+            }
+            Some(Some(false)) | Some(None) => {}
+            None => {
+                let then_props = require_expression_properties(graph, then_expr, origin)?;
+                props = props.combine(then_props);
+            }
+        }
         i += 1;
     }
-    if let Some(el) = else_expr {
+    if !always_matched && let Some(el) = else_expr {
         let el_props = require_expression_properties(graph, el, origin)?;
         props = props.combine(el_props);
     }

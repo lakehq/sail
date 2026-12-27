@@ -286,7 +286,7 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<BoundEx
             let mut arguments = vec![arg];
             if let Some(interval) = field
                 .metadata()
-                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
             {
                 arguments.push(lit(interval.clone()));
             }
@@ -365,7 +365,7 @@ fn implicit_string_argument(
             let mut arguments = vec![arg];
             if let Some(interval) = field
                 .metadata()
-                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
             {
                 arguments.push(lit(interval.clone()));
             }

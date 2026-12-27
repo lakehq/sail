@@ -23,8 +23,17 @@ mod value;
 use alloc::vec::Vec;
 
 pub use crate::graph::command::{
-    Command, CommandEffect, CommandKind, DmlAssignment, DmlCommand, DmlExprScope, MergeActionKind,
-    MergeClause, MergeClauseKind, ScopedDmlExpr,
+    AlterTableOpCmd, AlterViewOpCmd, BucketByCmd, CatalogCommand, ColumnChangeCmd,
+    ColumnPositionCmd, Command, CommandEffect, CommandExprItem, CommandExprScope, CommandKind,
+    CommandOption, CommandPartitionItem, CommandSortOrder, CommandTemporal, CreateTableModeCmd,
+    DmlAssignment, DmlCommand, DmlExprScope, ExplainModeCmd, InsertModeCmd, LakehouseTargetCmd,
+    MaintenanceCommand, MergeActionKind, MergeClause, MergeClauseKind, PartitionColumnCmd,
+    PartitionTransformCmd, ProcedureCommand, SaveModeCmd, SaveTypeCmd, ScopedDmlExpr,
+    SessionCommand, SnapshotReferenceCreateModeCmd, SnapshotReferenceOpCmd,
+    SnapshotReferenceTypeCmd, StorageLevelCmd, TableColumnDefCmd, TableColumnIdentityCmd,
+    TableConstraintCmd, TableDefinitionCmd, TableFileFormatCmd, TableRowFormatCmd,
+    TableSaveMethodCmd, ViewColumnDefCmd, WriteCommand, WriteSortColumn, WriteStreamSinkCmd,
+    WriteToModeCmd,
 };
 pub use crate::graph::compare::{
     ExprComparePolicy, expr_is_safe_to_share, exprs_equal, exprs_equal_bound, exprs_equal_syntax,
@@ -35,7 +44,9 @@ pub use crate::graph::data_type::{
     UnionField, UnionMode,
 };
 pub use crate::graph::deferred::Deferred;
-pub use crate::graph::expr_fragment::{CompactTableBuilder, ExpressionFragment};
+pub use crate::graph::expr_fragment::{
+    CompactTableBuilder, ExpressionFragment, ImportedFunctionBinding,
+};
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
@@ -70,10 +81,10 @@ pub use crate::graph::relation::{
     WithParameters, WithRelations,
 };
 pub use crate::graph::resources::{
-    ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,
-    FunctionKind, FunctionOptions, FunctionPrimitiveKey, FunctionProperties, PlanResources,
-    ScalarFunctionBinding, SnapshotDefinition, SnapshotKey, SnapshotMetadata, SourceCapabilities,
-    SourceDefinition, SourceKey,
+    ArgumentCoercion, ArgumentDescriptor, ExternalFunctionBinding, FunctionContext,
+    FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
+    FunctionProperties, PlanResources, ScalarFunctionBinding, SnapshotDefinition, SnapshotKey,
+    SnapshotMetadata, SourceCapabilities, SourceDefinition, SourceKey,
 };
 pub use crate::graph::symbol::SymbolTable;
 pub use crate::graph::value::{TypedValue, Value, ValueStore};

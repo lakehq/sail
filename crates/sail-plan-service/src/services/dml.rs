@@ -22,7 +22,7 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
-use sail_common::spec;
+use sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::command::CommandOutput;
@@ -58,100 +58,23 @@ use sail_plan_backend::registry::{
     ResourceRegistry, build_binding_key,
 };
 use sail_plan_core::graph::{
-    AttributeId, BinaryOperator, Command, CommandEffect, CommandId, CommandKind, Deferred,
-    DmlAssignment, DmlCommand, DmlExprScope, ExpressionId, ExpressionKind, FunctionKind, JoinKind,
-    LocalRelation, MergeActionKind, MergeClause, MergeClauseKind, Origin, PlanGraph, PlanIdScope,
-    PlanRoot, Relation, RelationId, RelationKind, RelationSchema, ScopedDmlExpr, SelectItem,
-    SetOpKind, SubqueryAlias, SymbolTable, UnaryOperator,
+    AttributeId, BinaryOperator, CallArgument, ColumnReference, Command, CommandEffect, CommandId,
+    CommandKind, Deferred, DmlAssignment, DmlCommand, DmlExprScope, Expression, ExpressionFragment,
+    ExpressionId, ExpressionKind, FunctionKind, JoinKind, LocalRelation, MergeActionKind,
+    MergeClause, MergeClauseKind, Origin, PlanGraph, PlanIdScope, PlanRoot, Relation, RelationId,
+    RelationKind, RelationSchema, ScopedDmlExpr, SelectItem, SetOpKind, SubqueryAlias, SymbolTable,
+    UnaryOperator, Value,
 };
 use sail_plan_engine::schedule::PhysicalPlan;
 
-use crate::compile::{analyze_graph_with_operation, compile_graph_with_operation};
+use crate::compile::{
+    analyze, analyze_graph_with_operation, compile_graph_with_operation,
+    scalar_value_to_graph_fragment,
+};
 use crate::config::{ServicePlanConfig, StoreAssignmentPolicy};
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::translate_expr_into_graph;
-use crate::operation::{CatalogLookupState, PlanningOperation};
-
-pub(crate) fn spec_expr_has_subquery(expr: &spec::Expr) -> bool {
-    match expr {
-        spec::Expr::ScalarSubquery { .. }
-        | spec::Expr::Exists { .. }
-        | spec::Expr::InSubquery { .. }
-        | spec::Expr::Subquery { .. } => true,
-        spec::Expr::UnresolvedFunction(f) => {
-            f.arguments.iter().any(spec_expr_has_subquery)
-                || f.named_arguments
-                    .iter()
-                    .any(|(_, e)| spec_expr_has_subquery(e))
-                || f.filter.as_deref().is_some_and(spec_expr_has_subquery)
-                || f.order_by
-                    .as_deref()
-                    .is_some_and(|obs| obs.iter().any(|o| spec_expr_has_subquery(&o.child)))
-        }
-        spec::Expr::Alias { expr, .. }
-        | spec::Expr::Cast { expr, .. }
-        | spec::Expr::IsNull(expr)
-        | spec::Expr::IsNotNull(expr)
-        | spec::Expr::IsTrue(expr)
-        | spec::Expr::IsNotTrue(expr)
-        | spec::Expr::IsFalse(expr)
-        | spec::Expr::IsNotFalse(expr)
-        | spec::Expr::IsUnknown(expr)
-        | spec::Expr::IsNotUnknown(expr) => spec_expr_has_subquery(expr),
-        spec::Expr::IsDistinctFrom { left, right }
-        | spec::Expr::IsNotDistinctFrom { left, right } => {
-            spec_expr_has_subquery(left) || spec_expr_has_subquery(right)
-        }
-        spec::Expr::Between {
-            expr, low, high, ..
-        } => {
-            spec_expr_has_subquery(expr)
-                || spec_expr_has_subquery(low)
-                || spec_expr_has_subquery(high)
-        }
-        spec::Expr::InList { expr, list, .. } => {
-            spec_expr_has_subquery(expr) || list.iter().any(spec_expr_has_subquery)
-        }
-        spec::Expr::SimilarTo { expr, pattern, .. } => {
-            spec_expr_has_subquery(expr) || spec_expr_has_subquery(pattern)
-        }
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            spec_expr_has_subquery(child) || spec_expr_has_subquery(extraction)
-        }
-        spec::Expr::UpdateFields {
-            struct_expression,
-            value_expression,
-            ..
-        } => {
-            spec_expr_has_subquery(struct_expression)
-                || value_expression
-                    .as_deref()
-                    .is_some_and(spec_expr_has_subquery)
-        }
-        spec::Expr::LambdaFunction { function, .. } => spec_expr_has_subquery(function),
-        spec::Expr::Window {
-            window_function,
-            window,
-        } => {
-            spec_expr_has_subquery(window_function)
-                || match window {
-                    spec::Window::Unnamed {
-                        cluster_by,
-                        partition_by,
-                        order_by,
-                        ..
-                    } => {
-                        cluster_by.iter().any(spec_expr_has_subquery)
-                            || partition_by.iter().any(spec_expr_has_subquery)
-                            || order_by.iter().any(|o| spec_expr_has_subquery(&o.child))
-                    }
-                    spec::Window::Named(_) => false,
-                }
-        }
-        _ => false,
-    }
-}
+use crate::operation::{CatalogLookupState, DmlTargetHandle, PlanningOperation};
 
 pub(crate) struct ResolvedRowLevelTarget {
     lake_source: Arc<dyn LakeSource>,
@@ -159,100 +82,126 @@ pub(crate) struct ResolvedRowLevelTarget {
     target: RowLevelTarget,
     schema: Arc<arrow_schema::Schema>,
     live_properties: Vec<(String, String)>,
+    evolved_merge_fields: Option<Result<Vec<Field>, String>>,
 }
 
-/// Resolves and pins the row-level target metadata and output schema for a native `CommandKind::Dml`
-/// during source collection, validating policy and merge clause order upfront inside the enclosing
-/// operation.
-pub(crate) async fn resolve_dml_command_target(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    eval_context: &crate::operation::EvaluationContext,
-    kernels: Arc<dyn FunctionKernels>,
-    catalog_state: &mut CatalogLookupState,
-    site: u32,
-    payload_id: u32,
+/// Resolves and pins the row-level target metadata and output schema for a native
+/// `CommandKind::Dml` during source collection, validating policy and merge clause order upfront
+/// inside the enclosing operation.
+pub(crate) async fn resolve_native_dml_command(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    _scope_id: u32,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    let command_node = catalog_state
-        .command_payload(payload_id)
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!(
-                "missing DML command payload {payload_id} for site {site}"
-            ))
-        })?
-        .clone();
-    let (resolved, output_schema) = match &command_node {
-        spec::CommandNode::Delete { table, .. } => {
-            let resolved = resolve_row_level_target(context, config, table).await?;
+    let command = graph.command(command_id).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!("missing DML command node {}", command_id.0))
+    })?;
+    let CommandKind::Dml(dml) = &command.kind else {
+        return Err(PlanServiceError::InvalidInput(
+            "expected native DML command".to_string(),
+        ));
+    };
+    let (site, resolved, output_schema) = match dml {
+        DmlCommand::Delete { site, table, .. } => {
+            let table_parts = symbols_to_strings(graph, table)?;
+            let resolved = resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
             let schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
                 affected_rows_schema()
             } else {
                 Arc::new(arrow_schema::Schema::empty())
             };
-            (resolved, schema)
+            (*site, resolved, schema)
         }
-        spec::CommandNode::Update { table, .. } => {
-            if config.store_assignment_policy == StoreAssignmentPolicy::Legacy {
+        DmlCommand::Update { site, table, .. } => {
+            if op.config.store_assignment_policy == StoreAssignmentPolicy::Legacy {
                 return Err(PlanServiceError::InvalidInput(
                     "LEGACY store assignment policy is disallowed in Spark data source V2. Please set the configuration spark.sql.storeAssignmentPolicy to other values."
                         .to_string(),
                 ));
             }
-            let resolved = resolve_row_level_target(context, config, table).await?;
+            let table_parts = symbols_to_strings(graph, table)?;
+            let resolved = resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
             let schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
                 affected_rows_schema()
             } else {
                 Arc::new(arrow_schema::Schema::empty())
             };
-            (resolved, schema)
+            (*site, resolved, schema)
         }
-        spec::CommandNode::MergeInto(merge) => {
-            if config.store_assignment_policy == StoreAssignmentPolicy::Legacy {
+        DmlCommand::Merge {
+            site,
+            target_table,
+            target_alias,
+            source_alias,
+            source,
+            clauses,
+            with_schema_evolution,
+            ..
+        } => {
+            if op.config.store_assignment_policy == StoreAssignmentPolicy::Legacy {
                 return Err(PlanServiceError::InvalidInput(
                     "LEGACY store assignment policy is disallowed in Spark data source V2. Please set the configuration spark.sql.storeAssignmentPolicy to other values."
                         .to_string(),
                 ));
             }
-            validate_merge_clause_order(&merge.clauses)?;
-            let resolved = resolve_row_level_target(context, config, &merge.target).await?;
+            validate_merge_clause_order(clauses)?;
+            let table_parts = symbols_to_strings(graph, target_table)?;
+            let mut resolved =
+                resolve_row_level_target(&op.context, &op.config, &table_parts).await?;
             let is_iceberg = resolved.target.format.eq_ignore_ascii_case("iceberg");
             let iceberg_evolution = is_iceberg
-                && merge.with_schema_evolution
+                && *with_schema_evolution
                 && table_property_bool(
                     &resolved.target.options,
                     "write.spark.auto-schema-evolution.enabled",
                 )
                 .unwrap_or(true);
-            if iceberg_evolution
-                && let Ok(evolved) = compute_iceberg_evolved_merge_target_schema(
-                    context,
-                    config,
-                    eval_context,
-                    Arc::clone(&kernels),
-                    catalog_state,
+            if iceberg_evolution {
+                let target_alias_str = target_alias
+                    .map(|s| require_symbol(graph.symbols(), s))
+                    .transpose()?;
+                let source_alias_str = source_alias
+                    .map(|s| require_symbol(graph.symbols(), s))
+                    .transpose()?;
+                match compute_iceberg_evolved_merge_target_schema(
+                    op,
+                    graph,
                     &resolved,
-                    merge,
+                    &table_parts,
+                    target_alias_str.as_deref(),
+                    source_alias_str.as_deref(),
+                    *source,
+                    clauses,
                 )
                 .await
-            {
-                let table_parts: Vec<String> = merge.target.clone().into();
-                catalog_state.pin_dml_evolved_target_schema(table_parts, evolved);
+                {
+                    Ok((read_schema, write_fields)) => {
+                        resolved.evolved_merge_fields = Some(Ok(write_fields));
+                        op.catalog_state
+                            .pin_dml_evolved_target_schema(table_parts, read_schema);
+                    }
+                    Err(IcebergMergeEvolutionFailure::SourceUnavailable) => {}
+                    Err(IcebergMergeEvolutionFailure::Validation(err)) => {
+                        resolved.evolved_merge_fields = Some(Err(err.to_string()));
+                    }
+                }
             }
             let schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
                 CommandOutput::MergeRows.schema()
             } else {
                 Arc::new(arrow_schema::Schema::empty())
             };
-            (resolved, schema)
+            (*site, resolved, schema)
         }
-        other => {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "unexpected command payload {:?} for native DML site {site}",
-                std::mem::discriminant(other)
-            )));
+        DmlCommand::ScopedExpressions { .. } => {
+            return Err(PlanServiceError::InvalidInput(
+                "unexpected source lookup for ScopedExpressions DML command".to_string(),
+            ));
         }
     };
-    catalog_state.pin_dml_target(site, Arc::new(resolved));
+    op.catalog_state
+        .pin_dml_target(DmlTargetHandle(site.0), Arc::new(resolved));
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
     let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
@@ -260,84 +209,67 @@ pub(crate) async fn resolve_dml_command_target(
         symbols,
         data_types,
         schema,
+        expression_target_schema: None,
         effect: CommandEffect::DataPublication,
         requires_driver_handle: false,
     })
 }
 
+fn symbols_to_strings(
+    graph: &PlanGraph,
+    syms: &[sail_plan_core::graph::SymbolId],
+) -> PlanServiceResult<Vec<String>> {
+    syms.iter()
+        .map(|s| require_symbol(graph.symbols(), *s).map_err(PlanServiceError::from))
+        .collect()
+}
+
+fn extract_source_plan_id(graph: &PlanGraph, rel_id: RelationId) -> Option<i64> {
+    let mut cur = rel_id;
+    for _ in 0..8 {
+        match graph.relation(cur).map(|r| &r.kind) {
+            Some(RelationKind::PlanIdScope(scope)) => return Some(scope.plan_id),
+            Some(RelationKind::SubqueryAlias(sub)) => cur = sub.input,
+            _ => return None,
+        }
+    }
+    None
+}
+
+enum IcebergMergeEvolutionFailure {
+    SourceUnavailable,
+    Validation(PlanServiceError),
+}
+
 async fn compute_iceberg_evolved_merge_target_schema(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    eval_context: &crate::operation::EvaluationContext,
-    kernels: Arc<dyn FunctionKernels>,
-    catalog_state: &CatalogLookupState,
+    op: &PlanningOperation,
+    graph: &PlanGraph,
     resolved: &ResolvedRowLevelTarget,
-    merge: &spec::MergeInto,
-) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let mut child_op = PlanningOperation::with_snapshot(
-        context,
-        config,
-        Arc::clone(&kernels),
-        eval_context.clone(),
-        catalog_state.clone(),
-    );
-    let (source_plan, source_alias, source_plan_id) = match &merge.source {
-        spec::MergeSource::Query { input, alias } => {
-            let extracted_alias = alias.as_ref().map(|a| a.as_ref().to_string()).or_else(|| {
-                if let spec::QueryNode::SubqueryAlias { alias: inner, .. } = &input.node {
-                    Some(inner.as_ref().to_string())
-                } else {
-                    None
-                }
-            });
-            let inner_plan_id =
-                if let spec::QueryNode::SubqueryAlias { input: inner, .. } = &input.node {
-                    inner.plan_id
-                } else {
-                    None
-                };
-            (
-                spec::Plan::Query((**input).clone()),
-                extracted_alias,
-                input.plan_id.or(inner_plan_id),
-            )
-        }
-        spec::MergeSource::Table { name, alias } => {
-            let read_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Read {
-                read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
-                    name: name.clone(),
-                    temporal: None,
-                    sample: None,
-                    options: Vec::new(),
-                })),
-                is_streaming: false,
-            }));
-            let extracted_alias = alias
-                .as_ref()
-                .map(|a| a.as_ref().to_string())
-                .or_else(|| name.parts().last().map(|p| p.as_ref().to_string()));
-            (read_plan, extracted_alias, None)
-        }
-    };
-    let (analyzed, _) = Box::pin(crate::compile::analyze_spec_with_operation(
-        &mut child_op,
-        &source_plan,
-    ))
-    .await?;
+    table_parts: &[String],
+    target_alias: Option<&str>,
+    source_alias: Option<&str>,
+    source_rel: RelationId,
+    clauses: &[MergeClause],
+) -> Result<(Arc<arrow_schema::Schema>, Vec<Field>), IcebergMergeEvolutionFailure> {
+    let source_plan_id = extract_source_plan_id(graph, source_rel);
+    let source_graph = graph
+        .extract_relation_subgraph(source_rel)
+        .map_err(|_| IcebergMergeEvolutionFailure::SourceUnavailable)?;
+    let mut child_op = op.child();
+    let analyzed = Box::pin(analyze(&mut child_op, source_graph))
+        .await
+        .map_err(|_| IcebergMergeEvolutionFailure::SourceUnavailable)?;
     let g = analyzed.graph();
     let PlanRoot::Relation(root) = g.root() else {
-        return Err(PlanServiceError::InvalidInput(
-            "MERGE source query did not analyze to relation".to_string(),
-        ));
+        return Err(IcebergMergeEvolutionFailure::SourceUnavailable);
     };
-    let rel_schema = g.relation_schema(root).ok_or_else(|| {
-        PlanServiceError::InvalidInput("MERGE source query schema not ready".to_string())
-    })?;
-    let source_schema = Arc::new(relation_schema_to_arrow(
-        g.symbols(),
-        g.data_types(),
-        rel_schema,
-    )?);
+    let rel_schema = g
+        .relation_schema(root)
+        .ok_or(IcebergMergeEvolutionFailure::SourceUnavailable)?;
+    let source_schema = Arc::new(
+        relation_schema_to_arrow(g.symbols(), g.data_types(), rel_schema)
+            .map_err(|e| IcebergMergeEvolutionFailure::Validation(e.into()))?,
+    );
     let source_column_aliases: Vec<(String, String)> = source_schema
         .fields()
         .iter()
@@ -356,7 +288,8 @@ async fn compute_iceberg_evolved_merge_target_schema(
         .map(|(f, (_, alias))| Arc::new(f.as_ref().clone().with_name(alias.clone())))
         .collect();
     let aliased_source_df_schema =
-        DFSchema::try_from(arrow_schema::Schema::new(aliased_source_fields))?;
+        DFSchema::try_from(arrow_schema::Schema::new(aliased_source_fields))
+            .map_err(|e| IcebergMergeEvolutionFailure::Validation(e.into()))?;
     let original_target_names: Vec<String> = resolved
         .schema
         .fields()
@@ -368,17 +301,7 @@ async fn compute_iceberg_evolved_merge_target_schema(
         .iter()
         .map(|f| f.name().clone())
         .collect();
-    let target_alias = merge
-        .target_alias
-        .as_ref()
-        .map(|id| id.as_ref().to_string());
-    let target_leaf = merge.target.parts().last().map(|p| p.as_ref().to_string());
-    let parsed_target_identifier: Vec<String> = merge
-        .target
-        .parts()
-        .iter()
-        .map(|p| p.as_ref().to_string())
-        .collect();
+    let target_leaf = table_parts.last().map(String::as_str);
     let mut write_fields: Vec<Field> = resolved
         .schema
         .fields()
@@ -387,7 +310,8 @@ async fn compute_iceberg_evolved_merge_target_schema(
         .collect();
     collect_merge_changes(
         &child_op,
-        &merge.clauses,
+        graph,
+        clauses,
         &mut write_fields,
         &resolved.schema,
         &source_schema,
@@ -395,36 +319,52 @@ async fn compute_iceberg_evolved_merge_target_schema(
         &source_column_aliases,
         &original_target_names,
         &source_names,
-        target_alias.as_deref(),
-        target_leaf.as_deref(),
+        target_alias,
+        target_leaf,
         &resolved.target.table_name,
-        &parsed_target_identifier,
-        source_alias.as_deref(),
+        table_parts,
+        source_alias,
         source_plan_id,
     )
-    .await?;
-    let resolved_tz =
-        sail_common_datafusion::utils::datetime::resolve_spark_timezone(&config.session_timezone);
+    .await
+    .map_err(IcebergMergeEvolutionFailure::Validation)?;
+    for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
+        let mut paths = HashSet::new();
+        for field in &write_fields {
+            validate_merge_field_paths(
+                field.data_type(),
+                field.name(),
+                &mut paths,
+                index,
+                op.config.case_sensitive,
+            )
+            .map_err(IcebergMergeEvolutionFailure::Validation)?;
+        }
+    }
+    let resolved_tz = sail_common_datafusion::utils::datetime::resolve_spark_timezone(
+        &op.config.session_timezone,
+    );
     let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(&resolved_tz);
     let (evolved_target_schema, _) = build_merge_read_target(
         &resolved.schema,
         &write_fields,
-        config.case_sensitive,
+        op.config.case_sensitive,
         &tz_label,
-    )?;
+    )
+    .map_err(IcebergMergeEvolutionFailure::Validation)?;
     // Preserve original target/source struct paths when a newly evolved column name collides
     // with a field inside a struct column that shares the target alias or table leaf name.
-    let target_qual = target_alias.as_deref().or(target_leaf.as_deref());
+    let target_qual = target_alias.or(target_leaf);
     let has_struct_child = |schema: &arrow_schema::Schema, parent: &str, child: &str| {
         schema
             .fields()
             .iter()
-            .find(|f| merge_names_equal(f.name(), parent, config.case_sensitive))
+            .find(|f| merge_names_equal(f.name(), parent, op.config.case_sensitive))
             .is_some_and(|f| {
                 if let DataType::Struct(children) = f.data_type() {
                     children
                         .iter()
-                        .any(|c| merge_names_equal(c.name(), child, config.case_sensitive))
+                        .any(|c| merge_names_equal(c.name(), child, op.config.case_sensitive))
                 } else {
                     false
                 }
@@ -436,7 +376,7 @@ async fn compute_iceberg_evolved_merge_target_schema(
         .filter_map(|field| {
             let in_original =
                 resolved.schema.fields().iter().any(|orig| {
-                    merge_names_equal(orig.name(), field.name(), config.case_sensitive)
+                    merge_names_equal(orig.name(), field.name(), op.config.case_sensitive)
                 });
             if in_original {
                 return Some(Arc::clone(field));
@@ -456,7 +396,10 @@ async fn compute_iceberg_evolved_merge_target_schema(
             Some(Arc::new(field.as_ref().clone().with_metadata(meta)))
         })
         .collect();
-    Ok(Arc::new(arrow_schema::Schema::new(read_fields)))
+    Ok((
+        Arc::new(arrow_schema::Schema::new(read_fields)),
+        write_fields,
+    ))
 }
 
 fn expr_is_volatile_in_graph(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
@@ -466,7 +409,7 @@ fn expr_is_volatile_in_graph(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
         .is_some_and(|props| props.volatile)
 }
 
-fn expr_has_subquery_in_graph(graph: &PlanGraph, root: ExpressionId) -> bool {
+pub(crate) fn expr_has_subquery_in_graph(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -560,76 +503,23 @@ fn lower_dml_graph_expr(
         })
 }
 
-async fn resolve_row_level_expr_in_op(
-    parent_op: &PlanningOperation,
-    expr: &spec::Expr,
-    schema: &Arc<arrow_schema::Schema>,
-    table_alias: Option<&str>,
-    table_name: Option<&str>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let mut op = parent_op.child_with_pinned_resources();
-    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
-    let target = add_dml_schema_relation(
-        &mut graph,
-        schema.as_ref(),
-        "__sail_dml_target",
-        table_alias.or(table_name),
-        None,
-    )?;
-    let (mut graph, origins, expr_id) =
-        translate_expr_into_graph(graph, OriginMap::new(), &mut op.catalog_state, expr, None)?;
-    let cmd_id = graph
-        .add_command(Command::new(
-            CommandKind::Dml(DmlCommand::ScopedExpressions {
-                target,
-                source: None,
-                items: vec![ScopedDmlExpr {
-                    expression: expr_id,
-                    scope: DmlExprScope::Target,
-                }],
-            }),
-            Origin::none(),
-        ))
-        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
-    graph
-        .set_command_root(cmd_id)
-        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
-    let compiled = Box::pin(compile_graph_with_operation(op, origins, graph)).await?;
-    let graph = compiled.graph();
-    let (resolved_expr, target_rel, _) = extract_scoped_dml_result(graph, "row-level expression")?;
-    let input_rel = graph.relation(target_rel).ok_or_else(|| {
-        PlanServiceError::InvalidInput("Missing row-level expression input".to_string())
-    })?;
-    let Deferred::Ready(rel_schema) = &input_rel.schema else {
-        return Err(PlanServiceError::InvalidInput(
-            "Unresolved row-level expression schema".to_string(),
-        ));
-    };
-    if let Some(expr) = build_datafusion_expression(
-        graph,
-        resolved_expr,
-        schema,
-        parent_op.kernels.as_ref(),
-        compiled.lease(),
-    )? {
-        return Ok(expr);
-    }
-    build_datafusion_filter_expression(graph, resolved_expr, schema.as_ref(), Some(rel_schema))?
-        .ok_or_else(|| {
-            PlanServiceError::Unsupported(
-                "row-level expression cannot be lowered to DataFusion expression".to_string(),
-            )
-        })
-}
-
 async fn resolve_default_column_df_expr_in_op(
     op: &PlanningOperation,
     target_field: &arrow_schema::Field,
     target_schema: &Arc<arrow_schema::Schema>,
     ctx: DefaultColumnContext,
 ) -> PlanServiceResult<datafusion_expr::Expr> {
-    let default_spec = resolve_default_column_spec_expr(target_field, ctx)?;
-    resolve_row_level_expr_in_op(op, &default_spec, target_schema, None, None).await
+    let (default_frag, catalog_override) = resolve_default_column_fragment(op, target_field, ctx)?;
+    let (expr, _) = resolve_row_level_expr_fragment(
+        op,
+        &default_frag,
+        catalog_override,
+        target_schema,
+        None,
+        None,
+    )
+    .await?;
+    Ok(expr)
 }
 
 /// Lowers an already-analyzed and column-bound native `CommandKind::Dml` root (`Delete`,
@@ -650,28 +540,43 @@ pub(crate) async fn finalize_native_dml_builder(
     match dml {
         DmlCommand::Delete {
             site,
-            payload_id,
+            table,
+            table_alias,
             target,
             condition,
+            condition_source,
         } => {
-            let builder =
-                finalize_native_delete(op, graph, site.0, *payload_id, *target, *condition).await?;
+            let builder = finalize_native_delete(
+                op,
+                graph,
+                site.0,
+                table,
+                *table_alias,
+                *target,
+                *condition,
+                *condition_source,
+            )
+            .await?;
             op.registry.register_site_builder(0, site.0, builder);
         }
         DmlCommand::Update {
             site,
-            payload_id,
+            table,
+            table_alias,
             target,
             condition,
+            condition_source,
             assignments,
         } => {
             let builder = finalize_native_update(
                 op,
                 graph,
                 site.0,
-                *payload_id,
+                table,
+                *table_alias,
                 *target,
                 *condition,
+                *condition_source,
                 assignments.as_slice(),
             )
             .await?;
@@ -679,21 +584,29 @@ pub(crate) async fn finalize_native_dml_builder(
         }
         DmlCommand::Merge {
             site,
-            payload_id,
+            target_table,
+            target_alias,
+            source_alias,
             target,
             source,
             match_condition,
+            match_condition_source,
             clauses,
+            with_schema_evolution,
         } => {
             let builder = finalize_native_merge(
                 op,
                 graph,
                 site.0,
-                *payload_id,
+                target_table,
+                *target_alias,
+                *source_alias,
                 *target,
                 *source,
                 *match_condition,
+                *match_condition_source,
                 clauses.as_slice(),
+                *with_schema_evolution,
             )
             .await?;
             op.registry.register_site_builder(0, site.0, builder);
@@ -707,29 +620,26 @@ async fn finalize_native_delete(
     op: &PlanningOperation,
     graph: &PlanGraph,
     site: u32,
-    payload_id: u32,
+    table: &[sail_plan_core::graph::SymbolId],
+    table_alias: Option<sail_plan_core::graph::SymbolId>,
     target: RelationId,
     condition: Option<ExpressionId>,
+    condition_source: Option<sail_plan_core::graph::SymbolId>,
 ) -> PlanServiceResult<Arc<dyn PinnedPlanBuilder>> {
-    let resolved = op.catalog_state.dml_target(site).cloned().ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
-    })?;
-    let command_node = op
+    let resolved = op
         .catalog_state
-        .command_payload(payload_id)
+        .dml_target(DmlTargetHandle(site))
+        .cloned()
         .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!("missing DELETE payload {payload_id}"))
+            PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
         })?;
-    let spec::CommandNode::Delete {
-        table,
-        table_alias,
-        condition: spec_cond,
-    } = command_node
-    else {
-        return Err(PlanServiceError::InvalidInput(
-            "expected Delete command payload".to_string(),
-        ));
-    };
+    let table_parts = symbols_to_strings(graph, table)?;
+    let table_alias_str = table_alias
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
+    let cond_source_str = condition_source
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
     let target_rel_schema = graph.relation_schema(target).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing target relation schema for DELETE".to_string())
     })?;
@@ -738,10 +648,9 @@ async fn finalize_native_delete(
         graph.data_types(),
         target_rel_schema,
     )?);
-    let outer_qual = table_alias
-        .as_ref()
-        .map(AsRef::as_ref)
-        .or_else(|| table.parts().last().map(AsRef::as_ref));
+    let outer_qual = table_alias_str
+        .as_deref()
+        .or_else(|| table_parts.last().map(String::as_str));
     let df_condition = match condition {
         Some(cond_id) => {
             if expr_is_volatile_in_graph(graph, cond_id) {
@@ -764,17 +673,14 @@ async fn finalize_native_delete(
                         .to_string(),
                 ));
             }
-            Some(ExprWithSource::new(
-                expr,
-                spec_cond.as_ref().and_then(|c| c.source.clone()),
-            ))
+            Some(ExprWithSource::new(expr, cond_source_str))
         }
         None => None,
     };
     let request = PhysicalDeleteRequest {
         source_info: resolved.source_info.clone(),
         target: resolved.target.clone(),
-        table_alias: table_alias.as_ref().map(|id| id.as_ref().to_string()),
+        table_alias: table_alias_str,
         condition: df_condition,
         case_sensitive: op.config.case_sensitive,
     };
@@ -785,35 +691,32 @@ async fn finalize_native_delete(
     }))
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn finalize_native_update(
     op: &PlanningOperation,
     graph: &PlanGraph,
     site: u32,
-    payload_id: u32,
+    table: &[sail_plan_core::graph::SymbolId],
+    table_alias: Option<sail_plan_core::graph::SymbolId>,
     target: RelationId,
     condition: Option<ExpressionId>,
+    condition_source: Option<sail_plan_core::graph::SymbolId>,
     assignments: &[DmlAssignment],
 ) -> PlanServiceResult<Arc<dyn PinnedPlanBuilder>> {
-    let resolved = op.catalog_state.dml_target(site).cloned().ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
-    })?;
-    let command_node = op
+    let resolved = op
         .catalog_state
-        .command_payload(payload_id)
+        .dml_target(DmlTargetHandle(site))
+        .cloned()
         .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!("missing UPDATE payload {payload_id}"))
+            PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
         })?;
-    let spec::CommandNode::Update {
-        table,
-        table_alias,
-        condition: spec_cond,
-        ..
-    } = command_node
-    else {
-        return Err(PlanServiceError::InvalidInput(
-            "expected Update command payload".to_string(),
-        ));
-    };
+    let parsed_target_identifier = symbols_to_strings(graph, table)?;
+    let table_alias_str = table_alias
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
+    let cond_source_str = condition_source
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
     let target_rel_schema = graph.relation_schema(target).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing target relation schema for UPDATE".to_string())
     })?;
@@ -822,8 +725,8 @@ async fn finalize_native_update(
         graph.data_types(),
         target_rel_schema,
     )?);
-    let alias_str = table_alias.as_ref().map(AsRef::as_ref);
-    let table_leaf = table.parts().last().map(AsRef::as_ref);
+    let alias_str = table_alias_str.as_deref();
+    let table_leaf = parsed_target_identifier.last().map(String::as_str);
     let outer_qual = alias_str.or(table_leaf);
     let df_condition = match condition {
         Some(cond_id) => {
@@ -847,19 +750,10 @@ async fn finalize_native_update(
                         .to_string(),
                 ));
             }
-            Some(ExprWithSource::new(
-                expr,
-                spec_cond.as_ref().and_then(|c| c.source.clone()),
-            ))
+            Some(ExprWithSource::new(expr, cond_source_str))
         }
         None => None,
     };
-
-    let parsed_target_identifier: Vec<String> = table
-        .parts()
-        .iter()
-        .map(|part| part.as_ref().to_string())
-        .collect();
     let case_sensitive = op.config.case_sensitive;
     let names_equal = |left: &str, right: &str| {
         if case_sensitive {
@@ -1045,21 +939,13 @@ async fn finalize_native_update(
 
     let (generated_column_exprs, check_constraint_exprs) =
         if resolved.target.format.eq_ignore_ascii_case("delta") {
-            let gen_exprs = resolve_delta_generated_column_exprs(
-                &op.context,
-                &op.config,
-                Arc::clone(&op.kernels),
-                &resolved.schema,
-            )
-            .await?;
+            let gen_exprs = resolve_delta_generated_column_exprs(op, &resolved.schema).await?;
             let raw_constraints = delta_constraints_from_schema_and_properties(
                 resolved.schema.fields().iter().map(|f| f.as_ref()),
                 &resolved.live_properties,
             )?;
             let check_exprs = resolve_delta_check_constraints(
-                &op.context,
-                &op.config,
-                Arc::clone(&op.kernels),
+                op,
                 raw_constraints,
                 &resolved.schema,
                 &resolved.target.partition_by,
@@ -1073,7 +959,7 @@ async fn finalize_native_update(
     let request = PhysicalUpdateRequest {
         source_info: resolved.source_info.clone(),
         target: resolved.target.clone(),
-        table_alias: table_alias.as_ref().map(|id| id.as_ref().to_string()),
+        table_alias: table_alias_str,
         condition: df_condition,
         assignments: resolved_assignments,
         case_sensitive: op.config.case_sensitive,
@@ -1086,30 +972,28 @@ async fn finalize_native_update(
     }))
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn finalize_native_merge(
     op: &PlanningOperation,
     graph: &PlanGraph,
     site: u32,
-    payload_id: u32,
+    target_table: &[sail_plan_core::graph::SymbolId],
+    target_alias_sym: Option<sail_plan_core::graph::SymbolId>,
+    source_alias_sym: Option<sail_plan_core::graph::SymbolId>,
     target: RelationId,
     source: RelationId,
     match_condition: ExpressionId,
+    match_condition_source: Option<sail_plan_core::graph::SymbolId>,
     dml_clauses: &[MergeClause],
+    cmd_with_schema_evolution: bool,
 ) -> PlanServiceResult<Arc<dyn PinnedPlanBuilder>> {
-    let resolved = op.catalog_state.dml_target(site).cloned().ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
-    })?;
-    let command_node = op
+    let resolved = op
         .catalog_state
-        .command_payload(payload_id)
+        .dml_target(DmlTargetHandle(site))
+        .cloned()
         .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!("missing MERGE payload {payload_id}"))
+            PlanServiceError::InvalidInput(format!("missing pinned DML target for site {site}"))
         })?;
-    let spec::CommandNode::MergeInto(merge) = command_node else {
-        return Err(PlanServiceError::InvalidInput(
-            "expected MergeInto command payload".to_string(),
-        ));
-    };
     let target_rel_schema = graph.relation_schema(target).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing target relation schema for MERGE".to_string())
     })?;
@@ -1135,42 +1019,17 @@ async fn finalize_native_merge(
         RelationSchema::new(attrs)
     };
 
-    let target_alias = merge
-        .target_alias
-        .as_ref()
-        .map(|id| id.as_ref().to_string());
-    let target_leaf = merge.target.parts().last().map(|p| p.as_ref().to_string());
-    let parsed_target_identifier: Vec<String> = merge
-        .target
-        .parts()
-        .iter()
-        .map(|p| p.as_ref().to_string())
-        .collect();
-    let (source_alias, source_plan_id) = match &merge.source {
-        spec::MergeSource::Query { input, alias } => {
-            let extracted_alias = alias.as_ref().map(|a| a.as_ref().to_string()).or_else(|| {
-                if let spec::QueryNode::SubqueryAlias { alias: inner, .. } = &input.node {
-                    Some(inner.as_ref().to_string())
-                } else {
-                    None
-                }
-            });
-            let inner_plan_id =
-                if let spec::QueryNode::SubqueryAlias { input: inner, .. } = &input.node {
-                    inner.plan_id
-                } else {
-                    None
-                };
-            (extracted_alias, input.plan_id.or(inner_plan_id))
-        }
-        spec::MergeSource::Table { name, alias } => {
-            let extracted_alias = alias
-                .as_ref()
-                .map(|a| a.as_ref().to_string())
-                .or_else(|| name.parts().last().map(|p| p.as_ref().to_string()));
-            (extracted_alias, None)
-        }
-    };
+    let parsed_target_identifier = symbols_to_strings(graph, target_table)?;
+    let target_alias = target_alias_sym
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
+    let target_leaf = parsed_target_identifier.last().cloned();
+    let source_alias = source_alias_sym
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
+    let match_cond_source_str = match_condition_source
+        .map(|s| require_symbol(graph.symbols(), s))
+        .transpose()?;
 
     let source_column_aliases: Vec<(String, String)> = source_schema
         .fields()
@@ -1205,7 +1064,7 @@ async fn finalize_native_merge(
         DFSchema::try_from(arrow_schema::Schema::new(combined_orig_fields))?;
 
     let is_iceberg = resolved.target.format.eq_ignore_ascii_case("iceberg");
-    let with_schema_evolution = merge.with_schema_evolution
+    let with_schema_evolution = cmd_with_schema_evolution
         && (!is_iceberg
             || table_property_bool(
                 &resolved.target.options,
@@ -1214,12 +1073,6 @@ async fn finalize_native_merge(
             .unwrap_or(true));
     let iceberg_evolution = is_iceberg && with_schema_evolution;
 
-    let original_target_names: Vec<String> = resolved
-        .schema
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
     let source_names: Vec<String> = source_schema
         .fields()
         .iter()
@@ -1232,48 +1085,61 @@ async fn finalize_native_merge(
         .iter()
         .map(|f| f.as_ref().clone())
         .collect();
-    let has_star = merge.clauses.iter().any(|clause| {
+    let has_star = dml_clauses.iter().any(|clause| {
         matches!(
-            clause,
-            spec::MergeClause::Matched(spec::MergeMatchedClause {
-                action: spec::MergeMatchedAction::UpdateAll,
-                ..
-            }) | spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
-                action: spec::MergeNotMatchedByTargetAction::InsertAll,
-                ..
-            })
+            (clause.kind, &clause.action),
+            (MergeClauseKind::Matched, MergeActionKind::UpdateAll)
+                | (
+                    MergeClauseKind::NotMatchedByTarget,
+                    MergeActionKind::InsertAll
+                )
         )
     });
 
     if iceberg_evolution {
-        collect_merge_changes(
-            op,
-            &merge.clauses,
-            &mut write_fields,
-            &resolved.schema,
-            &source_schema,
-            &aliased_source_df_schema,
-            &source_column_aliases,
-            &original_target_names,
-            &source_names,
-            target_alias.as_deref(),
-            target_leaf.as_deref(),
-            &resolved.target.table_name,
-            &parsed_target_identifier,
-            source_alias.as_deref(),
-            source_plan_id,
-        )
-        .await?;
-        for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
-            let mut paths = HashSet::new();
-            for field in &write_fields {
-                validate_merge_field_paths(
-                    field.data_type(),
-                    field.name(),
-                    &mut paths,
-                    index,
-                    op.config.case_sensitive,
-                )?;
+        if let Some(evolved) = &resolved.evolved_merge_fields {
+            match evolved {
+                Ok(fields) => write_fields = fields.clone(),
+                Err(msg) => return Err(PlanServiceError::InvalidInput(msg.clone())),
+            }
+        } else {
+            let original_target_names: Vec<String> = resolved
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let source_plan_id = extract_source_plan_id(graph, source);
+            collect_merge_changes(
+                op,
+                graph,
+                dml_clauses,
+                &mut write_fields,
+                &resolved.schema,
+                &source_schema,
+                &aliased_source_df_schema,
+                &source_column_aliases,
+                &original_target_names,
+                &source_names,
+                target_alias.as_deref(),
+                target_leaf.as_deref(),
+                &resolved.target.table_name,
+                &parsed_target_identifier,
+                source_alias.as_deref(),
+                source_plan_id,
+            )
+            .await?;
+            for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
+                let mut paths = HashSet::new();
+                for field in &write_fields {
+                    validate_merge_field_paths(
+                        field.data_type(),
+                        field.name(),
+                        &mut paths,
+                        index,
+                        op.config.case_sensitive,
+                    )?;
+                }
             }
         }
     } else if has_star {
@@ -1345,9 +1211,13 @@ async fn finalize_native_merge(
     let mut not_matched_by_source_clauses = Vec::new();
     let mut not_matched_by_target_clauses = Vec::new();
 
-    for (dml_clause, spec_clause) in dml_clauses.iter().zip(merge.clauses.iter()) {
-        match (dml_clause.kind, spec_clause) {
-            (MergeClauseKind::Matched, spec::MergeClause::Matched(c)) => {
+    for dml_clause in dml_clauses {
+        let clause_cond_source = dml_clause
+            .condition_source
+            .map(|s| require_symbol(graph.symbols(), s))
+            .transpose()?;
+        match dml_clause.kind {
+            MergeClauseKind::Matched => {
                 let cond = match dml_clause.condition {
                     Some(cond_id) => {
                         if expr_is_volatile_in_graph(graph, cond_id) {
@@ -1374,10 +1244,7 @@ async fn finalize_native_merge(
                                 "Non-deterministic expressions are not allowed in MERGE MATCHED condition".to_string(),
                             ));
                         }
-                        Some(ExprWithSource::new(
-                            bound,
-                            c.condition.as_ref().and_then(|s| s.source.clone()),
-                        ))
+                        Some(ExprWithSource::new(bound, clause_cond_source))
                     }
                     None => None,
                 };
@@ -1416,7 +1283,7 @@ async fn finalize_native_merge(
                     action,
                 });
             }
-            (MergeClauseKind::NotMatchedBySource, spec::MergeClause::NotMatchedBySource(c)) => {
+            MergeClauseKind::NotMatchedBySource => {
                 let cond = match dml_clause.condition {
                     Some(cond_id) => {
                         if expr_is_volatile_in_graph(graph, cond_id) {
@@ -1443,10 +1310,7 @@ async fn finalize_native_merge(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED BY SOURCE condition".to_string(),
                             ));
                         }
-                        Some(ExprWithSource::new(
-                            bound,
-                            c.condition.as_ref().and_then(|s| s.source.clone()),
-                        ))
+                        Some(ExprWithSource::new(bound, clause_cond_source))
                     }
                     None => None,
                 };
@@ -1484,7 +1348,7 @@ async fn finalize_native_merge(
                     action,
                 });
             }
-            (MergeClauseKind::NotMatchedByTarget, spec::MergeClause::NotMatchedByTarget(c)) => {
+            MergeClauseKind::NotMatchedByTarget => {
                 let cond = match dml_clause.condition {
                     Some(cond_id) => {
                         if expr_is_volatile_in_graph(graph, cond_id) {
@@ -1510,10 +1374,7 @@ async fn finalize_native_merge(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED condition".to_string(),
                             ));
                         }
-                        Some(ExprWithSource::new(
-                            lowered,
-                            c.condition.as_ref().and_then(|s| s.source.clone()),
-                        ))
+                        Some(ExprWithSource::new(lowered, clause_cond_source))
                     }
                     None => None,
                 };
@@ -1528,13 +1389,9 @@ async fn finalize_native_merge(
                         let mut seen_cols = HashSet::new();
                         let mut cols = Vec::with_capacity(columns.len());
                         for col_syms in columns {
-                            let parts: Vec<String> = col_syms
-                                .iter()
-                                .map(|sym| require_symbol(graph.symbols(), *sym))
-                                .collect::<PlanBackendResult<Vec<_>>>()?;
-                            let col_name = spec::ObjectName::from(parts);
+                            let parts = symbols_to_strings(graph, col_syms)?;
                             let target_col = resolve_merge_insert_target_column(
-                                &col_name,
+                                &parts,
                                 &evolved_target_schema,
                                 target_alias.as_deref(),
                                 &resolved.target.table_name,
@@ -1599,21 +1456,10 @@ async fn finalize_native_merge(
                     action,
                 });
             }
-            _ => {
-                return Err(PlanServiceError::InvalidInput(
-                    "mismatched MERGE clause structure".to_string(),
-                ));
-            }
         }
     }
 
-    let default_column_exprs = resolve_merge_default_column_exprs(
-        &op.context,
-        &op.config,
-        Arc::clone(&op.kernels),
-        &resolved.schema,
-    )
-    .await?;
+    let default_column_exprs = resolve_merge_default_column_exprs(op, &resolved.schema).await?;
 
     if iceberg_evolution {
         for clause in &not_matched_by_target_clauses {
@@ -1656,21 +1502,13 @@ async fn finalize_native_merge(
 
     let (generated_column_exprs, check_constraint_exprs) =
         if resolved.target.format.eq_ignore_ascii_case("delta") {
-            let gen_exprs = resolve_delta_generated_column_exprs(
-                &op.context,
-                &op.config,
-                Arc::clone(&op.kernels),
-                &resolved.schema,
-            )
-            .await?;
+            let gen_exprs = resolve_delta_generated_column_exprs(op, &resolved.schema).await?;
             let raw_constraints = delta_constraints_from_schema_and_properties(
                 resolved.schema.fields().iter().map(|f| f.as_ref()),
                 &resolved.live_properties,
             )?;
             let check_exprs = resolve_delta_check_constraints(
-                &op.context,
-                &op.config,
-                Arc::clone(&op.kernels),
+                op,
                 raw_constraints,
                 &resolved.schema,
                 &resolved.target.partition_by,
@@ -1696,7 +1534,7 @@ async fn finalize_native_merge(
         with_schema_evolution,
         write_fields: explicit_write_fields,
         source_column_aliases,
-        on_condition: ExprWithSource::new(on_expr, merge.on_condition.source.clone()),
+        on_condition: ExprWithSource::new(on_expr, match_cond_source_str),
         matched_clauses,
         not_matched_by_source_clauses,
         not_matched_by_target_clauses,
@@ -1729,14 +1567,9 @@ async fn lower_native_merge_update_assignments(
 ) -> PlanServiceResult<Vec<MergeAssignment>> {
     let mut groups: GroupedMergeAssignments = Vec::new();
     for assignment in assignments {
-        let parts: Vec<String> = assignment
-            .target_column
-            .iter()
-            .map(|sym| require_symbol(graph.symbols(), *sym))
-            .collect::<PlanBackendResult<Vec<_>>>()?;
-        let col_name = spec::ObjectName::from(parts);
+        let parts = symbols_to_strings(graph, &assignment.target_column)?;
         let (target_col, path, found_in_schema) = merge_update_target(
-            &col_name,
+            &parts,
             target_alias,
             target_table_name,
             parsed_target_identifier,
@@ -1832,16 +1665,17 @@ async fn lower_native_merge_update_assignments(
 }
 
 pub(crate) async fn resolve_truncate_lake_table(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    table: &spec::ObjectName,
-    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    table: &[String],
+    partition: &[(String, Option<ExpressionId>)],
 ) -> PlanServiceResult<(
     Arc<arrow_schema::Schema>,
     CommandEffect,
     Arc<dyn PinnedPlanBuilder>,
 )> {
+    let context = &op.context;
+    let config = &op.config;
     let resolved = resolve_row_level_target(context, config, table).await?;
     let output_schema = Arc::new(arrow_schema::Schema::empty());
     if partition.is_empty() {
@@ -1891,8 +1725,7 @@ pub(crate) async fn resolve_truncate_lake_table(
     };
     let mut seen = std::collections::HashSet::new();
     let mut predicates: Vec<datafusion_expr::Expr> = Vec::with_capacity(partition.len());
-    for (ident, value_opt) in partition {
-        let req_name = ident.as_ref();
+    for (req_name, value_opt) in partition {
         let mut matched_fields = partition_by
             .iter()
             .filter(|f| matches_col(&f.column, req_name));
@@ -1932,15 +1765,13 @@ pub(crate) async fn resolve_truncate_lake_table(
             &part_field.column,
             config.case_sensitive,
         )?;
-        let scalar = crate::services::command::resolve_truncate_partition_scalar(
-            context,
-            config,
-            Arc::clone(&kernels),
-            value_expr,
+        let scalar = crate::services::command::resolve_truncate_partition_scalar_from_graph(
+            op,
+            graph,
+            *value_expr,
             leaf_field.as_ref(),
             false,
-        )
-        .await?;
+        )?;
         let pred = if scalar.is_null() {
             col_expr.is_null()
         } else {
@@ -2139,44 +1970,71 @@ enum DefaultColumnContext {
     MergeInsert,
 }
 
-fn is_default_column_assignment(
-    expr: &spec::Expr,
+fn is_default_column_expr_in_graph(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
     scope_schemas: &[&arrow_schema::Schema],
     case_sensitive: bool,
 ) -> bool {
-    if matches!(expr, spec::Expr::DefaultColumnValue) {
+    let Some(expr) = graph.expression(expr_id) else {
+        return false;
+    };
+    if matches!(expr.kind, ExpressionKind::DefaultColumnValue) {
         return true;
     }
-    let spec::Expr::UnresolvedAttribute {
-        name,
-        plan_id: None,
-        is_metadata_column: false,
-    } = expr
-    else {
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
         return false;
     };
-    let [part] = name.parts() else {
+    if !u.qualifier.is_empty() || u.plan_id.is_some() || u.is_metadata_column {
+        return false;
+    }
+    let Some(name) = graph.symbols().get(u.name) else {
         return false;
     };
-    if !part.as_ref().eq_ignore_ascii_case("DEFAULT") {
+    if !name.eq_ignore_ascii_case("DEFAULT") {
         return false;
     }
     let shadowed_by_column = scope_schemas.iter().any(|schema| {
         schema.fields().iter().any(|f| {
             if case_sensitive {
-                f.name() == part.as_ref()
+                f.name() == name
             } else {
-                f.name().eq_ignore_ascii_case(part.as_ref())
+                f.name().eq_ignore_ascii_case(name)
             }
         })
     });
     !shadowed_by_column
 }
 
-fn resolve_default_column_spec_expr(
+fn graph_expr_contains_unshadowed_default(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    scope_schemas: &[&arrow_schema::Schema],
+    case_sensitive: bool,
+) -> bool {
+    let mut visited = vec![false; graph.expressions().len()];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if is_default_column_expr_in_graph(graph, id, scope_schemas, case_sensitive) {
+            return true;
+        }
+        if let Some(expr) = graph.expression(id) {
+            expr.push_children(&mut stack);
+        }
+    }
+    false
+}
+
+fn resolve_default_column_fragment(
+    op: &PlanningOperation,
     target_field: &arrow_schema::Field,
     ctx: DefaultColumnContext,
-) -> PlanServiceResult<spec::Expr> {
+) -> PlanServiceResult<(ExpressionFragment, Option<CatalogLookupState>)> {
     let features =
         sail_common_datafusion::column_features::ColumnFeatures::from_field(target_field);
     if features.identity().is_some() {
@@ -2196,29 +2054,29 @@ fn resolve_default_column_spec_expr(
         };
     }
     if let Ok(Some(default_val)) = features.current_default_value() {
-        return crate::compile::scalar_value_to_spec_expr(&default_val);
+        let frag = scalar_value_to_graph_fragment(&default_val, op.plan_context())?;
+        return Ok((frag, None));
     }
     if let Some(default_sql) = features.current_default() {
-        let ast = sail_sql_analyzer::parser::parse_expression(&default_sql).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to parse DEFAULT expression '{default_sql}' for column '{}': {e}",
-                target_field.name()
-            ))
-        })?;
-        let expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to analyze DEFAULT expression '{default_sql}' for column '{}': {e}",
-                target_field.name()
-            ))
-        })?;
-        Ok(expr)
+        let mut child_catalog = op.catalog_state.clone();
+        let frag = op
+            .require_sql_frontend()?
+            .translate_sql_expr(&default_sql, op.plan_context(), &mut child_catalog)
+            .map_err(|e| {
+                PlanServiceError::InvalidInput(format!(
+                    "failed to analyze DEFAULT expression '{default_sql}' for column '{}': {e}",
+                    target_field.name()
+                ))
+            })?;
+        Ok((frag, Some(child_catalog)))
     } else if !target_field.is_nullable() {
         Err(PlanServiceError::InvalidInput(format!(
             "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Column '{}' is not nullable and has no default value",
             target_field.name()
         )))
     } else {
-        Ok(spec::Expr::Literal(spec::Literal::Null))
+        let frag = scalar_value_to_graph_fragment(&ScalarValue::Null, op.plan_context())?;
+        Ok((frag, None))
     }
 }
 
@@ -2233,16 +2091,15 @@ fn affected_rows_schema() -> Arc<arrow_schema::Schema> {
 async fn resolve_row_level_target(
     context: &SessionContext,
     config: &ServicePlanConfig,
-    table: &spec::ObjectName,
+    table_parts: &[String],
 ) -> PlanServiceResult<ResolvedRowLevelTarget> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let manager = context.extension::<CatalogManager>()?;
-    let table_parts: Vec<String> = table.clone().into();
-    let exists_in_catalog = manager.get_table(&table_parts).await.is_ok();
-    if !exists_in_catalog && let [format_part, path_part] = table.parts() {
-        let format = format_part.as_ref().to_ascii_lowercase();
+    let exists_in_catalog = manager.get_table(table_parts).await.is_ok();
+    if !exists_in_catalog && let [format_part, path_part] = table_parts {
+        let format = format_part.to_ascii_lowercase();
         if let Ok(lake_source) = registry.get_lake_source(&format) {
-            let location = path_part.as_ref().to_string();
+            let location = path_part.clone();
             let probe_info = SourceInfo {
                 paths: vec![location.clone()],
                 lakehouse_table: None,
@@ -2277,7 +2134,7 @@ async fn resolve_row_level_target(
                 snapshot_pins: None,
             };
             let target = RowLevelTarget {
-                table_name: table.clone().into(),
+                table_name: table_parts.to_vec(),
                 format,
                 location,
                 partition_by: source_info.partition_by.clone(),
@@ -2290,11 +2147,12 @@ async fn resolve_row_level_target(
                 target,
                 schema: metadata.schema,
                 live_properties: metadata.properties,
+                evolved_merge_fields: None,
             });
         }
     }
 
-    let fqn = manager.resolve_fully_qualified_object_name(&table_parts)?;
+    let fqn = manager.resolve_fully_qualified_object_name(table_parts)?;
     let ((status, resolved), effective_fqn, lake_relation_options) = match manager
         .get_lakehouse_table(
             &fqn,
@@ -2464,12 +2322,46 @@ async fn resolve_row_level_target(
         target,
         schema,
         live_properties,
+        evolved_merge_fields: None,
     })
 }
 
 /// Adds a ready-schema relation directly to `graph` (with optional qualifier alias and Spark
 /// Connect `plan_id` scope) for native DML expression resolution without fabricating synthetic
 /// `spec::QueryNode::LocalRelation`, `Project`, or `Cross Join` plans.
+pub(crate) fn import_arrow_data_type(
+    graph: &mut PlanGraph,
+    data_type: &arrow_schema::DataType,
+) -> PlanServiceResult<sail_plan_core::graph::DataTypeId> {
+    let mut tmp_symbols = SymbolTable::new();
+    let mut tmp_types = Vec::new();
+    let target_id = sail_plan_backend::arrow::data_type_from_arrow(
+        &mut tmp_symbols,
+        &mut tmp_types,
+        data_type,
+    )?;
+    let mut imported_types = Vec::with_capacity(tmp_types.len());
+    let mut sym_map = Vec::with_capacity(tmp_symbols.len());
+    for i in 0..tmp_symbols.len() {
+        let s = tmp_symbols
+            .get(sail_plan_core::graph::SymbolId(i as u32))
+            .unwrap_or("");
+        sym_map.push(graph.intern_symbol(s).map_err(PlanBackendError::from)?);
+    }
+    for dt in &tmp_types {
+        let mapped = remap_dml_data_type(dt, &sym_map, &imported_types);
+        imported_types.push(
+            graph
+                .add_data_type(mapped)
+                .map_err(PlanBackendError::from)?,
+        );
+    }
+    imported_types
+        .get(target_id.0 as usize)
+        .copied()
+        .ok_or_else(|| PlanServiceError::InvalidInput("invalid imported data type".to_string()))
+}
+
 pub(crate) fn add_dml_schema_relation(
     graph: &mut PlanGraph,
     schema: &arrow_schema::Schema,
@@ -2686,38 +2578,63 @@ fn extract_scoped_dml_result(
     Ok((item.expression, *target, *source))
 }
 
-pub(crate) async fn resolve_row_level_expr(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    expr: &spec::Expr,
-    schema: &Arc<arrow_schema::Schema>,
-    table_alias: Option<&str>,
-    table_name: Option<&str>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let (resolved, _) = resolve_row_level_expr_with_volatility(
-        context,
-        config,
-        kernels,
-        expr,
-        schema,
-        table_alias,
-        table_name,
-    )
-    .await?;
-    Ok(resolved)
+/// Resolves a portable `ExpressionFragment` against `schema` inside a child of `parent_op`,
+/// returning both the DataFusion `Expr` and whether the expression is volatile.
+fn populate_fragment_expression_origins(graph: &mut PlanGraph, origins: &mut OriginMap) {
+    let count = graph.expressions().len();
+    for i in 0..count {
+        let id = ExpressionId(i as u32);
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        let entry = match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(col)) => {
+                let mut parts: Vec<String> = col
+                    .qualifier
+                    .iter()
+                    .filter_map(|&s| graph.symbols().get(s).map(ToString::to_string))
+                    .collect();
+                if let Some(name) = graph.symbols().get(col.name) {
+                    parts.push(name.to_string());
+                }
+                let ident = parts.join(".");
+                (!ident.is_empty()).then(|| (format!("Column({ident})"), ident))
+            }
+            ExpressionKind::FunctionCall(call) => match &call.function {
+                Deferred::Pending(syntax) => {
+                    let parts: Vec<String> = syntax
+                        .name
+                        .iter()
+                        .filter_map(|&s| graph.symbols().get(s).map(ToString::to_string))
+                        .collect();
+                    let ident = parts.join(".");
+                    (!ident.is_empty()).then(|| (format!("Function({ident})"), ident))
+                }
+                Deferred::Ready(_) => None,
+            },
+            _ => None,
+        };
+        if let Some((desc, ident)) = entry {
+            let origin = origins.record_detailed(desc, None, Some(ident), Vec::new());
+            if let Some(slot) = graph.expression_mut(id) {
+                slot.origin = origin;
+            }
+        }
+    }
 }
 
-pub(crate) async fn resolve_row_level_expr_with_volatility(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    expr: &spec::Expr,
+pub(crate) async fn resolve_row_level_expr_fragment(
+    parent_op: &PlanningOperation,
+    fragment: &ExpressionFragment,
+    catalog_override: Option<CatalogLookupState>,
     schema: &Arc<arrow_schema::Schema>,
     table_alias: Option<&str>,
     table_name: Option<&str>,
 ) -> PlanServiceResult<(datafusion_expr::Expr, bool)> {
-    let mut op = PlanningOperation::new(context, config, Arc::clone(&kernels));
+    let mut op = parent_op.child_with_pinned_resources();
+    if let Some(catalog) = catalog_override {
+        op.catalog_state = catalog;
+    }
     let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let target = add_dml_schema_relation(
         &mut graph,
@@ -2726,8 +2643,17 @@ pub(crate) async fn resolve_row_level_expr_with_volatility(
         table_alias.or(table_name),
         None,
     )?;
-    let (mut graph, origins, expr_id) =
-        translate_expr_into_graph(graph, OriginMap::new(), &mut op.catalog_state, expr, None)?;
+    let imported = graph
+        .import_expression_fragment(fragment, &[], None)
+        .map_err(PlanBackendError::from)?;
+    let Some(&expr_id) = imported.first() else {
+        return Err(PlanServiceError::InvalidInput(
+            "empty row-level expression fragment".to_string(),
+        ));
+    };
+    let has_subquery = expr_has_subquery_in_graph(&graph, expr_id);
+    let mut origins = OriginMap::new();
+    populate_fragment_expression_origins(&mut graph, &mut origins);
     let cmd_id = graph
         .add_command(Command::new(
             CommandKind::Dml(DmlCommand::ScopedExpressions {
@@ -2745,7 +2671,7 @@ pub(crate) async fn resolve_row_level_expr_with_volatility(
         .set_command_root(cmd_id)
         .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
 
-    if spec_expr_has_subquery(expr) {
+    if has_subquery {
         let analyzed = Box::pin(analyze_graph_with_operation(&mut op, graph)).await?;
         let graph = analyzed.graph();
         let (resolved_expr, target_rel, _) =
@@ -2768,20 +2694,21 @@ pub(crate) async fn resolve_row_level_expr_with_volatility(
         }
         let mut used_outer_refs = Vec::new();
         let lowered = lower_analyzed_expr_with_subqueries(
-            context,
+            &op.context,
             graph,
             resolved_expr,
             schema,
             Some(rel_schema),
             &outer_map,
             &op.registry,
-            kernels.as_ref(),
+            op.kernels.as_ref(),
             &mut used_outer_refs,
         )?;
         let is_volatile = graph_volatile || lowered.is_volatile();
         return Ok((lowered, is_volatile));
     }
 
+    let kernels = Arc::clone(&op.kernels);
     let compiled = Box::pin(compile_graph_with_operation(op, origins, graph)).await?;
     let graph = compiled.graph();
     let (resolved_expr, target_rel, _) = extract_scoped_dml_result(graph, "row-level expression")?;
@@ -4262,14 +4189,14 @@ fn merge_name_key(name: &str, case_sensitive: bool) -> String {
     }
 }
 
-fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanServiceResult<()> {
+fn validate_merge_clause_order(clauses: &[MergeClause]) -> PlanServiceResult<()> {
     let mut matched_unconditional = false;
     let mut not_matched_by_source_unconditional = false;
     let mut not_matched_by_target_unconditional = false;
 
     for clause in clauses {
-        match clause {
-            spec::MergeClause::Matched(clause) => {
+        match clause.kind {
+            MergeClauseKind::Matched => {
                 if matched_unconditional {
                     return Err(PlanServiceError::InvalidInput(
                         "[NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION] When there are more than one MATCHED clauses in a MERGE statement, only the last MATCHED clause can omit the condition.".to_string(),
@@ -4277,7 +4204,7 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanServiceResu
                 }
                 matched_unconditional = clause.condition.is_none();
             }
-            spec::MergeClause::NotMatchedBySource(clause) => {
+            MergeClauseKind::NotMatchedBySource => {
                 if not_matched_by_source_unconditional {
                     return Err(PlanServiceError::InvalidInput(
                         "[NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED BY SOURCE clauses in a MERGE statement, only the last NOT MATCHED BY SOURCE clause can omit the condition.".to_string(),
@@ -4285,7 +4212,7 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanServiceResu
                 }
                 not_matched_by_source_unconditional = clause.condition.is_none();
             }
-            spec::MergeClause::NotMatchedByTarget(clause) => {
+            MergeClauseKind::NotMatchedByTarget => {
                 if not_matched_by_target_unconditional {
                     return Err(PlanServiceError::InvalidInput(
                         "[NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED [BY TARGET] clauses in a MERGE statement, only the last NOT MATCHED [BY TARGET] clause can omit the condition.".to_string(),
@@ -4350,77 +4277,15 @@ fn merge_catalog_default_metadata(
     }
 }
 
-fn spec_expr_contains_unshadowed_default(
-    expr: &spec::Expr,
-    scope_schemas: &[&arrow_schema::Schema],
-    case_sensitive: bool,
-) -> bool {
-    if is_default_column_assignment(expr, scope_schemas, case_sensitive) {
-        return true;
-    }
-    match expr {
-        spec::Expr::UnresolvedFunction(f) => {
-            f.arguments
-                .iter()
-                .any(|e| spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive))
-                || f.named_arguments.iter().any(|(_, e)| {
-                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
-                })
-                || f.filter.as_deref().is_some_and(|e| {
-                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
-                })
-        }
-        spec::Expr::Alias { expr, .. }
-        | spec::Expr::Cast { expr, .. }
-        | spec::Expr::IsNull(expr)
-        | spec::Expr::IsNotNull(expr)
-        | spec::Expr::IsTrue(expr)
-        | spec::Expr::IsNotTrue(expr)
-        | spec::Expr::IsFalse(expr)
-        | spec::Expr::IsNotFalse(expr)
-        | spec::Expr::IsUnknown(expr)
-        | spec::Expr::IsNotUnknown(expr) => {
-            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
-        }
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            spec_expr_contains_unshadowed_default(child, scope_schemas, case_sensitive)
-                || spec_expr_contains_unshadowed_default(extraction, scope_schemas, case_sensitive)
-        }
-        spec::Expr::InList { expr, list, .. } => {
-            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
-                || list.iter().any(|e| {
-                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
-                })
-        }
-        spec::Expr::Between {
-            expr, low, high, ..
-        } => {
-            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
-                || spec_expr_contains_unshadowed_default(low, scope_schemas, case_sensitive)
-                || spec_expr_contains_unshadowed_default(high, scope_schemas, case_sensitive)
-        }
-        spec::Expr::IsDistinctFrom { left, right }
-        | spec::Expr::IsNotDistinctFrom { left, right } => {
-            spec_expr_contains_unshadowed_default(left, scope_schemas, case_sensitive)
-                || spec_expr_contains_unshadowed_default(right, scope_schemas, case_sensitive)
-        }
-        spec::Expr::LambdaFunction { function, .. } => {
-            spec_expr_contains_unshadowed_default(function, scope_schemas, case_sensitive)
-        }
-        _ => false,
-    }
-}
-
 fn merge_target_path<'a>(
-    column: &'a spec::ObjectName,
+    parts: &'a [String],
     target_alias: Option<&str>,
     target_table_name: &[String],
     parsed_target_identifier: &[String],
     case_sensitive: bool,
-) -> &'a [spec::Identifier] {
-    let parts = column.parts();
+) -> &'a [String] {
     if let Some(alias) = target_alias {
-        if parts.len() > 1 && merge_names_equal(parts[0].as_ref(), alias, case_sensitive) {
+        if parts.len() > 1 && merge_names_equal(&parts[0], alias, case_sensitive) {
             return &parts[1..];
         }
     } else {
@@ -4430,7 +4295,7 @@ fn merge_target_path<'a>(
                 if parts[..len]
                     .iter()
                     .zip(suffix)
-                    .all(|(a, b)| merge_names_equal(a.as_ref(), b, case_sensitive))
+                    .all(|(a, b)| merge_names_equal(a, b, case_sensitive))
                 {
                     return &parts[len..];
                 }
@@ -4441,7 +4306,7 @@ fn merge_target_path<'a>(
 }
 
 fn merge_update_target(
-    column: &spec::ObjectName,
+    column: &[String],
     target_alias: Option<&str>,
     target_table_name: &[String],
     parsed_target_identifier: &[String],
@@ -4457,17 +4322,17 @@ fn merge_update_target(
         parsed_target_identifier,
         case_sensitive,
     );
-    let original_root = |part: &spec::Identifier| {
+    let original_root = |part: &String| {
         original_schema
             .fields()
             .iter()
-            .any(|f| merge_names_equal(f.name(), part.as_ref(), case_sensitive))
+            .any(|f| merge_names_equal(f.name(), part, case_sensitive))
     };
-    if parts.len() < column.parts().len()
+    if parts.len() < column.len()
         && !parts.first().is_some_and(original_root)
-        && column.parts().first().is_some_and(original_root)
+        && column.first().is_some_and(original_root)
     {
-        parts = column.parts();
+        parts = column;
     }
     let [root, children @ ..] = parts else {
         return Err(PlanServiceError::InvalidInput(
@@ -4476,18 +4341,14 @@ fn merge_update_target(
     };
     let Some(idx) = target_names
         .iter()
-        .position(|n| merge_names_equal(n, root.as_ref(), case_sensitive))
+        .position(|n| merge_names_equal(n, root, case_sensitive))
     else {
         if children.is_empty() {
-            return Ok((root.as_ref().to_string(), Vec::new(), false));
+            return Ok((root.clone(), Vec::new(), false));
         }
         return Err(PlanServiceError::InvalidInput(format!(
             "Cannot resolve MERGE target column `{}`",
-            parts
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<_>>()
-                .join(".")
+            parts.join(".")
         )));
     };
     let canonical_root = target_names[idx].clone();
@@ -4503,20 +4364,16 @@ fn merge_update_target(
         };
         if let Some(field) = fields
             .iter()
-            .find(|f| merge_names_equal(f.name(), part.as_ref(), case_sensitive))
+            .find(|f| merge_names_equal(f.name(), part, case_sensitive))
         {
             path.push(field.name().clone());
             data_type = field.data_type();
         } else if evolved.is_none() && i + 1 == children.len() {
-            path.push(part.as_ref().to_string());
+            path.push(part.clone());
         } else {
             return Err(PlanServiceError::InvalidInput(format!(
                 "Cannot resolve nested MERGE target field `{}`",
-                parts
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .collect::<Vec<_>>()
-                    .join(".")
+                parts.join(".")
             )));
         }
     }
@@ -4524,7 +4381,7 @@ fn merge_update_target(
 }
 
 fn resolve_merge_insert_target_column(
-    column: &spec::ObjectName,
+    column: &[String],
     target_schema: &arrow_schema::Schema,
     target_alias: Option<&str>,
     target_table_name: &[String],
@@ -4542,26 +4399,21 @@ fn resolve_merge_insert_target_column(
     let [col_part] = parts else {
         return Err(PlanServiceError::InvalidInput(format!(
             "Cannot resolve MERGE target column `{}`",
-            parts
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<_>>()
-                .join(".")
+            parts.join(".")
         )));
     };
     if let Some(found) = target_schema
         .fields()
         .iter()
-        .find(|f| merge_names_equal(f.name(), col_part.as_ref(), case_sensitive))
+        .find(|f| merge_names_equal(f.name(), col_part, case_sensitive))
     {
         return Ok(found.name().clone());
     }
     if allow_unresolved_evolution {
-        return Ok(col_part.as_ref().to_string());
+        return Ok(col_part.clone());
     }
     Err(PlanServiceError::InvalidInput(format!(
-        "Cannot resolve MERGE target column `{}`",
-        col_part.as_ref()
+        "Cannot resolve MERGE target column `{col_part}`"
     )))
 }
 
@@ -4584,30 +4436,51 @@ struct MergeEvolutionAssignment {
     allow_missing_fields: bool,
 }
 
-fn is_merge_schema_proposal_expr(expr: &spec::Expr) -> bool {
-    match expr {
-        spec::Expr::UnresolvedAttribute { .. } => true,
-        spec::Expr::UnresolvedExtractValue { child, .. } => is_merge_schema_proposal_expr(child),
+fn is_merge_schema_proposal_expr_in_graph(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    let Some(expr) = graph.expression(expr_id) else {
+        return false;
+    };
+    match &expr.kind {
+        ExpressionKind::Column(ColumnReference::Unresolved(_)) => true,
+        ExpressionKind::ExtractValue { child, .. } => {
+            is_merge_schema_proposal_expr_in_graph(graph, *child)
+        }
+        ExpressionKind::GetStructField(g) => {
+            is_merge_schema_proposal_expr_in_graph(graph, g.expression)
+        }
         _ => false,
     }
 }
 
-fn extract_spec_requested_path(expr: &spec::Expr) -> Option<Vec<String>> {
-    match expr {
-        spec::Expr::UnresolvedAttribute { name, .. } => Some(
-            name.parts()
-                .iter()
-                .map(|p| p.as_ref().to_string())
-                .collect(),
-        ),
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            let spec::Expr::Literal(spec::Literal::Utf8 { value: Some(part) }) =
-                extraction.as_ref()
-            else {
+fn extract_graph_requested_path(graph: &PlanGraph, expr_id: ExpressionId) -> Option<Vec<String>> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+            let mut parts = Vec::with_capacity(u.qualifier.len() + 1);
+            for &q in &u.qualifier {
+                parts.push(graph.symbols().get(q)?.to_string());
+            }
+            parts.push(graph.symbols().get(u.name)?.to_string());
+            Some(parts)
+        }
+        ExpressionKind::ExtractValue { child, extraction } => {
+            let ext = graph.expression(*extraction)?;
+            let ExpressionKind::Literal(tv) = &ext.kind else {
                 return None;
             };
-            let mut base = extract_spec_requested_path(child)?;
-            base.push(part.clone());
+            let vid = tv.value?;
+            let Value::Utf8(sym) = graph.values().get(vid)? else {
+                return None;
+            };
+            let part = graph.symbols().get(*sym)?.to_string();
+            let mut base = extract_graph_requested_path(graph, *child)?;
+            base.push(part);
+            Some(base)
+        }
+        ExpressionKind::GetStructField(g) => {
+            let part = graph.symbols().get(g.field_name)?.to_string();
+            let mut base = extract_graph_requested_path(graph, g.expression)?;
+            base.push(part);
             Some(base)
         }
         _ => None,
@@ -4621,9 +4494,7 @@ fn preserve_logical_type_metadata(source: &Field) -> HashMap<String, String> {
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
-                "ARROW:extension:name"
-                    | "ARROW:extension:metadata"
-                    | spec::SAIL_SPARK_UDT_METADATA_KEY
+                "ARROW:extension:name" | "ARROW:extension:metadata" | SAIL_SPARK_UDT_METADATA_KEY
             )
         })
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -4847,7 +4718,8 @@ fn resolve_merge_star_fields(
 #[expect(clippy::too_many_arguments)]
 async fn collect_merge_changes(
     parent_op: &PlanningOperation,
-    clauses: &[spec::MergeClause],
+    graph: &PlanGraph,
+    clauses: &[MergeClause],
     fields: &mut Vec<Field>,
     target_schema: &Arc<arrow_schema::Schema>,
     source_schema: &Arc<arrow_schema::Schema>,
@@ -4863,61 +4735,67 @@ async fn collect_merge_changes(
     source_plan_id: Option<i64>,
 ) -> PlanServiceResult<()> {
     let config = &parent_op.config;
-    let mut ordered: Vec<&spec::MergeClause> = clauses.iter().collect();
-    ordered.sort_by_key(|clause| match clause {
-        spec::MergeClause::Matched(_) => 0u8,
-        spec::MergeClause::NotMatchedByTarget(_) => 1u8,
-        spec::MergeClause::NotMatchedBySource(_) => 2u8,
+    let mut ordered: Vec<&MergeClause> = clauses.iter().collect();
+    ordered.sort_by_key(|clause| match clause.kind {
+        MergeClauseKind::Matched => 0u8,
+        MergeClauseKind::NotMatchedByTarget => 1u8,
+        MergeClauseKind::NotMatchedBySource => 2u8,
     });
     let has_insert_star = ordered.iter().any(|clause| {
         matches!(
-            clause,
-            spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
-                action: spec::MergeNotMatchedByTargetAction::InsertAll,
-                ..
-            })
+            (clause.kind, &clause.action),
+            (
+                MergeClauseKind::NotMatchedByTarget,
+                MergeActionKind::InsertAll
+            )
         )
     });
     let mut expanded_star = false;
     for clause in ordered {
-        let (assignments, is_insert): (Vec<(&spec::ObjectName, &spec::Expr)>, bool) = match clause {
-            spec::MergeClause::Matched(spec::MergeMatchedClause {
-                action: spec::MergeMatchedAction::UpdateSet(assignments),
-                ..
-            }) => (assignments.iter().map(|(k, v)| (k, v)).collect(), false),
-            spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
-                action: spec::MergeNotMatchedByTargetAction::InsertColumns { columns, values },
-                ..
-            }) => (columns.iter().zip(values.iter()).collect(), true),
-            spec::MergeClause::Matched(spec::MergeMatchedClause {
-                action: spec::MergeMatchedAction::UpdateAll,
-                ..
-            })
-            | spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
-                action: spec::MergeNotMatchedByTargetAction::InsertAll,
-                ..
-            }) if !expanded_star => {
-                let star_kind = MergeAssignmentKind::Star {
-                    update: matches!(clause, spec::MergeClause::Matched(_)),
-                    insert: has_insert_star,
-                };
-                resolve_merge_star_fields(
-                    fields,
-                    source_schema,
-                    source_names,
-                    true,
-                    Some((target_schema.as_ref(), star_kind)),
-                    config,
-                )?;
-                expanded_star = true;
-                continue;
-            }
-            _ => continue,
-        };
+        let (assignments, is_insert): (Vec<(Vec<String>, ExpressionId)>, bool) =
+            match (clause.kind, &clause.action) {
+                (MergeClauseKind::Matched, MergeActionKind::UpdateSet(assignments)) => {
+                    let mut out = Vec::with_capacity(assignments.len());
+                    for a in assignments {
+                        out.push((symbols_to_strings(graph, &a.target_column)?, a.value));
+                    }
+                    (out, false)
+                }
+                (
+                    MergeClauseKind::NotMatchedByTarget,
+                    MergeActionKind::InsertColumns { columns, values },
+                ) => {
+                    let mut out = Vec::with_capacity(columns.len());
+                    for (col_syms, &val_id) in columns.iter().zip(values.iter()) {
+                        out.push((symbols_to_strings(graph, col_syms)?, val_id));
+                    }
+                    (out, true)
+                }
+                (MergeClauseKind::Matched, MergeActionKind::UpdateAll)
+                | (MergeClauseKind::NotMatchedByTarget, MergeActionKind::InsertAll)
+                    if !expanded_star =>
+                {
+                    let star_kind = MergeAssignmentKind::Star {
+                        update: clause.kind == MergeClauseKind::Matched,
+                        insert: has_insert_star,
+                    };
+                    resolve_merge_star_fields(
+                        fields,
+                        source_schema,
+                        source_names,
+                        true,
+                        Some((target_schema.as_ref(), star_kind)),
+                        config,
+                    )?;
+                    expanded_star = true;
+                    continue;
+                }
+                _ => continue,
+            };
 
-        for (key, value) in assignments {
+        for (key_parts, value_id) in assignments {
             let (column, path, _) = merge_update_target(
-                key,
+                &key_parts,
                 target_alias,
                 target_table_name,
                 parsed_target_identifier,
@@ -4932,11 +4810,11 @@ async fn collect_merge_changes(
                 .find(|f| merge_names_equal(f.name(), &column, config.case_sensitive))
                 .and_then(|f| merge_nested_type(f, &path, config.case_sensitive))
                 .is_some();
-            let reference = match value {
-                spec::Expr::Alias { expr, .. } => expr.as_ref(),
-                _ => value,
+            let reference = match graph.expression(value_id).map(|e| &e.kind) {
+                Some(ExpressionKind::Alias(a)) => a.expression,
+                _ => value_id,
             };
-            if target_exists && !is_merge_schema_proposal_expr(reference) {
+            if target_exists && !is_merge_schema_proposal_expr_in_graph(graph, reference) {
                 continue;
             }
             let scope_schemas: Vec<&arrow_schema::Schema> = if is_insert {
@@ -4944,7 +4822,12 @@ async fn collect_merge_changes(
             } else {
                 vec![target_schema.as_ref(), source_schema.as_ref()]
             };
-            if is_default_column_assignment(value, &scope_schemas, config.case_sensitive) {
+            if is_default_column_expr_in_graph(
+                graph,
+                value_id,
+                &scope_schemas,
+                config.case_sensitive,
+            ) {
                 if !target_exists {
                     let full_name = std::iter::once(column.as_str())
                         .chain(path.iter().map(String::as_str))
@@ -4956,16 +4839,24 @@ async fn collect_merge_changes(
                 }
                 continue;
             }
-            if spec_expr_contains_unshadowed_default(value, &scope_schemas, config.case_sensitive) {
+            if graph_expr_contains_unshadowed_default(
+                graph,
+                value_id,
+                &scope_schemas,
+                config.case_sensitive,
+            ) {
                 return Err(PlanServiceError::InvalidInput(
                     "DEFAULT can only be used as a standalone expression, not inside a complex expression"
                         .to_string(),
                 ));
             }
+            let value_frag = graph
+                .extract_expression_fragment(&[value_id], None, Vec::new())
+                .map_err(PlanBackendError::from)?;
             let resolved_value = if is_insert {
-                resolve_scoped_merge_expr_in_op(
+                resolve_scoped_merge_expr_fragment_in_op(
                     parent_op,
-                    value,
+                    &value_frag,
                     None,
                     source_schema,
                     source_column_aliases,
@@ -4975,9 +4866,9 @@ async fn collect_merge_changes(
                 )
                 .await
             } else {
-                resolve_scoped_merge_expr_in_op(
+                resolve_scoped_merge_expr_fragment_in_op(
                     parent_op,
-                    value,
+                    &value_frag,
                     Some(target_schema),
                     source_schema,
                     source_column_aliases,
@@ -4992,13 +4883,13 @@ async fn collect_merge_changes(
                 Err(_) if target_exists => continue,
                 Err(err) => return Err(err),
             };
-            let requested = extract_spec_requested_path(reference);
+            let requested = extract_graph_requested_path(graph, reference);
             evolve_merge_assignment(
                 fields,
                 &column,
                 &path,
                 &resolved_value,
-                key.parts(),
+                &key_parts,
                 requested.as_deref(),
                 target_schema,
                 source_schema,
@@ -5017,7 +4908,7 @@ fn evolve_merge_assignment(
     column: &str,
     path: &[String],
     value: &datafusion_expr::Expr,
-    requested_key: &[spec::Identifier],
+    requested_key: &[String],
     requested: Option<&[String]>,
     target_schema: &arrow_schema::Schema,
     source_schema: &arrow_schema::Schema,
@@ -5048,7 +4939,7 @@ fn evolve_merge_assignment(
         else {
             return None;
         };
-        let key = requested_key_iter.next()?.as_ref();
+        let key = requested_key_iter.next()?.as_str();
         exact_target &= key == part;
         let req_part = requested_iter.next().map_or(name.as_str(), String::as_str);
         (function.func.inner().is::<GetFieldFunc>()
@@ -5056,7 +4947,7 @@ fn evolve_merge_assignment(
             && merge_names_equal(name, part, case_sensitive))
         .then_some(child)
     });
-    let root = requested_key_iter.next().map_or(column, |p| p.as_ref());
+    let root = requested_key_iter.next().map_or(column, String::as_str);
     exact_target &= root == column;
     let source_index = match source {
         Some(datafusion_expr::Expr::Column(src_col)) => source_column_aliases
@@ -5758,12 +5649,12 @@ fn disambiguate_merge_unqualified_columns_in_graph(
     Ok(())
 }
 
-/// Resolves a scoped MERGE or REPLACE ON expression inside `parent_op` (inheriting its captured
-/// `EvaluationContext` and `CatalogLookupState`) against either source-only (`target_schema == None`)
-/// or target + source schemas.
-pub(crate) async fn resolve_scoped_merge_expr_in_op(
+/// Resolves a portable `ExpressionFragment` for MERGE or REPLACE ON inside `parent_op`
+/// (inheriting its captured `EvaluationContext` and `CatalogLookupState`) against either
+/// source-only (`target_schema == None`) or target + source schemas.
+pub(crate) async fn resolve_scoped_merge_expr_fragment_in_op(
     parent_op: &PlanningOperation,
-    expr: &spec::Expr,
+    fragment: &ExpressionFragment,
     target_schema: Option<&Arc<arrow_schema::Schema>>,
     source_schema: &Arc<arrow_schema::Schema>,
     source_column_aliases: &[(String, String)],
@@ -5810,8 +5701,15 @@ pub(crate) async fn resolve_scoped_merge_expr_in_op(
             )?;
             (source, None, DmlExprScope::Target, None)
         };
-    let (mut graph, origins, expr_id) =
-        translate_expr_into_graph(graph, OriginMap::new(), &mut op.catalog_state, expr, None)?;
+    let imported = graph
+        .import_expression_fragment(fragment, &[], None)
+        .map_err(PlanBackendError::from)?;
+    let Some(&expr_id) = imported.first() else {
+        return Err(PlanServiceError::InvalidInput(
+            "empty MERGE expression fragment".to_string(),
+        ));
+    };
+    let origins = OriginMap::new();
     if let (Some(tgt_schema), Some(src_pid)) = (target_schema, source_plan_id) {
         disambiguate_merge_unqualified_columns_in_graph(
             &mut graph,
@@ -5918,33 +5816,6 @@ pub(crate) async fn resolve_scoped_merge_expr_in_op(
             "{label} cannot be lowered to DataFusion expression"
         ))
     })
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) async fn resolve_scoped_merge_expr(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    expr: &spec::Expr,
-    target_schema: &Arc<arrow_schema::Schema>,
-    source_schema: &Arc<arrow_schema::Schema>,
-    source_column_aliases: &[(String, String)],
-    target_alias: Option<&str>,
-    source_alias: Option<&str>,
-    source_plan_id: Option<i64>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let op = PlanningOperation::new(context, config, kernels);
-    resolve_scoped_merge_expr_in_op(
-        &op,
-        expr,
-        Some(target_schema),
-        source_schema,
-        source_column_aliases,
-        target_alias,
-        source_alias,
-        source_plan_id,
-    )
-    .await
 }
 
 fn split_merge_on_predicates(
@@ -6356,9 +6227,10 @@ fn validate_delta_check_builtin_name(name: &str, constraint_name: &str) -> PlanS
     }
 }
 
-fn validate_check_spec_expr(
+pub(crate) fn validate_check_graph_expr(
     context: &SessionContext,
-    expr: &spec::Expr,
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
     constraint_name: &str,
     table_columns: &[String],
     lambda_params: &[String],
@@ -6373,54 +6245,51 @@ fn validate_check_spec_expr(
             a.eq_ignore_ascii_case(b)
         }
     };
-    match expr {
-        spec::Expr::Between { .. } => Err(PlanServiceError::InvalidInput(format!(
+    let Some(expr) = graph.expression(expr_id) else {
+        return Ok(());
+    };
+    match &expr.kind {
+        ExpressionKind::Between(_) => Err(PlanServiceError::InvalidInput(format!(
             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use BETWEEN"
         ))),
-        spec::Expr::SimilarTo { .. } => Err(PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use SIMILAR TO"
-        ))),
-        spec::Expr::Window { .. }
-        | spec::Expr::ScalarSubquery { .. }
-        | spec::Expr::Exists { .. }
-        | spec::Expr::InSubquery { .. }
-        | spec::Expr::Subquery { .. } => Err(PlanServiceError::InvalidInput(format!(
+        ExpressionKind::Like(like) if like.is_similar_to => {
+            Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use SIMILAR TO"
+            )))
+        }
+        ExpressionKind::Window(_)
+        | ExpressionKind::ScalarSubquery { .. }
+        | ExpressionKind::Exists { .. }
+        | ExpressionKind::InSubquery { .. } => Err(PlanServiceError::InvalidInput(format!(
             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use windows or subqueries"
         ))),
-        spec::Expr::UnresolvedFunction(f) => {
-            if let [single] = f.function_name.parts() {
-                let raw = single.as_ref();
-                let lower = raw.to_ascii_lowercase();
-                if context.udf(&lower).is_ok() || context.udf(raw).is_ok() {
+        ExpressionKind::FunctionCall(call) => {
+            if let Deferred::Pending(syntax) = &call.function {
+                if let [single] = syntax.name.as_slice() {
+                    let raw = graph.symbols().get(*single).unwrap_or("");
+                    let lower = raw.to_ascii_lowercase();
+                    if context.udf(&lower).is_ok() || context.udf(raw).is_ok() {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use a user-defined function"
+                        )));
+                    }
+                    if context.udaf(&lower).is_ok() || context.udaf(raw).is_ok() {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use an aggregate"
+                        )));
+                    }
+                    validate_delta_check_builtin_name(raw, constraint_name)?;
+                } else {
                     return Err(PlanServiceError::InvalidInput(format!(
-                        "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use a user-defined function"
+                        "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use qualified function"
                     )));
                 }
-                if context.udaf(&lower).is_ok() || context.udaf(raw).is_ok() {
-                    return Err(PlanServiceError::InvalidInput(format!(
-                        "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use an aggregate"
-                    )));
-                }
-                validate_delta_check_builtin_name(raw, constraint_name)?;
-            } else {
-                return Err(PlanServiceError::InvalidInput(format!(
-                    "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use qualified function"
-                )));
             }
-            for arg in &f.arguments {
-                validate_check_spec_expr(
+            for arg in &call.arguments {
+                validate_check_graph_expr(
                     context,
-                    arg,
-                    constraint_name,
-                    table_columns,
-                    lambda_params,
-                    case_sensitive,
-                )?;
-            }
-            for (_, arg) in &f.named_arguments {
-                validate_check_spec_expr(
-                    context,
-                    arg,
+                    graph,
+                    arg.expression,
                     constraint_name,
                     table_columns,
                     lambda_params,
@@ -6429,9 +6298,10 @@ fn validate_check_spec_expr(
             }
             Ok(())
         }
-        spec::Expr::UnresolvedAttribute { name, .. } => {
-            if let [single] = name.parts() {
-                let raw = single.as_ref();
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+            if u.qualifier.is_empty()
+                && let Some(raw) = graph.symbols().get(u.name)
+            {
                 let in_lambda = lambda_params.iter().any(|p| name_matches(p, raw));
                 let in_table = table_columns.iter().any(|c| name_matches(c, raw));
                 if !in_lambda && !in_table {
@@ -6455,55 +6325,33 @@ fn validate_check_spec_expr(
             }
             Ok(())
         }
-        spec::Expr::LambdaFunction {
-            function,
-            arguments,
-        } => {
+        ExpressionKind::Lambda(lambda) => {
             let mut next_params = lambda_params.to_vec();
-            for arg in arguments {
-                if let [single] = arg.name.parts() {
-                    next_params.push(single.as_ref().to_string());
+            for p in &lambda.parameters {
+                if let Some(&last_sym) = p.name.last()
+                    && let Some(name) = graph.symbols().get(last_sym)
+                {
+                    next_params.push(name.to_string());
                 }
             }
-            validate_check_spec_expr(
+            validate_check_graph_expr(
                 context,
-                function,
+                graph,
+                lambda.body,
                 constraint_name,
                 table_columns,
                 &next_params,
                 case_sensitive,
             )
         }
-        spec::Expr::Alias { expr, .. }
-        | spec::Expr::Cast { expr, .. }
-        | spec::Expr::IsNull(expr)
-        | spec::Expr::IsNotNull(expr)
-        | spec::Expr::IsTrue(expr)
-        | spec::Expr::IsNotTrue(expr)
-        | spec::Expr::IsFalse(expr)
-        | spec::Expr::IsNotFalse(expr)
-        | spec::Expr::IsUnknown(expr)
-        | spec::Expr::IsNotUnknown(expr) => validate_check_spec_expr(
-            context,
-            expr,
-            constraint_name,
-            table_columns,
-            lambda_params,
-            case_sensitive,
-        ),
-        spec::Expr::InList { expr, list, .. } => {
-            validate_check_spec_expr(
-                context,
-                expr,
-                constraint_name,
-                table_columns,
-                lambda_params,
-                case_sensitive,
-            )?;
-            for item in list {
-                validate_check_spec_expr(
+        _ => {
+            let mut children = Vec::new();
+            expr.push_children(&mut children);
+            for child in children {
+                validate_check_graph_expr(
                     context,
-                    item,
+                    graph,
+                    child,
                     constraint_name,
                     table_columns,
                     lambda_params,
@@ -6512,102 +6360,19 @@ fn validate_check_spec_expr(
             }
             Ok(())
         }
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            validate_check_spec_expr(
-                context,
-                child,
-                constraint_name,
-                table_columns,
-                lambda_params,
-                case_sensitive,
-            )?;
-            validate_check_spec_expr(
-                context,
-                extraction,
-                constraint_name,
-                table_columns,
-                lambda_params,
-                case_sensitive,
-            )
-        }
-        _ => Ok(()),
     }
 }
 
-fn find_unsupported_check_spec_expr(expr: &spec::Expr) -> Option<&'static str> {
-    match expr {
-        spec::Expr::Between { .. } => Some("BETWEEN"),
-        spec::Expr::SimilarTo { .. } => Some("SIMILAR TO"),
-        spec::Expr::UnresolvedFunction(f) => f
-            .arguments
-            .iter()
-            .find_map(find_unsupported_check_spec_expr),
-        spec::Expr::Alias { expr, .. }
-        | spec::Expr::Cast { expr, .. }
-        | spec::Expr::IsNull(expr)
-        | spec::Expr::IsNotNull(expr)
-        | spec::Expr::IsTrue(expr)
-        | spec::Expr::IsNotTrue(expr)
-        | spec::Expr::IsFalse(expr)
-        | spec::Expr::IsNotFalse(expr)
-        | spec::Expr::IsUnknown(expr)
-        | spec::Expr::IsNotUnknown(expr) => find_unsupported_check_spec_expr(expr),
-        spec::Expr::InList { expr, list, .. } => find_unsupported_check_spec_expr(expr)
-            .or_else(|| list.iter().find_map(find_unsupported_check_spec_expr)),
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            find_unsupported_check_spec_expr(child)
-                .or_else(|| find_unsupported_check_spec_expr(extraction))
-        }
-        spec::Expr::LambdaFunction { function, .. } => find_unsupported_check_spec_expr(function),
-        _ => None,
-    }
-}
-
-pub(crate) async fn resolve_delta_check_expression(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+pub(crate) fn validate_resolved_delta_check_df_expr(
     name: &str,
     source: &str,
-    expression: &spec::Expr,
+    expr: &datafusion_expr::Expr,
     schema: &Arc<arrow_schema::Schema>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
+) -> PlanServiceResult<()> {
     use datafusion_common::tree_node::TreeNode;
     use datafusion_expr::{Expr, ExprSchemable};
     use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 
-    if let Some(kind) = find_unsupported_check_spec_expr(expression) {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use {kind}"
-        )));
-    }
-    let table_column_names: Vec<String> =
-        schema.fields().iter().map(|f| f.name().clone()).collect();
-    validate_check_spec_expr(
-        context,
-        expression,
-        name,
-        &table_column_names,
-        &[],
-        config.case_sensitive,
-    )?;
-    let mut check_config = config.clone();
-    check_config.enable_predicate_simplification = false;
-    let expr = resolve_row_level_expr(
-        context,
-        &check_config,
-        kernels,
-        expression,
-        schema,
-        None,
-        None,
-    )
-    .await
-    .map_err(|err| {
-        PlanServiceError::InvalidInput(format!(
-            "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {err}"
-        ))
-    })?;
     let df_schema = datafusion_common::DFSchema::try_from(schema.as_ref().clone())?;
     let data_type = expr.get_type(&df_schema)?;
     if data_type != DataType::Boolean {
@@ -6653,39 +6418,88 @@ pub(crate) async fn resolve_delta_check_expression(
             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
         )));
     }
+    Ok(())
+}
+
+pub(crate) async fn resolve_delta_check_expression_from_fragment(
+    op: &PlanningOperation,
+    name: &str,
+    source: &str,
+    fragment: &ExpressionFragment,
+    catalog_override: Option<CatalogLookupState>,
+    schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    let preview_graph = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
+    let table_column_names: Vec<String> =
+        schema.fields().iter().map(|f| f.name().clone()).collect();
+    if let Some(&root_expr) = fragment.roots.first() {
+        validate_check_graph_expr(
+            &op.context,
+            &preview_graph,
+            root_expr,
+            name,
+            &table_column_names,
+            &[],
+            op.config.case_sensitive,
+        )?;
+    }
+    let mut check_op = op.child_with_pinned_resources();
+    check_op.config.enable_predicate_simplification = false;
+    let (expr, is_volatile) =
+        resolve_row_level_expr_fragment(&check_op, fragment, catalog_override, schema, None, None)
+            .await
+            .map_err(|err| {
+                PlanServiceError::InvalidInput(format!(
+                    "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {err}"
+                ))
+            })?;
+    if is_volatile {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+        )));
+    }
+    validate_resolved_delta_check_df_expr(name, source, &expr, schema)?;
     Ok(expr)
 }
 
 pub(crate) async fn resolve_delta_check_constraints(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     constraints: Vec<DeltaCheckConstraint>,
     schema: &Arc<arrow_schema::Schema>,
     partition_columns: &[String],
 ) -> PlanServiceResult<Vec<DeltaCheckConstraintExpr>> {
     let mut out = Vec::with_capacity(constraints.len());
     for constraint in constraints {
-        let ast =
-            sail_sql_analyzer::parser::parse_expression(&constraint.expression).map_err(|e| {
-                PlanServiceError::InvalidInput(format!(
-                    "failed to parse Delta CHECK constraint `{}` expression `{}`: {e}",
-                    constraint.name, constraint.expression
-                ))
+        let mut child_catalog = op.catalog_state.clone();
+        let fragment = op
+            .require_sql_frontend()?
+            .translate_sql_expr(
+                &constraint.expression,
+                op.plan_context(),
+                &mut child_catalog,
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("subquery")
+                    || msg.to_ascii_lowercase().contains("subqueries")
+                {
+                    PlanServiceError::InvalidInput(format!(
+                        "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{}` cannot use windows or subqueries",
+                        constraint.name
+                    ))
+                } else {
+                    PlanServiceError::InvalidInput(format!(
+                        "failed to analyze Delta CHECK constraint `{}` expression `{}`: {msg}",
+                        constraint.name, constraint.expression
+                    ))
+                }
             })?;
-        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to analyze Delta CHECK constraint `{}` expression `{}`: {e}",
-                constraint.name, constraint.expression
-            ))
-        })?;
-        let expr = resolve_delta_check_expression(
-            context,
-            config,
-            Arc::clone(&kernels),
+        let expr = resolve_delta_check_expression_from_fragment(
+            op,
             &constraint.name,
             &constraint.expression,
-            &spec_expr,
+            &fragment,
+            Some(child_catalog),
             schema,
         )
         .await?;
@@ -6693,7 +6507,7 @@ pub(crate) async fn resolve_delta_check_constraints(
             expr,
             schema.as_ref(),
             partition_columns,
-            config.case_sensitive,
+            op.config.case_sensitive,
         )?;
         out.push(DeltaCheckConstraintExpr {
             name: constraint.name,
@@ -6750,9 +6564,7 @@ fn rewrite_expr_for_string_partition_normalization(
 }
 
 pub(crate) async fn resolve_delta_generated_column_exprs(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<Vec<(String, datafusion_expr::Expr)>> {
     let mut out = Vec::new();
@@ -6763,35 +6575,25 @@ pub(crate) async fn resolve_delta_generated_column_exprs(
         else {
             continue;
         };
-        let ast = sail_sql_analyzer::parser::parse_expression(&gen_sql).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to parse generation expression `{gen_sql}`: {e}"
-            ))
-        })?;
-        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to analyze generation expression `{gen_sql}`: {e}"
-            ))
-        })?;
-        let resolved = resolve_row_level_expr(
-            context,
-            config,
-            Arc::clone(&kernels),
-            &spec_expr,
-            schema,
-            None,
-            None,
-        )
-        .await?;
+        let mut child_catalog = op.catalog_state.clone();
+        let fragment = op
+            .require_sql_frontend()?
+            .translate_sql_expr(&gen_sql, op.plan_context(), &mut child_catalog)
+            .map_err(|e| {
+                PlanServiceError::InvalidInput(format!(
+                    "failed to analyze generation expression `{gen_sql}`: {e}"
+                ))
+            })?;
+        let (resolved, _) =
+            resolve_row_level_expr_fragment(op, &fragment, Some(child_catalog), schema, None, None)
+                .await?;
         out.push((field.name().clone(), resolved));
     }
     Ok(out)
 }
 
 pub(crate) async fn resolve_merge_default_column_exprs(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<Vec<(String, datafusion_expr::Expr)>> {
     let empty_schema = Arc::new(arrow_schema::Schema::empty());
@@ -6805,21 +6607,19 @@ pub(crate) async fn resolve_merge_default_column_exprs(
         let Some(default_sql) = features.current_default() else {
             continue;
         };
-        let ast = sail_sql_analyzer::parser::parse_expression(&default_sql).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to parse DEFAULT expression `{default_sql}`: {e}"
-            ))
-        })?;
-        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
-            PlanServiceError::InvalidInput(format!(
-                "failed to analyze DEFAULT expression `{default_sql}`: {e}"
-            ))
-        })?;
-        let resolved = resolve_row_level_expr(
-            context,
-            config,
-            Arc::clone(&kernels),
-            &spec_expr,
+        let mut child_catalog = op.catalog_state.clone();
+        let fragment = op
+            .require_sql_frontend()?
+            .translate_sql_expr(&default_sql, op.plan_context(), &mut child_catalog)
+            .map_err(|e| {
+                PlanServiceError::InvalidInput(format!(
+                    "failed to analyze DEFAULT expression `{default_sql}`: {e}"
+                ))
+            })?;
+        let (resolved, _) = resolve_row_level_expr_fragment(
+            op,
+            &fragment,
+            Some(child_catalog),
             &empty_schema,
             None,
             None,
@@ -6830,11 +6630,58 @@ pub(crate) async fn resolve_merge_default_column_exprs(
     Ok(out)
 }
 
+/// Builds a portable `ExpressionFragment` representing `raise_error(<message>)` (internal system
+/// call) without touching Sail spec.
+pub(crate) fn build_raise_error_fragment(
+    plan_context: sail_plan_core::graph::PlanContext,
+    message: &str,
+) -> PlanServiceResult<ExpressionFragment> {
+    let mut graph = PlanGraph::from_empty(plan_context, false, Origin::none());
+    let utf8_ty = graph
+        .add_data_type(sail_plan_core::graph::DataType::Utf8)
+        .map_err(PlanBackendError::from)?;
+    let msg_sym = graph
+        .intern_symbol(message)
+        .map_err(PlanBackendError::from)?;
+    let msg_val = graph
+        .add_value(Value::Utf8(msg_sym))
+        .map_err(PlanBackendError::from)?;
+    let msg_expr = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Literal(sail_plan_core::graph::TypedValue {
+                data_type: utf8_ty,
+                value: Some(msg_val),
+            }),
+            Origin::none(),
+        ))
+        .map_err(PlanBackendError::from)?;
+    let fn_sym = graph
+        .intern_symbol("raise_error")
+        .map_err(PlanBackendError::from)?;
+    let call_expr = graph
+        .build_named_call(
+            vec![fn_sym],
+            vec![CallArgument {
+                name: None,
+                expression: msg_expr,
+            }],
+            false,
+            false,
+            Some(true),
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        )
+        .map_err(PlanBackendError::from)?;
+    Ok(graph
+        .extract_expression_fragment(&[call_expr], None, Vec::new())
+        .map_err(PlanBackendError::from)?)
+}
+
 pub(crate) async fn apply_delta_check_constraints_physical(
-    context: &SessionContext,
+    op: &PlanningOperation,
     state: &SessionState,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
     input: Arc<dyn ExecutionPlan>,
     constraints: &[DeltaCheckConstraintExpr],
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -6864,30 +6711,12 @@ pub(crate) async fn apply_delta_check_constraints_physical(
                 constraint.expression
             ),
         };
-        let raise_spec = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-            function_name: spec::ObjectName::bare("raise_error"),
-            arguments: vec![spec::Expr::Literal(spec::Literal::Utf8 {
-                value: Some(message),
-            })],
-            named_arguments: Vec::new(),
-            is_distinct: false,
-            is_user_defined_function: false,
-            is_internal: Some(true),
-            ignore_nulls: None,
-            filter: None,
-            order_by: None,
-        });
-        let raise_expr = resolve_row_level_expr(
-            context,
-            config,
-            Arc::clone(&kernels),
-            &raise_spec,
-            &empty_schema,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
+        let raise_frag = build_raise_error_fragment(op.plan_context(), &message)
+            .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
+        let (raise_expr, _) =
+            resolve_row_level_expr_fragment(op, &raise_frag, None, &empty_schema, None, None)
+                .await
+                .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
         validation = when(Expr::IsTrue(Box::new(constraint.expr.clone())), validation)
             .otherwise(raise_expr)?;
     }

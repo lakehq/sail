@@ -1,39 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_common::spec;
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument,
-    CaseExpression, CastNaming, ColumnReference, Command, CommandEffect, CommandKind, DataType,
-    DataTypeId, Deferred, DmlAssignment, DmlCommand, Empty, Expression, ExpressionId,
-    ExpressionKind, Field, Filter, GroupingSetExpr, Hint, InListExpression, IntervalUnit, Join,
-    JoinCriteriaSyntax, JoinDataType, JoinKind, LambdaExpression, LambdaId, LambdaParam,
-    LateralJoin, LikeExpression, Limit, LocalRelation, MergeActionKind, MergeClause,
-    MergeClauseKind, Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax,
-    PivotValueSyntax, PlanContext, PlanGraph, PlanIdScope, PlanRoot, Project, Range, Relation,
-    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, Sample,
-    SampleFraction, Scan, Schema, SelectItem, SetOpKind, SetOperation, SnapshotSelector, Sort,
-    SortOrderExpr, SourceOption, SourceSyntax, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp,
-    SymbolId, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
-    UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value,
-    ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
-    WindowFrame, WindowFrameBoundary, WindowFrameKind, WindowSpec, WithCtes, WithParameters,
-    WithRelations,
+    CaseExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, DmlAssignment,
+    Empty, Expression, ExpressionId, ExpressionKind, Field, Filter, GroupingSetExpr, Hint,
+    InListExpression, IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType, JoinKind,
+    LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression, Limit, LocalRelation,
+    Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax, PivotValueSyntax,
+    PlanContext, PlanGraph, PlanIdScope, Project, Range, Relation, RelationExtension, RelationId,
+    RelationKind, Repartition, RepartitionKind, Sample, SampleFraction, Scan, Schema, SelectItem,
+    SetOpKind, SetOperation, SnapshotSelector, Sort, SortOrderExpr, SourceOption, SourceSyntax,
+    SubqueryAlias, SubqueryRefKind, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail,
+    TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
+    UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value, ValueReplacement, Values,
+    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
+    WindowFrameKind, WindowSpec, WithCtes, WithParameters, WithRelations,
 };
 
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::operation::CatalogLookupState;
-
-/// Inline Arrow IPC payload or explicit schema carried by a `LocalRelation` node.
-#[derive(Debug, Clone)]
-pub struct LocalRelationPayload {
-    pub data: Option<Vec<u8>>,
-    pub schema: Option<spec::Schema>,
-}
+use crate::operation::{
+    CatalogLookupState, HostExtension, HostInlineUdf, HostLocalRelation, HostTableUdf, HostUdfKind,
+};
 
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type
 /// translator.
-pub(crate) fn spec_data_type_to_arrow(
+pub(super) fn spec_data_type_to_arrow(
     data_type: &spec::DataType,
 ) -> PlanServiceResult<arrow_schema::DataType> {
     let mut catalog_state = CatalogLookupState::new();
@@ -51,9 +46,171 @@ pub(crate) fn spec_data_type_to_arrow(
     )?)
 }
 
+pub(super) fn convert_host_inline_udf(
+    udf: &spec::CommonInlineUserDefinedFunction,
+) -> PlanServiceResult<HostInlineUdf> {
+    let kind = match &udf.function {
+        spec::FunctionDefinition::PythonUdf {
+            output_type,
+            eval_type,
+            command,
+            python_version,
+            ..
+        } => HostUdfKind::Python {
+            output_type: spec_data_type_to_arrow(output_type)?,
+            eval_type: *eval_type,
+            command: command.clone(),
+            python_version: python_version.clone(),
+        },
+        other => HostUdfKind::Unsupported {
+            description: format!("{other:?}"),
+        },
+    };
+    Ok(HostInlineUdf {
+        function_name: udf.function_name.as_ref().to_string(),
+        deterministic: udf.deterministic,
+        is_distinct: udf.is_distinct,
+        kind,
+    })
+}
+
+pub(super) fn convert_host_table_udf(
+    udtf: &spec::CommonInlineUserDefinedTableFunction,
+    plan_context: PlanContext,
+) -> PlanServiceResult<HostTableUdf> {
+    let spec::TableFunctionDefinition::PythonUdtf {
+        return_type,
+        eval_type,
+        command,
+        python_version,
+    } = &udtf.function;
+    let arrow_return_type = return_type
+        .as_ref()
+        .map(|dt| {
+            let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+                session_timezone: Arc::from("UTC"),
+                default_timestamp_ltz: true,
+                use_large_var_types: false,
+            };
+            resolver
+                .resolve_data_type(dt)
+                .map_err(PlanServiceError::from)
+        })
+        .transpose()?;
+    let mut arguments = Vec::with_capacity(udtf.arguments.len());
+    for arg in &udtf.arguments {
+        let (key, expr) = match arg {
+            spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
+            other => (None, other),
+        };
+        let mut tmp_catalog = CatalogLookupState::new();
+        let base_graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
+        let (graph, _origins, expr_id) =
+            translate_expr_into_graph(base_graph, OriginMap::new(), &mut tmp_catalog, expr, None)?;
+        let fragment = graph
+            .extract_expression_fragment(&[expr_id], None, Vec::new())
+            .map_err(|e| PlanServiceError::Backend(e.into()))?;
+        arguments.push((key, fragment));
+    }
+    Ok(HostTableUdf {
+        function_name: udtf.function_name.as_ref().to_string(),
+        deterministic: udtf.deterministic,
+        return_type: arrow_return_type,
+        eval_type: *eval_type,
+        command: command.clone(),
+        python_version: python_version.clone(),
+        arguments,
+    })
+}
+
+fn convert_host_local_relation(
+    data: &Option<Vec<u8>>,
+    schema: &Option<spec::Schema>,
+    plan_context: &PlanContext,
+) -> PlanServiceResult<HostLocalRelation> {
+    let arrow_schema = schema
+        .as_ref()
+        .map(|spec_schema| {
+            let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(
+                &plan_context.semantic.session_timezone,
+            );
+            let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+                session_timezone: Arc::from(tz_label.as_ref()),
+                default_timestamp_ltz: !plan_context.semantic.default_timestamp_type_ntz,
+                use_large_var_types: false,
+            };
+            resolver
+                .resolve_schema(spec_schema.clone())
+                .map(Arc::new)
+                .map_err(PlanServiceError::from)
+        })
+        .transpose()?;
+    Ok(HostLocalRelation {
+        data: data.clone(),
+        schema: arrow_schema,
+    })
+}
+
+fn convert_host_extension(
+    node: &spec::QueryNode,
+    kind_label: &str,
+    plan_context: PlanContext,
+) -> PlanServiceResult<HostExtension> {
+    match node {
+        spec::QueryNode::CachedRemoteRelation { relation_id } => {
+            Ok(HostExtension::CachedRemoteRelation {
+                relation_id: relation_id.clone(),
+            })
+        }
+        spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => Ok(
+            HostExtension::InlineUdtf(convert_host_table_udf(udtf, plan_context)?),
+        ),
+        spec::QueryNode::MapPartitions { function, .. } => {
+            let udf = match &function.function {
+                spec::FunctionDefinition::PythonUdf {
+                    output_type,
+                    eval_type,
+                    command,
+                    python_version,
+                    ..
+                } => {
+                    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+                        session_timezone: Arc::from("UTC"),
+                        default_timestamp_ltz: true,
+                        use_large_var_types: true,
+                    };
+                    HostInlineUdf {
+                        function_name: function.function_name.as_ref().to_string(),
+                        deterministic: function.deterministic,
+                        is_distinct: function.is_distinct,
+                        kind: HostUdfKind::Python {
+                            output_type: resolver.resolve_data_type(output_type)?,
+                            eval_type: *eval_type,
+                            command: command.clone(),
+                            python_version: python_version.clone(),
+                        },
+                    }
+                }
+                other => HostInlineUdf {
+                    function_name: function.function_name.as_ref().to_string(),
+                    deterministic: function.deterministic,
+                    is_distinct: function.is_distinct,
+                    kind: HostUdfKind::Unsupported {
+                        description: format!("{other:?}"),
+                    },
+                },
+            };
+            Ok(HostExtension::MapPartitions { udf })
+        }
+        _ => Ok(HostExtension::Unsupported {
+            kind: kind_label.to_string(),
+        }),
+    }
+}
+
 /// Translates a standalone `spec::Expr` directly into an existing `PlanGraph`, registering any
 /// opaque inline UDFs or nested relations in `catalog_state`.
-pub(crate) fn translate_expr_into_graph(
+pub(super) fn translate_expr_into_graph(
     graph: PlanGraph,
     origins: OriginMap,
     catalog_state: &mut CatalogLookupState,
@@ -68,42 +225,6 @@ pub(crate) fn translate_expr_into_graph(
     };
     let expr_id = translator.translate_expression(expr, plan_id)?;
     Ok((translator.graph, translator.origins, expr_id))
-}
-
-/// Appends one `RelationKind::Project` translating `expressions` directly onto `input_rel` in
-/// `graph` without cloning or re-importing the existing subgraph.
-pub(crate) fn translate_project_onto_graph(
-    graph: PlanGraph,
-    catalog_state: &mut CatalogLookupState,
-    input_rel: RelationId,
-    expressions: &[spec::Expr],
-    plan_id: Option<i64>,
-) -> PlanServiceResult<PlanGraph> {
-    let mut translator = SpecTranslator {
-        graph,
-        origins: OriginMap::new(),
-        catalog_state,
-        next_lambda_id: 0,
-    };
-    let mut items = Vec::with_capacity(expressions.len());
-    for expr in expressions {
-        items.push(translator.translate_select_item(expr, plan_id)?);
-    }
-    let proj_id = translator
-        .graph
-        .add_relation_detached(Relation::new(
-            RelationKind::Project(Project {
-                input: input_rel,
-                items,
-            }),
-            Origin::none(),
-        ))
-        .map_err(sail_plan_backend::error::PlanBackendError::from)?;
-    translator
-        .graph
-        .set_relation_root(proj_id)
-        .map_err(sail_plan_backend::error::PlanBackendError::from)?;
-    Ok(translator.graph)
 }
 
 /// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and diagnostic `OriginMap`.
@@ -152,453 +273,52 @@ pub fn translate_query(
     translate_plan(&spec::Plan::Query(query.clone()), context)
 }
 
-struct SpecTranslator<'a> {
-    graph: PlanGraph,
-    origins: OriginMap,
-    catalog_state: &'a mut CatalogLookupState,
-    next_lambda_id: u32,
+pub(super) struct SpecTranslator<'a> {
+    pub(super) graph: PlanGraph,
+    pub(super) origins: OriginMap,
+    pub(super) catalog_state: &'a mut CatalogLookupState,
+    pub(super) next_lambda_id: u32,
 }
 
 impl SpecTranslator<'_> {
-    fn intern(&mut self, value: &str) -> PlanServiceResult<SymbolId> {
+    pub(super) fn intern(&mut self, value: &str) -> PlanServiceResult<SymbolId> {
         self.graph
             .intern_symbol(value)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn add_data_type(&mut self, data_type: DataType) -> PlanServiceResult<DataTypeId> {
+    pub(super) fn add_data_type(&mut self, data_type: DataType) -> PlanServiceResult<DataTypeId> {
         self.graph
             .add_data_type(data_type)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn add_relation(&mut self, relation: Relation) -> PlanServiceResult<RelationId> {
+    pub(super) fn add_relation(&mut self, relation: Relation) -> PlanServiceResult<RelationId> {
         self.graph
             .add_relation_detached(relation)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn add_expression(&mut self, expression: Expression) -> PlanServiceResult<ExpressionId> {
+    pub(super) fn add_expression(
+        &mut self,
+        expression: Expression,
+    ) -> PlanServiceResult<ExpressionId> {
         self.graph
             .add_expression(expression)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn alloc_site(&mut self) -> PlanServiceResult<sail_plan_core::graph::SiteId> {
+    pub(super) fn alloc_site(&mut self) -> PlanServiceResult<sail_plan_core::graph::SiteId> {
         self.graph
             .allocate_site_id()
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
     fn translate_command(&mut self, command: &spec::CommandPlan) -> PlanServiceResult<()> {
-        let plan_id = command.plan_id;
-        match &command.node {
-            spec::CommandNode::ShowString(show) => {
-                let origin = self.origins.record("ShowString", plan_id);
-                let input = self.translate_query(&show.input)?;
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::ShowString {
-                            input,
-                            num_rows: show.num_rows as u32,
-                            truncate: show.truncate as u32,
-                            vertical: show.vertical,
-                        },
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            spec::CommandNode::HtmlString(html) => {
-                let origin = self.origins.record("HtmlString", plan_id);
-                let input = self.translate_query(&html.input)?;
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::HtmlString {
-                            input,
-                            num_rows: html.num_rows as u32,
-                            truncate: html.truncate as u32,
-                        },
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            spec::CommandNode::Explain { input, .. } => {
-                let origin = self.origins.record("Explain", plan_id);
-                let target = match input.as_ref() {
-                    spec::Plan::Query(q) => PlanRoot::Relation(self.translate_query(q)?),
-                    spec::Plan::Command(c) => {
-                        self.translate_command(c)?;
-                        self.graph.root()
-                    }
-                };
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(CommandKind::Explain { target }, origin))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            spec::CommandNode::WithRelations { root, references } => {
-                if references.is_empty() {
-                    return self.translate_command(root);
-                }
-                if let spec::CommandNode::CreateTemporaryView {
-                    view,
-                    is_global,
-                    definition,
-                } = &root.node
-                {
-                    let mut wrapped_def = definition.clone();
-                    wrapped_def.input =
-                        Box::new(spec::QueryPlan::new(spec::QueryNode::WithRelations {
-                            root: wrapped_def.input,
-                            references: references.clone(),
-                        }));
-                    let rewritten =
-                        spec::CommandPlan::new(spec::CommandNode::CreateTemporaryView {
-                            view: view.clone(),
-                            is_global: *is_global,
-                            definition: wrapped_def,
-                        });
-                    return self.translate_command(&rewritten);
-                }
-                if let spec::CommandNode::MergeInto(merge) = &root.node {
-                    let mut wrapped = merge.clone();
-                    wrapped.source = match wrapped.source {
-                        spec::MergeSource::Query { input, alias } => spec::MergeSource::Query {
-                            input: Box::new(spec::QueryPlan::new(spec::QueryNode::WithRelations {
-                                root: input,
-                                references: references.clone(),
-                            })),
-                            alias,
-                        },
-                        spec::MergeSource::Table { name, alias } => {
-                            let read = spec::QueryPlan::new(spec::QueryNode::Read {
-                                read_type: spec::ReadType::NamedTable(Box::new(
-                                    spec::ReadNamedTable {
-                                        name,
-                                        temporal: None,
-                                        sample: None,
-                                        options: Vec::new(),
-                                    },
-                                )),
-                                is_streaming: false,
-                            });
-                            spec::MergeSource::Query {
-                                input: Box::new(spec::QueryPlan::new(
-                                    spec::QueryNode::WithRelations {
-                                        root: Box::new(read),
-                                        references: references.clone(),
-                                    },
-                                )),
-                                alias,
-                            }
-                        }
-                    };
-                    let rewritten = spec::CommandPlan::new(spec::CommandNode::MergeInto(wrapped));
-                    return self.translate_command(&rewritten);
-                }
-                let origin = self.origins.record("CommandWithRelations", plan_id);
-                let mut ref_rels = Vec::with_capacity(references.len());
-                for r in references {
-                    ref_rels.push((r.plan_id, self.translate_query(r)?));
-                }
-                self.translate_command(root)?;
-                if let PlanRoot::Command(cmd_id) = self.graph.root()
-                    && let Some(cmd) = self.graph.command(cmd_id).cloned()
-                {
-                    let mut inputs = Vec::new();
-                    cmd.push_input_relations(&mut inputs);
-                    let mut wrapped = Vec::with_capacity(inputs.len());
-                    for inp in inputs {
-                        let w = self.add_relation(Relation::new(
-                            RelationKind::WithRelations(WithRelations {
-                                root: inp,
-                                references: ref_rels.clone(),
-                            }),
-                            origin,
-                        ))?;
-                        wrapped.push(w);
-                    }
-                    if let Some(cmd_mut) = self.graph.command_mut(cmd_id) {
-                        match &mut cmd_mut.kind {
-                            CommandKind::ShowString { input, .. }
-                            | CommandKind::HtmlString { input, .. } => {
-                                if let Some(&w) = wrapped.first() {
-                                    *input = w;
-                                }
-                            }
-                            CommandKind::Action { inputs, .. } => {
-                                *inputs = wrapped;
-                            }
-                            CommandKind::Dml(dml) => match dml {
-                                DmlCommand::Delete { target, .. }
-                                | DmlCommand::Update { target, .. } => {
-                                    if let Some(&w) = wrapped.first() {
-                                        *target = w;
-                                    }
-                                }
-                                DmlCommand::Merge { target, source, .. } => {
-                                    if let Some(&t) = wrapped.first() {
-                                        *target = t;
-                                    }
-                                    if let Some(&s) = wrapped.get(1) {
-                                        *source = s;
-                                    }
-                                }
-                                DmlCommand::ScopedExpressions { .. } => {}
-                            },
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            spec::CommandNode::Delete {
-                table,
-                table_alias,
-                condition,
-            } => {
-                let origin = self.origins.record("Delete", plan_id);
-                let target = self.translate_dml_named_table(table, table_alias.as_ref(), origin)?;
-                let condition = condition
-                    .as_ref()
-                    .map(|c| self.translate_expression(&c.expr, plan_id))
-                    .transpose()?;
-                let site = self.alloc_site()?;
-                let payload_id = self
-                    .catalog_state
-                    .register_command_payload(command.node.clone());
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::Dml(DmlCommand::Delete {
-                            site,
-                            payload_id,
-                            target,
-                            condition,
-                        }),
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            spec::CommandNode::Update {
-                table,
-                table_alias,
-                assignments,
-                condition,
-            } => {
-                let origin = self.origins.record("Update", plan_id);
-                let target = self.translate_dml_named_table(table, table_alias.as_ref(), origin)?;
-                let condition = condition
-                    .as_ref()
-                    .map(|c| self.translate_expression(&c.expr, plan_id))
-                    .transpose()?;
-                let dml_assignments = self.translate_dml_assignments(assignments, plan_id)?;
-                let site = self.alloc_site()?;
-                let payload_id = self
-                    .catalog_state
-                    .register_command_payload(command.node.clone());
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::Dml(DmlCommand::Update {
-                            site,
-                            payload_id,
-                            target,
-                            condition,
-                            assignments: dml_assignments,
-                        }),
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            spec::CommandNode::MergeInto(merge) => {
-                let origin = self.origins.record("MergeInto", plan_id);
-                let target = self.translate_dml_named_table(
-                    &merge.target,
-                    merge.target_alias.as_ref(),
-                    origin,
-                )?;
-                let source = match &merge.source {
-                    spec::MergeSource::Table { name, alias } => {
-                        self.translate_dml_named_table(name, alias.as_ref(), origin)?
-                    }
-                    spec::MergeSource::Query { input, alias } => {
-                        let q = self.translate_query(input)?;
-                        if let Some(alias_id) = alias {
-                            let alias_sym = self.intern(alias_id.as_ref())?;
-                            self.add_relation(Relation::new(
-                                RelationKind::SubqueryAlias(SubqueryAlias {
-                                    input: q,
-                                    alias: alias_sym,
-                                    qualifier: Vec::new(),
-                                    columns: Vec::new(),
-                                }),
-                                origin,
-                            ))?
-                        } else {
-                            q
-                        }
-                    }
-                };
-                let match_condition =
-                    self.translate_expression(&merge.on_condition.expr, plan_id)?;
-                let mut clauses = Vec::with_capacity(merge.clauses.len());
-                for clause in &merge.clauses {
-                    let translated = match clause {
-                        spec::MergeClause::Matched(c) => {
-                            let cond = c
-                                .condition
-                                .as_ref()
-                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
-                                .transpose()?;
-                            let action = match &c.action {
-                                spec::MergeMatchedAction::Delete => MergeActionKind::Delete,
-                                spec::MergeMatchedAction::UpdateAll => MergeActionKind::UpdateAll,
-                                spec::MergeMatchedAction::UpdateSet(assignments) => {
-                                    MergeActionKind::UpdateSet(
-                                        self.translate_dml_assignments(assignments, plan_id)?,
-                                    )
-                                }
-                            };
-                            MergeClause {
-                                kind: MergeClauseKind::Matched,
-                                condition: cond,
-                                action,
-                            }
-                        }
-                        spec::MergeClause::NotMatchedByTarget(c) => {
-                            let cond = c
-                                .condition
-                                .as_ref()
-                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
-                                .transpose()?;
-                            let action = match &c.action {
-                                spec::MergeNotMatchedByTargetAction::InsertAll => {
-                                    MergeActionKind::InsertAll
-                                }
-                                spec::MergeNotMatchedByTargetAction::InsertColumns {
-                                    columns,
-                                    values,
-                                } => {
-                                    let mut col_syms = Vec::with_capacity(columns.len());
-                                    for col in columns {
-                                        let mut parts = Vec::with_capacity(col.parts().len());
-                                        for part in col.parts() {
-                                            parts.push(self.intern(part.as_ref())?);
-                                        }
-                                        col_syms.push(parts);
-                                    }
-                                    let mut val_exprs = Vec::with_capacity(values.len());
-                                    for val in values {
-                                        val_exprs.push(self.translate_expression(val, plan_id)?);
-                                    }
-                                    MergeActionKind::InsertColumns {
-                                        columns: col_syms,
-                                        values: val_exprs,
-                                    }
-                                }
-                            };
-                            MergeClause {
-                                kind: MergeClauseKind::NotMatchedByTarget,
-                                condition: cond,
-                                action,
-                            }
-                        }
-                        spec::MergeClause::NotMatchedBySource(c) => {
-                            let cond = c
-                                .condition
-                                .as_ref()
-                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
-                                .transpose()?;
-                            let action = match &c.action {
-                                spec::MergeNotMatchedBySourceAction::Delete => {
-                                    MergeActionKind::Delete
-                                }
-                                spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
-                                    MergeActionKind::UpdateSet(
-                                        self.translate_dml_assignments(assignments, plan_id)?,
-                                    )
-                                }
-                            };
-                            MergeClause {
-                                kind: MergeClauseKind::NotMatchedBySource,
-                                condition: cond,
-                                action,
-                            }
-                        }
-                    };
-                    clauses.push(translated);
-                }
-                let site = self.alloc_site()?;
-                let payload_id = self
-                    .catalog_state
-                    .register_command_payload(command.node.clone());
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::Dml(DmlCommand::Merge {
-                            site,
-                            payload_id,
-                            target,
-                            source,
-                            match_condition,
-                            clauses,
-                        }),
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-            other => {
-                let kind_label = command_kind_label(other);
-                let origin = self.origins.record(kind_label, plan_id);
-                let mut inputs = Vec::new();
-                for child_query in command_input_queries(other) {
-                    inputs.push(self.translate_query(child_query)?);
-                }
-                let site = self.alloc_site()?;
-                let kind_sym = self.intern(kind_label)?;
-                let payload_id = self.catalog_state.register_command_payload(other.clone());
-                let cmd_id = self
-                    .graph
-                    .add_command(Command::new(
-                        CommandKind::Action {
-                            site,
-                            kind: kind_sym,
-                            payload_id,
-                            inputs,
-                            declared_effect: command_declared_effect(other),
-                        },
-                        origin,
-                    ))
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-                self.graph
-                    .set_command_root(cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
-            }
-        }
-        Ok(())
+        self.translate_command_exhaustive(command)
     }
 
-    fn translate_dml_named_table(
+    pub(super) fn translate_dml_named_table(
         &mut self,
         table: &spec::ObjectName,
         alias: Option<&spec::Identifier>,
@@ -630,7 +350,7 @@ impl SpecTranslator<'_> {
         }
     }
 
-    fn translate_dml_assignments(
+    pub(super) fn translate_dml_assignments(
         &mut self,
         assignments: &[(spec::ObjectName, spec::Expr)],
         plan_id: Option<i64>,
@@ -650,7 +370,10 @@ impl SpecTranslator<'_> {
         Ok(out)
     }
 
-    fn translate_query(&mut self, query: &spec::QueryPlan) -> PlanServiceResult<RelationId> {
+    pub(super) fn translate_query(
+        &mut self,
+        query: &spec::QueryPlan,
+    ) -> PlanServiceResult<RelationId> {
         enum UnaryFrame<'a> {
             Project {
                 expressions: &'a [spec::Expr],
@@ -888,15 +611,11 @@ impl SpecTranslator<'_> {
                             });
                         }
                         let options = self.translate_source_options(&udtf.options)?;
-                        let payload_id = self
-                            .catalog_state
-                            .register_table_function_payload(udtf.as_ref().clone());
                         (
                             SourceSyntax::TableFunction {
                                 name,
                                 arguments,
                                 options,
-                                payload_id: Some(payload_id),
                             },
                             SnapshotSelector::Latest,
                         )
@@ -1102,15 +821,12 @@ impl SpecTranslator<'_> {
             spec::QueryNode::LocalRelation { data, schema } => {
                 let origin = self.origins.record("LocalRelation", plan_id);
                 let op_id = self.graph.context().operation_id;
-                let binding_key = self.catalog_state.register_local_relation(
-                    op_id,
-                    LocalRelationPayload {
-                        data: data.clone(),
-                        schema: schema.clone(),
-                    },
-                );
+                let host_local = convert_host_local_relation(data, schema, self.graph.context())?;
+                let binding_handle = self
+                    .catalog_state
+                    .register_local_relation(op_id, host_local);
                 let site = self.alloc_site()?;
-                let binding_id = self.intern(&binding_key)?;
+                let binding_id = self.intern(&binding_handle.0)?;
                 self.add_relation(Relation::new(
                     RelationKind::LocalRelation(LocalRelation { site, binding_id }),
                     origin,
@@ -1927,12 +1643,14 @@ impl SpecTranslator<'_> {
                 }
                 let site = self.alloc_site()?;
                 let kind_sym = self.intern(kind_label)?;
-                let payload_id = self.catalog_state.register_extension_payload(other.clone());
+                let host_ext =
+                    convert_host_extension(other, kind_label, self.graph.context().clone())?;
+                let ext_handle = self.catalog_state.register_extension(host_ext);
                 self.add_relation(Relation::new(
                     RelationKind::Extension(RelationExtension {
                         site,
                         kind: kind_sym,
-                        payload_id,
+                        payload_id: ext_handle.0,
                         inputs,
                         effect: sail_plan_core::graph::CommandEffect::ReadOnly,
                     }),
@@ -2125,7 +1843,7 @@ impl SpecTranslator<'_> {
         }
     }
 
-    fn translate_expression(
+    pub(super) fn translate_expression(
         &mut self,
         expression: &spec::Expr,
         plan_id: Option<i64>,
@@ -2497,7 +2215,8 @@ impl SpecTranslator<'_> {
                         ..
                     }
                 );
-                let inline_id = self.catalog_state.register_inline_udf(udf.clone());
+                let host_udf = convert_host_inline_udf(udf)?;
+                let inline_handle = self.catalog_state.register_inline_udf(host_udf);
                 let display_sym = self.intern(udf.function_name.as_ref())?;
                 let arguments = udf
                     .arguments
@@ -2516,7 +2235,7 @@ impl SpecTranslator<'_> {
                 self.graph
                     .build_inline_call(
                         display_sym,
-                        inline_id,
+                        inline_handle.0,
                         is_udaf,
                         arguments,
                         udf.is_distinct,
@@ -3748,7 +3467,10 @@ impl SpecTranslator<'_> {
         self.add_data_type(data_type)
     }
 
-    fn intern_object_name(&mut self, name: &spec::ObjectName) -> PlanServiceResult<Vec<SymbolId>> {
+    pub(super) fn intern_object_name(
+        &mut self,
+        name: &spec::ObjectName,
+    ) -> PlanServiceResult<Vec<SymbolId>> {
         name.parts()
             .iter()
             .map(|part| self.intern(part.as_ref()))
@@ -3853,106 +3575,6 @@ fn query_extension_inputs(node: &spec::QueryNode) -> Vec<&spec::QueryPlan> {
         spec::QueryNode::CoGroupMap(c) => vec![c.input.as_ref(), c.other.as_ref()],
         spec::QueryNode::WithWatermark(w) => vec![w.input.as_ref()],
         spec::QueryNode::ApplyInPandasWithState(a) => vec![a.input.as_ref()],
-        _ => Vec::new(),
-    }
-}
-
-fn command_kind_label(node: &spec::CommandNode) -> &'static str {
-    match node {
-        spec::CommandNode::CurrentDatabase => "CurrentDatabase",
-        spec::CommandNode::SetCurrentDatabase { .. } => "SetCurrentDatabase",
-        spec::CommandNode::SetCurrentNamespace { .. } => "SetCurrentNamespace",
-        spec::CommandNode::ListDatabases { .. } => "ListDatabases",
-        spec::CommandNode::ListCatalogs { .. } => "ListCatalogs",
-        spec::CommandNode::ShowTables { .. } => "ShowTables",
-        spec::CommandNode::ListTables { .. } => "ListTables",
-        spec::CommandNode::ListViews { .. } => "ListViews",
-        spec::CommandNode::ListFunctions { .. } => "ListFunctions",
-        spec::CommandNode::ListColumns { .. } => "ListColumns",
-        spec::CommandNode::GetDatabase { .. } => "GetDatabase",
-        spec::CommandNode::GetTable { .. } => "GetTable",
-        spec::CommandNode::GetFunction { .. } => "GetFunction",
-        spec::CommandNode::DatabaseExists { .. } => "DatabaseExists",
-        spec::CommandNode::TableExists { .. } => "TableExists",
-        spec::CommandNode::FunctionExists { .. } => "FunctionExists",
-        spec::CommandNode::CreateDatabase { .. } => "CreateDatabase",
-        spec::CommandNode::DropDatabase { .. } => "DropDatabase",
-        spec::CommandNode::CreateTable { .. } => "CreateTable",
-        spec::CommandNode::CreateTableAsSelect { .. } => "CreateTableAsSelect",
-        spec::CommandNode::DropTable { .. } => "DropTable",
-        spec::CommandNode::CreateView { .. } => "CreateView",
-        spec::CommandNode::DropView { .. } => "DropView",
-        spec::CommandNode::CreateTemporaryView { .. } => "CreateTemporaryView",
-        spec::CommandNode::DropTemporaryView { .. } => "DropTemporaryView",
-        spec::CommandNode::CurrentCatalog => "CurrentCatalog",
-        spec::CommandNode::SetCurrentCatalog { .. } => "SetCurrentCatalog",
-        spec::CommandNode::Write(_) => "Write",
-        spec::CommandNode::WriteTo(_) => "WriteTo",
-        spec::CommandNode::InsertInto { .. } => "InsertInto",
-        spec::CommandNode::RegisterFunction(_) => "RegisterFunction",
-        spec::CommandNode::RegisterTableFunction(_) => "RegisterTableFunction",
-        spec::CommandNode::CacheTable { .. } => "CacheTable",
-        spec::CommandNode::UncacheTable { .. } => "UncacheTable",
-        spec::CommandNode::ClearCache => "ClearCache",
-        spec::CommandNode::IsCached { .. } => "IsCached",
-        _ => "CommandAction",
-    }
-}
-
-fn command_declared_effect(node: &spec::CommandNode) -> CommandEffect {
-    match node {
-        spec::CommandNode::CurrentCatalog
-        | spec::CommandNode::ListCatalogs { .. }
-        | spec::CommandNode::CurrentDatabase
-        | spec::CommandNode::ListDatabases { .. }
-        | spec::CommandNode::DatabaseExists { .. }
-        | spec::CommandNode::GetDatabase { .. }
-        | spec::CommandNode::ShowTables { .. }
-        | spec::CommandNode::ShowTableExtended { .. }
-        | spec::CommandNode::ShowFunctions { .. }
-        | spec::CommandNode::ListTables { .. }
-        | spec::CommandNode::ListViews { .. }
-        | spec::CommandNode::ListFunctions { .. }
-        | spec::CommandNode::ListColumns { .. }
-        | spec::CommandNode::GetTable { .. }
-        | spec::CommandNode::GetFunction { .. }
-        | spec::CommandNode::TableExists { .. }
-        | spec::CommandNode::FunctionExists { .. }
-        | spec::CommandNode::IsCached { .. } => CommandEffect::ReadOnly,
-        spec::CommandNode::SetCurrentCatalog { .. }
-        | spec::CommandNode::SetCurrentDatabase { .. }
-        | spec::CommandNode::SetCurrentNamespace { .. }
-        | spec::CommandNode::CreateTemporaryView { .. }
-        | spec::CommandNode::DropTemporaryView { .. }
-        | spec::CommandNode::RegisterFunction(_)
-        | spec::CommandNode::RegisterTableFunction(_)
-        | spec::CommandNode::CacheTable { .. }
-        | spec::CommandNode::UncacheTable { .. }
-        | spec::CommandNode::ClearCache => CommandEffect::SessionState,
-        spec::CommandNode::Write(_)
-        | spec::CommandNode::WriteTo(_)
-        | spec::CommandNode::InsertInto { .. }
-        | spec::CommandNode::InsertOverwriteDirectory { .. }
-        | spec::CommandNode::CreateTableAsSelect { .. } => CommandEffect::DataPublication,
-        _ => CommandEffect::CatalogMetadata,
-    }
-}
-
-fn command_input_queries(node: &spec::CommandNode) -> Vec<&spec::QueryPlan> {
-    match node {
-        spec::CommandNode::CreateTableAsSelect { query, .. } => vec![query.as_ref()],
-        spec::CommandNode::CreateView { definition, .. } => vec![definition.input.as_ref()],
-        spec::CommandNode::Write(w) => vec![w.input.as_ref()],
-        spec::CommandNode::WriteTo(w) => vec![w.input.as_ref()],
-        spec::CommandNode::InsertInto { input, .. } => vec![input.as_ref()],
-        spec::CommandNode::InsertOverwriteDirectory { input, .. } => vec![input.as_ref()],
-        spec::CommandNode::RemoteCheckpoint { input, .. } => vec![input.as_ref()],
-        spec::CommandNode::MergeInto(merge) => match &merge.source {
-            spec::MergeSource::Query { input, .. } => vec![input.as_ref()],
-            spec::MergeSource::Table { .. } => Vec::new(),
-        },
-        spec::CommandNode::DescribeQuery { query } => vec![query.as_ref()],
-        spec::CommandNode::CacheTable { query: Some(q), .. } => vec![q.as_ref()],
         _ => Vec::new(),
     }
 }

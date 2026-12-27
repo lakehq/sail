@@ -296,7 +296,7 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                 ));
             }
         };
-        let meta = sail_common::spec::SparkIntervalMetadata::from_json(&qualifier_json)
+        let meta = sail_common::metadata::SparkIntervalMetadata::from_json(&qualifier_json)
             .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
         let input_dt = value_expr.field_ref()?.data_type().clone();
         match input_dt {
@@ -342,7 +342,7 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
                     .to_json()
                     .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
                 Ok(inner.with_metadata(std::collections::HashMap::from([(
-                    sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     json,
                 )])))
             }
@@ -364,14 +364,14 @@ fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             ));
         }
     };
-    let target: sail_common::spec::SparkUdtMetadata = serde_json::from_str(&target_json)
+    let target: sail_common::metadata::SparkUdtMetadata = serde_json::from_str(&target_json)
         .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
     let source_field = value_expr.field_ref()?;
     if let Some(source_meta) = source_field
         .metadata()
-        .get(sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY)
+        .get(sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY)
     {
-        let source: sail_common::spec::SparkUdtMetadata = serde_json::from_str(source_meta)
+        let source: sail_common::metadata::SparkUdtMetadata = serde_json::from_str(source_meta)
             .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
         let same_type = match (&source.jvm_class, &target.jvm_class) {
             (Some(src), Some(dst)) => src == dst,
@@ -382,7 +382,7 @@ fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         };
         if same_type {
             return Ok(value_expr.with_metadata(std::collections::HashMap::from([(
-                sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY.to_string(),
                 source_meta.clone(),
             )])));
         }

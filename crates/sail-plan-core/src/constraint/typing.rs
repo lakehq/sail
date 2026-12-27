@@ -406,7 +406,7 @@ fn are_expression_columns_resolved_for_source(
 }
 
 fn are_expressions_well_typed(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable.len() && reachable[i] && !is_expression_well_typed(graph, expression) {
             return false;

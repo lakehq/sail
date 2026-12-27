@@ -489,7 +489,7 @@ pub enum RowLevelOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LakeSourceAlterTableOperation {
     AlterSnapshotReference {
-        operation: sail_common::spec::SnapshotReferenceOperation,
+        operation: sail_common::table::SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -515,7 +515,7 @@ pub enum LakeSourceAlterTableOperation {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::spec::ColumnChange<DataType>>,
+        changes: Vec<sail_common::table::ColumnChange<DataType>>,
         case_sensitive: bool,
     },
     /// Alters table properties (SET/UNSET TBLPROPERTIES).
@@ -669,7 +669,7 @@ pub trait LakeSource: DataSource {
         ctx: &TaskContext,
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
-        mode: sail_common::spec::CreateTableMode,
+        mode: sail_common::table::CreateTableMode,
         options: LakeSourceCloneOptions,
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode, options);

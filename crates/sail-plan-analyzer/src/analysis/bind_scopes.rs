@@ -5,15 +5,14 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CallArgument, CommandId, CommandKind, Deferred, DmlCommand, Expression, ExpressionId,
-    ExpressionKind, Filter, Generate, Hint, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
-    LateralJoin, Limit, MonotonicId, Origin, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope,
-    PlanRoot, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
-    RepartitionKind, Sample, Scan, SchemaPivot, SeededRandom, SelectItem, SetOperation,
-    SnapshotSelector, Sort, SortOrderExpr, SourceSyntax, SparkPartitionId, SubqueryAlias,
-    SubqueryRefKind, SurfaceRelationOp, SymbolId, Tail, UnpivotSyntax, UnpivotValueSyntax, Values,
-    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
-    WindowItem, WindowRelation, WindowSpec,
+    CallArgument, CommandId, Deferred, Expression, ExpressionId, ExpressionKind, Filter, Generate,
+    Hint, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LateralJoin, Limit, MonotonicId,
+    Origin, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot, Project, Relation,
+    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, Sample, Scan,
+    SchemaPivot, SeededRandom, SelectItem, SetOperation, SnapshotSelector, Sort, SortOrderExpr,
+    SourceSyntax, SparkPartitionId, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp, SymbolId,
+    Tail, UnpivotSyntax, UnpivotValueSyntax, Values, WildcardOptions, WildcardReplaceColumn,
+    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_expression, rewrite_expression};
 use sail_plan_macro::rule;
@@ -45,20 +44,45 @@ impl BindScopes {
                 let bound = bind_relation_iterative(&mut graph, root, scope)?;
                 graph.set_relation_root(bound)?;
             }
-            PlanRoot::Command(command_id) => {
-                let Some(command) = graph.command(command_id).cloned() else {
-                    return Err(PlanError::InvalidIndex {
-                        origin: Origin::none(),
-                    });
-                };
-                let mut inputs = Vec::new();
-                command.push_input_relations(&mut inputs);
-                let bound_inputs = bind_command_inputs(&mut graph, inputs.as_slice(), &scope)?;
-                apply_bound_command_inputs(&mut graph, command_id, bound_inputs.as_slice())?;
+            PlanRoot::Command(_) => {
+                let reachable_commands = graph.reachable_commands();
+                bind_reachable_command_inputs(&mut graph, reachable_commands.as_slice(), &scope)?;
             }
         }
         graph.compact()
     }
+}
+
+fn bind_reachable_command_inputs(
+    graph: &mut PlanGraph,
+    reachable_commands: &[bool],
+    scope: &LexicalScope,
+) -> PlanResult<()> {
+    let command_count = graph.commands().len();
+    let mut cmd_i = 0usize;
+    while cmd_i < command_count {
+        if cmd_i < reachable_commands.len() && reachable_commands[cmd_i] {
+            let command_id = CommandId(cmd_i as u32);
+            let Some(command) = graph.command(command_id).cloned() else {
+                return Err(PlanError::InvalidIndex {
+                    origin: Origin::none(),
+                });
+            };
+            let mut inputs = Vec::new();
+            command.push_input_relations(&mut inputs);
+            if !inputs.is_empty() {
+                let bound_inputs = bind_command_inputs(graph, inputs.as_slice(), scope)?;
+                apply_bound_command_inputs(
+                    graph,
+                    command_id,
+                    inputs.as_slice(),
+                    bound_inputs.as_slice(),
+                )?;
+            }
+        }
+        cmd_i += 1;
+    }
+    Ok(())
 }
 
 fn bind_command_inputs(
@@ -108,55 +132,32 @@ fn has_any_scope_node(graph: &PlanGraph) -> bool {
 fn apply_bound_command_inputs(
     graph: &mut PlanGraph,
     command_id: CommandId,
+    original: &[RelationId],
     bound: &[RelationId],
 ) -> PlanResult<()> {
-    let Some(command) = graph.command_mut(command_id) else {
+    let Some(command) = graph.command(command_id).cloned() else {
         return Err(PlanError::InvalidIndex {
             origin: Origin::none(),
         });
     };
-    match &mut command.kind {
-        CommandKind::Noop
-        | CommandKind::Explain {
-            target: PlanRoot::Command(_),
-        } => {}
-        CommandKind::Explain {
-            target: PlanRoot::Relation(rel),
+    let rel_count = graph.relations().len();
+    let mut rel_map = Vec::with_capacity(rel_count);
+    let mut i = 0usize;
+    while i < rel_count {
+        rel_map.push(Some(RelationId(i as u32)));
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < original.len() && k < bound.len() {
+        let idx = original[k].0 as usize;
+        if idx < rel_map.len() {
+            rel_map[idx] = Some(bound[k]);
         }
-        | CommandKind::ShowString { input: rel, .. }
-        | CommandKind::HtmlString { input: rel, .. } => {
-            if let Some(&mapped) = bound.first() {
-                *rel = mapped;
-            }
-        }
-        CommandKind::Action { inputs, .. } => {
-            *inputs = bound.to_vec();
-        }
-        CommandKind::Dml(dml) => match dml {
-            DmlCommand::Delete { target, .. } | DmlCommand::Update { target, .. } => {
-                if let Some(&mapped) = bound.first() {
-                    *target = mapped;
-                }
-            }
-            DmlCommand::Merge { target, source, .. } => {
-                if let Some(&mapped_target) = bound.first() {
-                    *target = mapped_target;
-                }
-                if let Some(&mapped_source) = bound.get(1) {
-                    *source = mapped_source;
-                }
-            }
-            DmlCommand::ScopedExpressions { target, source, .. } => {
-                if let Some(&mapped_target) = bound.first() {
-                    *target = mapped_target;
-                }
-                if source.is_some()
-                    && let Some(&mapped_source) = bound.get(1)
-                {
-                    *source = Some(mapped_source);
-                }
-            }
-        },
+        k += 1;
+    }
+    let remapped = command.remap_relations(rel_map.as_slice())?;
+    if let Some(slot) = graph.command_mut(command_id) {
+        slot.kind = remapped;
     }
     Ok(())
 }
@@ -1195,12 +1196,10 @@ fn bind_source_syntax(
             name,
             arguments,
             options,
-            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name,
             arguments: bind_call_arguments(graph, arguments.as_slice(), scope, sub_map)?,
             options,
-            payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,

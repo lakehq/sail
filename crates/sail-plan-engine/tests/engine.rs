@@ -901,6 +901,7 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
                                 higher_order_signature:
                                     sail_plan_core::graph::HigherOrderSignature::None,
                                 is_volatile: false,
+                                foldable_at_plan_time: false,
                                 produces_map: false,
                                 preserves_child_map_shape: false,
                                 target_handle: None,

@@ -7,12 +7,12 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, Attribute, AttributeId, BinaryOperator, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct,
-    Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall,
-    FunctionInvocationCapabilities, FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition,
-    JoinKeyPair, JoinKind, Limit, MonotonicId, Origin, PlanGraph, Project, Relation, RelationId,
-    RelationKind, RelationSchema, Repartition, SeededRandom, SelectItem, Sort, SortOrderExpr,
-    SparkPartitionId, SubqueryAlias, SymbolId, TimeUnit, TimestampZone, TypedValue, UnaryOperator,
-    Value, WindowExpression, WindowItem, WindowRelation, WindowSpec,
+    Expression, ExpressionId, ExpressionKind, ExpressionProperties, ExternalFunctionBinding, Field,
+    Filter, FunctionCall, Generate, GroupingSetExpr, Join, JoinCondition, JoinKeyPair, JoinKind,
+    Limit, MonotonicId, Origin, PlanGraph, Project, Relation, RelationId, RelationKind,
+    RelationSchema, Repartition, SeededRandom, SelectItem, Sort, SortOrderExpr, SparkPartitionId,
+    SubqueryAlias, SymbolId, TimeUnit, TimestampZone, TypedValue, UnaryOperator, Value,
+    WindowExpression, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, combine_conjuncts, require_mapped_relation,
@@ -22,15 +22,281 @@ use sail_plan_macro::rule;
 
 use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
+/// Distinct system-namespace call shapes that `RewriteSubqueries` may introduce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug))]
+pub enum SubqueryPreparedCallKind {
+    /// `count(Boolean)` aggregate for counting non-null marker rows.
+    CountBoolean,
+    /// `grouping_id()` aggregate for distinguishing empty grouping sets.
+    GroupingId,
+    /// `row_number()` window function for correlated `LIMIT`/`OFFSET` lowering.
+    RowNumber,
+}
+
+/// Typed specification for one system-namespace call prepared before applying `RewriteSubqueries`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct PreparedSystemCallSpec {
+    pub kind: SubqueryPreparedCallKind,
+    pub name: alloc::string::String,
+    pub argument_types: Vec<(DataType, bool)>,
+    pub is_distinct: bool,
+    pub is_window: bool,
+    pub is_generator: bool,
+    pub expected_return_type: DataType,
+    pub expected_nullable: bool,
+    pub origin: Origin,
+}
+
+/// Bound system-namespace call supplied to `RewriteSubqueries` after polymorphic binding.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct PreparedSubqueryBinding {
+    pub kind: SubqueryPreparedCallKind,
+    pub binding: ExternalFunctionBinding,
+    pub origin: Origin,
+}
+
+/// Bound system-namespace functions prepared before applying `RewriteSubqueries`.
+#[derive(Clone, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct PreparedSubqueryFunctions {
+    pub bindings: Vec<PreparedSubqueryBinding>,
+}
+
+impl PreparedSubqueryFunctions {
+    fn find(&self, kind: SubqueryPreparedCallKind) -> Option<&PreparedSubqueryBinding> {
+        let mut i = 0usize;
+        while i < self.bindings.len() {
+            if self.bindings[i].kind == kind {
+                return Some(&self.bindings[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Inspects an analyzed `PlanGraph` and returns the deduplicated system-namespace calls that
+/// `RewriteSubqueries` may introduce, preserving the triggering subquery or clause origin.
+pub fn prepare_subquery_rewrite_calls(graph: &PlanGraph) -> Vec<PreparedSystemCallSpec> {
+    let mut count_origin: Option<Origin> = None;
+    let mut grouping_id_origin: Option<Origin> = None;
+    let mut row_number_origin: Option<Origin> = None;
+
+    let reachable = graph.reachable_relations();
+    let mut subquery_roots: Vec<(RelationId, bool, Origin)> = Vec::new();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i >= reachable.len() || !reachable[i] {
+            continue;
+        }
+        if let RelationKind::LateralJoin(lateral) = &relation.kind {
+            subquery_roots.push((lateral.right, false, relation.origin));
+        }
+        let mut exprs = Vec::new();
+        relation.kind.push_root_expressions(&mut exprs);
+        collect_subquery_roots_from_exprs(graph, exprs.as_slice(), &mut subquery_roots);
+    }
+
+    let rel_count = graph.relations().len();
+    for (sub_root, is_exists, sub_origin) in subquery_roots {
+        scan_subquery_root_for_prepared_calls(
+            graph,
+            rel_count,
+            sub_root,
+            is_exists,
+            sub_origin,
+            &mut count_origin,
+            &mut grouping_id_origin,
+            &mut row_number_origin,
+        );
+    }
+
+    let mut specs = Vec::new();
+    if let Some(origin) = count_origin {
+        specs.push(PreparedSystemCallSpec {
+            kind: SubqueryPreparedCallKind::CountBoolean,
+            name: alloc::string::String::from("count"),
+            argument_types: vec![(DataType::Boolean, true)],
+            is_distinct: false,
+            is_window: false,
+            is_generator: false,
+            expected_return_type: DataType::Int64,
+            expected_nullable: false,
+            origin,
+        });
+    }
+    if let Some(origin) = grouping_id_origin {
+        specs.push(PreparedSystemCallSpec {
+            kind: SubqueryPreparedCallKind::GroupingId,
+            name: alloc::string::String::from("grouping_id"),
+            argument_types: Vec::new(),
+            is_distinct: false,
+            is_window: false,
+            is_generator: false,
+            expected_return_type: DataType::Int64,
+            expected_nullable: false,
+            origin,
+        });
+    }
+    if let Some(origin) = row_number_origin {
+        specs.push(PreparedSystemCallSpec {
+            kind: SubqueryPreparedCallKind::RowNumber,
+            name: alloc::string::String::from("row_number"),
+            argument_types: Vec::new(),
+            is_distinct: false,
+            is_window: true,
+            is_generator: false,
+            expected_return_type: DataType::Int32,
+            expected_nullable: false,
+            origin,
+        });
+    }
+    specs
+}
+
+fn merge_origin(existing: Option<Origin>, candidate: Option<Origin>) -> Option<Origin> {
+    match existing {
+        Some(o) => Some(o),
+        None => candidate,
+    }
+}
+
+fn is_mixed_grouping_set_hit(has_empty: bool, any_non_empty: bool, gs_width: usize) -> bool {
+    if !has_empty {
+        return false;
+    }
+    if !any_non_empty {
+        return false;
+    }
+    if gs_width == 0 {
+        return false;
+    }
+    gs_width <= 62
+}
+
+fn inspect_relation_for_prepared_calls(
+    graph: &PlanGraph,
+    rel_id: RelationId,
+    is_exists: bool,
+    sub_origin: Origin,
+    stack: &mut Vec<RelationId>,
+) -> (Option<Origin>, Option<Origin>, Option<Origin>) {
+    let Some(rel) = graph.relation(rel_id) else {
+        return (None, None, None);
+    };
+    let rel_origin = rel.origin;
+    rel.kind.push_inputs(stack);
+    match &rel.kind {
+        RelationKind::Limit(limit) => {
+            let resolved_skip_positive = match limit.resolved_skip {
+                Some(s) => s > 0,
+                None => false,
+            };
+            let has_skip = limit.skip.is_some() || resolved_skip_positive;
+            let has_fetch = limit.fetch.is_some() || limit.resolved_fetch.is_some();
+            let count_hit = if is_exists && has_skip {
+                Some(sub_origin)
+            } else {
+                None
+            };
+            let rn_hit = if has_fetch || has_skip {
+                Some(sub_origin)
+            } else {
+                None
+            };
+            (count_hit, None, rn_hit)
+        }
+        RelationKind::Sort(sort) => {
+            let rn_hit = if sort.fetch.is_some() {
+                Some(sub_origin)
+            } else {
+                None
+            };
+            (None, None, rn_hit)
+        }
+        RelationKind::Aggregate(agg) => {
+            let (has_empty, any_non_empty, gs_width) =
+                grouping_set_has_empty_and_non_empty(graph, agg.grouping.as_slice());
+            if is_mixed_grouping_set_hit(has_empty, any_non_empty, gs_width) {
+                (Some(rel_origin), Some(rel_origin), None)
+            } else {
+                (None, None, None)
+            }
+        }
+        _ => (None, None, None),
+    }
+}
+
+fn scan_subquery_root_for_prepared_calls(
+    graph: &PlanGraph,
+    rel_count: usize,
+    sub_root: RelationId,
+    is_exists: bool,
+    sub_origin: Origin,
+    count_origin: &mut Option<Origin>,
+    grouping_id_origin: &mut Option<Origin>,
+    row_number_origin: &mut Option<Origin>,
+) {
+    let mut visited = vec![false; rel_count];
+    let mut stack = vec![sub_root];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx < visited.len() && !visited[idx] {
+            visited[idx] = true;
+            let (c_hit, g_hit, r_hit) = inspect_relation_for_prepared_calls(
+                graph, rel_id, is_exists, sub_origin, &mut stack,
+            );
+            *count_origin = merge_origin(*count_origin, c_hit);
+            *grouping_id_origin = merge_origin(*grouping_id_origin, g_hit);
+            *row_number_origin = merge_origin(*row_number_origin, r_hit);
+        }
+    }
+}
+
+fn collect_subquery_roots_from_exprs(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+    out: &mut Vec<(RelationId, bool, Origin)>,
+) {
+    let mut stack = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Exists { subquery, .. } => {
+                out.push((*subquery, true, expr.origin));
+            }
+            ExpressionKind::InSubquery {
+                expression,
+                subquery,
+                ..
+            } => {
+                out.push((*subquery, false, expr.origin));
+                stack.push(*expression);
+            }
+            ExpressionKind::ScalarSubquery { subquery } => {
+                out.push((*subquery, false, expr.origin));
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+}
+
 /// Mandatory subquery rewriting rule lowering `Exists`, `InSubquery`, `ScalarSubquery`, and
-/// `LateralJoin` into relational joins, establishing `Decorrelated`.
+/// `LateralJoin` into relational joins, establishing `Decorrelated` with all introduced
+/// system-namespace calls bound up front.
 #[rule(
     method = run,
     requires(Desugared, ColumnsResolved, FunctionsResolved, WellTyped),
-    ensures(Desugared, ColumnsResolved, WellTyped, Decorrelated),
+    ensures(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
     preserves(),
 )]
-pub struct RewriteSubqueries;
+pub struct RewriteSubqueries {
+    pub prepared: PreparedSubqueryFunctions,
+}
 
 impl RewriteSubqueries {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
@@ -42,6 +308,7 @@ impl RewriteSubqueries {
         let mut rewriter = RewriteSubqueriesRelationRewriter {
             boolean_type,
             and_name,
+            prepared: self.prepared.clone(),
         };
         let graph = rewrite_relations(graph, &mut rewriter)?;
         graph.compact()
@@ -83,6 +350,7 @@ fn expressions_contain_subquery(graph: &PlanGraph, roots: &[ExpressionId]) -> bo
 struct RewriteSubqueriesRelationRewriter {
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: PreparedSubqueryFunctions,
 }
 
 impl RelationRewriter for RewriteSubqueriesRelationRewriter {
@@ -121,6 +389,7 @@ impl RelationRewriter for RewriteSubqueriesRelationRewriter {
                     lateral.condition,
                     self.boolean_type,
                     self.and_name,
+                    &self.prepared,
                     origin,
                 )? {
                     return Ok(limited);
@@ -427,6 +696,7 @@ impl RewriteSubqueriesRelationRewriter {
                 exists_offset,
                 negated,
                 self.boolean_type,
+                &self.prepared,
                 origin,
             );
         }
@@ -517,6 +787,7 @@ impl RewriteSubqueriesRelationRewriter {
             negated,
             self.boolean_type,
             self.and_name,
+            &self.prepared,
             origin,
         )? {
             return Ok(handled);
@@ -589,8 +860,11 @@ impl RewriteSubqueriesRelationRewriter {
         mapped: &[Option<RelationId>],
         origin: Origin,
     ) -> PlanResult<(RelationId, Vec<SelectItem>)> {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        let (staged_input, staged_items) =
+            stage_unconditional_seeded_randoms_in_items(graph, current, items, origin)?;
+        current = staged_input;
+        let mut out = Vec::with_capacity(staged_items.len());
+        for item in staged_items {
             let (next, rewritten) =
                 self.lower_project_item_subqueries(graph, current, item, mapped, origin)?;
             current = next;
@@ -644,6 +918,7 @@ impl RewriteSubqueriesRelationRewriter {
             mapped_rels: mapped,
             boolean_type: self.boolean_type,
             and_name: self.and_name,
+            prepared: &self.prepared,
         };
         let rewritten = rewrite_expression(graph, root, false, &mut rewriter)?;
         Ok((rewriter.current, rewritten))
@@ -655,6 +930,7 @@ struct ScalarSubqueryExtractor<'a> {
     mapped_rels: &'a [Option<RelationId>],
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: &'a PreparedSubqueryFunctions,
 }
 
 impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
@@ -691,6 +967,7 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
                     self.boolean_type,
                     self.and_name,
                     orig_nullable,
+                    self.prepared,
                     origin,
                 )? {
                     self.current = joined_rel;
@@ -710,6 +987,7 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
                     orig_nullable,
                     self.boolean_type,
                     self.and_name,
+                    self.prepared,
                     origin,
                 )? {
                     self.current = next_current;
@@ -992,6 +1270,7 @@ impl ScalarSubqueryExtractor<'_> {
                 negated,
                 nullable,
                 self.boolean_type,
+                self.prepared,
                 origin,
             )?;
             self.current = next_rel;
@@ -3727,6 +4006,7 @@ fn lower_value_exists_with_offset(
     negated: bool,
     nullable: bool,
     boolean_type: DataTypeId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<(RelationId, ExpressionId)> {
     let int64_type = graph.add_data_type(DataType::Int64)?;
@@ -3828,22 +4108,22 @@ fn lower_value_exists_with_offset(
         origin,
     })?;
     let cnt_name = graph.intern_symbol("__sail_exists_cnt")?;
-    let count_call = add_pending_system_call(
+    let (count_call, cnt_type, cnt_nullable) = add_prepared_system_call(
         graph,
-        "count",
+        prepared,
+        SubqueryPreparedCallKind::CountBoolean,
         vec![CallArgument {
             name: None,
             expression: hit_col,
         }],
         cnt_name,
-        int64_type,
-        false,
+        &DataType::Int64,
         origin,
     )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
     let cnt_attr = Attribute {
         id: cnt_attr_id,
-        field: Field::new(cnt_name, int64_type, false),
+        field: Field::new(cnt_name, cnt_type, cnt_nullable),
     };
     agg_attrs.push(cnt_attr.clone());
     let agg_schema = RelationSchema::new(agg_attrs);
@@ -3915,6 +4195,7 @@ fn lower_exists_with_offset(
     offset: u64,
     negated: bool,
     boolean_type: DataTypeId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<RelationId> {
     let int64_type = graph.add_data_type(DataType::Int64)?;
@@ -4018,22 +4299,22 @@ fn lower_exists_with_offset(
         origin,
     })?;
     let cnt_name = graph.intern_symbol("__sail_exists_cnt")?;
-    let count_call = add_pending_system_call(
+    let (count_call, cnt_type, cnt_nullable) = add_prepared_system_call(
         graph,
-        "count",
+        prepared,
+        SubqueryPreparedCallKind::CountBoolean,
         vec![CallArgument {
             name: None,
             expression: hit_col,
         }],
         cnt_name,
-        int64_type,
-        false,
+        &DataType::Int64,
         origin,
     )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
     let cnt_attr = Attribute {
         id: cnt_attr_id,
-        field: Field::new(cnt_name, int64_type, false),
+        field: Field::new(cnt_name, cnt_type, cnt_nullable),
     };
     agg_attrs.push(cnt_attr.clone());
     let agg_schema = RelationSchema::new(agg_attrs);
@@ -6694,82 +6975,168 @@ fn rewrite_count_star_to_present_col(
 
 fn build_present_count_and_gid_exprs(
     graph: &mut PlanGraph,
+    prepared: &PreparedSubqueryFunctions,
     present_col: ExpressionId,
     origin: Origin,
 ) -> PlanResult<(ExpressionId, Attribute, ExpressionId, Attribute)> {
-    let int64_type = graph.add_data_type(DataType::Int64)?;
     let cnt_sym = graph.intern_symbol("__sail_domain_present_cnt")?;
-    let cnt_expr = add_pending_system_call(
+    let (cnt_expr, cnt_type, cnt_nullable) = add_prepared_system_call(
         graph,
-        "count",
+        prepared,
+        SubqueryPreparedCallKind::CountBoolean,
         vec![CallArgument {
             name: None,
             expression: present_col,
         }],
         cnt_sym,
-        int64_type,
-        false,
+        &DataType::Int64,
         origin,
     )?;
     let cnt_attr = Attribute {
         id: graph.allocate_attribute_id()?,
-        field: Field::new(cnt_sym, int64_type, false),
+        field: Field::new(cnt_sym, cnt_type, cnt_nullable),
     };
 
     let gid_sym = graph.intern_symbol("__sail_domain_empty_gid")?;
-    let gid_expr = add_pending_system_call(
+    let (gid_expr, gid_type, gid_nullable) = add_prepared_system_call(
         graph,
-        "grouping_id",
+        prepared,
+        SubqueryPreparedCallKind::GroupingId,
         Vec::new(),
         gid_sym,
-        int64_type,
-        false,
+        &DataType::Int64,
         origin,
     )?;
     let gid_attr = Attribute {
         id: graph.allocate_attribute_id()?,
-        field: Field::new(gid_sym, int64_type, false),
+        field: Field::new(gid_sym, gid_type, gid_nullable),
     };
     Ok((cnt_expr, cnt_attr, gid_expr, gid_attr))
 }
 
-fn add_pending_system_call(
+fn add_prepared_system_call(
     graph: &mut PlanGraph,
-    name: &str,
+    prepared: &PreparedSubqueryFunctions,
+    kind: SubqueryPreparedCallKind,
     arguments: Vec<CallArgument>,
     field_name: SymbolId,
-    field_type: DataTypeId,
-    nullable: bool,
+    expected_return_type: &DataType,
     origin: Origin,
-) -> PlanResult<ExpressionId> {
-    let fn_sym = graph.intern_symbol(name)?;
+) -> PlanResult<(ExpressionId, DataTypeId, bool)> {
+    let Some(entry) = prepared.find(kind) else {
+        return Err(PlanError::ConstraintViolation { origin });
+    };
+    let imported = graph.import_external_function_binding(&entry.binding, origin)?;
+    let actual_return_type = graph.data_type(imported.return_field.data_type);
+    if actual_return_type != Some(expected_return_type) {
+        return Err(PlanError::TypeMismatch { origin });
+    }
+    let coerced_arguments =
+        apply_prepared_argument_coercions(graph, arguments, imported.coercions.as_slice(), origin)?;
     let site = graph.allocate_site_id()?;
-    graph.add_expression(Expression {
+    let return_type = imported.return_field.data_type;
+    let return_nullable = imported.return_field.nullable;
+    let expr_id = graph.add_expression(Expression {
         kind: ExpressionKind::FunctionCall(FunctionCall {
             site,
-            function: Deferred::Pending(FunctionSyntax {
-                name: vec![fn_sym],
-                inline_id: None,
-                inline_is_aggregate: false,
-                is_distinct: false,
-                is_user_defined: false,
-                is_internal: Some(true),
-                ignore_nulls: None,
-                filter: None,
-                order_by: Vec::new(),
-                capabilities: Deferred::Ready(FunctionInvocationCapabilities::unknown()),
-            }),
-            arguments,
-            argument_constants: Vec::new(),
+            function: Deferred::Ready(imported.function_id),
+            arguments: coerced_arguments,
+            argument_constants: imported.argument_constants,
             is_distinct: false,
             ignore_nulls: None,
             filter: None,
             order_by: Vec::new(),
         }),
-        field: Deferred::Ready(Field::new(field_name, field_type, nullable)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        field: Deferred::Ready(Field::new(field_name, return_type, return_nullable)),
+        properties: Deferred::Ready(imported.properties),
         origin,
-    })
+    })?;
+    Ok((expr_id, return_type, return_nullable))
+}
+
+fn read_prepared_arg_meta(
+    graph: &PlanGraph,
+    arg_expr: ExpressionId,
+    default_name: SymbolId,
+) -> (SymbolId, bool, ExpressionProperties) {
+    match graph.expression(arg_expr) {
+        Some(expr) => {
+            let (name, nullable) = match &expr.field {
+                Deferred::Ready(f) => (f.name, f.nullable),
+                Deferred::Pending(_) => (default_name, true),
+            };
+            let props = match expr.properties {
+                Deferred::Ready(p) => p,
+                Deferred::Pending(_) => ExpressionProperties::pure_total(),
+            };
+            (name, nullable, props)
+        }
+        None => (default_name, true, ExpressionProperties::pure_total()),
+    }
+}
+
+fn coerce_prepared_argument(
+    graph: &mut PlanGraph,
+    arg_expr: ExpressionId,
+    target_type: Option<DataTypeId>,
+    default_name: SymbolId,
+    ansi: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    match target_type {
+        Some(target_type) => {
+            let (arg_name_sym, arg_nullable, arg_props) =
+                read_prepared_arg_meta(graph, arg_expr, default_name);
+            graph.add_expression(Expression {
+                kind: ExpressionKind::Cast(CastExpression {
+                    expression: arg_expr,
+                    target_type,
+                    is_try: false,
+                    naming: CastNaming::Cast,
+                }),
+                field: Deferred::Ready(Field::new(arg_name_sym, target_type, arg_nullable)),
+                properties: Deferred::Ready(ExpressionProperties {
+                    volatile: arg_props.volatile,
+                    fallible: arg_props.fallible || ansi,
+                    constant: arg_props.constant,
+                }),
+                origin,
+            })
+        }
+        None => Ok(arg_expr),
+    }
+}
+
+fn apply_prepared_argument_coercions(
+    graph: &mut PlanGraph,
+    arguments: Vec<CallArgument>,
+    coercions: &[Option<DataTypeId>],
+    origin: Origin,
+) -> PlanResult<Vec<CallArgument>> {
+    if coercions.is_empty() {
+        return Ok(arguments);
+    }
+    let default_name = graph.intern_symbol("cast")?;
+    let ansi = graph.context().semantic.ansi_mode;
+    let mut out = Vec::with_capacity(arguments.len());
+    let mut i = 0usize;
+    while i < arguments.len() {
+        let arg_name = arguments[i].name;
+        let arg_expr = arguments[i].expression;
+        let target_type = if i < coercions.len() {
+            coercions[i]
+        } else {
+            None
+        };
+        let coerced_expr =
+            coerce_prepared_argument(graph, arg_expr, target_type, default_name, ansi, origin)?;
+        out.push(CallArgument {
+            name: arg_name,
+            expression: coerced_expr,
+        });
+        i += 1;
+    }
+    Ok(out)
 }
 
 struct RefreshColumnNullabilityRewriter<'a> {
@@ -6825,6 +7192,7 @@ fn rebuild_empty_gs_wrappers(
     domain_attr_ids: &[AttributeId],
     present_attr: &Attribute,
     boolean_type: DataTypeId,
+    prepared: &PreparedSubqueryFunctions,
 ) -> PlanResult<RelationId> {
     let mut handled_empty_gs = false;
     while let Some(wrapper) = wrappers.pop() {
@@ -6840,6 +7208,7 @@ fn rebuild_empty_gs_wrappers(
                     domain_attr_ids,
                     present_attr,
                     boolean_type,
+                    prepared,
                     &mut handled_empty_gs,
                 )?
             }
@@ -6875,6 +7244,7 @@ fn rebuild_empty_gs_aggregate_wrapper(
     domain_attr_ids: &[AttributeId],
     present_attr: &Attribute,
     boolean_type: DataTypeId,
+    prepared: &PreparedSubqueryFunctions,
     handled_empty_gs: &mut bool,
 ) -> PlanResult<(RelationId, RelationSchema)> {
     agg.grouping = refresh_expr_list_nullability(graph, agg.grouping.as_slice(), current_schema)?;
@@ -6908,7 +7278,7 @@ fn rebuild_empty_gs_aggregate_wrapper(
         rewrite_count_star_to_present_col(graph, agg.aggregates, present_col, w_origin)?;
     let filter_attrs = if any_non_empty && gs_width > 0 {
         let (cnt_expr, cnt_attr, gid_expr, gid_attr) =
-            build_present_count_and_gid_exprs(graph, present_col, w_origin)?;
+            build_present_count_and_gid_exprs(graph, prepared, present_col, w_origin)?;
         agg.aggregates.push(cnt_expr);
         agg.aggregate_aliases.push(Some(cnt_attr.field.name));
         agg_schema.attributes.push(cnt_attr.clone());
@@ -7244,6 +7614,7 @@ fn attach_domain_present_marker(
     Ok((marked_base, marked_schema, present_attr))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn try_lower_empty_grouping_set_scalar_subquery(
     graph: &mut PlanGraph,
     current_left: RelationId,
@@ -7252,6 +7623,7 @@ fn try_lower_empty_grouping_set_scalar_subquery(
     boolean_type: DataTypeId,
     and_name: SymbolId,
     orig_nullable: bool,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<Option<(RelationId, ExpressionId)>> {
     let orig_sub_schema = graph.require_relation_schema(subquery, origin)?.clone();
@@ -7323,6 +7695,7 @@ fn try_lower_empty_grouping_set_scalar_subquery(
         seeded.domain_attr_ids.as_slice(),
         &seeded.present_attr,
         boolean_type,
+        prepared,
     )?;
     finish_empty_gs_scalar_join(
         graph,
@@ -7742,6 +8115,7 @@ fn try_handle_in_subquery_top_limit(
     negated: bool,
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<Option<RelationId>> {
     if !top.has_limit_or_sort {
@@ -7767,6 +8141,7 @@ fn try_handle_in_subquery_top_limit(
         top.fetch,
         boolean_type,
         and_name,
+        prepared,
         origin,
     )?
     else {
@@ -7810,6 +8185,7 @@ fn try_handle_lateral_join_top_limit(
     lateral_condition: Option<ExpressionId>,
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<Option<RelationId>> {
     let top = extract_top_limit_and_sort(graph, right);
@@ -7869,6 +8245,7 @@ fn try_handle_lateral_join_top_limit(
         top.fetch,
         boolean_type,
         and_name,
+        prepared,
         origin,
     )?
     else {
@@ -7941,6 +8318,7 @@ fn try_handle_scalar_subquery_top_limit(
     orig_nullable: bool,
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<Option<(RelationId, ExpressionId)>> {
     if !top.has_limit_or_sort {
@@ -7973,6 +8351,7 @@ fn try_handle_scalar_subquery_top_limit(
         top.fetch,
         boolean_type,
         and_name,
+        prepared,
         origin,
     )?
     else {
@@ -8089,6 +8468,7 @@ fn try_lower_correlated_limit_subquery(
     fetch: Option<u64>,
     boolean_type: DataTypeId,
     and_name: SymbolId,
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<Option<(RelationId, Vec<JoinKeyPair>)>> {
     let (clean_inner, corr_filter) =
@@ -8119,6 +8499,7 @@ fn try_lower_correlated_limit_subquery(
         &clean_schema,
         partition_by,
         sort_order,
+        prepared,
         origin,
     )?;
     let filtered = build_rn_range_filter(
@@ -8140,17 +8521,17 @@ fn build_row_number_window_relation(
     input_schema: &RelationSchema,
     partition_by: Vec<ExpressionId>,
     sort_order: &[SortOrderExpr],
+    prepared: &PreparedSubqueryFunctions,
     origin: Origin,
 ) -> PlanResult<(RelationId, Attribute)> {
-    let int32_type = graph.add_data_type(DataType::Int32)?;
     let rn_col_name = graph.intern_symbol("__sail_corr_rn")?;
-    let call_expr = add_pending_system_call(
+    let (call_expr, rn_type, rn_nullable) = add_prepared_system_call(
         graph,
-        "row_number",
+        prepared,
+        SubqueryPreparedCallKind::RowNumber,
         Vec::new(),
         rn_col_name,
-        int32_type,
-        false,
+        &DataType::Int32,
         origin,
     )?;
     let win_expr = graph.add_expression(Expression {
@@ -8163,14 +8544,14 @@ fn build_row_number_window_relation(
                 frame: None,
             },
         }),
-        field: Deferred::Ready(Field::new(rn_col_name, int32_type, false)),
+        field: Deferred::Ready(Field::new(rn_col_name, rn_type, rn_nullable)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin,
     })?;
     let rn_attr_id = graph.allocate_attribute_id()?;
     let rn_attr = Attribute {
         id: rn_attr_id,
-        field: Field::new(rn_col_name, int32_type, false),
+        field: Field::new(rn_col_name, rn_type, rn_nullable),
     };
     let mut out_attrs = input_schema.attributes.clone();
     out_attrs.push(rn_attr.clone());
@@ -8897,4 +9278,149 @@ fn try_lower_inequality_scalar_aggregate(
         origin,
     )?;
     Ok(Some(result))
+}
+
+fn extract_constant_int64_seed(graph: &PlanGraph, mut expr_id: ExpressionId) -> Option<i64> {
+    let mut depth = 0usize;
+    while depth < 8 {
+        let expr = graph.expression(expr_id)?;
+        match &expr.kind {
+            ExpressionKind::Cast(cast) if !cast.is_try => {
+                expr_id = cast.expression;
+                depth += 1;
+            }
+            ExpressionKind::Literal(tv) => {
+                let vid = tv.value?;
+                return match graph.values().get(vid)? {
+                    Value::Int8(v) => Some(i64::from(*v)),
+                    Value::Int16(v) => Some(i64::from(*v)),
+                    Value::Int32(v) => Some(i64::from(*v)),
+                    Value::Int64(v) => Some(*v),
+                    Value::UInt8(v) => Some(i64::from(*v)),
+                    Value::UInt16(v) => Some(i64::from(*v)),
+                    Value::UInt32(v) => Some(i64::from(*v)),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_seeded_rand_primitive(graph: &PlanGraph, fn_id: sail_plan_core::graph::FunctionId) -> bool {
+    let Some(fn_def) = graph.resources().function(fn_id) else {
+        return false;
+    };
+    let Some(prim_name) = graph.symbols().get(fn_def.primitive.name) else {
+        return false;
+    };
+    if prim_name.eq_ignore_ascii_case("spark.scalar.rand") {
+        return true;
+    }
+    prim_name.eq_ignore_ascii_case("spark.scalar.random")
+}
+
+fn match_seeded_rand_call(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(i64, Field, Origin)> {
+    let expr = graph.expression(expr_id)?;
+    let expr_origin = expr.origin;
+    let field = match &expr.field {
+        Deferred::Ready(f) => f.clone(),
+        Deferred::Pending(_) => return None,
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let Deferred::Ready(fn_id) = call.function else {
+        return None;
+    };
+    if call.arguments.len() != 1 || call.filter.is_some() || !call.order_by.is_empty() {
+        return None;
+    }
+    let seed_expr = call.arguments[0].expression;
+    if !is_seeded_rand_primitive(graph, fn_id) {
+        return None;
+    }
+    let seed = extract_constant_int64_seed(graph, seed_expr)?;
+    Some((seed, field, expr_origin))
+}
+
+fn stage_seeded_rand_item(
+    graph: &mut PlanGraph,
+    current: RelationId,
+    item: SelectItem,
+    origin: Origin,
+) -> PlanResult<(RelationId, SelectItem)> {
+    match item {
+        SelectItem::Expression {
+            expression,
+            alias,
+            metadata,
+        } => {
+            let matched = match_seeded_rand_call(graph, expression);
+            let Some((seed, field, expr_origin)) = matched else {
+                return Ok((
+                    current,
+                    SelectItem::Expression {
+                        expression,
+                        alias,
+                        metadata,
+                    },
+                ));
+            };
+            let mut schema = graph.require_relation_schema(current, origin)?.clone();
+            let col_sym = graph.intern_symbol("__sail_staged_rand")?;
+            let staged_field = Field::new(col_sym, field.data_type, false);
+            let attrs = graph.allocate_attributes(&[staged_field])?;
+            let attr = attrs[0].clone();
+            let attr_id = attr.id;
+            schema.attributes.push(attr);
+            let staged_rel = graph.add_relation_detached(Relation {
+                kind: RelationKind::SeededRandom(SeededRandom {
+                    input: current,
+                    column_name: col_sym,
+                    seed,
+                }),
+                schema: Deferred::Ready(schema),
+                origin: expr_origin,
+            })?;
+            let col_expr = graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+                field: Deferred::Ready(field),
+                properties: Deferred::Ready(ExpressionProperties {
+                    volatile: false,
+                    fallible: false,
+                    constant: false,
+                }),
+                origin: expr_origin,
+            })?;
+            Ok((
+                staged_rel,
+                SelectItem::Expression {
+                    expression: col_expr,
+                    alias,
+                    metadata,
+                },
+            ))
+        }
+        other => Ok((current, other)),
+    }
+}
+
+fn stage_unconditional_seeded_randoms_in_items(
+    graph: &mut PlanGraph,
+    mut current: RelationId,
+    items: Vec<SelectItem>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<SelectItem>)> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let (next, rewritten) = stage_seeded_rand_item(graph, current, item, origin)?;
+        current = next;
+        out.push(rewritten);
+    }
+    Ok((current, out))
 }

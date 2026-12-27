@@ -67,9 +67,9 @@ pub enum SourceLookupSyntax {
     TableFunction {
         name: Vec<String>,
         arguments: Option<Box<ExpressionFragment>>,
+        argument_names: Vec<Option<String>>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
-        payload_id: Option<u32>,
     },
     DynamicTable {
         options: Vec<DecodedSourceOption>,
@@ -83,14 +83,8 @@ pub enum SourceLookupSyntax {
         relation: RelationId,
         payload_id: u32,
     },
-    CommandAction {
-        kind: String,
+    Command {
         command: CommandId,
-        payload_id: u32,
-    },
-    DmlCommand {
-        command: CommandId,
-        payload_id: u32,
     },
 }
 

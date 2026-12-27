@@ -31,7 +31,9 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
+use crate::analysis::dml::{
+    CommandExprRewriter, reachable_commands_with_expressions, rewrite_command_expressions,
+};
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
 /// Pending scan source, local relation, extension, or command metadata lookup collected from a `PlanGraph`.
@@ -54,16 +56,9 @@ pub enum PendingSourceItem {
         kind: SymbolId,
         payload_id: u32,
     },
-    CommandAction {
+    Command {
         command: CommandId,
         site: SiteId,
-        kind: SymbolId,
-        payload_id: u32,
-    },
-    DmlCommand {
-        command: CommandId,
-        site: SiteId,
-        payload_id: u32,
     },
 }
 
@@ -91,13 +86,14 @@ pub struct ExternalViewDescription {
     pub view_identity: Option<SymbolId>,
 }
 
-/// Self-contained portable schema description for a local relation, extension, or command action.
+/// Self-contained portable schema description for a local relation, extension, or command.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalSchemaDescription {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
     pub schema: Schema,
+    pub expression_target_schema: Option<Schema>,
     pub effect: CommandEffect,
     pub requires_driver_handle: bool,
 }
@@ -138,16 +134,13 @@ impl ImportResolvedSources {
         if view_replacements.is_empty() {
             Ok(graph)
         } else {
-            let dml_root = root_dml_relations(&graph);
+            let cmd_ids = reachable_commands_with_expressions(&graph);
             let mut rewriter = ReplaceViewRelationsRewriter {
                 replacements: view_replacements,
             };
-            if let Some((cmd_id, _, _)) = dml_root {
+            if !cmd_ids.is_empty() {
                 let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
-                let mut dml_rewriter = RemapViewDmlExprRewriter {
-                    mapped_rels: mapped.as_slice(),
-                };
-                rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+                rewrite_commands_for_views(&mut graph, cmd_ids.as_slice(), mapped.as_slice())?;
                 set_mapped_relation_root(&mut graph, mapped.as_slice())?;
                 graph.compact()
             } else {
@@ -155,6 +148,60 @@ impl ImportResolvedSources {
             }
         }
     }
+}
+
+fn rewrite_commands_for_views(
+    graph: &mut PlanGraph,
+    cmd_ids: &[CommandId],
+    mapped_rels: &[Option<RelationId>],
+) -> PlanResult<()> {
+    let mut cmd_rewriter = RemapViewCommandExprRewriter { mapped_rels };
+    let mut i = 0usize;
+    while i < cmd_ids.len() {
+        rewrite_command_expressions(graph, cmd_ids[i], &mut cmd_rewriter)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn is_alter_table_add_check_if_exists(graph: &PlanGraph, command_id: CommandId) -> bool {
+    match graph.command(command_id) {
+        Some(c) => matches!(
+            &c.kind,
+            CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
+                if_exists: true,
+                operation: sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint { .. },
+                ..
+            })
+        ),
+        None => false,
+    }
+}
+
+fn maybe_build_noop_true_expr(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    target_missing: bool,
+) -> PlanResult<Option<ExpressionId>> {
+    if !target_missing {
+        return Ok(None);
+    }
+    if !is_alter_table_add_check_if_exists(graph, command_id) {
+        return Ok(None);
+    }
+    let bool_type = graph.add_data_type(DataType::Boolean)?;
+    let true_val = graph.add_value(Value::Boolean(true))?;
+    let lit_sym = graph.intern_symbol("true")?;
+    let expr_id = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: bool_type,
+            value: Some(true_val),
+        }),
+        field: Deferred::Ready(Field::new(lit_sym, bool_type, false)),
+        properties: Deferred::Ready(sail_plan_core::graph::ExpressionProperties::pure_total()),
+        origin: Origin::none(),
+    })?;
+    Ok(Some(expr_id))
 }
 
 /// Counts the exact number of `SiteId` values allocated when importing `fragment` via
@@ -252,43 +299,17 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
             pending.push(item);
         }
     }
-    if let PlanRoot::Command(command_id) = graph.root()
-        && let Some(command) = graph.command(command_id)
-        && !command.schema.is_ready()
-    {
-        match &command.kind {
-            CommandKind::Action {
+    let reachable_commands = graph.reachable_commands();
+    for (i, command) in graph.commands().iter().enumerate() {
+        if i < reachable_commands.len()
+            && reachable_commands[i]
+            && !command.schema.is_ready()
+            && let Some(site) = command.site()
+        {
+            pending.push(PendingSourceItem::Command {
+                command: CommandId(i as u32),
                 site,
-                kind,
-                payload_id,
-                ..
-            } => {
-                pending.push(PendingSourceItem::CommandAction {
-                    command: command_id,
-                    site: *site,
-                    kind: *kind,
-                    payload_id: *payload_id,
-                });
-            }
-            CommandKind::Dml(dml) => match dml {
-                sail_plan_core::graph::DmlCommand::Delete {
-                    site, payload_id, ..
-                }
-                | sail_plan_core::graph::DmlCommand::Update {
-                    site, payload_id, ..
-                }
-                | sail_plan_core::graph::DmlCommand::Merge {
-                    site, payload_id, ..
-                } => {
-                    pending.push(PendingSourceItem::DmlCommand {
-                        command: command_id,
-                        site: *site,
-                        payload_id: *payload_id,
-                    });
-                }
-                sail_plan_core::graph::DmlCommand::ScopedExpressions { .. } => {}
-            },
-            _ => {}
+            });
         }
     }
     Ok(pending)
@@ -464,14 +485,54 @@ fn import_resolved_source(
                 relation.schema = Deferred::Ready(relation_schema);
                 Ok(())
             } else if let Some(command_id) = entry.command {
+                let (target_rel_schema, target_missing) =
+                    match &description.expression_target_schema {
+                        Some(target_schema) => {
+                            let symbol_map = remap_symbol_table(graph, &description.symbols)?;
+                            let type_map = remap_data_type_table(
+                                graph,
+                                description.data_types.as_slice(),
+                                symbol_map.as_slice(),
+                            )?;
+                            let remapped_target = remap_schema(
+                                target_schema,
+                                symbol_map.as_slice(),
+                                type_map.as_slice(),
+                            )?;
+                            let attributes =
+                                graph.allocate_attributes(remapped_target.fields.as_slice())?;
+                            (
+                                Some(RelationSchema {
+                                    attributes,
+                                    metadata: remapped_target.metadata,
+                                }),
+                                false,
+                            )
+                        }
+                        None => (None, true),
+                    };
+                let noop_true_expr = maybe_build_noop_true_expr(graph, command_id, target_missing)?;
                 let Some(command) = graph.command_mut(command_id) else {
                     return Err(PlanError::InvalidResponse {
                         origin: Origin::none(),
                     });
                 };
                 command.schema = Deferred::Ready(schema);
+                command.expression_target_schema = target_rel_schema;
                 command.effect = Deferred::Ready(description.effect);
                 command.requires_driver_handle = description.requires_driver_handle;
+                if let Some(true_expr) = noop_true_expr
+                    && let CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
+                        operation:
+                            sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint {
+                                expression,
+                                ..
+                            },
+                        ..
+                    }) = &mut command.kind
+                {
+                    *expression = true_expr;
+                }
                 Ok(())
             } else {
                 Err(PlanError::InvalidResponse {
@@ -608,16 +669,17 @@ fn remap_view_subquery_expr(
     rewrite_expression(graph, expr_id, true, &mut rewriter)
 }
 
-struct RemapViewDmlExprRewriter<'a> {
+struct RemapViewCommandExprRewriter<'a> {
     mapped_rels: &'a [Option<RelationId>],
 }
 
-impl DmlExprRewriter for RemapViewDmlExprRewriter<'_> {
+impl CommandExprRewriter for RemapViewCommandExprRewriter<'_> {
     fn rewrite_expr(
         &mut self,
         graph: &mut PlanGraph,
+        _command_id: CommandId,
         expr: ExpressionId,
-        _scope: sail_plan_core::graph::DmlExprScope,
+        _scope: sail_plan_core::graph::CommandExprScope,
         _allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         remap_view_subquery_expr(graph, expr, self.mapped_rels)
@@ -1816,8 +1878,13 @@ fn import_expression(
     function_map: &[FunctionId],
     relation_map: &[Option<RelationId>],
     expr_map: &[Option<ExpressionId>],
-    origin: Origin,
+    fallback_origin: Origin,
 ) -> PlanResult<Expression> {
+    let origin = if expr.origin.id.is_some() {
+        expr.origin
+    } else {
+        fallback_origin
+    };
     match &expr.kind {
         ExpressionKind::Literal(tv) => Ok(Expression::new(
             ExpressionKind::Literal(remap_typed_value(*tv, type_map, value_map)?),
@@ -2691,12 +2758,10 @@ fn remap_source_syntax(
             name,
             arguments,
             options,
-            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name: remap_symbol_list(name.as_slice(), symbol_map)?,
             arguments: remap_call_args_full(arguments.as_slice(), symbol_map, expr_map, origin)?,
             options: remap_source_options(options.as_slice(), symbol_map)?,
-            payload_id: *payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,
@@ -2832,8 +2897,13 @@ fn import_relation(
     snapshot_map: &[SnapshotId],
     relation_map: &[Option<RelationId>],
     expr_map: &[Option<ExpressionId>],
-    origin: Origin,
+    fallback_origin: Origin,
 ) -> PlanResult<Relation> {
+    let origin = if relation.origin.id.is_some() {
+        relation.origin
+    } else {
+        fallback_origin
+    };
     match &relation.kind {
         RelationKind::Scan(scan) => Ok(Relation::new(
             RelationKind::Scan(import_scan_relation(

@@ -27,19 +27,57 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_optimizer
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 33:0-33:29
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::SubqueryPreparedCallKind]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 28:0-35:1
     Visibility: public -/
-@[reducible]
-def logical.rewrite_subqueries.RewriteSubqueries := Unit
+@[discriminant isize]
+inductive logical.rewrite_subqueries.SubqueryPreparedCallKind where
+| CountBoolean : logical.rewrite_subqueries.SubqueryPreparedCallKind
+| GroupingId : logical.rewrite_subqueries.SubqueryPreparedCallKind
+| RowNumber : logical.rewrite_subqueries.SubqueryPreparedCallKind
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSystemCallSpec]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 40:0-50:1
+    Visibility: public -/
+structure logical.rewrite_subqueries.PreparedSystemCallSpec where
+  kind : logical.rewrite_subqueries.SubqueryPreparedCallKind
+  «name» : alloc.string.String
+  argument_types : alloc.vec.Vec (sail_plan_core.graph.data_type.DataType ×
+    Bool)
+  is_distinct : Bool
+  is_window : Bool
+  is_generator : Bool
+  expected_return_type : sail_plan_core.graph.data_type.DataType
+  expected_nullable : Bool
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryBinding]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 55:0-59:1
+    Visibility: public -/
+structure logical.rewrite_subqueries.PreparedSubqueryBinding where
+  kind : logical.rewrite_subqueries.SubqueryPreparedCallKind
+  binding : sail_plan_core.graph.resources.ExternalFunctionBinding
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::PreparedSubqueryFunctions]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 64:0-66:1
+    Visibility: public -/
+structure logical.rewrite_subqueries.PreparedSubqueryFunctions where
+  bindings : alloc.vec.Vec logical.rewrite_subqueries.PreparedSubqueryBinding
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 297:0-299:1
+    Visibility: public -/
+structure logical.rewrite_subqueries.RewriteSubqueries where
+  prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4260:0-4260:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4541:0-4541:32 -/
 @[reducible]
 def logical.rewrite_subqueries.OuterRefToColumnRewriter := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterFilterWrapper]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1360:0-1375:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1639:0-1654:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.OuterFilterWrapper where
 | Project :
@@ -114,7 +152,7 @@ inductive logical.rewrite_subqueries.OuterFilterWrapper where
   logical.rewrite_subqueries.OuterFilterWrapper
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::UnwrapJoinStep]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3477:0-3483:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3756:0-3762:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | Condition : logical.rewrite_subqueries.UnwrapJoinStep
@@ -124,7 +162,7 @@ inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | None : logical.rewrite_subqueries.UnwrapJoinStep
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::JoinUnwrapDir]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1420:0-1425:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1699:0-1704:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | Left : logical.rewrite_subqueries.JoinUnwrapDir
@@ -133,12 +171,12 @@ inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | None : logical.rewrite_subqueries.JoinUnwrapDir
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RelationContainsOuterRefVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1385:0-1387:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1664:0-1666:1 -/
 structure logical.rewrite_subqueries.RelationContainsOuterRefVisitor where
   found : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FoundCorrSite]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1377:0-1381:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1656:0-1660:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FoundCorrSite where
 | Filter :
@@ -158,12 +196,12 @@ inductive logical.rewrite_subqueries.FoundCorrSite where
   logical.rewrite_subqueries.FoundCorrSite
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::CorrelatedSiteCounter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2796:0-2798:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3075:0-3077:1 -/
 structure logical.rewrite_subqueries.CorrelatedSiteCounter where
   sites : Std.Usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::TopLimitSortInfo]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8010:0-8016:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8389:0-8395:1 -/
 structure logical.rewrite_subqueries.TopLimitSortInfo where
   inner : sail_plan_core.graph.id.RelationId
   sort_order : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr
@@ -172,17 +210,17 @@ structure logical.rewrite_subqueries.TopLimitSortInfo where
   has_limit_or_sort : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RefreshExprColumnsFromSchema]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8391:0-8393:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8772:0-8774:1 -/
 structure logical.rewrite_subqueries.RefreshExprColumnsFromSchema where
   schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ScopedOuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4626:0-4628:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4907:0-4909:1 -/
 structure logical.rewrite_subqueries.ScopedOuterRefToColumnRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::InequalityScalarAggSpec]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8283:0-8290:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8664:0-8671:1 -/
 structure logical.rewrite_subqueries.InequalityScalarAggSpec where
   top_proj_expr : core.option.Option sail_plan_core.graph.id.ExpressionId
   top_proj_attr : core.option.Option sail_plan_core.graph.data_type.Attribute
@@ -192,7 +230,7 @@ structure logical.rewrite_subqueries.InequalityScalarAggSpec where
   agg_origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::SeededEmptyGsBase]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7110:0-7116:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7480:0-7486:1 -/
 structure logical.rewrite_subqueries.SeededEmptyGsBase where
   seeded_base : sail_plan_core.graph.id.RelationId
   seeded_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -201,31 +239,31 @@ structure logical.rewrite_subqueries.SeededEmptyGsBase where
   present_attr : sail_plan_core.graph.data_type.Attribute
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefRemapRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6595:0-6597:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6876:0-6878:1 -/
 structure logical.rewrite_subqueries.OuterRefRemapRewriter where
   mapping : Slice (sail_plan_core.graph.id.AttributeId ×
     sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RefreshColumnNullabilityRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6775:0-6777:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7142:0-7144:1 -/
 structure logical.rewrite_subqueries.RefreshColumnNullabilityRewriter where
   schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::CollectOuterAttrsVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6553:4-6556:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6834:4-6837:5 -/
 structure logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor
   where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4968:36-4968:74 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5249:36-5249:74 -/
 @[reducible]
 def logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure :=
   sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2055:0-2061:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2334:0-2340:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.InScalarClass where
 | Int : Std.U8 → logical.rewrite_subqueries.InScalarClass
@@ -235,21 +273,23 @@ inductive logical.rewrite_subqueries.InScalarClass where
 | Other : logical.rewrite_subqueries.InScalarClass
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 653:0-658:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 928:0-934:1 -/
 structure logical.rewrite_subqueries.ScalarSubqueryExtractor where
   current : sail_plan_core.graph.id.RelationId
   mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId
+  prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 83:0-86:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 350:0-354:1 -/
 structure logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId
+  prepared : logical.rewrite_subqueries.PreparedSubqueryFunctions
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::UnwrapInSubqueryStep]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4362:0-4366:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4643:0-4647:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.UnwrapInSubqueryStep where
 | Found :
@@ -264,7 +304,7 @@ inductive logical.rewrite_subqueries.UnwrapInSubqueryStep where
 | Stop : logical.rewrite_subqueries.UnwrapInSubqueryStep
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FilterConjunctKind]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1427:0-1438:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1706:0-1717:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FilterConjunctKind where
 | Exists :
@@ -279,7 +319,7 @@ inductive logical.rewrite_subqueries.FilterConjunctKind where
 | Other : logical.rewrite_subqueries.FilterConjunctKind
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::PushNotTask]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6169:0-6185:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6450:0-6466:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.PushNotTask where
 | Eval :
@@ -303,17 +343,17 @@ inductive logical.rewrite_subqueries.PushNotTask where
   logical.rewrite_subqueries.PushNotTask
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6147:59-6147:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6428:59-6428:73 -/
 @[reducible]
 def logical.rewrite_subqueries.wrap_optional_not.closure := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ContainsInSubqueryVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5034:0-5036:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5315:0-5317:1 -/
 structure logical.rewrite_subqueries.ContainsInSubqueryVisitor where
   found : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FoldOp]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5087:0-5092:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5368:0-5373:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FoldOp where
 | Cast : Bool → logical.rewrite_subqueries.FoldOp
@@ -322,7 +362,7 @@ inductive logical.rewrite_subqueries.FoldOp where
 | IsNotNull : logical.rewrite_subqueries.FoldOp
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FoldedConst]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5066:0-5070:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5347:0-5351:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FoldedConst where
 | Bool : Bool → logical.rewrite_subqueries.FoldedConst
@@ -330,7 +370,7 @@ inductive logical.rewrite_subqueries.FoldedConst where
 | Unknown : logical.rewrite_subqueries.FoldedConst
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::EquivTask]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5381:0-5386:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5662:0-5667:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.EquivTask where
 | Expr :
@@ -350,17 +390,17 @@ inductive logical.rewrite_subqueries.EquivTask where
   logical.rewrite_subqueries.EquivTask
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OnlyOuterOnlyCorrVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5317:0-5319:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5598:0-5600:1 -/
 structure logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor where
   all_outer_only : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5256:0-5258:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5537:0-5539:1 -/
 structure logical.rewrite_subqueries.ContainsInnerColVisitor where
   found : Bool
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::SimplifyInPredicateRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5852:0-5854:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6133:0-6135:1 -/
 structure logical.rewrite_subqueries.SimplifyInPredicateRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
 

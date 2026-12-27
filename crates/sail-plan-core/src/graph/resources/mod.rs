@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::data_type::{Field, Schema};
-use crate::graph::expression::GeneratorOutputShape;
+use crate::graph::data_type::{DataType, Field, Schema};
+use crate::graph::expr_fragment::ExpressionFragment;
+use crate::graph::expression::{ExpressionProperties, GeneratorOutputShape};
 use crate::graph::id::{DataTypeId, FunctionId, SnapshotId, SourceId, SymbolId};
 use crate::graph::origin::Origin;
-use crate::graph::value::TypedValue;
+use crate::graph::symbol::SymbolTable;
+use crate::graph::value::{TypedValue, ValueStore};
 
 /// Portable identity for an external source definition.
 #[derive(PartialEq, Clone)]
@@ -93,6 +96,7 @@ pub struct FunctionOptions {
     pub deterministic: bool,
     pub strict: bool,
     pub fallible: bool,
+    pub foldable: bool,
     pub generator_shape: GeneratorOutputShape,
 }
 
@@ -102,6 +106,17 @@ impl FunctionOptions {
             deterministic: true,
             strict: true,
             fallible: false,
+            foldable: true,
+            generator_shape: GeneratorOutputShape::None,
+        }
+    }
+
+    pub const fn opaque(deterministic: bool) -> Self {
+        Self {
+            deterministic,
+            strict: false,
+            fallible: true,
+            foldable: false,
             generator_shape: GeneratorOutputShape::None,
         }
     }
@@ -126,6 +141,27 @@ pub struct FunctionDefinition {
     pub primitive: FunctionPrimitiveKey,
     pub kind: FunctionKind,
     pub options: FunctionOptions,
+}
+
+/// Self-contained portable function binding result returned by the host function binder.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ExternalFunctionBinding {
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub values: ValueStore,
+    pub key_name: SymbolId,
+    pub key_version: u32,
+    pub primitive_name: SymbolId,
+    pub primitive_version: u32,
+    pub kind: FunctionKind,
+    pub options: FunctionOptions,
+    pub coercions: Vec<Option<DataTypeId>>,
+    pub argument_constants: Vec<Option<TypedValue>>,
+    pub return_field: Field,
+    pub properties: ExpressionProperties,
+    pub folded_literal: Option<TypedValue>,
+    pub expansion: Option<Box<ExpressionFragment>>,
 }
 
 /// Argument descriptor supplied to function contract resolution.

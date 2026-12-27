@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Metadata, Schema};
 use datafusion_common::{Result, plan_datafusion_err, plan_err};
-use sail_common::spec::{ColumnChange, ColumnPosition};
+use sail_common::table::{ColumnChange, ColumnPosition};
 
 /// Apply changes to a copy, preserving field metadata and collection element identities.
 pub fn alter_schema(

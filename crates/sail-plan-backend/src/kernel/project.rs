@@ -63,8 +63,8 @@ pub fn build_project_execution_plan(
             let mut metadata = field.metadata().clone();
             let mut updated = false;
             for key in [
-                sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY,
-                sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY,
+                sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY,
+                sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY,
             ] {
                 if !metadata.contains_key(key)
                     && let Some(val) = expr_field.metadata().get(key)

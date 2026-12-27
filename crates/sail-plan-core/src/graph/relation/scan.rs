@@ -35,7 +35,6 @@ pub enum SourceSyntax {
         name: Vec<SymbolId>,
         arguments: Vec<CallArgument>,
         options: Vec<SourceOption>,
-        payload_id: Option<u32>,
     },
     DynamicTable {
         name_expression: ExpressionId,

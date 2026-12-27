@@ -6,7 +6,7 @@ use datafusion::execution::FunctionRegistry;
 use datafusion::prelude::SessionContext;
 use datafusion_expr::{AggregateUDF, ScalarUDF};
 use sail_catalog::manager::CatalogManager;
-use sail_common::spec;
+use sail_common::udf::PySparkUdfType;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::ExternalFunctionBinding;
 use sail_plan_backend::arrow::{
@@ -36,8 +36,10 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::spec_data_type_to_arrow;
-use crate::operation::{CatalogLookupState, DiscoveredFunctionTarget, EvaluationContext};
+use crate::operation::{
+    CatalogLookupState, DiscoveredFunctionHandle, DiscoveredFunctionTarget, EvaluationContext,
+    HostInlineUdf, HostUdfKind, InlineUdfHandle,
+};
 
 fn is_explicit_system_builtin_ref(name: &[String], is_internal: Option<bool>) -> bool {
     if is_internal == Some(true) {
@@ -64,14 +66,15 @@ pub fn discover_function_request(
     catalog_state: &mut CatalogLookupState,
     request: &FunctionDiscoverLookupRequest,
 ) -> PlanServiceResult<FunctionInvocationCapabilities> {
-    // 1. Inline user-defined functions registered under operation-wide IDs.
+    // 1. Inline user-defined functions registered under operation-wide handles.
     if let Some(inline_id) = request.inline_id {
+        let inline_handle = InlineUdfHandle(inline_id);
         let deterministic = catalog_state
-            .inline_udf(inline_id)
+            .inline_udf(inline_handle)
             .map(|u| u.deterministic)
             .unwrap_or(false);
-        let handle =
-            catalog_state.register_discovered_function(DiscoveredFunctionTarget::Inline(inline_id));
+        let handle = catalog_state
+            .register_discovered_function(DiscoveredFunctionTarget::Inline(inline_handle));
         return Ok(FunctionInvocationCapabilities {
             is_scalar: !request.inline_is_aggregate,
             is_aggregate: request.inline_is_aggregate,
@@ -82,9 +85,10 @@ pub fn discover_function_request(
             generator_shape: GeneratorOutputShape::None,
             higher_order_signature: HigherOrderSignature::None,
             is_volatile: !deterministic,
+            foldable_at_plan_time: false,
             produces_map: false,
             preserves_child_map_shape: false,
-            target_handle: Some(handle),
+            target_handle: Some(handle.0),
         });
     }
 
@@ -101,7 +105,7 @@ pub fn discover_function_request(
                     is_system: true,
                 });
             let mut caps = discovered.capabilities;
-            caps.target_handle = Some(handle);
+            caps.target_handle = Some(handle.0);
             return Ok(caps);
         }
         return Ok(FunctionInvocationCapabilities::unknown());
@@ -124,10 +128,10 @@ pub fn discover_function_request(
                     .is_some_and(|u| {
                         matches!(
                             u.eval_type(),
-                            spec::PySparkUdfType::GroupedAggPandas
-                                | spec::PySparkUdfType::GroupedAggPandasIter
-                                | spec::PySparkUdfType::GroupedAggArrow
-                                | spec::PySparkUdfType::GroupedAggArrowIter
+                            PySparkUdfType::GroupedAggPandas
+                                | PySparkUdfType::GroupedAggPandasIter
+                                | PySparkUdfType::GroupedAggArrow
+                                | PySparkUdfType::GroupedAggArrowIter
                         )
                     });
                 let volatile = catalog_udf
@@ -153,9 +157,10 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    foldable_at_plan_time: false,
                     produces_map: false,
                     preserves_child_map_shape: false,
-                    target_handle: Some(handle),
+                    target_handle: Some(handle.0),
                 });
             }
         }
@@ -179,9 +184,10 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    foldable_at_plan_time: false,
                     produces_map: false,
                     preserves_child_map_shape: false,
-                    target_handle: Some(handle),
+                    target_handle: Some(handle.0),
                 });
             }
             if let Ok(udf) = context.udf(raw_name).or_else(|_| context.udf(&canonical)) {
@@ -202,9 +208,10 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    foldable_at_plan_time: false,
                     produces_map: false,
                     preserves_child_map_shape: false,
-                    target_handle: Some(handle),
+                    target_handle: Some(handle.0),
                 });
             }
         }
@@ -220,7 +227,7 @@ pub fn discover_function_request(
                 is_system: discovered.namespace == FunctionNamespace::SystemBuiltin,
             });
         let mut caps = discovered.capabilities;
-        caps.target_handle = Some(handle);
+        caps.target_handle = Some(handle.0);
         return Ok(caps);
     }
 
@@ -246,9 +253,10 @@ pub fn discover_function_request(
                 generator_shape: GeneratorOutputShape::None,
                 higher_order_signature: HigherOrderSignature::None,
                 is_volatile: volatile,
+                foldable_at_plan_time: false,
                 produces_map: false,
                 preserves_child_map_shape: false,
-                target_handle: Some(handle),
+                target_handle: Some(handle.0),
             });
         }
         if let Ok(udf) = context.udf(raw_name).or_else(|_| context.udf(&canonical)) {
@@ -268,9 +276,10 @@ pub fn discover_function_request(
                 generator_shape: GeneratorOutputShape::None,
                 higher_order_signature: HigherOrderSignature::None,
                 is_volatile: volatile,
+                foldable_at_plan_time: false,
                 produces_map: false,
                 preserves_child_map_shape: false,
-                target_handle: Some(handle),
+                target_handle: Some(handle.0),
             });
         }
     }
@@ -389,20 +398,21 @@ pub fn bind_function_request(
     // 0. If discovery pinned a concrete target handle for this call site, bind directly against
     //    that selection without re-querying mutable session state or falling back on signature errors.
     if let Some(handle) = request.discovered_target_handle
-        && let Some(target) = catalog_state.discovered_function(handle)
+        && let Some(target) = catalog_state.discovered_function(DiscoveredFunctionHandle(handle))
     {
         return match target {
-            DiscoveredFunctionTarget::Inline(inline_id) if !is_generator => {
-                let inline_udf = catalog_state.inline_udf(*inline_id).ok_or_else(|| {
+            DiscoveredFunctionTarget::Inline(inline_handle) if !is_generator => {
+                let inline_udf = catalog_state.inline_udf(*inline_handle).ok_or_else(|| {
                     PlanServiceError::Backend(PlanBackendError::MissingBinding(format!(
-                        "missing inline UDF registration for id {inline_id}"
+                        "missing inline UDF registration for handle {}",
+                        inline_handle.0
                     )))
                 })?;
                 let display_name = request
                     .name
                     .last()
                     .map(String::as_str)
-                    .unwrap_or(inline_udf.function_name.as_ref());
+                    .unwrap_or(inline_udf.function_name.as_str());
                 let built = build_inline_python_udf(
                     display_name,
                     inline_udf,
@@ -513,18 +523,20 @@ pub fn bind_function_request(
         };
     }
 
-    // 1. Resolve inline user-defined functions directly by operation-wide ID.
+    // 1. Resolve inline user-defined functions directly by operation-wide handle.
     if !is_generator && let Some(inline_id) = request.inline_id {
-        let inline_udf = catalog_state.inline_udf(inline_id).ok_or_else(|| {
-            PlanServiceError::Backend(PlanBackendError::MissingBinding(format!(
-                "missing inline UDF registration for id {inline_id}"
-            )))
-        })?;
+        let inline_udf = catalog_state
+            .inline_udf(InlineUdfHandle(inline_id))
+            .ok_or_else(|| {
+                PlanServiceError::Backend(PlanBackendError::MissingBinding(format!(
+                    "missing inline UDF registration for handle {inline_id}"
+                )))
+            })?;
         let display_name = request
             .name
             .last()
             .map(String::as_str)
-            .unwrap_or(inline_udf.function_name.as_ref());
+            .unwrap_or(inline_udf.function_name.as_str());
         let built = build_inline_python_udf(
             display_name,
             inline_udf,
@@ -958,12 +970,7 @@ fn pin_and_encode_dynamic_udf(
         .intern(&primitive_name)
         .map_err(PlanBackendError::from)?;
     let return_field = field_from_arrow(&mut symbols, &mut data_types, &arrow_return_field)?;
-    let options = FunctionOptions {
-        deterministic,
-        strict: false,
-        fallible: true,
-        generator_shape: GeneratorOutputShape::None,
-    };
+    let options = FunctionOptions::opaque(deterministic);
     let properties = ExpressionProperties {
         volatile: !deterministic,
         fallible: true,
@@ -996,27 +1003,25 @@ enum BuiltPythonUdf {
 
 fn build_inline_python_udf(
     registered_name: &str,
-    inline_udf: &spec::CommonInlineUserDefinedFunction,
+    inline_udf: &HostInlineUdf,
     input_types: &[arrow_schema::DataType],
     argument_names: &[String],
     kwarg_names: &[Option<String>],
     is_window: bool,
     udf_config: Arc<PySparkUdfConfig>,
 ) -> PlanServiceResult<BuiltPythonUdf> {
-    let spec::FunctionDefinition::PythonUdf {
+    let HostUdfKind::Python {
         output_type,
         eval_type,
         command,
         python_version,
-        ..
-    } = &inline_udf.function
+    } = &inline_udf.kind
     else {
         return Err(PlanServiceError::Unsupported(format!(
             "unsupported inline UDF definition for {}",
-            inline_udf.function_name.as_ref()
+            inline_udf.function_name
         )));
     };
-    let arrow_output_type = spec_data_type_to_arrow(output_type)?;
     build_python_udf_common(
         registered_name,
         python_version,
@@ -1026,7 +1031,7 @@ fn build_inline_python_udf(
         input_types,
         argument_names,
         kwarg_names,
-        arrow_output_type,
+        output_type.clone(),
         is_window,
         udf_config,
     )
@@ -1065,7 +1070,7 @@ fn build_python_udf_common(
     registered_name: &str,
     python_version: &str,
     command: &[u8],
-    eval_type: spec::PySparkUdfType,
+    eval_type: PySparkUdfType,
     deterministic: bool,
     input_types: &[arrow_schema::DataType],
     argument_names: &[String],
@@ -1087,10 +1092,10 @@ fn build_python_udf_common(
     .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
 
     let group_agg_kind = match eval_type {
-        spec::PySparkUdfType::GroupedAggPandas | spec::PySparkUdfType::GroupedAggPandasIter => {
+        PySparkUdfType::GroupedAggPandas | PySparkUdfType::GroupedAggPandasIter => {
             Some(PySparkGroupAggKind::Pandas)
         }
-        spec::PySparkUdfType::GroupedAggArrow | spec::PySparkUdfType::GroupedAggArrowIter => {
+        PySparkUdfType::GroupedAggArrow | PySparkUdfType::GroupedAggArrowIter => {
             Some(PySparkGroupAggKind::Arrow)
         }
         _ => None,
@@ -1123,12 +1128,12 @@ fn build_python_udf_common(
     }
 
     let kind = match eval_type {
-        spec::PySparkUdfType::Batched => PySparkUdfKind::Batch,
-        spec::PySparkUdfType::ArrowBatched => PySparkUdfKind::ArrowBatch,
-        spec::PySparkUdfType::ScalarPandas => PySparkUdfKind::ScalarPandas,
-        spec::PySparkUdfType::ScalarPandasIter => PySparkUdfKind::ScalarPandasIter,
-        spec::PySparkUdfType::ScalarArrow => PySparkUdfKind::ScalarArrow,
-        spec::PySparkUdfType::ScalarArrowIter => PySparkUdfKind::ScalarArrowIter,
+        PySparkUdfType::Batched => PySparkUdfKind::Batch,
+        PySparkUdfType::ArrowBatched => PySparkUdfKind::ArrowBatch,
+        PySparkUdfType::ScalarPandas => PySparkUdfKind::ScalarPandas,
+        PySparkUdfType::ScalarPandasIter => PySparkUdfKind::ScalarPandasIter,
+        PySparkUdfType::ScalarArrow => PySparkUdfKind::ScalarArrow,
+        PySparkUdfType::ScalarArrowIter => PySparkUdfKind::ScalarArrowIter,
         other => {
             return Err(PlanServiceError::Unsupported(format!(
                 "unsupported Python UDF eval type: {other:?}"
@@ -1147,6 +1152,18 @@ fn build_python_udf_common(
     Ok(BuiltPythonUdf::Scalar(ScalarUDF::from(udf)))
 }
 
+fn literal_bool_state(graph: &PlanGraph, id: ExpressionId) -> Option<Option<bool>> {
+    let expr = graph.expression(id)?;
+    let tv = expr.kind.as_literal()?;
+    match tv.value {
+        None => Some(None),
+        Some(value_id) => match graph.value(value_id) {
+            Some(sail_plan_core::graph::Value::Boolean(b)) => Some(Some(*b)),
+            _ => None,
+        },
+    }
+}
+
 pub(crate) fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut stack = vec![root];
     let mut visited = vec![false; graph.expressions().len()];
@@ -1162,6 +1179,9 @@ pub(crate) fn expression_is_foldable_constant(graph: &PlanGraph, root: Expressio
         let Some(expr) = graph.expression(id) else {
             return false;
         };
+        if matches!(expr.properties, Deferred::Ready(props) if props.volatile) {
+            return false;
+        }
         match &expr.kind {
             ExpressionKind::Column(_)
             | ExpressionKind::OuterReference { .. }
@@ -1173,7 +1193,46 @@ pub(crate) fn expression_is_foldable_constant(graph: &PlanGraph, root: Expressio
             | ExpressionKind::InSubquery { .. }
             | ExpressionKind::Wildcard { .. }
             | ExpressionKind::UnresolvedRegex { .. }
-            | ExpressionKind::TableArgument { .. } => return false,
+            | ExpressionKind::TableArgument { .. }
+            | ExpressionKind::ArgumentSlot(_) => return false,
+            ExpressionKind::Case(case) if case.operand.is_none() => {
+                let mut always_matched = false;
+                for &(when_id, then_id) in &case.when_then {
+                    stack.push(when_id);
+                    match literal_bool_state(graph, when_id) {
+                        Some(Some(true)) => {
+                            stack.push(then_id);
+                            always_matched = true;
+                            break;
+                        }
+                        Some(Some(false)) | Some(None) => {}
+                        None => stack.push(then_id),
+                    }
+                }
+                if !always_matched && let Some(else_id) = case.else_expr {
+                    stack.push(else_id);
+                }
+            }
+            ExpressionKind::Binary {
+                operator: sail_plan_core::graph::BinaryOperator::And,
+                left,
+                right,
+            } => {
+                stack.push(*left);
+                if !matches!(literal_bool_state(graph, *left), Some(Some(false))) {
+                    stack.push(*right);
+                }
+            }
+            ExpressionKind::Binary {
+                operator: sail_plan_core::graph::BinaryOperator::Or,
+                left,
+                right,
+            } => {
+                stack.push(*left);
+                if !matches!(literal_bool_state(graph, *left), Some(Some(true))) {
+                    stack.push(*right);
+                }
+            }
             ExpressionKind::FunctionCall(call) => {
                 let Deferred::Ready(function_id) = call.function else {
                     return false;
@@ -1185,6 +1244,9 @@ pub(crate) fn expression_is_foldable_constant(graph: &PlanGraph, root: Expressio
                 let Some(definition) = graph.resources().function(function_id) else {
                     return false;
                 };
+                if !definition.options.foldable || !definition.options.deterministic {
+                    return false;
+                }
                 let Some(primitive_name) = graph.symbols().get(definition.primitive.name) else {
                     return false;
                 };
@@ -1226,6 +1288,79 @@ fn evaluate_constant_fragment_outcome(
     evaluate_constant_expression(&eval_graph, root, kernels, bound_functions)
 }
 
+fn statically_chosen_branch(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<Option<ExpressionId>> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Case(case) if case.operand.is_none() => {
+            for &(when_id, then_id) in &case.when_then {
+                match literal_bool_state(graph, when_id) {
+                    Some(Some(true)) => return Some(Some(then_id)),
+                    Some(Some(false)) | Some(None) => {}
+                    None => return None,
+                }
+            }
+            Some(case.else_expr)
+        }
+        ExpressionKind::Binary {
+            operator: sail_plan_core::graph::BinaryOperator::And,
+            left,
+            ..
+        } if matches!(literal_bool_state(graph, *left), Some(Some(false))) => Some(Some(*left)),
+        ExpressionKind::Binary {
+            operator: sail_plan_core::graph::BinaryOperator::Or,
+            left,
+            ..
+        } if matches!(literal_bool_state(graph, *left), Some(Some(true))) => Some(Some(*left)),
+        _ => None,
+    }
+}
+
+fn simplify_dead_constant_branches(graph: &mut PlanGraph, root: ExpressionId) -> ExpressionId {
+    if let Some(chosen) = statically_chosen_branch(graph, root) {
+        return match chosen {
+            Some(branch) => simplify_dead_constant_branches(graph, branch),
+            None => {
+                if let Some(expr) = graph.expression(root)
+                    && let Some(field) = expr.field.as_ready()
+                {
+                    let data_type = field.data_type;
+                    if let Some(node) = graph.expression_mut(root) {
+                        node.kind = ExpressionKind::Literal(sail_plan_core::graph::TypedValue {
+                            data_type,
+                            value: None,
+                        });
+                    }
+                }
+                root
+            }
+        };
+    }
+    let children: Vec<ExpressionId> = graph
+        .expression(root)
+        .map(|expr| {
+            let mut out = Vec::new();
+            expr.push_children(&mut out);
+            out
+        })
+        .unwrap_or_default();
+    let mut remapped = Vec::with_capacity(children.len());
+    let mut changed = false;
+    for child in children {
+        let next = simplify_dead_constant_branches(graph, child);
+        if next != child {
+            changed = true;
+        }
+        remapped.push((child, next));
+    }
+    if changed && let Some(node) = graph.expression_mut(root) {
+        node.remap_children_from_pairs(&remapped);
+    }
+    root
+}
+
 pub(crate) fn evaluate_constant_expression(
     graph: &PlanGraph,
     expr_id: ExpressionId,
@@ -1235,10 +1370,14 @@ pub(crate) fn evaluate_constant_expression(
     if !expression_is_foldable_constant(graph, expr_id) {
         return ConstantEvalOutcome::NotFoldable;
     }
+    // Resolve statically short-circuited lazy expressions (including nested ones) before building
+    // physical expressions so dead branches are never built or evaluated.
+    let mut simplified_graph = graph.clone();
+    let simplified_root = simplify_dead_constant_branches(&mut simplified_graph, expr_id);
     let empty_schema = Arc::new(arrow_schema::Schema::empty());
     let phys = match sail_plan_backend::kernel::build_physical_expression(
-        graph,
-        expr_id,
+        &simplified_graph,
+        simplified_root,
         &empty_schema,
         kernels,
         bound_functions,

@@ -9,14 +9,15 @@ use sail_plan_analyzer::analysis::{
     ImportResolvedSources, PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem,
     PendingSourceItem, PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry,
     ResolvedSourceEntry, ResolvedSourcePayload, classify_function_stall,
-    collect_pending_function_discoveries, collect_pending_functions, collect_pending_pivots,
-    collect_pending_sources, collect_reachable_scan_sites, count_fragment_sites,
-    first_pending_function_origin,
+    collect_pending_function_discoveries, collect_pending_pivots, collect_pending_sources,
+    collect_reachable_scan_sites, count_fragment_sites, first_pending_function_origin,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph, SiteId};
 use sail_plan_optimizer::logical::{
-    OptimizeProjections, PushDownFilter, RewriteSubqueries, SimplifyPredicates,
+    OptimizeProjections, PreparedSubqueryBinding, PreparedSubqueryFunctions,
+    PreparedSystemCallSpec, PushDownFilter, RewriteSubqueries, SimplifyPredicates,
+    prepare_subquery_rewrite_calls,
 };
 use sail_plan_optimizer::physical::{
     BindColumns, CheckDomains, EnforcePhysicalRequirements, ImportScanReads, PlanEffects,
@@ -29,18 +30,18 @@ use crate::runtime::{
     ResponsePayload, ScopeId,
 };
 use crate::schedule::markers::{
-    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DecorrelatedPendingFunctionsMarker,
-    DesugaredMarker, DomainsConsistentMarker, EffectsPlannedMarker, ExchangesValidMarker,
-    FunctionsResolvedMarker, InputValidatedMarker, LogicalInvariant, PhysicalPlan, Plan,
-    RequirementsMetMarker, SourcesPreparedMarker, StrategiesSelectedMarker, summarize_analyzed,
-    summarize_columns_resolved, summarize_decorrelated_pending, summarize_desugared,
+    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DesugaredMarker, DomainsConsistentMarker,
+    EffectsPlannedMarker, ExchangesValidMarker, FunctionsResolvedMarker, InputValidatedMarker,
+    LogicalInvariant, PhysicalPlan, Plan, RequirementsMetMarker, SourcesPreparedMarker,
+    StrategiesSelectedMarker, summarize_analyzed, summarize_columns_resolved, summarize_desugared,
     summarize_domains_consistent, summarize_effects_planned, summarize_exchanges_valid,
     summarize_functions_resolved, summarize_input_validated, summarize_logical_invariant,
     summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
 };
 use crate::schedule::steps::{
-    build_function_discovery_requests, build_function_requests, build_function_requests_with_queue,
-    build_pivot_requests, build_scan_read_requests, build_source_requests, pending_source_target,
+    build_function_discovery_requests, build_function_requests_with_queue, build_pivot_requests,
+    build_prepared_subquery_requests, build_scan_read_requests, build_source_requests,
+    pending_source_target,
 };
 
 /// Fixed schedule requested by the service.
@@ -132,6 +133,12 @@ struct PendingFunctionWait {
     slot: RequestSlot,
 }
 
+struct PendingPreparedSubqueryWait {
+    spec: PreparedSystemCallSpec,
+    origin: Origin,
+    slot: RequestSlot,
+}
+
 struct PendingScanReadWait {
     candidate: ScanReadCandidate,
     origin: Origin,
@@ -177,12 +184,9 @@ enum EngineStage {
     ResolveFunctions(Plan<ColumnsResolvedMarker>),
     CheckTypes(Plan<FunctionsResolvedMarker>),
     FinishOrOptimize(Plan<AnalyzedMarker>),
-    CollectOptimizerFunctions {
-        plan: Plan<DecorrelatedPendingFunctionsMarker>,
-    },
-    WaitOptimizerFunctions {
-        plan: Plan<DecorrelatedPendingFunctionsMarker>,
-        waits: Vec<PendingFunctionWait>,
+    WaitPreparedSubqueryFunctions {
+        plan: Plan<AnalyzedMarker>,
+        waits: Vec<PendingPreparedSubqueryWait>,
     },
     LogicalSimplify {
         plan: Plan<LogicalInvariant>,
@@ -231,9 +235,9 @@ impl EngineStage {
             | Self::WaitFunctions { plan: p, .. }
             | Self::ResolveFunctions(p) => p.graph(),
             Self::CheckTypes(p) => p.graph(),
-            Self::FinishOrOptimize(p) => p.graph(),
-            Self::CollectOptimizerFunctions { plan: p }
-            | Self::WaitOptimizerFunctions { plan: p, .. } => p.graph(),
+            Self::FinishOrOptimize(p) | Self::WaitPreparedSubqueryFunctions { plan: p, .. } => {
+                p.graph()
+            }
             Self::LogicalSimplify { plan: p, .. }
             | Self::LogicalPushDown { plan: p, .. }
             | Self::LogicalOptimizeProjections { plan: p, .. }
@@ -259,6 +263,33 @@ pub fn start(mode: ScheduleMode, input: PlanGraph) -> PlanningProgress {
 /// transformation so callers can inspect intermediate `PlanGraph` states read-only.
 pub fn start_observable(mode: ScheduleMode, input: PlanGraph) -> PlanningProgress {
     start_internal(mode, input, true)
+}
+
+/// Continues compilation directly from an already-analyzed `AnalyzedPlan` under the same
+/// operation without repeating admission, source resolution, pivot reads, or analysis.
+pub fn start_from_analyzed(analyzed: AnalyzedPlan) -> PlanningProgress {
+    start_from_analyzed_internal(analyzed, false)
+}
+
+/// Continues observable compilation directly from an already-analyzed `AnalyzedPlan`, emitting
+/// `PlanningProgress::Advanced` after every remaining rule transformation.
+pub fn start_from_analyzed_observable(analyzed: AnalyzedPlan) -> PlanningProgress {
+    start_from_analyzed_internal(analyzed, true)
+}
+
+fn start_from_analyzed_internal(analyzed: AnalyzedPlan, observable: bool) -> PlanningProgress {
+    let plan = analyzed.into_plan();
+    let operation_id = plan.graph().context().operation_id;
+    let max_optimization_rounds = plan.graph().context().planning.max_optimization_rounds;
+    let state = PlanningState {
+        mode: ScheduleMode::Compile,
+        observable,
+        max_optimization_rounds,
+        runtime: PlanningRuntime::new(operation_id),
+        site_ancestry: Vec::new(),
+        stage: EngineStage::FinishOrOptimize(plan),
+    };
+    drive_state(state)
 }
 
 fn start_internal(mode: ScheduleMode, input: PlanGraph, observable: bool) -> PlanningProgress {
@@ -493,7 +524,10 @@ fn step_collect_ready_functions(
     }
 }
 
-fn step_finish_or_optimize(head: StateHead, plan: Plan<AnalyzedMarker>) -> PlanResult<StepOutcome> {
+fn step_finish_or_optimize(
+    mut head: StateHead,
+    plan: Plan<AnalyzedMarker>,
+) -> PlanResult<StepOutcome> {
     match head.mode {
         ScheduleMode::Analyze => {
             if head.runtime.has_pending_requests() {
@@ -506,42 +540,40 @@ fn step_finish_or_optimize(head: StateHead, plan: Plan<AnalyzedMarker>) -> PlanR
             )))
         }
         ScheduleMode::Compile => {
-            let plan = summarize_decorrelated_pending(plan.apply(&RewriteSubqueries)?);
-            Ok(StepOutcome::Continue(head.into_state(
-                EngineStage::CollectOptimizerFunctions { plan },
-            )))
+            let specs = prepare_subquery_rewrite_calls(plan.graph());
+            if specs.is_empty() {
+                apply_subquery_rewrite(head, plan, PreparedSubqueryFunctions::default())
+            } else {
+                let pairs = build_prepared_subquery_requests(plan.graph(), specs)?;
+                let waits = enqueue_prepared_subquery_requests(&mut head.runtime, pairs)?;
+                Ok(StepOutcome::Suspended(head.into_state(
+                    EngineStage::WaitPreparedSubqueryFunctions { plan, waits },
+                )))
+            }
         }
     }
 }
 
-fn step_collect_optimizer_functions(
-    mut head: StateHead,
-    plan: Plan<DecorrelatedPendingFunctionsMarker>,
+fn apply_subquery_rewrite(
+    head: StateHead,
+    plan: Plan<AnalyzedMarker>,
+    prepared: PreparedSubqueryFunctions,
 ) -> PlanResult<StepOutcome> {
-    let items = collect_pending_functions(plan.graph())?;
-    if items.is_empty() {
-        let plan = summarize_logical_invariant(plan.apply(&ResolveFunctions)?);
-        let rounds_remaining = head.max_optimization_rounds;
-        let next_stage = if rounds_remaining == 0 {
-            EngineStage::CollectScanReads(plan)
-        } else {
-            EngineStage::LogicalSimplify {
-                plan,
-                round_changed: false,
-                rounds_remaining,
-            }
-        };
-        Ok(StepOutcome::Advanced {
-            state: head.into_state(next_stage),
-            rule: String::from("RewriteSubqueries"),
-        })
+    let plan = summarize_logical_invariant(plan.apply(&RewriteSubqueries { prepared })?);
+    let rounds_remaining = head.max_optimization_rounds;
+    let next_stage = if rounds_remaining == 0 {
+        EngineStage::CollectScanReads(plan)
     } else {
-        let pairs = build_function_requests(plan.graph(), items)?;
-        let waits = enqueue_function_requests(&mut head.runtime, pairs)?;
-        Ok(StepOutcome::Suspended(head.into_state(
-            EngineStage::WaitOptimizerFunctions { plan, waits },
-        )))
-    }
+        EngineStage::LogicalSimplify {
+            plan,
+            round_changed: false,
+            rounds_remaining,
+        }
+    };
+    Ok(StepOutcome::Advanced {
+        state: head.into_state(next_stage),
+        rule: String::from("RewriteSubqueries"),
+    })
 }
 
 fn step_logical_simplify(
@@ -698,7 +730,7 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         | EngineStage::WaitDiscoveries { .. }
         | EngineStage::WaitPivots { .. }
         | EngineStage::WaitFunctions { .. }
-        | EngineStage::WaitOptimizerFunctions { .. }
+        | EngineStage::WaitPreparedSubqueryFunctions { .. }
         | EngineStage::WaitScanReads { .. } => Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         }),
@@ -751,9 +783,6 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
             })
         }
         EngineStage::FinishOrOptimize(plan) => step_finish_or_optimize(head, plan),
-        EngineStage::CollectOptimizerFunctions { plan } => {
-            step_collect_optimizer_functions(head, plan)
-        }
         EngineStage::LogicalSimplify {
             plan,
             round_changed,
@@ -882,11 +911,16 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
                 rule: String::from("ImportBoundFunctions"),
             })
         }
-        EngineStage::WaitOptimizerFunctions { plan, waits } => {
-            let bound = decode_function_responses(waits, batch)?;
-            let plan = summarize_decorrelated_pending(plan.apply(&ImportBoundFunctions { bound })?);
-            state.stage = EngineStage::CollectOptimizerFunctions { plan };
-            Ok(StepOutcome::Continue(state))
+        EngineStage::WaitPreparedSubqueryFunctions { plan, waits } => {
+            let bindings = decode_prepared_subquery_responses(waits, batch)?;
+            let head = StateHead {
+                mode: state.mode,
+                observable: state.observable,
+                max_optimization_rounds: state.max_optimization_rounds,
+                runtime: state.runtime,
+                site_ancestry: state.site_ancestry,
+            };
+            apply_subquery_rewrite(head, plan, PreparedSubqueryFunctions { bindings })
         }
         EngineStage::WaitScanReads { plan, waits } => {
             let decisions = decode_scan_read_responses(waits, batch)?;
@@ -1081,6 +1115,51 @@ fn decode_function_responses(
         }
     }
     Ok(bound)
+}
+
+fn enqueue_prepared_subquery_requests(
+    runtime: &mut PlanningRuntime,
+    pairs: Vec<(
+        PreparedSystemCallSpec,
+        crate::runtime::FunctionBindLookupRequest,
+    )>,
+) -> PlanResult<Vec<PendingPreparedSubqueryWait>> {
+    let mut waits = Vec::with_capacity(pairs.len());
+    for (spec, request) in pairs {
+        let origin = request.origin;
+        let slot = runtime.request(
+            RequestKind::BindFunction,
+            origin,
+            RequestPayload::BindFunction(request),
+        )?;
+        waits.push(PendingPreparedSubqueryWait { spec, origin, slot });
+    }
+    Ok(waits)
+}
+
+fn decode_prepared_subquery_responses(
+    waits: Vec<PendingPreparedSubqueryWait>,
+    batch: &ResponseBatch,
+) -> PlanResult<Vec<PreparedSubqueryBinding>> {
+    let mut bindings = Vec::with_capacity(waits.len());
+    for wait in waits {
+        let response = batch.get(wait.slot)?;
+        match &response.payload {
+            ResponsePayload::FunctionBound(binding) => {
+                bindings.push(PreparedSubqueryBinding {
+                    kind: wait.spec.kind,
+                    binding: binding.clone(),
+                    origin: wait.origin,
+                });
+            }
+            _ => {
+                return Err(PlanError::InvalidResponse {
+                    origin: wait.origin,
+                });
+            }
+        }
+    }
+    Ok(bindings)
 }
 
 fn enqueue_scan_read_requests(

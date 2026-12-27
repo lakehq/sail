@@ -251,6 +251,7 @@ pub struct FunctionInvocationCapabilities {
     pub generator_shape: GeneratorOutputShape,
     pub higher_order_signature: HigherOrderSignature,
     pub is_volatile: bool,
+    pub foldable_at_plan_time: bool,
     pub produces_map: bool,
     pub preserves_child_map_shape: bool,
     pub target_handle: Option<u32>,
@@ -268,6 +269,7 @@ impl FunctionInvocationCapabilities {
             generator_shape: GeneratorOutputShape::None,
             higher_order_signature: HigherOrderSignature::None,
             is_volatile: false,
+            foldable_at_plan_time: false,
             produces_map: false,
             preserves_child_map_shape: false,
             target_handle: None,
@@ -948,6 +950,204 @@ impl Expression {
             stack.push((children[count - 1 - i], false));
         }
         Ok(())
+    }
+
+    /// Remaps every direct child `ExpressionId` in place using `(from, to)` replacement pairs.
+    pub fn remap_children_from_pairs(&mut self, pairs: &[(ExpressionId, ExpressionId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        match &mut self.kind {
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Column(_)
+            | ExpressionKind::OuterReference { .. }
+            | ExpressionKind::LambdaVariable { .. }
+            | ExpressionKind::ScalarSubquery { .. }
+            | ExpressionKind::Exists { .. }
+            | ExpressionKind::Wildcard { .. }
+            | ExpressionKind::TableArgument { .. }
+            | ExpressionKind::ArgumentSlot(_)
+            | ExpressionKind::UnresolvedRegex { .. }
+            | ExpressionKind::Placeholder { .. }
+            | ExpressionKind::DefaultColumnValue
+            | ExpressionKind::UnresolvedTemporal { .. } => {}
+            ExpressionKind::Unary { expression, .. } => {
+                *expression = lookup_expr_pair(pairs, *expression);
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                *left = lookup_expr_pair(pairs, *left);
+                *right = lookup_expr_pair(pairs, *right);
+            }
+            ExpressionKind::Cast(cast) => {
+                cast.expression = lookup_expr_pair(pairs, cast.expression);
+            }
+            ExpressionKind::Case(case) => {
+                if let Some(operand) = &mut case.operand {
+                    *operand = lookup_expr_pair(pairs, *operand);
+                }
+                remap_expr_pair_slice(case.when_then.as_mut_slice(), pairs);
+                if let Some(else_expr) = &mut case.else_expr {
+                    *else_expr = lookup_expr_pair(pairs, *else_expr);
+                }
+            }
+            ExpressionKind::InList(in_list) => {
+                in_list.expression = lookup_expr_pair(pairs, in_list.expression);
+                remap_expr_id_slice(in_list.list.as_mut_slice(), pairs);
+            }
+            ExpressionKind::Like(like) => {
+                like.expression = lookup_expr_pair(pairs, like.expression);
+                like.pattern = lookup_expr_pair(pairs, like.pattern);
+            }
+            ExpressionKind::GetStructField(get) => {
+                get.expression = lookup_expr_pair(pairs, get.expression);
+            }
+            ExpressionKind::ExtractValue { child, extraction } => {
+                *child = lookup_expr_pair(pairs, *child);
+                *extraction = lookup_expr_pair(pairs, *extraction);
+            }
+            ExpressionKind::UpdateFields(update) => {
+                update.struct_expr = lookup_expr_pair(pairs, update.struct_expr);
+                if let Some(value) = &mut update.value_expr {
+                    *value = lookup_expr_pair(pairs, *value);
+                }
+            }
+            ExpressionKind::FunctionCall(call) => {
+                remap_call_arg_slice(call.arguments.as_mut_slice(), pairs);
+                if let Some(filter) = &mut call.filter {
+                    *filter = lookup_expr_pair(pairs, *filter);
+                }
+                remap_sort_order_slice(call.order_by.as_mut_slice(), pairs);
+                if let Deferred::Pending(syntax) = &mut call.function {
+                    if let Some(filter) = &mut syntax.filter {
+                        *filter = lookup_expr_pair(pairs, *filter);
+                    }
+                    remap_sort_order_slice(syntax.order_by.as_mut_slice(), pairs);
+                }
+            }
+            ExpressionKind::Window(window) => {
+                window.function = lookup_expr_pair(pairs, window.function);
+                remap_window_spec_children(&mut window.spec, pairs);
+            }
+            ExpressionKind::Lambda(lambda) => {
+                lambda.body = lookup_expr_pair(pairs, lambda.body);
+            }
+            ExpressionKind::GroupingSet(grouping) => match grouping {
+                GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+                    remap_expr_id_slice(items.as_mut_slice(), pairs);
+                }
+                GroupingSetExpr::GroupingSets(sets) => {
+                    let mut i = 0usize;
+                    while i < sets.len() {
+                        remap_expr_id_slice(sets[i].as_mut_slice(), pairs);
+                        i += 1;
+                    }
+                }
+            },
+            ExpressionKind::InSubquery { expression, .. } => {
+                *expression = lookup_expr_pair(pairs, *expression);
+            }
+            ExpressionKind::Alias(alias) => {
+                alias.expression = lookup_expr_pair(pairs, alias.expression);
+            }
+            ExpressionKind::MultiAlias(alias) => {
+                alias.expression = lookup_expr_pair(pairs, alias.expression);
+            }
+            ExpressionKind::Between(between) => {
+                between.expression = lookup_expr_pair(pairs, between.expression);
+                between.low = lookup_expr_pair(pairs, between.low);
+                between.high = lookup_expr_pair(pairs, between.high);
+            }
+            ExpressionKind::SubqueryRef { in_values, .. } => {
+                remap_expr_id_slice(in_values.as_mut_slice(), pairs);
+            }
+            ExpressionKind::IdentifierClause { expression } => {
+                *expression = lookup_expr_pair(pairs, *expression);
+            }
+            ExpressionKind::SortOrder(order) => {
+                order.expression = lookup_expr_pair(pairs, order.expression);
+            }
+        }
+    }
+}
+
+fn remap_expr_id_slice(items: &mut [ExpressionId], pairs: &[(ExpressionId, ExpressionId)]) {
+    let mut i = 0usize;
+    while i < items.len() {
+        items[i] = lookup_expr_pair(pairs, items[i]);
+        i += 1;
+    }
+}
+
+fn remap_expr_pair_slice(
+    items: &mut [(ExpressionId, ExpressionId)],
+    pairs: &[(ExpressionId, ExpressionId)],
+) {
+    let mut i = 0usize;
+    while i < items.len() {
+        let (a, b) = items[i];
+        items[i] = (lookup_expr_pair(pairs, a), lookup_expr_pair(pairs, b));
+        i += 1;
+    }
+}
+
+fn remap_call_arg_slice(items: &mut [CallArgument], pairs: &[(ExpressionId, ExpressionId)]) {
+    let mut i = 0usize;
+    while i < items.len() {
+        items[i].expression = lookup_expr_pair(pairs, items[i].expression);
+        i += 1;
+    }
+}
+
+fn remap_sort_order_slice(items: &mut [SortOrderExpr], pairs: &[(ExpressionId, ExpressionId)]) {
+    let mut i = 0usize;
+    while i < items.len() {
+        items[i].expression = lookup_expr_pair(pairs, items[i].expression);
+        i += 1;
+    }
+}
+
+fn lookup_expr_pair(pairs: &[(ExpressionId, ExpressionId)], id: ExpressionId) -> ExpressionId {
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if pairs[i].0 == id {
+            return pairs[i].1;
+        }
+        i += 1;
+    }
+    id
+}
+
+fn remap_window_spec_children(spec: &mut WindowSpec, pairs: &[(ExpressionId, ExpressionId)]) {
+    if let WindowSpec::Inline {
+        cluster_by,
+        partition_by,
+        order_by,
+        frame,
+    } = spec
+    {
+        remap_expr_id_slice(cluster_by.as_mut_slice(), pairs);
+        remap_expr_id_slice(partition_by.as_mut_slice(), pairs);
+        remap_sort_order_slice(order_by.as_mut_slice(), pairs);
+        if let Some(frame) = frame {
+            remap_window_boundary_children(&mut frame.lower, pairs);
+            remap_window_boundary_children(&mut frame.upper, pairs);
+        }
+    }
+}
+
+fn remap_window_boundary_children(
+    boundary: &mut WindowFrameBoundary,
+    pairs: &[(ExpressionId, ExpressionId)],
+) {
+    match boundary {
+        WindowFrameBoundary::Preceding(id)
+        | WindowFrameBoundary::Following(id)
+        | WindowFrameBoundary::Value(id) => {
+            *id = lookup_expr_pair(pairs, *id);
+        }
+        WindowFrameBoundary::UnboundedPreceding
+        | WindowFrameBoundary::CurrentRow
+        | WindowFrameBoundary::UnboundedFollowing => {}
     }
 }
 

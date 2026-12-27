@@ -678,6 +678,27 @@ pub enum FunctionStability {
     Volatile,
 }
 
+/// Explicit fallibility classification for built-in and registered functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionFallibility {
+    /// Total function that does not fail for well-typed inputs regardless of ANSI mode.
+    Never,
+    /// Can fail on invalid or overflowing inputs when ANSI mode is enabled.
+    InAnsiMode,
+    /// Can fail regardless of ANSI mode.
+    Always,
+}
+
+impl FunctionFallibility {
+    pub const fn is_fallible(self, ansi_mode: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::InAnsiMode => ansi_mode,
+            Self::Always => true,
+        }
+    }
+}
+
 /// Namespace resolution policy for a function reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionNamespace {
@@ -693,6 +714,8 @@ pub struct DiscoveredFunction {
     pub capabilities: FunctionInvocationCapabilities,
     pub stability: FunctionStability,
     pub foldable_at_plan_time: bool,
+    pub strict: bool,
+    pub fallibility: FunctionFallibility,
     pub is_public: bool,
 }
 

@@ -729,7 +729,7 @@ pub fn identity_partition_fields(columns: &[String]) -> Vec<CatalogPartitionFiel
 
 pub fn alter_columns(
     columns: &mut Vec<TableColumnStatus>,
-    changes: &[sail_common::spec::ColumnChange<DataType>],
+    changes: &[sail_common::table::ColumnChange<DataType>],
     case_sensitive: bool,
 ) -> Result<()> {
     let schema = datafusion::arrow::datatypes::Schema::new(
@@ -778,7 +778,7 @@ pub fn replace_columns(
 mod tests {
     use datafusion::arrow::datatypes::Schema;
     use datafusion_common::ScalarValue;
-    use sail_common::spec::ColumnChange;
+    use sail_common::table::ColumnChange;
 
     use super::*;
     use crate::column_features::ColumnFeatures;

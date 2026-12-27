@@ -978,41 +978,7 @@ pub struct TableDefinition {
     pub properties: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CreateTableMode {
-    #[default]
-    Create,
-    CreateIfNotExists,
-    CreateOrReplace,
-    Replace,
-}
-
-impl CreateTableMode {
-    pub fn ignore_if_exists(self) -> bool {
-        matches!(self, Self::CreateIfNotExists)
-    }
-
-    pub fn is_replace(self) -> bool {
-        matches!(self, Self::CreateOrReplace | Self::Replace)
-    }
-
-    pub fn replace_requires_existing(self) -> bool {
-        matches!(self, Self::Replace)
-    }
-}
-
-/// Returns whether a non-empty path or location is specified,
-/// either via the `location` argument or via `"path"` / `"location"` keys in options.
-/// Key comparison is case-insensitive and empty-string values are ignored.
-pub fn has_path_or_location(location: Option<&str>, options: &[(String, String)]) -> bool {
-    let has_location = location.is_some_and(|s| !s.trim().is_empty());
-    let has_path_in_options = options.iter().any(|(k, v)| {
-        !v.trim().is_empty()
-            && (k.eq_ignore_ascii_case("path") || k.eq_ignore_ascii_case("location"))
-    });
-    has_location || has_path_in_options
-}
+pub use crate::table::{CreateTableMode, SaveMode, has_path_or_location};
 
 /// A column reference or typed column definition used in a `PARTITIONED BY` clause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1131,16 +1097,6 @@ pub enum TableSaveMethod {
 pub struct SaveBucketBy {
     pub bucket_column_names: Vec<Identifier>,
     pub num_buckets: usize,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SaveMode {
-    Append,
-    Overwrite,
-    #[default]
-    ErrorIfExists,
-    IgnoreIfExists,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

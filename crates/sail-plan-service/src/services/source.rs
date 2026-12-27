@@ -23,9 +23,9 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
-use sail_common::spec;
+use sail_common::udf::PySparkUdfType;
 use sail_common_datafusion::catalog::{
-    LakehouseOperation, TableKind, TableStatus, UnifiedViewCapturedSource,
+    LakehouseOperation, TableKind, TableStatus, TemporaryViewPlan, UnifiedViewCapturedSource,
 };
 use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -45,41 +45,125 @@ use sail_plan_backend::registry::{
     FunctionKernels, LogicalPlanScanAdapter, PinnedScanProvider, PinnedSource, ResourceBindingKey,
     ResourceRegistry, SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
-use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable};
+use sail_plan_core::graph::{
+    CatalogCommand, CommandEffect, CommandKind, Empty, Origin, PlanGraph, PlanRoot, Project,
+    Relation, RelationKind, SelectItem, SiteId, SourceCapabilities, SymbolTable,
+};
 use sail_plan_engine::runtime::{
     DecodedSourceOption, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
 };
-use sail_sql_analyzer::parser::parse_one_statement;
-use sail_sql_analyzer::statement::from_ast_statement;
 
 use crate::config::ServicePlanConfig;
+use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::translate_plan_for_operation;
-use crate::operation::{CatalogLookupState, EvaluationContext, PlanningOperation};
-use crate::services::command::resolve_command_action;
+use crate::operation::{
+    CatalogLookupState, EvaluationContext, ExtensionHandle, HostExtension, HostLocalRelation,
+    HostTableUdf, HostUdfKind, PlanningOperation, SqlFrontend, parse_multipart_identifier,
+};
 
-/// Resolves one `SourceLookupRequest`, pinning providers/local relations/command builders inside
-/// `registry` under `scope_id`, and returns the portable `ResolvedSourcePayload`.
+fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
+    graph.relations().iter().any(|rel| {
+        matches!(
+            &rel.kind,
+            RelationKind::Sample(sample)
+                if graph.relation(sample.input).is_some_and(|child| {
+                    matches!(&child.kind, RelationKind::Scan(scan) if scan.site == site)
+                })
+        )
+    })
+}
+
+/// Resolves one `SourceLookupRequest`, pinning providers, local relations, or command builders
+/// inside `op.registry` under `scope_id`, and returns the portable `ResolvedSourcePayload`.
 pub async fn resolve_source_request(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    eval_context: &EvaluationContext,
-    kernels: Arc<dyn FunctionKernels>,
-    catalog_state: &mut CatalogLookupState,
-    registry: &mut ResourceRegistry,
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    origins: &mut OriginMap,
     scope_id: u32,
     request: &SourceLookupRequest,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
+    match &request.syntax {
+        SourceLookupSyntax::Command { command } => {
+            let cmd = graph.command(*command).ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "missing command node {} in graph",
+                    command.0
+                ))
+            })?;
+            let desc = match &cmd.kind {
+                CommandKind::Dml(_) => {
+                    crate::services::dml::resolve_native_dml_command(op, graph, *command, scope_id)
+                        .await?
+                }
+                CommandKind::Procedure(_) => {
+                    crate::services::procedure::resolve_native_procedure_command(
+                        op, graph, *command, scope_id,
+                    )
+                    .await?
+                }
+                CommandKind::Session(_)
+                | CommandKind::Catalog(_)
+                | CommandKind::Write(_)
+                | CommandKind::Maintenance(_) => {
+                    crate::services::command::resolve_native_command(op, graph, *command, scope_id)
+                        .await?
+                }
+                CommandKind::Explain { .. }
+                | CommandKind::Noop
+                | CommandKind::ShowString { .. }
+                | CommandKind::HtmlString { .. } => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "unexpected source lookup for non-site command".to_string(),
+                    ));
+                }
+            };
+            return Ok(ResolvedSourcePayload::Schema(desc));
+        }
+        SourceLookupSyntax::TableFunction {
+            name,
+            arguments,
+            argument_names,
+            ..
+        } => {
+            return resolve_table_function_source(
+                op,
+                scope_id,
+                request.site.0,
+                arguments.as_deref(),
+                argument_names.as_slice(),
+                name,
+            )
+            .await;
+        }
+        SourceLookupSyntax::Extension {
+            kind, payload_id, ..
+        } => {
+            return resolve_relation_extension(
+                op,
+                scope_id,
+                request.site.0,
+                ExtensionHandle(*payload_id),
+                kind,
+            )
+            .await;
+        }
+        _ => {}
+    }
+
     let resolution = SourceResolutionContext {
-        context,
-        config,
-        eval_context,
-        kernels: Arc::clone(&kernels),
+        context: &op.context,
+        config: &op.config,
+        eval_context: &op.eval_context,
+        kernels: Arc::clone(&op.kernels),
+        sql_frontend: op.sql_frontend.clone(),
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,
         metadata_references: &request.metadata_references,
     };
+    let catalog_state = &mut op.catalog_state;
+    let registry = &mut op.registry;
+
     match &request.syntax {
         SourceLookupSyntax::DataSource {
             format,
@@ -90,7 +174,7 @@ pub async fn resolve_source_request(
         } => {
             let format = match format {
                 Some(format) => format.clone(),
-                None => config.default_table_file_format.clone(),
+                None => resolution.config.default_table_file_format.clone(),
             }
             .to_ascii_lowercase();
             let mut options = option_pairs(options);
@@ -124,19 +208,13 @@ pub async fn resolve_source_request(
                     && !path.contains(['/', '\\'])
                     && !looks_like_url(path)
                 {
-                    let ast_name = sail_sql_analyzer::parser::parse_object_name(path)
-                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-                    let spec_name = sail_sql_analyzer::expression::from_ast_object_name(ast_name)
-                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-                    let name = spec_name
-                        .parts()
-                        .iter()
-                        .map(|p| p.as_ref().to_string())
-                        .collect::<Vec<_>>();
+                    let name = parse_multipart_identifier(path)?;
                     return resolution
                         .resolve_named_table(
                             registry,
                             catalog_state,
+                            origins,
+                            request.origin,
                             name,
                             options,
                             Some(format.as_str()),
@@ -169,10 +247,73 @@ pub async fn resolve_source_request(
         SourceLookupSyntax::NamedTable { name, options } => {
             let options = option_pairs(options);
 
+            // Fast schema-only stub for existing unified temporary views when validating a
+            // `CREATE TEMPORARY VIEW` query so deep chains of temporary views validate in O(1)
+            // per level instead of re-expanding all inner views.
+            let is_create_temp_view_root = matches!(
+                graph.root(),
+                PlanRoot::Command(cmd_id)
+                    if matches!(
+                        graph.command(cmd_id).map(|c| &c.kind),
+                        Some(CommandKind::Catalog(CatalogCommand::CreateTemporaryView { .. }))
+                    )
+            );
+            if is_create_temp_view_root
+                && options.is_empty()
+                && matches!(request.selector, SnapshotLookupSelector::Latest)
+                && !is_scan_site_sampled(graph, request.site)
+                && let Ok(catalog_manager) = resolution.context.extension::<CatalogManager>()
+                && let Ok(Some(status)) = catalog_manager.find_temporary_view(name).await
+                && let TableKind::TemporaryView {
+                    plan: TemporaryViewPlan::Unified { schema, .. },
+                    ..
+                }
+                | TableKind::GlobalTemporaryView {
+                    plan: TemporaryViewPlan::Unified { schema, .. },
+                    ..
+                } = status.kind
+            {
+                let mut symbols = SymbolTable::new();
+                let mut data_types = Vec::new();
+                let portable_schema =
+                    schema_from_arrow(&mut symbols, &mut data_types, schema.as_ref())?;
+                let leaf = name.last().map(String::as_str).unwrap_or("view");
+                let empty_provider: Arc<dyn PinnedScanProvider> =
+                    Arc::new(TableProviderScanAdapter::new(Arc::new(
+                        datafusion::datasource::empty::EmptyTable::new(Arc::clone(&schema)),
+                    )));
+                let pinned = PinnedSource {
+                    binding_key: ResourceBindingKey {
+                        format: "temp_view".to_string(),
+                        identifier: leaf.to_string(),
+                        snapshot_version: None,
+                    },
+                    provider: empty_provider,
+                    arrow_schema: Arc::clone(&schema),
+                    snapshot_version: None,
+                };
+                registry.register_source(scope_id, pinned);
+                let key_format = symbols
+                    .intern("temp_view")
+                    .map_err(PlanBackendError::from)?;
+                let key_identifier = symbols.intern(leaf).map_err(PlanBackendError::from)?;
+                return Ok(ResolvedSourcePayload::Table(ExternalSourceDescription {
+                    symbols,
+                    data_types,
+                    key_format,
+                    key_identifier,
+                    schema: portable_schema,
+                    capabilities: SourceCapabilities::batch_default(),
+                    snapshot_version: None,
+                    snapshot_row_count_exact: None,
+                }));
+            }
+
             // Check `<format>.<path>` syntax when `<format>` is a registered data source.
             if let [format_part, path_part] = name.as_slice() {
                 let format = format_part.to_ascii_lowercase();
-                if let Ok(data_source_registry) = context.extension::<DataSourceRegistry>()
+                if let Ok(data_source_registry) =
+                    resolution.context.extension::<DataSourceRegistry>()
                     && data_source_registry.get_data_source(&format).is_ok()
                 {
                     let desc = resolution
@@ -192,7 +333,15 @@ pub async fn resolve_source_request(
 
             let evolved_target_override = catalog_state.take_dml_evolved_target_schema(name);
             let mut payload = resolution
-                .resolve_named_table(registry, catalog_state, name.clone(), options, None)
+                .resolve_named_table(
+                    registry,
+                    catalog_state,
+                    origins,
+                    request.origin,
+                    name.clone(),
+                    options,
+                    None,
+                )
                 .await?;
             if let Some(evolved_schema) = evolved_target_override
                 && let ResolvedSourcePayload::Table(ref mut desc) = payload
@@ -211,7 +360,7 @@ pub async fn resolve_source_request(
                     "missing local relation payload for '{binding_id}'"
                 ))
             })?;
-            let (arrow_schema, batches) = decode_local_relation(payload, config)?;
+            let (arrow_schema, batches) = decode_local_relation(payload)?;
             let exec =
                 MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&arrow_schema), None)?;
             registry.register_local_relation(scope_id, binding_id.clone(), exec);
@@ -222,111 +371,42 @@ pub async fn resolve_source_request(
                 symbols,
                 data_types,
                 schema,
+                expression_target_schema: None,
                 effect: CommandEffect::ReadOnly,
                 requires_driver_handle: false,
             }))
         }
-        SourceLookupSyntax::CommandAction {
-            kind: _,
-            command,
-            payload_id,
-        } => {
-            let desc = resolve_command_action(
-                context,
-                config,
-                eval_context,
-                kernels,
-                catalog_state,
-                registry,
-                scope_id,
-                request.site.0,
-                *payload_id,
-                *command,
-            )
-            .await?;
-            Ok(ResolvedSourcePayload::Schema(desc))
-        }
-        SourceLookupSyntax::DmlCommand {
-            command: _,
-            payload_id,
-        } => {
-            let desc = crate::services::dml::resolve_dml_command_target(
-                context,
-                config,
-                eval_context,
-                kernels,
-                catalog_state,
-                request.site.0,
-                *payload_id,
-            )
-            .await?;
-            Ok(ResolvedSourcePayload::Schema(desc))
-        }
-        SourceLookupSyntax::TableFunction {
-            name,
-            arguments,
-            payload_id,
-            ..
-        } => {
-            resolve_table_function_source(
-                context,
-                config,
-                eval_context,
-                kernels,
-                catalog_state,
-                registry,
-                scope_id,
-                request.site.0,
-                *payload_id,
-                arguments.as_deref(),
-                name,
-            )
-            .await
-        }
         SourceLookupSyntax::DynamicTable { .. } => Err(PlanServiceError::Unsupported(
             "dynamic table identifiers are not yet supported".to_string(),
         )),
-        SourceLookupSyntax::Extension {
-            kind, payload_id, ..
-        } => {
-            resolve_relation_extension(
-                context,
-                config,
-                kernels,
-                catalog_state,
-                registry,
-                scope_id,
-                request.site.0,
-                *payload_id,
-                kind,
-            )
-            .await
-        }
+        SourceLookupSyntax::Command { .. }
+        | SourceLookupSyntax::TableFunction { .. }
+        | SourceLookupSyntax::Extension { .. } => unreachable!(),
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn resolve_relation_extension(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    catalog_state: &CatalogLookupState,
-    registry: &mut ResourceRegistry,
+    op: &mut PlanningOperation,
     scope_id: u32,
     site: u32,
-    payload_id: u32,
+    handle: ExtensionHandle,
     kind: &str,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
-    let node = catalog_state.extension_payload(payload_id).ok_or_else(|| {
-        PlanServiceError::Unsupported(format!(
-            "relation extension {kind} is not yet supported in unified planner"
-        ))
-    })?;
-    match node {
-        spec::QueryNode::CachedRemoteRelation { relation_id } => {
+    let ext = op
+        .catalog_state
+        .extension(handle)
+        .ok_or_else(|| {
+            PlanServiceError::Unsupported(format!(
+                "relation extension {kind} is not yet supported in unified planner"
+            ))
+        })?
+        .clone();
+    match ext {
+        HostExtension::CachedRemoteRelation { relation_id } => {
             let checkpoint_registry =
-                context.extension::<sail_cache::remote_checkpoint::RemoteCheckpointRegistry>()?;
-            let descriptor = checkpoint_registry.get(relation_id)?.ok_or_else(|| {
+                op.context
+                    .extension::<sail_cache::remote_checkpoint::RemoteCheckpointRegistry>()?;
+            let descriptor = checkpoint_registry.get(&relation_id)?.ok_or_else(|| {
                 PlanServiceError::InvalidInput(format!(
                     "remote checkpoint relation does not exist: {relation_id}"
                 ))
@@ -334,10 +414,10 @@ async fn resolve_relation_extension(
             let logical_schema = Arc::clone(&descriptor.logical_schema);
             let builder: Arc<dyn sail_plan_backend::registry::PinnedPlanBuilder> =
                 Arc::new(RemoteCheckpointScanBuilder {
-                    relation_id: relation_id.clone(),
+                    relation_id,
                     logical_schema: Arc::clone(&logical_schema),
                 });
-            registry.register_site_builder(scope_id, site, builder);
+            op.registry.register_site_builder(scope_id, site, builder);
             let mut symbols = SymbolTable::new();
             let mut data_types = Vec::new();
             let schema = schema_from_arrow(&mut symbols, &mut data_types, logical_schema.as_ref())?;
@@ -345,45 +425,32 @@ async fn resolve_relation_extension(
                 symbols,
                 data_types,
                 schema,
+                expression_target_schema: None,
                 effect: CommandEffect::ReadOnly,
                 requires_driver_handle: false,
             }))
         }
-        spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => {
-            resolve_inline_udtf_extension(context, config, kernels, registry, scope_id, site, udtf)
-                .await
+        HostExtension::InlineUdtf(udtf) => {
+            resolve_inline_udtf_extension(op, scope_id, site, &udtf).await
         }
-        spec::QueryNode::MapPartitions { function, .. } => {
-            let spec::CommonInlineUserDefinedFunction {
-                function_name,
-                is_distinct,
-                function: fn_def,
-                ..
-            } = function;
-            if *is_distinct {
+        HostExtension::MapPartitions { udf } => {
+            if udf.is_distinct {
                 return Err(PlanServiceError::InvalidInput(
                     "distinct MapPartitions UDF".to_string(),
                 ));
             }
-            let spec::FunctionDefinition::PythonUdf {
+            let HostUdfKind::Python {
                 output_type,
                 eval_type,
                 command,
                 python_version,
-                ..
-            } = fn_def
+            } = udf.kind
             else {
                 return Err(PlanServiceError::InvalidInput(
                     "MapPartitions requires a Python UDF".to_string(),
                 ));
             };
-            let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-                session_timezone: Arc::from("UTC"),
-                default_timestamp_ltz: true,
-                use_large_var_types: true,
-            };
-            let arrow_output_type = resolver.resolve_data_type(output_type)?;
-            let output_schema = match arrow_output_type {
+            let output_schema = match output_type {
                 arrow_schema::DataType::Struct(fields) => {
                     Arc::new(arrow_schema::Schema::new(fields))
                 }
@@ -394,10 +461,10 @@ async fn resolve_relation_extension(
                 }
             };
             let map_kind = match eval_type {
-                spec::PySparkUdfType::MapPandasIter => {
+                PySparkUdfType::MapPandasIter => {
                     sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterKind::Pandas
                 }
-                spec::PySparkUdfType::MapArrowIter => {
+                PySparkUdfType::MapArrowIter => {
                     sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterKind::Arrow
                 }
                 _ => {
@@ -407,27 +474,26 @@ async fn resolve_relation_extension(
                     ));
                 }
             };
-            let udf_config = Arc::clone(&config.pyspark_udf_config);
+            let udf_config = Arc::clone(&op.config.pyspark_udf_config);
             let payload = sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload::build(
-                python_version,
-                command,
-                *eval_type,
+                &python_version,
+                &command,
+                eval_type,
                 &[0],
                 &[],
                 &[],
                 &udf_config,
             )
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-            let fn_name: String = function_name.clone().into();
             let builder: Arc<dyn sail_plan_backend::registry::PinnedPlanBuilder> =
                 Arc::new(MapPartitionsBuilder {
                     kind: map_kind,
-                    name: fn_name,
+                    name: udf.function_name,
                     payload,
                     output_schema: Arc::clone(&output_schema),
                     config: udf_config,
                 });
-            registry.register_site_builder(scope_id, site, builder);
+            op.registry.register_site_builder(scope_id, site, builder);
             let mut symbols = SymbolTable::new();
             let mut data_types = Vec::new();
             let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
@@ -435,11 +501,12 @@ async fn resolve_relation_extension(
                 symbols,
                 data_types,
                 schema,
+                expression_target_schema: None,
                 effect: CommandEffect::ReadOnly,
                 requires_driver_handle: false,
             }))
         }
-        _ => Err(PlanServiceError::Unsupported(format!(
+        HostExtension::Unsupported { kind } => Err(PlanServiceError::Unsupported(format!(
             "relation extension {kind} is not yet supported in unified planner"
         ))),
     }
@@ -685,13 +752,10 @@ impl sail_plan_backend::registry::PinnedPlanBuilder for RemoteCheckpointScanBuil
 }
 
 async fn resolve_inline_udtf_extension(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
-    registry: &mut ResourceRegistry,
+    op: &mut PlanningOperation,
     scope_id: u32,
     site: u32,
-    udtf: &spec::CommonInlineUserDefinedTableFunction,
+    udtf: &HostTableUdf,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
     use arrow::record_batch::RecordBatchOptions;
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
@@ -699,44 +763,22 @@ async fn resolve_inline_udtf_extension(
     use datafusion_common::ScalarValue;
     use sail_common_datafusion::udf::StreamUDF;
     use sail_plan_backend::kernel::build_physical_expression;
-    use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
     use sail_python_udf::cereal::pyspark_udtf::PySparkUdtfPayload;
     use sail_python_udf::get_udf_name;
     use sail_python_udf::udf::pyspark_udtf::{PySparkUDTF, PySparkUdtfKind};
 
-    let spec::TableFunctionDefinition::PythonUdtf {
-        return_type,
-        eval_type,
-        command,
-        python_version,
-    } = &udtf.function;
-    let kind = match eval_type {
-        spec::PySparkUdfType::Table => PySparkUdtfKind::Table,
-        spec::PySparkUdfType::ArrowTable | spec::PySparkUdfType::ArrowUdtf => {
-            PySparkUdtfKind::ArrowTable
-        }
+    let kind = match udtf.eval_type {
+        PySparkUdfType::Table => PySparkUdtfKind::Table,
+        PySparkUdfType::ArrowTable | PySparkUdfType::ArrowUdtf => PySparkUdtfKind::ArrowTable,
         _ => {
             return Err(PlanServiceError::InvalidInput(format!(
-                "unsupported PySpark UDTF eval type: {eval_type:?}"
+                "unsupported PySpark UDTF eval type: {:?}",
+                udtf.eval_type
             )));
         }
     };
 
-    let mut arg_exprs = Vec::with_capacity(udtf.arguments.len());
-    let mut kwargs = Vec::with_capacity(udtf.arguments.len());
-    for arg in &udtf.arguments {
-        match arg {
-            spec::Expr::NamedArgument { key, value } => {
-                kwargs.push(Some(key.clone()));
-                arg_exprs.push((**value).clone());
-            }
-            other => {
-                kwargs.push(None);
-                arg_exprs.push(other.clone());
-            }
-        }
-    }
-
+    let kwargs: Vec<Option<String>> = udtf.arguments.iter().map(|(k, _)| k.clone()).collect();
     let empty_schema = Arc::new(arrow_schema::Schema::empty());
     let one_row_batch = RecordBatch::try_new_with_options(
         Arc::clone(&empty_schema),
@@ -745,24 +787,51 @@ async fn resolve_inline_udtf_extension(
     )
     .map_err(PlanBackendError::from)?;
 
-    let mut physical_args = Vec::with_capacity(arg_exprs.len());
-    let mut input_names = Vec::with_capacity(arg_exprs.len());
-    let mut input_types = Vec::with_capacity(arg_exprs.len());
-    let mut arg_literals: Vec<Option<ScalarValue>> = Vec::with_capacity(arg_exprs.len());
-    if !arg_exprs.is_empty() {
-        let proj_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
-                produce_one_row: true,
-            }))),
-            expressions: arg_exprs,
-        }));
-        let (analyzed, _, arg_registry) = Box::pin(crate::compile::analyze_spec_with_registry(
-            context,
-            config,
-            Arc::clone(&kernels),
-            &proj_plan,
-        ))
-        .await?;
+    let mut physical_args = Vec::with_capacity(udtf.arguments.len());
+    let mut input_names = Vec::with_capacity(udtf.arguments.len());
+    let mut input_types = Vec::with_capacity(udtf.arguments.len());
+    let mut arg_literals: Vec<Option<ScalarValue>> = Vec::with_capacity(udtf.arguments.len());
+    if !udtf.arguments.is_empty() {
+        let mut proj_graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let empty_id = proj_graph
+            .add_relation_detached(Relation::new(
+                RelationKind::Empty(Empty {
+                    produce_one_row: true,
+                }),
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        let mut items = Vec::with_capacity(udtf.arguments.len());
+        for (_, arg_frag) in &udtf.arguments {
+            let imported = proj_graph
+                .import_expression_fragment(arg_frag, &[], None)
+                .map_err(PlanBackendError::from)?;
+            let Some(&expression) = imported.first() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "empty UDTF argument expression".to_string(),
+                ));
+            };
+            items.push(SelectItem::Expression {
+                expression,
+                alias: None,
+                metadata: None,
+            });
+        }
+        let proj_id = proj_graph
+            .add_relation_detached(Relation::new(
+                RelationKind::Project(Project {
+                    input: empty_id,
+                    items,
+                }),
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        proj_graph
+            .set_relation_root(proj_id)
+            .map_err(PlanBackendError::from)?;
+
+        let mut arg_op = op.child();
+        let analyzed = Box::pin(crate::compile::analyze(&mut arg_op, proj_graph)).await?;
         let graph = analyzed.graph();
         let PlanRoot::Relation(root) = graph.root() else {
             return Err(PlanServiceError::InvalidInput(
@@ -792,8 +861,8 @@ async fn resolve_inline_udtf_extension(
                 graph,
                 *expression,
                 &empty_schema,
-                kernels.as_ref(),
-                &arg_registry,
+                arg_op.kernels.as_ref(),
+                &arg_op.registry,
             )?;
             let dt = phys
                 .data_type(empty_schema.as_ref())
@@ -816,20 +885,15 @@ async fn resolve_inline_udtf_extension(
         }
     }
 
-    let udf_config = Arc::clone(&config.pyspark_udf_config);
-    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from(config.session_timezone.as_str()),
-        default_timestamp_ltz: true,
-        use_large_var_types: true,
-    };
-    let resolved_return_type = match return_type {
-        Some(rt) => resolver.resolve_data_type(rt)?,
+    let udf_config = Arc::clone(&op.config.pyspark_udf_config);
+    let resolved_return_type = match &udtf.return_type {
+        Some(rt) => rt.clone(),
         None => {
             let argument_is_tables = vec![false; input_types.len()];
             PySparkUdtfPayload::analyze(
-                python_version,
-                command,
-                *eval_type,
+                &udtf.python_version,
+                &udtf.command,
+                udtf.eval_type,
                 &input_types,
                 &arg_literals,
                 &kwargs,
@@ -839,11 +903,10 @@ async fn resolve_inline_udtf_extension(
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
     };
-    let fn_name: String = udtf.function_name.clone().into();
     let payload = PySparkUdtfPayload::build(
-        python_version,
-        command,
-        *eval_type,
+        &udtf.python_version,
+        &udtf.command,
+        udtf.eval_type,
         input_types.len(),
         &input_types,
         0,
@@ -854,7 +917,7 @@ async fn resolve_inline_udtf_extension(
     .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
     let udtf_exec = PySparkUDTF::try_new(
         kind,
-        get_udf_name(&fn_name, &payload),
+        get_udf_name(&udtf.function_name, &payload),
         payload,
         input_names.clone(),
         input_types,
@@ -884,7 +947,7 @@ async fn resolve_inline_udtf_extension(
             Arc::new(udtf_exec),
             Arc::clone(&output_schema),
         ));
-    registry.register_site_builder(
+    op.registry.register_site_builder(
         scope_id,
         site,
         Arc::new(PrebuiltExecutionPlanBuilder { plan: map_exec }),
@@ -896,6 +959,7 @@ async fn resolve_inline_udtf_extension(
         symbols,
         data_types,
         schema,
+        expression_target_schema: None,
         effect: CommandEffect::ReadOnly,
         requires_driver_handle: false,
     }))
@@ -917,8 +981,7 @@ impl sail_plan_backend::registry::PinnedPlanBuilder for PrebuiltExecutionPlanBui
 }
 
 fn decode_local_relation(
-    payload: &crate::migration::LocalRelationPayload,
-    config: &ServicePlanConfig,
+    payload: &HostLocalRelation,
 ) -> PlanServiceResult<(Arc<arrow_schema::Schema>, Vec<RecordBatch>)> {
     let mut ipc_schema: Option<Arc<arrow_schema::Schema>> = None;
     let mut batches = Vec::new();
@@ -932,19 +995,18 @@ fn decode_local_relation(
             batches.push(batch.map_err(PlanBackendError::from)?);
         }
     }
-    if let Some(spec_schema) = &payload.schema {
-        let target_schema = Arc::new(spec_schema_to_arrow_with_config(spec_schema, config)?);
+    if let Some(target_schema) = &payload.schema {
         let cast_batches = batches
             .into_iter()
             .map(|batch| {
                 sail_common_datafusion::array::record_batch::cast_record_batch_positionally(
                     batch,
-                    Arc::clone(&target_schema),
+                    Arc::clone(target_schema),
                 )
                 .map_err(PlanBackendError::from)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok((target_schema, cast_batches));
+        return Ok((Arc::clone(target_schema), cast_batches));
     }
     if let Some(schema) = ipc_schema {
         return Ok((schema, batches));
@@ -961,25 +1023,12 @@ fn looks_like_url(path: &str) -> bool {
     })
 }
 
-fn spec_schema_to_arrow_with_config(
-    schema: &spec::Schema,
-    config: &ServicePlanConfig,
-) -> PlanServiceResult<arrow_schema::Schema> {
-    let tz_label =
-        sail_common_datafusion::utils::datetime::arrow_timezone_label(&config.session_timezone);
-    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from(tz_label.as_ref()),
-        default_timestamp_ltz: !config.default_timestamp_type_ntz,
-        use_large_var_types: false,
-    };
-    Ok(resolver.resolve_schema(schema.clone())?)
-}
-
 struct SourceResolutionContext<'a> {
     context: &'a SessionContext,
     config: &'a ServicePlanConfig,
     eval_context: &'a EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
+    sql_frontend: Option<Arc<dyn SqlFrontend>>,
     scope_id: u32,
     selector_key: String,
     selector: &'a SnapshotLookupSelector,
@@ -1164,9 +1213,12 @@ impl SourceResolutionContext<'_> {
             Arc::clone(&self.kernels),
             self.eval_context.clone(),
             catalog_state.clone(),
+            self.sql_frontend.clone(),
         );
         let mut stream = Box::pin(crate::execute::execute_graph_with_operation(
-            child_op, eval_graph,
+            child_op,
+            crate::diagnostics::OriginMap::new(),
+            eval_graph,
         ))
         .await?;
         while let Some(batch) = stream.try_next().await? {
@@ -1365,6 +1417,8 @@ impl SourceResolutionContext<'_> {
         &self,
         registry: &mut ResourceRegistry,
         catalog_state: &mut CatalogLookupState,
+        origins: &mut OriginMap,
+        parent_origin: Origin,
         parts: Vec<String>,
         options: Vec<(String, String)>,
         format_required: Option<&str>,
@@ -1443,6 +1497,8 @@ impl SourceResolutionContext<'_> {
         self.resolve_catalog_table_status(
             registry,
             catalog_state,
+            origins,
+            parent_origin,
             status,
             resolved,
             lake_relation,
@@ -1451,10 +1507,13 @@ impl SourceResolutionContext<'_> {
         .await
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn resolve_catalog_table_status(
         &self,
         registry: &mut ResourceRegistry,
         catalog_state: &mut CatalogLookupState,
+        origins: &mut OriginMap,
+        parent_origin: Origin,
         status: TableStatus,
         resolved: Option<LakehouseResolvedTable>,
         lake_relation: Option<(Arc<dyn LakeRelationProvider>, LakeRelation)>,
@@ -1618,24 +1677,32 @@ impl SourceResolutionContext<'_> {
                 columns,
                 ..
             } => {
-                let statement = parse_one_statement(&definition).map_err(|e| {
-                    PlanServiceError::InvalidInput(format!(
-                        "failed to parse view '{identifier}' SQL definition: {e}"
+                let frontend = self.sql_frontend.as_deref().ok_or_else(|| {
+                    PlanServiceError::Unsupported(format!(
+                        "view '{identifier}' SQL resolution requires a SqlFrontend attached to PlanningOperation"
                     ))
                 })?;
-                let spec_plan = from_ast_statement(statement).map_err(|e| {
-                    PlanServiceError::InvalidInput(format!(
-                        "failed to analyze view '{identifier}' SQL AST: {e}"
-                    ))
-                })?;
-                let (mut fragment, _) = translate_plan_for_operation(
-                    &spec_plan,
+                let (mut fragment, view_origins) = frontend.translate_sql_query(
+                    &definition,
                     self.config.plan_context_with(
                         self.eval_context.operation_id,
                         self.eval_context.operation_timestamp_microseconds,
                     ),
                     catalog_state,
                 )?;
+                let mut scope_stack = origins
+                    .get(parent_origin)
+                    .map(|entry| entry.scope_stack.clone())
+                    .unwrap_or_default();
+                scope_stack.push(format!("view:{identifier}"));
+                let offset = origins.merge_with_scopes(&view_origins, &scope_stack);
+                let fallback = origins.record_detailed(
+                    format!("view {identifier}"),
+                    None,
+                    Some(identifier.clone()),
+                    scope_stack,
+                );
+                fragment.remap_origins(offset, fallback);
                 let alias = Some(
                     fragment
                         .intern_symbol(&status.name)
@@ -2260,29 +2327,20 @@ fn validate_view_data_type(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn resolve_table_function_source(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    eval_context: &EvaluationContext,
-    kernels: Arc<dyn FunctionKernels>,
-    catalog_state: &mut CatalogLookupState,
-    registry: &mut ResourceRegistry,
+    op: &mut PlanningOperation,
     scope_id: u32,
     site: u32,
-    payload_id: Option<u32>,
     arguments: Option<&sail_plan_core::graph::ExpressionFragment>,
+    argument_names: &[Option<String>],
     name: &[String],
 ) -> PlanServiceResult<ResolvedSourcePayload> {
-    let read_udtf = payload_id
-        .and_then(|id| catalog_state.table_function_payload(id))
-        .cloned();
     let leaf = name
         .last()
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let discovered_builtin = kernels.discover_function(name, None);
+    let discovered_builtin = op.kernels.discover_function(name, None);
     let is_explicit_system = discovered_builtin.as_ref().is_some_and(|d| {
         d.namespace == sail_plan_backend::registry::FunctionNamespace::SystemBuiltin
     });
@@ -2292,8 +2350,7 @@ async fn resolve_table_function_source(
     //    and unknown qualifiers must never redirect to a bare session registration.
     if !is_explicit_system
         && name.len() == 1
-        && let Some(read_udtf) = read_udtf.as_ref()
-        && let Ok(manager) = context.extension::<CatalogManager>()
+        && let Ok(manager) = op.context.extension::<CatalogManager>()
         && let Ok(Some(func)) = manager
             .get_function(&name[0])
             .or_else(|_| manager.get_function(&leaf))
@@ -2303,37 +2360,28 @@ async fn resolve_table_function_source(
         )
         && matches!(
             unresolved.eval_type(),
-            spec::PySparkUdfType::Table
-                | spec::PySparkUdfType::ArrowTable
-                | spec::PySparkUdfType::ArrowUdtf
+            PySparkUdfType::Table | PySparkUdfType::ArrowTable | PySparkUdfType::ArrowUdtf
         )
     {
-        let mut all_args = read_udtf.arguments.clone();
-        for (k, v) in &read_udtf.named_arguments {
-            all_args.push(spec::Expr::NamedArgument {
-                key: k.clone().into(),
-                value: Box::new(v.clone()),
-            });
+        let mut udtf_args = Vec::new();
+        if let Some(arg_frag) = arguments {
+            for (idx, &root) in arg_frag.roots.iter().enumerate() {
+                let mut single = arg_frag.clone();
+                single.roots = vec![root];
+                let key = argument_names.get(idx).cloned().flatten();
+                udtf_args.push((key, single));
+            }
         }
-        let return_type = unresolved
-            .output_type()
-            .map(arrow_type_to_spec_simple)
-            .transpose()?;
-        let inline = spec::CommonInlineUserDefinedTableFunction {
-            function_name: spec::Identifier::from(leaf),
+        let inline = HostTableUdf {
+            function_name: leaf,
             deterministic: unresolved.deterministic(),
-            arguments: all_args,
-            function: spec::TableFunctionDefinition::PythonUdtf {
-                return_type,
-                eval_type: unresolved.eval_type(),
-                command: unresolved.command().to_vec(),
-                python_version: unresolved.python_version().to_string(),
-            },
+            return_type: unresolved.output_type().cloned(),
+            eval_type: unresolved.eval_type(),
+            command: unresolved.command().to_vec(),
+            python_version: unresolved.python_version().to_string(),
+            arguments: udtf_args,
         };
-        return resolve_inline_udtf_extension(
-            context, config, kernels, registry, scope_id, site, &inline,
-        )
-        .await;
+        return resolve_inline_udtf_extension(op, scope_id, site, &inline).await;
     }
 
     // 2. Built-in `range` table function resolved through the same namespace policy using
@@ -2341,27 +2389,12 @@ async fn resolve_table_function_source(
     if discovered_builtin
         .as_ref()
         .is_some_and(|d| d.canonical_name == "range")
-        && let Some(range) = arguments
-            .and_then(try_resolve_range_from_fragment)
-            .or_else(|| {
-                read_udtf
-                    .as_ref()
-                    .and_then(try_resolve_range_table_function)
-            })
+        && argument_names.iter().all(Option::is_none)
+        && let Some(range) = arguments.and_then(try_resolve_range_from_fragment)
     {
-        let mut fragment = sail_plan_core::graph::PlanGraph::from_empty(
-            config.plan_context_with(
-                eval_context.operation_id,
-                eval_context.operation_timestamp_microseconds,
-            ),
-            false,
-            sail_plan_core::graph::Origin::none(),
-        );
+        let mut fragment = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let rel = fragment
-            .add_relation(sail_plan_core::graph::Relation::new(
-                sail_plan_core::graph::RelationKind::Range(range),
-                sail_plan_core::graph::Origin::none(),
-            ))
+            .add_relation(Relation::new(RelationKind::Range(range), Origin::none()))
             .map_err(|e| PlanServiceError::InvalidInput(format!("failed to build range: {e:?}")))?;
         fragment.set_relation_root(rel).map_err(|e| {
             PlanServiceError::InvalidInput(format!("failed to set range root: {e:?}"))
@@ -2375,115 +2408,79 @@ async fn resolve_table_function_source(
     }
 
     // 3. Built-in SQL generator table functions discovered from the authoritative Rust registry.
-    //    Consume portable graph arguments directly when available, preserving the full qualified
-    //    name and marking `is_internal = Some(true)` so user registrations cannot shadow it.
+    //    Consume portable graph arguments directly, preserving the full qualified name, any
+    //    named argument keys, and marking `is_internal = Some(true)` so user registrations
+    //    cannot shadow it.
     if discovered_builtin
         .as_ref()
         .is_some_and(|d| d.capabilities.is_generator)
     {
-        let has_named_args = read_udtf
-            .as_ref()
-            .is_some_and(|u| !u.named_arguments.is_empty());
-        if !has_named_args && let Some(arg_frag) = arguments {
-            let mut fragment = sail_plan_core::graph::PlanGraph::from_empty(
-                config.plan_context_with(
-                    eval_context.operation_id,
-                    eval_context.operation_timestamp_microseconds,
-                ),
-                false,
-                sail_plan_core::graph::Origin::none(),
-            );
-            let empty_id = fragment
-                .add_relation_detached(sail_plan_core::graph::Relation::new(
-                    sail_plan_core::graph::RelationKind::Empty(sail_plan_core::graph::Empty {
-                        produce_one_row: true,
-                    }),
-                    sail_plan_core::graph::Origin::none(),
-                ))
-                .map_err(PlanBackendError::from)?;
-            let imported_args = fragment
-                .import_expression_fragment(arg_frag, &[], None)
-                .map_err(PlanBackendError::from)?;
-            let call_args: Vec<sail_plan_core::graph::CallArgument> = imported_args
-                .into_iter()
-                .map(|expression| sail_plan_core::graph::CallArgument {
-                    name: None,
-                    expression,
-                })
-                .collect();
-            let name_syms = name
-                .iter()
-                .map(|part| fragment.intern_symbol(part))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(PlanBackendError::from)?;
-            let call_expr = fragment
-                .build_named_call(
-                    name_syms,
-                    call_args,
-                    false,
-                    false,
-                    Some(true),
-                    None,
-                    None,
-                    Vec::new(),
-                    sail_plan_core::graph::Origin::none(),
-                )
-                .map_err(PlanBackendError::from)?;
-            let proj_id = fragment
-                .add_relation_detached(sail_plan_core::graph::Relation::new(
-                    sail_plan_core::graph::RelationKind::Project(sail_plan_core::graph::Project {
-                        input: empty_id,
-                        items: vec![sail_plan_core::graph::SelectItem::Expression {
-                            expression: call_expr,
-                            alias: None,
-                            metadata: None,
-                        }],
-                    }),
-                    sail_plan_core::graph::Origin::none(),
-                ))
-                .map_err(PlanBackendError::from)?;
-            fragment
-                .set_relation_root(proj_id)
-                .map_err(PlanBackendError::from)?;
-            return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
-                fragment: Box::new(fragment),
-                alias: None,
-                column_names: Vec::new(),
-                view_identity: None,
-            }));
-        }
-        if let Some(read_udtf) = read_udtf.as_ref() {
-            let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-                input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+        let mut fragment = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let empty_id = fragment
+            .add_relation_detached(Relation::new(
+                RelationKind::Empty(Empty {
                     produce_one_row: true,
-                }))),
-                expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                    function_name: spec::ObjectName::from(name.to_vec()),
-                    arguments: read_udtf.arguments.clone(),
-                    named_arguments: read_udtf.named_arguments.clone(),
-                    is_distinct: false,
-                    is_user_defined_function: false,
-                    is_internal: Some(true),
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: None,
-                })],
-            }));
-            let (fragment, _) = translate_plan_for_operation(
-                &gen_plan,
-                config.plan_context_with(
-                    eval_context.operation_id,
-                    eval_context.operation_timestamp_microseconds,
-                ),
-                catalog_state,
-            )?;
-            return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
-                fragment: Box::new(fragment),
-                alias: None,
-                column_names: Vec::new(),
-                view_identity: None,
-            }));
+                }),
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        let imported_args = match arguments {
+            Some(arg_frag) => fragment
+                .import_expression_fragment(arg_frag, &[], None)
+                .map_err(PlanBackendError::from)?,
+            None => Vec::new(),
+        };
+        let mut call_args = Vec::with_capacity(imported_args.len());
+        for (idx, expression) in imported_args.into_iter().enumerate() {
+            let arg_name = match argument_names.get(idx).and_then(|n| n.as_deref()) {
+                Some(n) => Some(fragment.intern_symbol(n).map_err(PlanBackendError::from)?),
+                None => None,
+            };
+            call_args.push(sail_plan_core::graph::CallArgument {
+                name: arg_name,
+                expression,
+            });
         }
+        let name_syms = name
+            .iter()
+            .map(|part| fragment.intern_symbol(part))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PlanBackendError::from)?;
+        let call_expr = fragment
+            .build_named_call(
+                name_syms,
+                call_args,
+                false,
+                false,
+                Some(true),
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            )
+            .map_err(PlanBackendError::from)?;
+        let proj_id = fragment
+            .add_relation_detached(Relation::new(
+                RelationKind::Project(Project {
+                    input: empty_id,
+                    items: vec![SelectItem::Expression {
+                        expression: call_expr,
+                        alias: None,
+                        metadata: None,
+                    }],
+                }),
+                Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        fragment
+            .set_relation_root(proj_id)
+            .map_err(PlanBackendError::from)?;
+        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+            fragment: Box::new(fragment),
+            alias: None,
+            column_names: Vec::new(),
+            view_identity: None,
+        }));
     }
 
     Err(PlanServiceError::Unsupported(format!(
@@ -2554,116 +2551,6 @@ fn try_resolve_range_from_fragment(
             num_partitions: Some((*num_partitions).max(1) as u32),
         }),
         _ => None,
-    }
-}
-
-fn try_extract_spec_i64(expr: &spec::Expr) -> Option<i64> {
-    match expr {
-        spec::Expr::Literal(lit) => match lit {
-            spec::Literal::Int8 { value } => value.map(i64::from),
-            spec::Literal::Int16 { value } => value.map(i64::from),
-            spec::Literal::Int32 { value } => value.map(i64::from),
-            spec::Literal::Int64 { value } => *value,
-            spec::Literal::UInt8 { value } => value.map(i64::from),
-            spec::Literal::UInt16 { value } => value.map(i64::from),
-            spec::Literal::UInt32 { value } => value.map(i64::from),
-            spec::Literal::UInt64 { value } => value.and_then(|v| i64::try_from(v).ok()),
-            _ => None,
-        },
-        spec::Expr::UnresolvedFunction(func)
-            if func.function_name.parts().len() == 1
-                && func.arguments.len() == 1
-                && !func.is_distinct =>
-        {
-            match func.function_name.parts()[0].as_ref() {
-                "-" => Some(-try_extract_spec_i64(&func.arguments[0])?),
-                "+" => try_extract_spec_i64(&func.arguments[0]),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn try_resolve_range_table_function(udtf: &spec::ReadUdtf) -> Option<sail_plan_core::graph::Range> {
-    if !udtf.named_arguments.is_empty() {
-        return None;
-    }
-    let vals: Vec<i64> = udtf
-        .arguments
-        .iter()
-        .map(try_extract_spec_i64)
-        .collect::<Option<Vec<_>>>()?;
-    match vals.as_slice() {
-        [end] => Some(sail_plan_core::graph::Range {
-            start: 0,
-            end: *end,
-            step: 1,
-            num_partitions: None,
-        }),
-        [start, end] => Some(sail_plan_core::graph::Range {
-            start: *start,
-            end: *end,
-            step: 1,
-            num_partitions: None,
-        }),
-        [start, end, step] => Some(sail_plan_core::graph::Range {
-            start: *start,
-            end: *end,
-            step: *step,
-            num_partitions: None,
-        }),
-        [start, end, step, num_partitions] => Some(sail_plan_core::graph::Range {
-            start: *start,
-            end: *end,
-            step: *step,
-            num_partitions: Some((*num_partitions).max(1) as u32),
-        }),
-        _ => None,
-    }
-}
-
-fn arrow_type_to_spec_simple(dt: &arrow_schema::DataType) -> PlanServiceResult<spec::DataType> {
-    use arrow_schema::DataType;
-    match dt {
-        DataType::Null => Ok(spec::DataType::Null),
-        DataType::Boolean => Ok(spec::DataType::Boolean),
-        DataType::Int8 => Ok(spec::DataType::Int8),
-        DataType::Int16 => Ok(spec::DataType::Int16),
-        DataType::Int32 => Ok(spec::DataType::Int32),
-        DataType::Int64 => Ok(spec::DataType::Int64),
-        DataType::UInt8 => Ok(spec::DataType::UInt8),
-        DataType::UInt16 => Ok(spec::DataType::UInt16),
-        DataType::UInt32 => Ok(spec::DataType::UInt32),
-        DataType::UInt64 => Ok(spec::DataType::UInt64),
-        DataType::Float16 => Ok(spec::DataType::Float16),
-        DataType::Float32 => Ok(spec::DataType::Float32),
-        DataType::Float64 => Ok(spec::DataType::Float64),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(spec::DataType::Utf8),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            Ok(spec::DataType::Binary)
-        }
-        DataType::Date32 => Ok(spec::DataType::Date32),
-        DataType::Date64 => Ok(spec::DataType::Date64),
-        DataType::List(f) | DataType::LargeList(f) => Ok(spec::DataType::List {
-            data_type: Box::new(arrow_type_to_spec_simple(f.data_type())?),
-            nullable: f.is_nullable(),
-        }),
-        DataType::Struct(fields) => Ok(spec::DataType::Struct {
-            fields: fields
-                .iter()
-                .map(|f| {
-                    Ok(spec::Field {
-                        name: f.name().clone(),
-                        data_type: arrow_type_to_spec_simple(f.data_type())?,
-                        nullable: f.is_nullable(),
-                        metadata: Vec::new(),
-                    })
-                })
-                .collect::<PlanServiceResult<Vec<_>>>()?
-                .into(),
-        }),
-        _ => Ok(spec::DataType::Utf8),
     }
 }
 

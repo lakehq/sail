@@ -318,10 +318,20 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     primitive_name: format!("{SPARK_WIN_PREFIX}{canonical}"),
                     primitive_version: BUILTIN_PRIMITIVE_VERSION,
                     kind: FunctionKind::Window,
-                    options: FunctionOptions::pure_total(),
+                    options: FunctionOptions {
+                        deterministic: discovered.stability != FunctionStability::Volatile,
+                        strict: discovered.strict,
+                        fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                        foldable: false,
+                        generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+                    },
                     coercions,
                     return_field: plan.return_field.as_ref().clone(),
-                    properties: ExpressionProperties::pure_total(),
+                    properties: ExpressionProperties {
+                        volatile: discovered.stability == FunctionStability::Volatile,
+                        fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                        constant: false,
+                    },
                     folded_literal: None,
                     expansion: None,
                 });
@@ -364,14 +374,19 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Generator,
                 options: FunctionOptions {
-                    deterministic: true,
-                    strict: true,
-                    fallible: false,
+                    deterministic: discovered.stability != FunctionStability::Volatile,
+                    strict: discovered.strict,
+                    fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                    foldable: false,
                     generator_shape: discovered.capabilities.generator_shape,
                 },
                 coercions,
                 return_field: val.field.as_ref().clone(),
-                properties: ExpressionProperties::pure_total(),
+                properties: ExpressionProperties {
+                    volatile: discovered.stability == FunctionStability::Volatile,
+                    fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                    constant: false,
+                },
                 folded_literal: None,
                 expansion: None,
             });
@@ -425,10 +440,20 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 primitive_name: format!("{SPARK_AGG_PREFIX}{canonical}"),
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Aggregate,
-                options: FunctionOptions::pure_total(),
+                options: FunctionOptions {
+                    deterministic: discovered.stability != FunctionStability::Volatile,
+                    strict: discovered.strict,
+                    fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                    foldable: false,
+                    generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+                },
                 coercions,
                 return_field,
-                properties: ExpressionProperties::pure_total(),
+                properties: ExpressionProperties {
+                    volatile: discovered.stability == FunctionStability::Volatile,
+                    fallible: discovered.fallibility.is_fallible(input.ansi_mode),
+                    constant: false,
+                },
                 folded_literal: None,
                 expansion: None,
             });
@@ -490,15 +515,17 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 let deterministic = discovered.stability != FunctionStability::Volatile;
                 let foldable = discovered.foldable_at_plan_time
                     && discovered.stability == FunctionStability::Immutable;
+                let fallible = discovered.fallibility.is_fallible(input.ansi_mode);
                 let options = FunctionOptions {
                     deterministic,
-                    strict: false,
-                    fallible: input.ansi_mode,
+                    strict: discovered.strict,
+                    fallible,
+                    foldable,
                     generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
                 };
                 let properties = ExpressionProperties {
                     volatile: !deterministic,
-                    fallible: input.ansi_mode,
+                    fallible,
                     constant: foldable && input.argument_constants.iter().all(Option::is_some),
                 };
                 (options, properties)

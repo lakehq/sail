@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
-    ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall,
-    FunctionDefinition, FunctionInvocationCapabilities, FunctionKey, FunctionKind, FunctionOptions,
-    FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, PlanRoot, SiteId, SymbolId,
-    SymbolTable, TypedValue, ValueStore,
+    CallArgument, CastExpression, CastNaming, DataTypeId, Deferred, Expression, ExpressionFragment,
+    ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall, FunctionDefinition,
+    FunctionInvocationCapabilities, FunctionKey, FunctionOptions, FunctionPrimitiveKey,
+    FunctionSyntax, Metadata, Origin, PlanGraph, SiteId, SymbolId, TypedValue, ValueStore,
 };
 use sail_plan_core::rewrite::{ExpressionVisitor, WalkControl, walk_expressions_unique};
 use sail_plan_macro::rule;
@@ -47,7 +45,7 @@ pub fn collect_pending_function_discoveries(
             origin: Origin::none(),
         });
     }
-    let reachable_exprs = graph.reachable_expressions();
+    let reachable_exprs = graph.reachable_analyzed_expressions();
     let expressions = graph.expressions();
     let mut pending = Vec::new();
     let mut i = 0usize;
@@ -136,26 +134,7 @@ pub struct PendingFunctionItem {
     pub has_order_by: bool,
 }
 
-/// Self-contained portable function binding result returned by the service.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct ExternalFunctionBinding {
-    pub symbols: SymbolTable,
-    pub data_types: Vec<DataType>,
-    pub values: ValueStore,
-    pub key_name: SymbolId,
-    pub key_version: u32,
-    pub primitive_name: SymbolId,
-    pub primitive_version: u32,
-    pub kind: FunctionKind,
-    pub options: FunctionOptions,
-    pub coercions: Vec<Option<DataTypeId>>,
-    pub argument_constants: Vec<Option<TypedValue>>,
-    pub return_field: Field,
-    pub properties: ExpressionProperties,
-    pub folded_literal: Option<TypedValue>,
-    pub expansion: Option<Box<ExpressionFragment>>,
-}
+pub use sail_plan_core::graph::ExternalFunctionBinding;
 
 /// One resolved function binding paired with its expression and site.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
@@ -167,7 +146,7 @@ pub struct BoundFunctionEntry {
 
 /// Returns the origin of the first reachable pending `FunctionCall` if any remains unresolved.
 pub fn first_pending_function_origin(graph: &PlanGraph) -> Option<Origin> {
-    let reachable_exprs = graph.reachable_expressions();
+    let reachable_exprs = graph.reachable_analyzed_expressions();
     let expressions = graph.expressions();
     let mut i = 0usize;
     while i < expressions.len() {
@@ -240,9 +219,11 @@ impl FunctionBindingQueue {
             );
             i += 1;
         }
-        if let PlanRoot::Command(cmd_id) = graph.root()
-            && let Some(cmd) = graph.command(cmd_id)
-        {
+        let reachable_commands = graph.reachable_commands();
+        for (cmd_i, cmd) in graph.commands().iter().enumerate() {
+            if cmd_i >= reachable_commands.len() || !reachable_commands[cmd_i] {
+                continue;
+            }
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             let mut cmd_blocked = false;
@@ -254,7 +235,7 @@ impl FunctionBindingQueue {
             }
             if !cmd_blocked {
                 let mut exprs = Vec::new();
-                cmd.push_expressions(&mut exprs);
+                crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut exprs);
                 if !exprs.is_empty()
                     && !any_expr_stack_subquery_blocked(
                         graph,
@@ -553,7 +534,7 @@ pub fn classify_function_stall(graph: &PlanGraph, origin: Origin) -> PlanError {
 
 fn has_pending_expression_cycle(graph: &PlanGraph) -> bool {
     let count = graph.expressions().len();
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     let mut state = vec![0u8; count];
     let mut i = 0usize;
     while i < count {
@@ -665,17 +646,18 @@ pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFun
         }
         i += 1;
     }
-    if let PlanRoot::Command(cmd_id) = graph.root()
-        && let Some(cmd) = graph.command(cmd_id)
-    {
-        collect_command_pending_functions(
-            graph,
-            cmd,
-            rel_has_pending.as_slice(),
-            rel_blocked.as_slice(),
-            visited.as_mut_slice(),
-            &mut pending,
-        );
+    let reachable_commands = graph.reachable_commands();
+    for (cmd_i, cmd) in graph.commands().iter().enumerate() {
+        if cmd_i < reachable_commands.len() && reachable_commands[cmd_i] {
+            collect_command_pending_functions(
+                graph,
+                cmd,
+                rel_has_pending.as_slice(),
+                rel_blocked.as_slice(),
+                visited.as_mut_slice(),
+                &mut pending,
+            );
+        }
     }
     Ok(pending)
 }
@@ -697,7 +679,7 @@ fn collect_command_pending_functions(
         }
     }
     let mut exprs = Vec::new();
-    cmd.push_expressions(&mut exprs);
+    crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut exprs);
     if exprs.is_empty() {
         return;
     }
@@ -1046,6 +1028,7 @@ fn import_expanded_fragment(
     let combined_props = combine_call_properties(
         graph,
         entry.binding.properties,
+        entry.binding.options,
         coerced_args.as_slice(),
         call.order_by.as_slice(),
         call.filter,
@@ -1129,6 +1112,7 @@ fn import_bound_call(
     let combined_props = combine_call_properties(
         graph,
         binding.properties,
+        binding.options,
         new_arguments.as_slice(),
         call.order_by.as_slice(),
         call.filter,
@@ -1177,13 +1161,20 @@ fn arguments_changed(before: &[CallArgument], after: &[CallArgument]) -> bool {
 fn combine_call_properties(
     graph: &PlanGraph,
     base: ExpressionProperties,
+    options: FunctionOptions,
     arguments: &[CallArgument],
     order_by: &[sail_plan_core::graph::SortOrderExpr],
     filter: Option<ExpressionId>,
 ) -> ExpressionProperties {
     let mut volatile = base.volatile;
-    let mut fallible = base.fallible;
-    let mut constant = base.constant && !base.volatile;
+    if !options.deterministic {
+        volatile = true;
+    }
+    let mut fallible = base.fallible || options.fallible;
+    let mut constant = base.constant && options.foldable && options.deterministic;
+    if volatile {
+        constant = false;
+    }
     let mut i = 0usize;
     while i < arguments.len() {
         if let Some(expr) = graph.expression(arguments[i].expression)
@@ -1413,7 +1404,7 @@ impl ResolveFunctions {
 }
 
 fn validate_resolved_function_calls(graph: &PlanGraph) -> PlanResult<()> {
-    let reachable = graph.reachable_expressions();
+    let reachable = graph.reachable_analyzed_expressions();
     let count = graph.expressions().len();
     let mut i = 0usize;
     while i < count {

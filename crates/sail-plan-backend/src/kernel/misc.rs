@@ -52,7 +52,7 @@ pub fn build_values_execution_plan(
     )?;
     let num_cols = expected_schema.fields().len();
     let mut col_chunks: Vec<Vec<ArrayRef>> = vec![Vec::with_capacity(values.rows.len()); num_cols];
-    let mut col_interval_metas: Vec<Option<sail_common::spec::SparkIntervalMetadata>> =
+    let mut col_interval_metas: Vec<Option<sail_common::metadata::SparkIntervalMetadata>> =
         vec![None; num_cols];
 
     for row in &values.rows {
@@ -66,7 +66,7 @@ pub fn build_values_execution_plan(
                         sail_plan_core::graph::Deferred::Ready(f) => {
                             f.metadata.entries.iter().find_map(|entry| {
                                 let key = graph.symbols().get(entry.key)?;
-                                if key == sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY {
+                                if key == sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY {
                                     graph.symbols().get(entry.value).map(str::to_owned)
                                 } else {
                                     None
@@ -78,13 +78,13 @@ pub fn build_values_execution_plan(
                     .or_else(|| {
                         phys.return_field(&empty_schema).ok().and_then(|f| {
                             f.metadata()
-                                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                                .get(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
                                 .cloned()
                         })
                     });
                 if let Some(meta_json) = meta_json
                     && let Ok(meta) =
-                        sail_common::spec::SparkIntervalMetadata::from_json(&meta_json)
+                        sail_common::metadata::SparkIntervalMetadata::from_json(&meta_json)
                 {
                     col_interval_metas[c] = Some(match col_interval_metas[c] {
                         Some(existing) => existing.wider(meta).unwrap_or(meta),
@@ -106,14 +106,14 @@ pub fn build_values_execution_plan(
             .map(|(c, field)| {
                 if !field
                     .metadata()
-                    .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .contains_key(sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY)
                     && let Some(meta) = col_interval_metas[c]
                     && let Ok(json) = meta.to_json()
                 {
                     let mut updated = field.as_ref().clone();
                     let mut metadata = updated.metadata().clone();
                     metadata.insert(
-                        sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                         json,
                     );
                     updated = updated.with_metadata(metadata);

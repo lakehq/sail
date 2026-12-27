@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionContext;
+use sail_common::spec;
+use sail_plan_backend::registry::FunctionKernels;
+use sail_plan_core::graph::{ExpressionFragment, Origin, PlanContext, PlanGraph};
+use sail_plan_engine::schedule::AnalyzedPlan;
+
+use crate::compile::{
+    CompiledPlan, ExplainObservationOptions, ObservedCompiledPlan, PlanningMetrics,
+    analyze_with_origins_and_metrics, compile_graph_with_operation,
+    compile_observed_with_operation,
+};
+use crate::config::ServicePlanConfig;
+use crate::diagnostics::OriginMap;
+use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::execute::{
+    BuiltExecutionPlan, analyze_graph_schema_with_origins, build_graph_with_operation,
+    execute_graph_with_operation,
+};
+use crate::explain::{explain_graph_with_operation_and_metrics, format_graph_tree};
+use crate::migration::command::convert_explain_mode;
+use crate::migration::translate::{translate_expr_into_graph, translate_plan_for_operation};
+use crate::operation::{CatalogLookupState, PlanningOperation, SqlFrontend};
+
+/// Temporary SQL frontend backed by `sail-sql-analyzer` and the Sail spec translator, used
+/// strictly for persisted SQL strings in catalog metadata (views, defaults, generated columns,
+/// CHECK constraints, and SQL predicates).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpecSqlFrontend;
+
+impl SqlFrontend for SpecSqlFrontend {
+    fn translate_sql_query(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
+        let ast = sail_sql_analyzer::parser::parse_one_statement(sql)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        let spec_plan = sail_sql_analyzer::statement::from_ast_statement(ast)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        translate_plan_for_operation(&spec_plan, plan_context, catalog_state)
+    }
+
+    fn translate_sql_expr(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<ExpressionFragment> {
+        let ast = sail_sql_analyzer::parser::parse_expression(sql)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        let base_graph = PlanGraph::from_empty(plan_context, true, Origin::none());
+        let (graph, _origins, expr_id) = translate_expr_into_graph(
+            base_graph,
+            OriginMap::new(),
+            catalog_state,
+            &spec_expr,
+            None,
+        )?;
+        if crate::services::dml::expr_has_subquery_in_graph(&graph, expr_id) {
+            return Err(PlanServiceError::InvalidInput(
+                "Subquery expression is not supported in this context".to_string(),
+            ));
+        }
+        graph
+            .extract_expression_fragment(&[expr_id], None, Vec::new())
+            .map_err(|e| PlanServiceError::Backend(e.into()))
+    }
+
+    fn translate_replace_on_expr(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<ExpressionFragment> {
+        let ast = sail_sql_analyzer::parser::parse_replace_on_expression(sql)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+        let base_graph = PlanGraph::from_empty(plan_context, true, Origin::none());
+        let (graph, _origins, expr_id) = translate_expr_into_graph(
+            base_graph,
+            OriginMap::new(),
+            catalog_state,
+            &spec_expr,
+            None,
+        )?;
+        if crate::services::dml::expr_has_subquery_in_graph(&graph, expr_id) {
+            return Err(PlanServiceError::InvalidInput(
+                "Subqueries are not supported in REPLACE ON condition".to_string(),
+            ));
+        }
+        graph
+            .extract_expression_fragment(&[expr_id], None, Vec::new())
+            .map_err(|e| PlanServiceError::Backend(e.into()))
+    }
+}
+
+/// Creates a `PlanningOperation` with `SpecSqlFrontend` attached for Sail spec adapter calls.
+pub fn new_spec_operation(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+) -> PlanningOperation {
+    PlanningOperation::new(context, config, kernels).with_sql_frontend(Arc::new(SpecSqlFrontend))
+}
+
+fn ensure_sql_frontend(op: &mut PlanningOperation) {
+    if op.sql_frontend.is_none() {
+        op.sql_frontend = Some(Arc::new(SpecSqlFrontend));
+    }
+}
+
+/// Runs analysis on a `spec::Plan` inside `op`, translating into `PlanGraph` at the migration
+/// boundary and delegating to native graph analysis.
+pub async fn analyze_spec_with_operation(
+    op: &mut PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+    ensure_sql_frontend(op);
+    let (graph, mut origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    let mut metrics = PlanningMetrics::default();
+    let analyzed = analyze_with_origins_and_metrics(op, &mut origins, graph, &mut metrics).await?;
+    Ok((analyzed, origins))
+}
+
+/// Runs analysis on a `spec::Plan`, releasing all provisional resources on completion.
+pub async fn analyze_spec(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+    let mut op = new_spec_operation(context, config, kernels);
+    let result = analyze_spec_with_operation(&mut op, plan).await;
+    drop(op);
+    result
+}
+
+/// Runs analysis on a `spec::Plan` and returns its Arrow output schema without executing.
+pub async fn analyze_schema_with_operation(
+    op: &mut PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
+    ensure_sql_frontend(op);
+    let (graph, mut origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    analyze_graph_schema_with_origins(op, &mut origins, graph).await
+}
+
+/// Runs analysis on a `spec::Plan` and returns its Arrow output schema without executing.
+pub async fn analyze_schema(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
+    let mut op = new_spec_operation(context, config, kernels);
+    let result = analyze_schema_with_operation(&mut op, plan).await;
+    drop(op);
+    result
+}
+
+/// Compiles a `spec::Plan` inside `op` with optional step observation.
+pub async fn compile_spec_observed_with_operation<F>(
+    mut op: PlanningOperation,
+    plan: &spec::Plan,
+    options: ExplainObservationOptions,
+    render_graph: F,
+) -> PlanServiceResult<ObservedCompiledPlan>
+where
+    F: FnMut(&PlanGraph) -> String + Send,
+{
+    ensure_sql_frontend(&mut op);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    compile_observed_with_operation(op, origins, graph, options, render_graph).await
+}
+
+/// Compiles a `spec::Plan` inside `op`.
+pub async fn compile_spec_with_operation(
+    mut op: PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<CompiledPlan> {
+    ensure_sql_frontend(&mut op);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    compile_graph_with_operation(op, origins, graph).await
+}
+
+/// Compiles a `spec::Plan` and returns both the compiled plan and request metrics.
+pub async fn compile_spec_with_metrics(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(CompiledPlan, PlanningMetrics)> {
+    let op = new_spec_operation(context, config, kernels);
+    let observed = compile_spec_observed_with_operation(
+        op,
+        plan,
+        ExplainObservationOptions::default(),
+        format_graph_tree,
+    )
+    .await?;
+    Ok((observed.compiled, observed.metrics))
+}
+
+/// Compiles a `spec::Plan` into a `CompiledPlan`.
+pub async fn compile_spec(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<CompiledPlan> {
+    let op = new_spec_operation(context, config, kernels);
+    compile_spec_with_operation(op, plan).await
+}
+
+/// Explains a `spec::Plan` within `op` and returns both text and external request metrics.
+pub async fn explain_plan_with_operation_and_metrics(
+    mut op: PlanningOperation,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<(String, PlanningMetrics)> {
+    ensure_sql_frontend(&mut op);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    explain_graph_with_operation_and_metrics(op, origins, graph, convert_explain_mode(&mode)).await
+}
+
+/// Explains a `spec::Plan` within `op`.
+pub async fn explain_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<String> {
+    Ok(explain_plan_with_operation_and_metrics(op, plan, mode)
+        .await?
+        .0)
+}
+
+/// Explains a `spec::Plan` and returns both text and external request metrics.
+pub async fn explain_plan_with_metrics(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<(String, PlanningMetrics)> {
+    let op = new_spec_operation(context, config, kernels);
+    explain_plan_with_operation_and_metrics(op, plan, mode).await
+}
+
+/// Explains a `spec::Plan` without executing it.
+pub async fn explain_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<String> {
+    let op = new_spec_operation(context, config, kernels);
+    explain_plan_with_operation(op, plan, mode).await
+}
+
+/// Compiles and builds a `BuiltExecutionPlan` for a `spec::Plan` inside `op`.
+pub async fn build_physical_plan_with_placement_and_operation(
+    mut op: PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    ensure_sql_frontend(&mut op);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    build_graph_with_operation(op, origins, graph).await
+}
+
+/// Compiles and builds an `ExecutionPlan` for a `spec::Plan` inside `op`.
+pub async fn build_physical_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+    Ok(build_physical_plan_with_placement_and_operation(op, plan)
+        .await?
+        .plan)
+}
+
+/// Compiles and builds a `BuiltExecutionPlan` for a `spec::Plan`.
+pub async fn build_physical_plan_with_placement(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    let op = new_spec_operation(context, config, kernels);
+    build_physical_plan_with_placement_and_operation(op, plan).await
+}
+
+/// Compiles and builds an `ExecutionPlan` for a `spec::Plan`.
+pub async fn build_physical_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+    Ok(
+        build_physical_plan_with_placement(context, config, kernels, plan)
+            .await?
+            .plan,
+    )
+}
+
+/// Compiles, builds, and executes a `spec::Plan` through the unified planner.
+pub async fn execute_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    let mut op = new_spec_operation(context, config, kernels);
+    let (graph, origins) =
+        translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
+    execute_graph_with_operation(op, origins, graph).await
+}

@@ -7,14 +7,212 @@ use datafusion::prelude::SessionContext;
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
-use sail_common::spec;
+use sail_common::udf::PySparkUdfType;
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
-use sail_plan_core::graph::PlanContext;
+use sail_plan_core::graph::{ExpressionFragment, PlanContext, PlanGraph};
 
 use crate::config::{ServicePlanConfig, current_timestamp_microseconds, next_operation_id};
-use crate::migration::LocalRelationPayload;
+use crate::diagnostics::OriginMap;
+use crate::error::{PlanServiceError, PlanServiceResult};
+
+/// Typed handle identifying an inline user-defined function registered in one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InlineUdfHandle(pub u32);
+
+/// Typed handle identifying a discovered function target pinned in one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiscoveredFunctionHandle(pub u32);
+
+/// Typed handle identifying an inline Arrow IPC or explicit-schema local relation in one operation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocalRelationHandle(pub String);
+
+/// Typed handle identifying a host relation extension registered in one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtensionHandle(pub u32);
+
+/// Typed handle identifying a function or table-function registration payload in one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FunctionRegistrationHandle(pub u32);
+
+/// Typed handle identifying a resolved row-level DML target pinned for one command site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmlTargetHandle(pub u32);
+
+/// Minimal host-owned representation of an inline Arrow IPC or explicit-schema local relation.
+#[derive(Debug, Clone)]
+pub struct HostLocalRelation {
+    pub data: Option<Vec<u8>>,
+    pub schema: Option<Arc<arrow_schema::Schema>>,
+}
+
+/// Minimal host-owned implementation payload of an inline or registered scalar/aggregate UDF.
+#[derive(Debug, Clone)]
+pub enum HostUdfKind {
+    Python {
+        output_type: arrow_schema::DataType,
+        eval_type: PySparkUdfType,
+        command: Vec<u8>,
+        python_version: String,
+    },
+    Unsupported {
+        description: String,
+    },
+}
+
+/// Minimal host-owned definition of an inline or registered scalar/aggregate UDF.
+#[derive(Debug, Clone)]
+pub struct HostInlineUdf {
+    pub function_name: String,
+    pub deterministic: bool,
+    pub is_distinct: bool,
+    pub kind: HostUdfKind,
+}
+
+/// Minimal host-owned definition of an inline or registered Python table function (UDTF).
+#[derive(Debug, Clone)]
+pub struct HostTableUdf {
+    pub function_name: String,
+    pub deterministic: bool,
+    pub return_type: Option<arrow_schema::DataType>,
+    pub eval_type: PySparkUdfType,
+    pub command: Vec<u8>,
+    pub python_version: String,
+    /// Portable argument expressions (each paired with an optional named-argument key).
+    pub arguments: Vec<(Option<String>, ExpressionFragment)>,
+}
+
+/// Minimal host-owned payload for `CatalogCommand::RegisterFunction` and
+/// `CatalogCommand::RegisterTableFunction`.
+#[derive(Debug, Clone)]
+pub enum HostFunctionRegistration {
+    Scalar(HostInlineUdf),
+    Table(HostTableUdf),
+}
+
+/// Minimal host-owned payload for opaque relation extensions.
+#[derive(Debug, Clone)]
+pub enum HostExtension {
+    CachedRemoteRelation { relation_id: String },
+    InlineUdtf(HostTableUdf),
+    MapPartitions { udf: HostInlineUdf },
+    Unsupported { kind: String },
+}
+
+/// Optional host-supplied SQL frontend used when resolving persisted SQL strings stored in
+/// catalog metadata or table properties (such as catalog views, column defaults, generated
+/// columns, Delta CHECK constraints, and SQL predicate strings in options or procedures).
+///
+/// Native callers operating directly on portable `PlanGraph` inputs without persisted SQL strings
+/// require no SQL frontend or Sail spec dependency.
+pub trait SqlFrontend: Send + Sync {
+    /// Parses and translates a SQL query string into a portable `PlanGraph`.
+    fn translate_sql_query(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<(PlanGraph, OriginMap)>;
+
+    /// Parses and translates a standalone SQL expression string into a portable
+    /// `ExpressionFragment`.
+    fn translate_sql_expr(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<ExpressionFragment>;
+
+    /// Parses and translates a `REPLACE ON` SQL expression string into a portable
+    /// `ExpressionFragment`. Defaults to `translate_sql_expr`.
+    fn translate_replace_on_expr(
+        &self,
+        sql: &str,
+        plan_context: PlanContext,
+        catalog_state: &mut CatalogLookupState,
+    ) -> PlanServiceResult<ExpressionFragment> {
+        self.translate_sql_expr(sql, plan_context, catalog_state)
+    }
+}
+
+/// Parses a Spark SQL multipart identifier (such as `cat.db.tbl` or `` `a.b`.`c` ``) without
+/// depending on Sail spec or SQL analyzer crates.
+pub fn parse_multipart_identifier(input: &str) -> PlanServiceResult<Vec<String>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(PlanServiceError::InvalidInput(
+            "identifier must not be empty".to_string(),
+        ));
+    }
+    let mut parts = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&ch) = chars.peek() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "invalid multipart identifier: {input}"
+            )));
+        };
+        if ch == '`' {
+            chars.next();
+            let mut ident = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '`' {
+                    if chars.peek() == Some(&'`') {
+                        chars.next();
+                        ident.push('`');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    ident.push(c);
+                }
+            }
+            if !closed {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "unterminated backtick identifier: {input}"
+                )));
+            }
+            parts.push(ident);
+        } else {
+            let mut ident = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == '.' || c.is_whitespace() {
+                    break;
+                }
+                ident.push(c);
+                chars.next();
+            }
+            if ident.is_empty() {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "expected identifier in: {input}"
+                )));
+            }
+            parts.push(ident);
+        }
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some('.') => {
+                chars.next();
+            }
+            None => break,
+            Some(_) => {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "unexpected trailing tokens in identifier: {input}"
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
 
 /// Immutable statement-level evaluation snapshot captured once when a top-level planning
 /// operation starts and inherited by all nested views, subqueries, pivots, and DML commands.
@@ -82,7 +280,7 @@ impl EvaluationContext {
 /// before binding.
 #[derive(Clone)]
 pub enum DiscoveredFunctionTarget {
-    Inline(u32),
+    Inline(InlineUdfHandle),
     Builtin {
         canonical_name: String,
         is_system: bool,
@@ -101,55 +299,60 @@ pub enum DiscoveredFunctionTarget {
     },
 }
 
-/// Portable captured opaque resources bundled with a stored temporary view `PlanGraph` so
+/// Portable captured host-owned resources bundled with a stored temporary view `PlanGraph` so
 /// each import into a future planning operation registers external resources afresh and remaps
-/// graph-local payload IDs without collisions.
+/// graph-local handles without collisions.
 #[derive(Clone, Default)]
 pub struct CapturedViewResources {
-    pub local_relations: HashMap<String, LocalRelationPayload>,
-    pub inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
-    pub extensions: HashMap<u32, spec::QueryNode>,
-    pub table_functions: HashMap<u32, spec::ReadUdtf>,
+    pub local_relations: HashMap<LocalRelationHandle, HostLocalRelation>,
+    pub inline_udfs: HashMap<InlineUdfHandle, HostInlineUdf>,
+    pub extensions: HashMap<ExtensionHandle, HostExtension>,
 }
 
 impl CapturedViewResources {
     pub fn is_empty(&self) -> bool {
-        self.local_relations.is_empty()
-            && self.inline_udfs.is_empty()
-            && self.extensions.is_empty()
-            && self.table_functions.is_empty()
+        self.local_relations.is_empty() && self.inline_udfs.is_empty() && self.extensions.is_empty()
     }
 }
 
 /// Reusable portable definition of a temporary or global temporary view backed by `PlanGraph`.
 #[derive(Clone)]
 pub struct StoredUnifiedView {
-    pub graph: Arc<sail_plan_core::graph::PlanGraph>,
+    pub graph: Arc<PlanGraph>,
     pub resources: CapturedViewResources,
 }
 
+/// Captured raw temporary view definition gathered during source resolution before the view
+/// query relation is analyzed, consumed when finalizing the `CreateTempViewBuilder`.
+#[derive(Clone)]
+pub(crate) struct PendingTempViewCapture {
+    pub stored_view: StoredUnifiedView,
+    pub captured_sources: Vec<sail_common_datafusion::catalog::UnifiedViewCapturedSource>,
+    pub source: Option<sail_common_datafusion::catalog::TemporaryViewSource>,
+}
+
 /// Operation-scoped catalog lookup cache, scoped creating-session catalog providers, and
-/// operation-wide opaque payload registrations.
+/// typed host-owned resource registrations.
 #[derive(Default, Clone)]
 pub struct CatalogLookupState {
     lookup_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
     table_only_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
     session_catalogs: HashMap<String, Arc<dyn CatalogProvider>>,
     session_catalog_scopes: HashMap<u32, HashSet<String>>,
-    inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
+    inline_udfs: HashMap<InlineUdfHandle, HostInlineUdf>,
     next_inline_udf_id: u32,
-    discovered_functions: HashMap<u32, DiscoveredFunctionTarget>,
+    discovered_functions: HashMap<DiscoveredFunctionHandle, DiscoveredFunctionTarget>,
     next_discovered_function_id: u32,
-    local_relations: HashMap<String, LocalRelationPayload>,
+    local_relations: HashMap<LocalRelationHandle, HostLocalRelation>,
     next_local_relation_id: u64,
-    commands: HashMap<u32, spec::CommandNode>,
-    next_command_payload_id: u32,
-    extensions: HashMap<u32, spec::QueryNode>,
-    next_extension_payload_id: u32,
-    table_functions: HashMap<u32, spec::ReadUdtf>,
-    next_table_function_payload_id: u32,
-    dml_targets: HashMap<u32, Arc<crate::services::dml::ResolvedRowLevelTarget>>,
+    extensions: HashMap<ExtensionHandle, HostExtension>,
+    next_extension_id: u32,
+    function_registrations: HashMap<FunctionRegistrationHandle, HostFunctionRegistration>,
+    next_function_registration_id: u32,
+    dml_targets: HashMap<DmlTargetHandle, Arc<crate::services::dml::ResolvedRowLevelTarget>>,
     dml_evolved_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
+    pending_temp_views: HashMap<u32, PendingTempViewCapture>,
+    command_source_aliases: HashMap<u32, Option<String>>,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -160,9 +363,8 @@ impl std::fmt::Debug for CatalogLookupState {
             .field("session_catalogs", &self.session_catalogs.len())
             .field("inline_udfs", &self.inline_udfs.len())
             .field("local_relations", &self.local_relations.len())
-            .field("commands", &self.commands.len())
             .field("extensions", &self.extensions.len())
-            .field("table_functions", &self.table_functions.len())
+            .field("function_registrations", &self.function_registrations.len())
             .finish()
     }
 }
@@ -170,6 +372,14 @@ impl std::fmt::Debug for CatalogLookupState {
 impl CatalogLookupState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn insert_command_source_alias(&mut self, site_id: u32, alias: Option<String>) {
+        self.command_source_aliases.insert(site_id, alias);
+    }
+
+    pub fn command_source_alias(&self, site_id: u32) -> Option<String> {
+        self.command_source_aliases.get(&site_id).cloned().flatten()
     }
 
     pub fn get_cached(
@@ -216,128 +426,167 @@ impl CatalogLookupState {
         self.session_catalogs.get(catalog_name)
     }
 
-    /// Registers an opaque inline user-defined function under a stable operation-wide ID.
-    pub fn register_inline_udf(&mut self, udf: spec::CommonInlineUserDefinedFunction) -> u32 {
-        let id = self.next_inline_udf_id;
+    /// Registers a minimal host-owned inline UDF definition under a typed operation-wide handle.
+    pub fn register_inline_udf(&mut self, udf: HostInlineUdf) -> InlineUdfHandle {
+        let handle = InlineUdfHandle(self.next_inline_udf_id);
         self.next_inline_udf_id = self.next_inline_udf_id.saturating_add(1);
-        self.inline_udfs.insert(id, udf);
-        id
+        self.inline_udfs.insert(handle, udf);
+        handle
     }
 
-    pub fn inline_udf(&self, id: u32) -> Option<&spec::CommonInlineUserDefinedFunction> {
-        self.inline_udfs.get(&id)
+    pub fn inline_udf(&self, handle: InlineUdfHandle) -> Option<&HostInlineUdf> {
+        self.inline_udfs.get(&handle)
     }
 
-    /// Pins a discovered function target under a stable operation-wide handle for later binding.
-    pub fn register_discovered_function(&mut self, target: DiscoveredFunctionTarget) -> u32 {
-        let id = self.next_discovered_function_id;
+    /// Pins a discovered function target under a typed operation-wide handle for later binding.
+    pub fn register_discovered_function(
+        &mut self,
+        target: DiscoveredFunctionTarget,
+    ) -> DiscoveredFunctionHandle {
+        let handle = DiscoveredFunctionHandle(self.next_discovered_function_id);
         self.next_discovered_function_id = self.next_discovered_function_id.saturating_add(1);
-        self.discovered_functions.insert(id, target);
-        id
+        self.discovered_functions.insert(handle, target);
+        handle
     }
 
-    pub fn discovered_function(&self, id: u32) -> Option<&DiscoveredFunctionTarget> {
-        self.discovered_functions.get(&id)
+    pub fn discovered_function(
+        &self,
+        handle: DiscoveredFunctionHandle,
+    ) -> Option<&DiscoveredFunctionTarget> {
+        self.discovered_functions.get(&handle)
     }
 
     /// Registers an inline Arrow IPC or explicit-schema `LocalRelation` under a unique
-    /// operation-wide binding key so nested views never collide.
+    /// operation-wide typed handle so nested views never collide.
     pub fn register_local_relation(
         &mut self,
         operation_id: u64,
-        payload: LocalRelationPayload,
-    ) -> String {
+        payload: HostLocalRelation,
+    ) -> LocalRelationHandle {
         let id = self.next_local_relation_id;
         self.next_local_relation_id = self.next_local_relation_id.saturating_add(1);
-        let key = format!("local_relation_{operation_id}_{id}");
-        self.local_relations.insert(key.clone(), payload);
-        key
+        let handle = LocalRelationHandle(format!("local_relation_{operation_id}_{id}"));
+        self.local_relations.insert(handle.clone(), payload);
+        handle
     }
 
-    pub fn local_relation(&self, binding_id: &str) -> Option<&LocalRelationPayload> {
-        self.local_relations.get(binding_id)
+    pub fn local_relation(&self, binding_id: &str) -> Option<&HostLocalRelation> {
+        self.local_relations
+            .get(&LocalRelationHandle(binding_id.to_string()))
     }
 
-    /// Registers an opaque command node payload under a stable operation-wide ID.
-    pub fn register_command_payload(&mut self, node: spec::CommandNode) -> u32 {
-        let id = self.next_command_payload_id;
-        self.next_command_payload_id = self.next_command_payload_id.saturating_add(1);
-        self.commands.insert(id, node);
-        id
+    /// Registers a minimal host-owned relation extension under a typed operation-wide handle.
+    pub fn register_extension(&mut self, ext: HostExtension) -> ExtensionHandle {
+        let handle = ExtensionHandle(self.next_extension_id);
+        self.next_extension_id = self.next_extension_id.saturating_add(1);
+        self.extensions.insert(handle, ext);
+        handle
     }
 
-    pub fn command_payload(&self, id: u32) -> Option<&spec::CommandNode> {
-        self.commands.get(&id)
+    pub fn extension(&self, handle: ExtensionHandle) -> Option<&HostExtension> {
+        self.extensions.get(&handle)
     }
 
-    /// Registers an opaque relation extension payload under a stable operation-wide ID.
-    pub fn register_extension_payload(&mut self, node: spec::QueryNode) -> u32 {
-        let id = self.next_extension_payload_id;
-        self.next_extension_payload_id = self.next_extension_payload_id.saturating_add(1);
-        self.extensions.insert(id, node);
-        id
+    /// Registers a function or table-function registration definition under a typed handle.
+    pub fn register_function_registration(
+        &mut self,
+        reg: HostFunctionRegistration,
+    ) -> FunctionRegistrationHandle {
+        let handle = FunctionRegistrationHandle(self.next_function_registration_id);
+        self.next_function_registration_id = self.next_function_registration_id.saturating_add(1);
+        self.function_registrations.insert(handle, reg);
+        handle
     }
 
-    pub fn extension_payload(&self, id: u32) -> Option<&spec::QueryNode> {
-        self.extensions.get(&id)
+    pub fn function_registration(
+        &self,
+        handle: FunctionRegistrationHandle,
+    ) -> Option<&HostFunctionRegistration> {
+        self.function_registrations.get(&handle)
     }
 
-    /// Registers an opaque table function payload under a stable operation-wide ID.
-    pub fn register_table_function_payload(&mut self, udtf: spec::ReadUdtf) -> u32 {
-        let id = self.next_table_function_payload_id;
-        self.next_table_function_payload_id = self.next_table_function_payload_id.saturating_add(1);
-        self.table_functions.insert(id, udtf);
-        id
+    /// Exports only the captured host-owned resources reachable from `graph` so a stored view
+    /// carries minimal, portable resources without unused handles.
+    pub fn export_captured_resources_for_graph(&self, graph: &PlanGraph) -> CapturedViewResources {
+        let mut captured = CapturedViewResources::default();
+        let reachable_rels = graph.reachable_relations();
+        for (idx, rel) in graph.relations().iter().enumerate() {
+            if idx >= reachable_rels.len() || !reachable_rels[idx] {
+                continue;
+            }
+            match &rel.kind {
+                sail_plan_core::graph::RelationKind::LocalRelation(local) => {
+                    if let Some(key) = graph.symbols().get(local.binding_id) {
+                        let handle = LocalRelationHandle(key.to_string());
+                        if let Some(payload) = self.local_relations.get(&handle) {
+                            captured.local_relations.insert(handle, payload.clone());
+                        }
+                    }
+                }
+                sail_plan_core::graph::RelationKind::Extension(ext) => {
+                    let handle = ExtensionHandle(ext.payload_id);
+                    if let Some(payload) = self.extensions.get(&handle) {
+                        captured.extensions.insert(handle, payload.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let reachable_exprs = graph.reachable_expressions();
+        for (idx, expr) in graph.expressions().iter().enumerate() {
+            if idx >= reachable_exprs.len() || !reachable_exprs[idx] {
+                continue;
+            }
+            if let sail_plan_core::graph::ExpressionKind::FunctionCall(call) = &expr.kind
+                && let sail_plan_core::graph::Deferred::Pending(syntax) = &call.function
+                && let Some(inline_id) = syntax.inline_id
+            {
+                let handle = InlineUdfHandle(inline_id);
+                if let Some(udf) = self.inline_udfs.get(&handle) {
+                    captured.inline_udfs.insert(handle, udf.clone());
+                }
+            }
+        }
+        captured
     }
 
-    pub fn table_function_payload(&self, id: u32) -> Option<&spec::ReadUdtf> {
-        self.table_functions.get(&id)
-    }
-
-    /// Exports portable captured resource payloads referenced by a translated view `PlanGraph`
-    /// so the view can be stored and imported afresh into future operations without ID collisions.
+    /// Exports all captured host-owned resources in this lookup state.
     pub fn export_captured_resources(&self) -> CapturedViewResources {
         CapturedViewResources {
             local_relations: self.local_relations.clone(),
             inline_udfs: self.inline_udfs.clone(),
             extensions: self.extensions.clone(),
-            table_functions: self.table_functions.clone(),
         }
     }
 
-    /// Registers `resources` afresh into this operation and remaps all graph-local opaque
-    /// resource references (`LocalRelation`, inline UDFs, extensions, and table functions) inside
-    /// `graph` so repeated or nested view imports never collide on local IDs.
+    /// Registers `resources` afresh into this operation and remaps all graph-local resource
+    /// handles (`LocalRelation`, inline UDFs, and extensions) inside `graph` so repeated or
+    /// nested view imports never collide on local IDs.
     pub fn import_captured_resources_into_graph(
         &mut self,
         operation_id: u64,
         resources: &CapturedViewResources,
-        graph: &mut sail_plan_core::graph::PlanGraph,
-    ) -> crate::error::PlanServiceResult<()> {
+        graph: &mut PlanGraph,
+    ) -> PlanServiceResult<()> {
         if resources.is_empty() {
             return Ok(());
         }
         let mut local_rel_map: HashMap<String, String> =
             HashMap::with_capacity(resources.local_relations.len());
-        for (old_key, payload) in &resources.local_relations {
-            let new_key = self.register_local_relation(operation_id, payload.clone());
-            local_rel_map.insert(old_key.clone(), new_key);
+        for (old_handle, payload) in &resources.local_relations {
+            let new_handle = self.register_local_relation(operation_id, payload.clone());
+            local_rel_map.insert(old_handle.0.clone(), new_handle.0);
         }
         let mut inline_udf_map: HashMap<u32, u32> =
             HashMap::with_capacity(resources.inline_udfs.len());
-        for (&old_id, udf) in &resources.inline_udfs {
-            let new_id = self.register_inline_udf(udf.clone());
-            inline_udf_map.insert(old_id, new_id);
+        for (&old_handle, udf) in &resources.inline_udfs {
+            let new_handle = self.register_inline_udf(udf.clone());
+            inline_udf_map.insert(old_handle.0, new_handle.0);
         }
         let mut ext_map: HashMap<u32, u32> = HashMap::with_capacity(resources.extensions.len());
-        for (&old_id, node) in &resources.extensions {
-            let new_id = self.register_extension_payload(node.clone());
-            ext_map.insert(old_id, new_id);
-        }
-        let mut tf_map: HashMap<u32, u32> = HashMap::with_capacity(resources.table_functions.len());
-        for (&old_id, udtf) in &resources.table_functions {
-            let new_id = self.register_table_function_payload(udtf.clone());
-            tf_map.insert(old_id, new_id);
+        for (&old_handle, ext) in &resources.extensions {
+            let new_handle = self.register_extension(ext.clone());
+            ext_map.insert(old_handle.0, new_handle.0);
         }
 
         let rel_count = graph.relations().len();
@@ -363,27 +612,11 @@ impl CatalogLookupState {
                 }
                 continue;
             }
-            if let Some(rel) = graph.relation_mut(rel_id) {
-                match &mut rel.kind {
-                    sail_plan_core::graph::RelationKind::Extension(ext) => {
-                        if let Some(&mapped) = ext_map.get(&ext.payload_id) {
-                            ext.payload_id = mapped;
-                        }
-                    }
-                    sail_plan_core::graph::RelationKind::Scan(scan) => {
-                        if let sail_plan_core::graph::Deferred::Pending(
-                            sail_plan_core::graph::SourceSyntax::TableFunction {
-                                payload_id: Some(ref mut pid),
-                                ..
-                            },
-                        ) = scan.source
-                            && let Some(&mapped) = tf_map.get(pid)
-                        {
-                            *pid = mapped;
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(rel) = graph.relation_mut(rel_id)
+                && let sail_plan_core::graph::RelationKind::Extension(ext) = &mut rel.kind
+                && let Some(&mapped) = ext_map.get(&ext.payload_id)
+            {
+                ext.payload_id = mapped;
             }
         }
 
@@ -408,7 +641,7 @@ impl CatalogLookupState {
     /// Pins resolved row-level target metadata for a native DML command site within this operation.
     pub(crate) fn pin_dml_target(
         &mut self,
-        site: u32,
+        site: DmlTargetHandle,
         target: Arc<crate::services::dml::ResolvedRowLevelTarget>,
     ) {
         self.dml_targets.insert(site, target);
@@ -416,7 +649,7 @@ impl CatalogLookupState {
 
     pub(crate) fn dml_target(
         &self,
-        site: u32,
+        site: DmlTargetHandle,
     ) -> Option<&Arc<crate::services::dml::ResolvedRowLevelTarget>> {
         self.dml_targets.get(&site)
     }
@@ -445,6 +678,14 @@ impl CatalogLookupState {
         None
     }
 
+    pub(crate) fn pin_pending_temp_view(&mut self, site: u32, capture: PendingTempViewCapture) {
+        self.pending_temp_views.insert(site, capture);
+    }
+
+    pub(crate) fn pending_temp_view(&self, site: u32) -> Option<&PendingTempViewCapture> {
+        self.pending_temp_views.get(&site)
+    }
+
     pub fn retire_scope(&mut self, scope_id: u32) {
         let Some(removed) = self.session_catalog_scopes.remove(&scope_id) else {
             return;
@@ -462,7 +703,8 @@ impl CatalogLookupState {
 }
 
 /// Host-side planning operation owning the captured `EvaluationContext`, operation-scoped
-/// `ResourceRegistry`, catalog lookup state, and function kernels for one request.
+/// `ResourceRegistry`, catalog lookup state, function kernels, and optional `SqlFrontend` for
+/// one request.
 pub struct PlanningOperation {
     pub context: SessionContext,
     pub config: ServicePlanConfig,
@@ -470,11 +712,12 @@ pub struct PlanningOperation {
     pub kernels: Arc<dyn FunctionKernels>,
     pub registry: ResourceRegistry,
     pub catalog_state: CatalogLookupState,
+    pub sql_frontend: Option<Arc<dyn SqlFrontend>>,
 }
 
 impl PlanningOperation {
     /// Creates a new top-level planning operation, capturing one evaluation snapshot before any
-    /// write qualification, default substitution, pivot processing, or translation runs.
+    /// translation or analysis runs.
     pub fn new(
         context: &SessionContext,
         config: &ServicePlanConfig,
@@ -492,11 +735,19 @@ impl PlanningOperation {
             kernels,
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state: CatalogLookupState::new(),
+            sql_frontend: None,
         }
     }
 
-    /// Creates a child planning operation that inherits the parent evaluation snapshot and
-    /// catalog lookup state while isolating its own provisional resource registry.
+    /// Attaches an optional SQL frontend for resolving persisted SQL strings stored in catalog
+    /// metadata (views, defaults, generated columns, CHECK constraints, and SQL predicates).
+    pub fn with_sql_frontend(mut self, frontend: Arc<dyn SqlFrontend>) -> Self {
+        self.sql_frontend = Some(frontend);
+        self
+    }
+
+    /// Creates a child planning operation that inherits the parent evaluation snapshot, catalog
+    /// lookup state, and SQL frontend while isolating its own provisional resource registry.
     pub fn child(&self) -> Self {
         Self::with_snapshot(
             &self.context,
@@ -504,6 +755,7 @@ impl PlanningOperation {
             Arc::clone(&self.kernels),
             self.eval_context.clone(),
             self.catalog_state.clone(),
+            self.sql_frontend.clone(),
         )
     }
 
@@ -516,13 +768,15 @@ impl PlanningOperation {
         child
     }
 
-    /// Creates a planning operation reusing a captured `EvaluationContext` and `CatalogLookupState`.
+    /// Creates a planning operation reusing a captured `EvaluationContext`, `CatalogLookupState`,
+    /// and optional `SqlFrontend`.
     pub fn with_snapshot(
         context: &SessionContext,
         config: &ServicePlanConfig,
         kernels: Arc<dyn FunctionKernels>,
         eval_context: EvaluationContext,
         catalog_state: CatalogLookupState,
+        sql_frontend: Option<Arc<dyn SqlFrontend>>,
     ) -> Self {
         let mut pinned_config = config.clone();
         pinned_config.operation_timestamp_microseconds =
@@ -535,7 +789,19 @@ impl PlanningOperation {
             kernels,
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state,
+            sql_frontend,
         }
+    }
+
+    /// Returns the attached `SqlFrontend` or an explicit unsupported error when a persisted SQL
+    /// string is encountered without a SQL frontend attached.
+    pub fn require_sql_frontend(&self) -> PlanServiceResult<&dyn SqlFrontend> {
+        self.sql_frontend.as_deref().ok_or_else(|| {
+            PlanServiceError::Unsupported(
+                "persisted SQL resolution requires a SqlFrontend attached to PlanningOperation"
+                    .to_string(),
+            )
+        })
     }
 
     /// Builds a portable `PlanContext` bound to this operation ID and evaluation snapshot.

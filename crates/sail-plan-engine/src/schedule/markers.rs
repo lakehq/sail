@@ -38,6 +38,13 @@ impl AnalyzedPlan {
     pub fn into_graph(self) -> PlanGraph {
         self.graph
     }
+
+    pub(crate) fn into_plan(self) -> Plan<AnalyzedMarker> {
+        Plan {
+            graph: self.graph,
+            marker: PhantomData,
+        }
+    }
 }
 
 /// Opaque physical plan erased only after the schedule discharges all twelve dispatch constraints
@@ -172,12 +179,6 @@ impl Satisfies<ColumnsResolved> for AnalyzedMarker {}
 impl Satisfies<FunctionsResolved> for AnalyzedMarker {}
 impl Satisfies<WellTyped> for AnalyzedMarker {}
 
-pub(crate) struct DecorrelatedPendingFunctionsMarker;
-impl Satisfies<Desugared> for DecorrelatedPendingFunctionsMarker {}
-impl Satisfies<ColumnsResolved> for DecorrelatedPendingFunctionsMarker {}
-impl Satisfies<WellTyped> for DecorrelatedPendingFunctionsMarker {}
-impl Satisfies<Decorrelated> for DecorrelatedPendingFunctionsMarker {}
-
 pub(crate) struct LogicalInvariant;
 impl Satisfies<Desugared> for LogicalInvariant {}
 impl Satisfies<ColumnsResolved> for LogicalInvariant {}
@@ -282,18 +283,6 @@ where
         + Satisfies<ColumnsResolved>
         + Satisfies<FunctionsResolved>
         + Satisfies<WellTyped>,
-{
-    plan.summarize()
-}
-
-pub(crate) fn summarize_decorrelated_pending<M>(
-    plan: Plan<M>,
-) -> Plan<DecorrelatedPendingFunctionsMarker>
-where
-    M: Satisfies<Desugared>
-        + Satisfies<ColumnsResolved>
-        + Satisfies<WellTyped>
-        + Satisfies<Decorrelated>,
 {
     plan.summarize()
 }

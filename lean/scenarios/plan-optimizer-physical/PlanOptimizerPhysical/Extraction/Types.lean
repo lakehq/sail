@@ -28,25 +28,25 @@ set_option maxRecDepth 2048
 namespace sail_plan_optimizer
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 57:0-57:23
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 56:0-56:23
     Visibility: public -/
 @[reducible]
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 597:0-600:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 544:0-547:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 818:0-820:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 765:0-767:1 -/
 structure physical.bind_columns.VerifySourceBoundVisitor where
   source_schema : sail_plan_core.graph.data_type.Schema
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 323:0-323:35 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 270:0-270:35 -/
 @[reducible]
 def physical.bind_columns.BindColumnsRelationRewriter := Unit
 
@@ -110,12 +110,12 @@ structure physical.reads.ImportScanReads where
   decisions : alloc.vec.Vec physical.reads.ScanReadDecision
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 367:0-369:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 350:0-352:1 -/
 structure physical.reads.ImportScanReadsExpressionRewriter where
   source_relation_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 196:0-202:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 179:0-185:1 -/
 structure physical.reads.ImportScanReadsRelationRewriter where
   decisions : Slice physical.reads.ScanReadDecision
   boolean_type : sail_plan_core.graph.id.DataTypeId

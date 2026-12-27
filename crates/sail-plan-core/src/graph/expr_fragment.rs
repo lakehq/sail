@@ -11,9 +11,9 @@ use crate::graph::data_type::{
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, ColumnReference,
-    Expression, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField, GroupingSetExpr,
-    InListExpression, LambdaExpression, LambdaParam, LikeExpression, MultiAliasSyntax,
-    SortOrderExpr, UnresolvedColumn, UpdateFields, WindowExpression, WindowFrame,
+    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionSyntax, GetStructField,
+    GroupingSetExpr, InListExpression, LambdaExpression, LambdaParam, LikeExpression,
+    MultiAliasSyntax, SortOrderExpr, UnresolvedColumn, UpdateFields, WindowExpression, WindowFrame,
     WindowFrameBoundary, WindowSpec,
 };
 use crate::graph::id::{
@@ -23,7 +23,7 @@ use crate::graph::metadata::{Metadata, MetadataEntry};
 use crate::graph::origin::Origin;
 use crate::graph::relation::{Empty, Relation, RelationKind};
 use crate::graph::resources::{
-    FunctionDefinition, FunctionKey, FunctionPrimitiveKey, PlanResources,
+    ExternalFunctionBinding, FunctionDefinition, FunctionKey, FunctionPrimitiveKey, PlanResources,
 };
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::{TypedValue, Value, ValueStore};
@@ -565,6 +565,109 @@ impl PlanGraph {
             fragment.origin,
         )
     }
+
+    /// Imports a direct `ExternalFunctionBinding` (without expansion or literal folding) into this
+    /// `PlanGraph`, registering its `FunctionDefinition` and remapping its return field,
+    /// coercions, and argument constants.
+    pub fn import_external_function_binding(
+        &mut self,
+        binding: &ExternalFunctionBinding,
+        origin: Origin,
+    ) -> PlanResult<ImportedFunctionBinding> {
+        if binding.expansion.is_some() || binding.folded_literal.is_some() {
+            return Err(PlanError::InvalidResponse { origin });
+        }
+        let symbol_map = import_symbol_table(self, &binding.symbols)?;
+        let type_map =
+            import_data_type_table(self, binding.data_types.as_slice(), symbol_map.as_slice())?;
+        let value_map = import_value_store(self, &binding.values, symbol_map.as_slice())?;
+        let key_name = require_sym(symbol_map.as_slice(), binding.key_name)?;
+        let primitive_name = require_sym(symbol_map.as_slice(), binding.primitive_name)?;
+        let return_field = remap_field_with_maps(
+            &binding.return_field,
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        )?;
+        let coercions = map_binding_coercions(binding.coercions.as_slice(), type_map.as_slice())?;
+        let argument_constants = map_binding_argument_constants(
+            binding.argument_constants.as_slice(),
+            type_map.as_slice(),
+            value_map.as_slice(),
+        )?;
+        let function_id = self.resources_mut().add_function(FunctionDefinition {
+            key: FunctionKey {
+                name: key_name,
+                version: binding.key_version,
+            },
+            primitive: FunctionPrimitiveKey {
+                name: primitive_name,
+                version: binding.primitive_version,
+            },
+            kind: binding.kind,
+            options: binding.options,
+        })?;
+        Ok(ImportedFunctionBinding {
+            function_id,
+            coercions,
+            argument_constants,
+            return_field,
+            properties: binding.properties,
+        })
+    }
+}
+
+fn map_binding_coercions(
+    coercions: &[Option<DataTypeId>],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<Option<DataTypeId>>> {
+    let mut out = Vec::with_capacity(coercions.len());
+    let mut i = 0usize;
+    while i < coercions.len() {
+        let item = coercions[i];
+        let mapped = match item {
+            Some(dt) => Some(require_dt(type_map, dt)?),
+            None => None,
+        };
+        out.push(mapped);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn map_binding_argument_constants(
+    constants: &[Option<TypedValue>],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<Option<TypedValue>>> {
+    let mut out = Vec::with_capacity(constants.len());
+    let mut i = 0usize;
+    while i < constants.len() {
+        let item = constants[i];
+        let mapped = match item {
+            Some(tv) => {
+                let data_type = require_dt(type_map, tv.data_type)?;
+                let value = match tv.value {
+                    Some(v) => Some(require_val(value_map, v)?),
+                    None => None,
+                };
+                Some(TypedValue { data_type, value })
+            }
+            None => None,
+        };
+        out.push(mapped);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Imported artifacts of an `ExternalFunctionBinding` mapped into a target `PlanGraph`.
+#[cfg_attr(not(lean), derive(Debug, Clone))]
+pub struct ImportedFunctionBinding {
+    pub function_id: FunctionId,
+    pub coercions: Vec<Option<DataTypeId>>,
+    pub argument_constants: Vec<Option<TypedValue>>,
+    pub return_field: Field,
+    pub properties: ExpressionProperties,
 }
 
 // --- Validation Helpers ---

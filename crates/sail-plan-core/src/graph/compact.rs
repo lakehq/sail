@@ -4,9 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::command::{
-    Command, CommandKind, DmlAssignment, DmlCommand, MergeActionKind, MergeClause, ScopedDmlExpr,
-};
+use crate::graph::command::Command;
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Expression, ExpressionKind,
@@ -31,18 +29,41 @@ use crate::graph::{PlanGraph, PlanRoot};
 use crate::rewrite::{remap_call_arguments, require_mapped_expression, require_mapped_relation};
 
 impl PlanGraph {
+    /// Marks commands reachable from the graph root, including nested commands such as
+    /// `Explain { target: PlanRoot::Command(_) }`.
+    pub fn reachable_commands(&self) -> Vec<bool> {
+        let mut reachable = vec![false; self.commands.len()];
+        let mut stack = Vec::new();
+        if let PlanRoot::Command(command_id) = self.root {
+            stack.push(command_id);
+        }
+        while let Some(command_id) = stack.pop() {
+            let index = command_id.0 as usize;
+            if index < reachable.len() && !reachable[index] {
+                reachable[index] = true;
+                if let Some(command) = self.command(command_id) {
+                    command.push_nested_commands(&mut stack);
+                }
+            }
+        }
+        reachable
+    }
+
     /// Marks relations reachable from the graph root, including subquery and command inputs.
     pub fn reachable_relations(&self) -> Vec<bool> {
+        let reachable_commands = self.reachable_commands();
         let mut reachable_rel = vec![false; self.relations.len()];
         let mut reachable_expr = vec![false; self.expressions.len()];
         let mut rel_stack = Vec::new();
         let mut expr_stack = Vec::new();
         match self.root {
             PlanRoot::Relation(relation_id) => rel_stack.push(relation_id),
-            PlanRoot::Command(command_id) => {
-                if let Some(command) = self.command(command_id) {
-                    command.push_input_relations(&mut rel_stack);
-                    command.push_expressions(&mut expr_stack);
+            PlanRoot::Command(_) => {
+                for (i, command) in self.commands.iter().enumerate() {
+                    if i < reachable_commands.len() && reachable_commands[i] {
+                        command.push_input_relations(&mut rel_stack);
+                        command.push_expressions(&mut expr_stack);
+                    }
                 }
             }
         }
@@ -71,16 +92,17 @@ impl PlanGraph {
         reachable_rel
     }
 
-    /// Marks expressions reachable from the reachable relations (including pushed filters, routing
-    /// keys, and expressions inside subqueries).
+    /// Marks expressions reachable from the reachable commands and relations (including pushed
+    /// filters, routing keys, and expressions inside subqueries).
     pub fn reachable_expressions(&self) -> Vec<bool> {
+        let reachable_commands = self.reachable_commands();
         let reachable_relations = self.reachable_relations();
         let mut reachable_expressions = vec![false; self.expressions.len()];
         let mut stack = Vec::new();
-        if let PlanRoot::Command(command_id) = self.root
-            && let Some(command) = self.command(command_id)
-        {
-            command.push_expressions(&mut stack);
+        for (i, command) in self.commands.iter().enumerate() {
+            if i < reachable_commands.len() && reachable_commands[i] {
+                command.push_expressions(&mut stack);
+            }
         }
         for (i, relation) in self.relations.iter().enumerate() {
             if i < reachable_relations.len() && reachable_relations[i] {
@@ -99,14 +121,55 @@ impl PlanGraph {
         reachable_expressions
     }
 
-    /// Compacts the graph from its root, dropping unreachable relations and expressions while
-    /// preserving all reachable indices, schemas, resources, and contracts.
+    /// Marks expressions reachable from reachable relations and from command expressions that
+    /// participate in the unified analysis pipeline (excluding deferred-scope syntax fragments
+    /// such as static `InsertInto` partition values and `ReplaceOn` conditions).
+    pub fn reachable_analyzed_expressions(&self) -> Vec<bool> {
+        let reachable_commands = self.reachable_commands();
+        let reachable_relations = self.reachable_relations();
+        let mut reachable_expressions = vec![false; self.expressions.len()];
+        let mut stack = Vec::new();
+        let mut cmd_i = 0usize;
+        while cmd_i < self.commands.len() {
+            if cmd_i < reachable_commands.len() && reachable_commands[cmd_i] {
+                let mut scoped = Vec::new();
+                self.commands[cmd_i].push_scoped_expressions(&mut scoped);
+                let mut s_i = 0usize;
+                while s_i < scoped.len() {
+                    stack.push(scoped[s_i].expression);
+                    s_i += 1;
+                }
+            }
+            cmd_i += 1;
+        }
+        let mut rel_i = 0usize;
+        while rel_i < self.relations.len() {
+            if rel_i < reachable_relations.len() && reachable_relations[rel_i] {
+                self.relations[rel_i].kind.push_root_expressions(&mut stack);
+            }
+            rel_i += 1;
+        }
+        while let Some(expression_id) = stack.pop() {
+            let index = expression_id.0 as usize;
+            if index < reachable_expressions.len() && !reachable_expressions[index] {
+                reachable_expressions[index] = true;
+                if let Some(expression) = self.expression(expression_id) {
+                    expression.push_children(&mut stack);
+                }
+            }
+        }
+        reachable_expressions
+    }
+
+    /// Compacts the graph from its root, dropping unreachable commands, relations, and
+    /// expressions while preserving all reachable indices, schemas, resources, and contracts.
     pub fn compact(&self) -> PlanResult<PlanGraph> {
         if !self.is_valid_storage() {
             return Err(PlanError::InvalidStorage {
                 origin: Origin::none(),
             });
         }
+        let reachable_commands = self.reachable_commands();
         let reachable_relations = self.reachable_relations();
         let reachable_expressions = self.reachable_expressions();
 
@@ -129,7 +192,12 @@ impl PlanGraph {
             next_rel as usize,
         )?;
 
-        let mut commands = Vec::new();
+        let (commands, command_map) = compact_commands_slice(
+            self.commands.as_slice(),
+            reachable_commands.as_slice(),
+            relation_map.as_slice(),
+            expression_map.as_slice(),
+        )?;
         let root = match self.root {
             PlanRoot::Relation(relation_id) => {
                 let mapped =
@@ -137,89 +205,12 @@ impl PlanGraph {
                 PlanRoot::Relation(mapped)
             }
             PlanRoot::Command(command_id) => {
-                let Some(command) = self.command(command_id) else {
+                let Some(&Some(mapped)) = command_map.get(command_id.0 as usize) else {
                     return Err(PlanError::InvalidStorage {
                         origin: Origin::none(),
                     });
                 };
-                let kind = match &command.kind {
-                    CommandKind::Noop => CommandKind::Noop,
-                    CommandKind::Explain {
-                        target: PlanRoot::Relation(relation_id),
-                    } => {
-                        let mapped = require_mapped_relation(
-                            relation_map.as_slice(),
-                            *relation_id,
-                            Origin::none(),
-                        )?;
-                        CommandKind::Explain {
-                            target: PlanRoot::Relation(mapped),
-                        }
-                    }
-                    CommandKind::Explain {
-                        target: PlanRoot::Command(_),
-                    } => {
-                        return Err(PlanError::NotImplemented {
-                            origin: command.origin,
-                        });
-                    }
-                    CommandKind::ShowString {
-                        input,
-                        num_rows,
-                        truncate,
-                        vertical,
-                    } => CommandKind::ShowString {
-                        input: require_mapped_relation(
-                            relation_map.as_slice(),
-                            *input,
-                            Origin::none(),
-                        )?,
-                        num_rows: *num_rows,
-                        truncate: *truncate,
-                        vertical: *vertical,
-                    },
-                    CommandKind::HtmlString {
-                        input,
-                        num_rows,
-                        truncate,
-                    } => CommandKind::HtmlString {
-                        input: require_mapped_relation(
-                            relation_map.as_slice(),
-                            *input,
-                            Origin::none(),
-                        )?,
-                        num_rows: *num_rows,
-                        truncate: *truncate,
-                    },
-                    CommandKind::Action {
-                        site,
-                        kind,
-                        payload_id,
-                        inputs,
-                        declared_effect,
-                    } => CommandKind::Action {
-                        site: *site,
-                        kind: *kind,
-                        payload_id: *payload_id,
-                        inputs: remap_relation_list(inputs.as_slice(), relation_map.as_slice())?,
-                        declared_effect: *declared_effect,
-                    },
-                    CommandKind::Dml(dml) => CommandKind::Dml(remap_dml_command(
-                        dml,
-                        relation_map.as_slice(),
-                        expression_map.as_slice(),
-                        command.origin,
-                    )?),
-                };
-                commands.push(Command {
-                    kind,
-                    schema: command.schema.clone(),
-                    effect: command.effect,
-                    placement: command.placement,
-                    requires_driver_handle: command.requires_driver_handle,
-                    origin: command.origin,
-                });
-                PlanRoot::Command(CommandId(0))
+                PlanRoot::Command(mapped)
             }
         };
 
@@ -534,6 +525,27 @@ fn compact_relations_slice(
         }
     }
     Ok(compacted)
+}
+
+fn compact_commands_slice(
+    commands: &[Command],
+    reachable: &[bool],
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<(Vec<Command>, Vec<Option<CommandId>>)> {
+    let mut command_map = vec![None; commands.len()];
+    let mut compacted = Vec::new();
+    let mut i = 0usize;
+    while i < commands.len() {
+        if i < reachable.len() && reachable[i] {
+            let remapped =
+                commands[i].remap_ids(relation_map, expression_map, command_map.as_slice())?;
+            command_map[i] = Some(CommandId(compacted.len() as u32));
+            compacted.push(remapped);
+        }
+        i += 1;
+    }
+    Ok((compacted, command_map))
 }
 
 fn remap_case_branches(
@@ -1138,12 +1150,10 @@ fn remap_source_syntax(
             name,
             arguments,
             options,
-            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name: name.clone(),
             arguments: remap_call_arguments(arguments.as_slice(), expression_map, Origin::none())?,
             options: options.clone(),
-            payload_id: *payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,
@@ -1713,170 +1723,13 @@ fn remap_all_commands(
     relation_map: &[Option<RelationId>],
     expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Vec<Command>> {
+    let mut command_map = Vec::with_capacity(commands.len());
+    for i in 0..commands.len() {
+        command_map.push(Some(CommandId(i as u32)));
+    }
     let mut out = Vec::with_capacity(commands.len());
     for command in commands {
-        let kind = match &command.kind {
-            CommandKind::Dml(dml) => CommandKind::Dml(remap_dml_command(
-                dml,
-                relation_map,
-                expression_map,
-                command.origin,
-            )?),
-            other => other.clone(),
-        };
-        out.push(Command {
-            kind,
-            schema: command.schema.clone(),
-            effect: command.effect,
-            placement: command.placement,
-            requires_driver_handle: command.requires_driver_handle,
-            origin: command.origin,
-        });
-    }
-    Ok(out)
-}
-
-fn remap_opt_expression(
-    expr: Option<ExpressionId>,
-    expression_map: &[Option<ExpressionId>],
-) -> PlanResult<Option<ExpressionId>> {
-    match expr {
-        Some(id) => Ok(Some(require_mapped_expression(
-            expression_map,
-            id,
-            Origin::none(),
-        )?)),
-        None => Ok(None),
-    }
-}
-
-fn remap_dml_command(
-    dml: &DmlCommand,
-    relation_map: &[Option<RelationId>],
-    expression_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<DmlCommand> {
-    match dml {
-        DmlCommand::Delete {
-            site,
-            payload_id,
-            target,
-            condition,
-        } => Ok(DmlCommand::Delete {
-            site: *site,
-            payload_id: *payload_id,
-            target: require_mapped_relation(relation_map, *target, origin)?,
-            condition: remap_opt_expression(*condition, expression_map)?,
-        }),
-        DmlCommand::Update {
-            site,
-            payload_id,
-            target,
-            condition,
-            assignments,
-        } => Ok(DmlCommand::Update {
-            site: *site,
-            payload_id: *payload_id,
-            target: require_mapped_relation(relation_map, *target, origin)?,
-            condition: remap_opt_expression(*condition, expression_map)?,
-            assignments: remap_dml_assignments(assignments.as_slice(), expression_map, origin)?,
-        }),
-        DmlCommand::Merge {
-            site,
-            payload_id,
-            target,
-            source,
-            match_condition,
-            clauses,
-        } => Ok(DmlCommand::Merge {
-            site: *site,
-            payload_id: *payload_id,
-            target: require_mapped_relation(relation_map, *target, origin)?,
-            source: require_mapped_relation(relation_map, *source, origin)?,
-            match_condition: require_mapped_expression(expression_map, *match_condition, origin)?,
-            clauses: remap_merge_clauses(clauses.as_slice(), expression_map, origin)?,
-        }),
-        DmlCommand::ScopedExpressions {
-            target,
-            source,
-            items,
-        } => {
-            let mapped_source = match source {
-                Some(src) => Some(require_mapped_relation(relation_map, *src, origin)?),
-                None => None,
-            };
-            Ok(DmlCommand::ScopedExpressions {
-                target: require_mapped_relation(relation_map, *target, origin)?,
-                source: mapped_source,
-                items: remap_scoped_dml_exprs(items.as_slice(), expression_map, origin)?,
-            })
-        }
-    }
-}
-
-fn remap_dml_assignments(
-    assignments: &[DmlAssignment],
-    expression_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<DmlAssignment>> {
-    let mut out = Vec::with_capacity(assignments.len());
-    for assignment in assignments {
-        out.push(DmlAssignment {
-            target_column: assignment.target_column.clone(),
-            value: require_mapped_expression(expression_map, assignment.value, origin)?,
-        });
-    }
-    Ok(out)
-}
-
-fn remap_merge_clauses(
-    clauses: &[MergeClause],
-    expression_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<MergeClause>> {
-    let mut out = Vec::with_capacity(clauses.len());
-    for clause in clauses {
-        let condition = remap_opt_expression(clause.condition, expression_map)?;
-        let action = remap_merge_action(&clause.action, expression_map, origin)?;
-        out.push(MergeClause {
-            kind: clause.kind,
-            condition,
-            action,
-        });
-    }
-    Ok(out)
-}
-
-fn remap_merge_action(
-    action: &MergeActionKind,
-    expression_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<MergeActionKind> {
-    match action {
-        MergeActionKind::Delete => Ok(MergeActionKind::Delete),
-        MergeActionKind::UpdateAll => Ok(MergeActionKind::UpdateAll),
-        MergeActionKind::InsertAll => Ok(MergeActionKind::InsertAll),
-        MergeActionKind::UpdateSet(assignments) => Ok(MergeActionKind::UpdateSet(
-            remap_dml_assignments(assignments.as_slice(), expression_map, origin)?,
-        )),
-        MergeActionKind::InsertColumns { columns, values } => Ok(MergeActionKind::InsertColumns {
-            columns: columns.clone(),
-            values: remap_expression_list(values.as_slice(), expression_map)?,
-        }),
-    }
-}
-
-fn remap_scoped_dml_exprs(
-    items: &[ScopedDmlExpr],
-    expression_map: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<Vec<ScopedDmlExpr>> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(ScopedDmlExpr {
-            expression: require_mapped_expression(expression_map, item.expression, origin)?,
-            scope: item.scope,
-        });
+        out.push(command.remap_ids(relation_map, expression_map, command_map.as_slice())?);
     }
     Ok(out)
 }

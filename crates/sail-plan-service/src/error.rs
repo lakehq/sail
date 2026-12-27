@@ -7,13 +7,17 @@ use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::error::PlanError;
 use thiserror::Error;
 
-use crate::diagnostics::{OriginMap, format_plan_error};
+use crate::diagnostics::{OriginMap, StructuredDiagnostic};
 
 /// Service-level error combining core planning, backend admission, catalog, and unsupported syntax errors.
 #[derive(Debug, Error)]
 pub enum PlanServiceError {
     #[error("{message}")]
-    Planning { error: PlanError, message: String },
+    Planning {
+        error: PlanError,
+        diagnostic: Box<StructuredDiagnostic>,
+        message: String,
+    },
 
     #[error(transparent)]
     Backend(#[from] PlanBackendError),
@@ -36,8 +40,25 @@ pub enum PlanServiceError {
 
 impl PlanServiceError {
     pub fn from_plan_error(error: PlanError, origins: &OriginMap) -> Self {
-        let message = format_plan_error(&error, origins);
-        Self::Planning { error, message }
+        let diagnostic = StructuredDiagnostic::from_plan_error(error, origins);
+        Self::from_structured_diagnostic(diagnostic)
+    }
+
+    pub fn from_structured_diagnostic(diagnostic: StructuredDiagnostic) -> Self {
+        let error = diagnostic.error;
+        let message = diagnostic.render_spark_message();
+        Self::Planning {
+            error,
+            diagnostic: Box::new(diagnostic),
+            message,
+        }
+    }
+
+    pub fn diagnostic(&self) -> Option<&StructuredDiagnostic> {
+        match self {
+            Self::Planning { diagnostic, .. } => Some(diagnostic.as_ref()),
+            _ => None,
+        }
     }
 }
 

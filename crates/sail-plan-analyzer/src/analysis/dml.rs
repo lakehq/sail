@@ -1,34 +1,101 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandId, CommandKind, DmlAssignment, DmlCommand, DmlExprScope, ExpressionId, MergeActionKind,
-    MergeClause, MergeClauseKind, Origin, PlanGraph, PlanRoot, RelationId, RelationSchema,
-    ScopedDmlExpr,
+    CommandExprItem, CommandId, CommandKind, DmlCommand, ExpressionId, MergeActionKind,
+    MergeClause, Origin, PlanGraph, RelationId, RelationSchema,
 };
-pub(crate) use sail_plan_core::rewrite::DmlExprRewriter;
+pub(crate) use sail_plan_core::rewrite::CommandExprRewriter;
 
-/// Returns `(command_id, target, optional_source)` if the graph root is `CommandKind::Dml`.
-pub(crate) fn root_dml_relations(
+/// Returns true when `command` is an `ALTER TABLE IF EXISTS ... ADD CONSTRAINT` whose target
+/// table does not exist (no-op command), so its CHECK expression must not be analyzed against
+/// an empty schema.
+pub(crate) fn is_skipped_if_exists_check_constraint(
+    command: &sail_plan_core::graph::Command,
+) -> bool {
+    matches!(
+        &command.kind,
+        CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
+            if_exists: true,
+            operation: sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint { .. },
+            ..
+        })
+    ) && command.expression_target_schema.is_none()
+}
+
+/// Pushes the analyzer-scoped root expressions of `command`, respecting the `if_exists` no-op
+/// guard for `AddCheckConstraint`.
+pub(crate) fn push_analyzed_command_expressions(
+    command: &sail_plan_core::graph::Command,
+    out: &mut Vec<ExpressionId>,
+) {
+    if is_skipped_if_exists_check_constraint(command) {
+        return;
+    }
+    let mut items = Vec::new();
+    command.push_scoped_expressions(&mut items);
+    let mut i = 0usize;
+    while i < items.len() {
+        out.push(items[i].expression);
+        i += 1;
+    }
+}
+
+/// Returns every reachable `CommandId` that owns one or more direct root expressions.
+pub(crate) fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> {
+    let reachable = graph.reachable_commands();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < graph.commands().len() {
+        if i < reachable.len() && reachable[i] {
+            let cmd = &graph.commands()[i];
+            if !is_skipped_if_exists_check_constraint(cmd) {
+                let mut exprs = Vec::new();
+                cmd.push_scoped_expressions(&mut exprs);
+                if !exprs.is_empty() {
+                    out.push(CommandId(i as u32));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Returns `(target, optional_source)` when `command_id` is a `CommandKind::Dml`.
+pub(crate) fn command_dml_relations(
     graph: &PlanGraph,
-) -> Option<(CommandId, RelationId, Option<RelationId>)> {
-    let PlanRoot::Command(command_id) = graph.root() else {
-        return None;
-    };
+    command_id: CommandId,
+) -> Option<(RelationId, Option<RelationId>)> {
     let command = graph.command(command_id)?;
     let CommandKind::Dml(dml) = &command.kind else {
         return None;
     };
     match dml {
         DmlCommand::Delete { target, .. } | DmlCommand::Update { target, .. } => {
-            Some((command_id, *target, None))
+            Some((*target, None))
         }
-        DmlCommand::Merge { target, source, .. } => Some((command_id, *target, Some(*source))),
-        DmlCommand::ScopedExpressions { target, source, .. } => {
-            Some((command_id, *target, *source))
-        }
+        DmlCommand::Merge { target, source, .. } => Some((*target, Some(*source))),
+        DmlCommand::ScopedExpressions { target, source, .. } => Some((*target, *source)),
+    }
+}
+
+/// Returns the primary input relation of `command_id`, if any (e.g. `WriteTo.input` or
+/// `InsertInto.input`).
+pub(crate) fn command_primary_input(
+    graph: &PlanGraph,
+    command_id: CommandId,
+) -> Option<RelationId> {
+    let command = graph.command(command_id)?;
+    let mut inputs = Vec::new();
+    command.push_input_relations(&mut inputs);
+    if inputs.is_empty() {
+        None
+    } else {
+        Some(inputs[0])
     }
 }
 
@@ -47,8 +114,37 @@ pub(crate) fn combine_relation_schemas(
     RelationSchema::new(attributes)
 }
 
-/// Rewrites every expression attached to `CommandKind::Dml` at `command_id` using `rewriter`.
-pub(crate) fn rewrite_dml_command_expressions<R: DmlExprRewriter>(
+fn rewrite_command_expr_items<R: CommandExprRewriter>(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    items: &[CommandExprItem],
+    allow_default_flags: &[bool],
+    expr_map: &mut [Option<ExpressionId>],
+    rewriter: &mut R,
+) -> PlanResult<()> {
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let item = items[idx];
+        let allow_default = idx < allow_default_flags.len() && allow_default_flags[idx];
+        let rewritten = rewriter.rewrite_expr(
+            graph,
+            command_id,
+            item.expression,
+            item.scope,
+            allow_default,
+        )?;
+        let slot_idx = item.expression.0 as usize;
+        if slot_idx < expr_map.len() {
+            expr_map[slot_idx] = Some(rewritten);
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// Rewrites every root expression attached to `command_id` using `rewriter`, preserving explicit
+/// visibility scopes and remapping all expression references cleanly in place.
+pub(crate) fn rewrite_command_expressions<R: CommandExprRewriter>(
     graph: &mut PlanGraph,
     command_id: CommandId,
     rewriter: &mut R,
@@ -58,183 +154,100 @@ pub(crate) fn rewrite_dml_command_expressions<R: DmlExprRewriter>(
             origin: Origin::none(),
         });
     };
-    let CommandKind::Dml(dml) = command.kind else {
+    let mut items: Vec<CommandExprItem> = Vec::new();
+    command.push_scoped_expressions(&mut items);
+    if items.is_empty() {
         return Ok(());
-    };
-    let rewritten = match dml {
-        DmlCommand::Delete {
-            site,
-            payload_id,
-            target,
-            condition,
-        } => {
-            let condition = rewrite_opt_dml_expr(graph, condition, DmlExprScope::Target, rewriter)?;
-            DmlCommand::Delete {
-                site,
-                payload_id,
-                target,
-                condition,
-            }
-        }
-        DmlCommand::Update {
-            site,
-            payload_id,
-            target,
-            condition,
-            assignments,
-        } => {
-            let condition = rewrite_opt_dml_expr(graph, condition, DmlExprScope::Target, rewriter)?;
-            let assignments = rewrite_dml_assignments(
-                graph,
-                assignments.as_slice(),
-                DmlExprScope::Target,
-                rewriter,
-            )?;
-            DmlCommand::Update {
-                site,
-                payload_id,
-                target,
-                condition,
-                assignments,
-            }
-        }
-        DmlCommand::Merge {
-            site,
-            payload_id,
-            target,
-            source,
-            match_condition,
-            clauses,
-        } => {
-            let match_condition = rewriter.rewrite_expr(
-                graph,
-                match_condition,
-                DmlExprScope::TargetAndSource,
-                false,
-            )?;
-            let clauses = rewrite_merge_clauses(graph, clauses.as_slice(), rewriter)?;
-            DmlCommand::Merge {
-                site,
-                payload_id,
-                target,
-                source,
-                match_condition,
-                clauses,
-            }
-        }
-        DmlCommand::ScopedExpressions {
-            target,
-            source,
-            items,
-        } => {
-            let items = rewrite_scoped_dml_exprs(graph, items.as_slice(), rewriter)?;
-            DmlCommand::ScopedExpressions {
-                target,
-                source,
-                items,
-            }
-        }
-    };
+    }
+    let allow_default_flags = collect_default_keyword_flags(&command.kind, items.len());
+    let orig_expr_len = graph.expressions().len();
+    let mut expr_map: Vec<Option<ExpressionId>> = Vec::with_capacity(orig_expr_len);
+    let mut i = 0usize;
+    while i < orig_expr_len {
+        expr_map.push(Some(ExpressionId(i as u32)));
+        i += 1;
+    }
+    rewrite_command_expr_items(
+        graph,
+        command_id,
+        items.as_slice(),
+        allow_default_flags.as_slice(),
+        expr_map.as_mut_slice(),
+        rewriter,
+    )?;
+    let remapped = command.remap_expressions(expr_map.as_slice())?;
     if let Some(slot) = graph.command_mut(command_id) {
-        slot.kind = CommandKind::Dml(rewritten);
+        slot.kind = remapped;
     }
     Ok(())
 }
 
-fn rewrite_opt_dml_expr<R: DmlExprRewriter>(
-    graph: &mut PlanGraph,
-    expr: Option<ExpressionId>,
-    scope: DmlExprScope,
-    rewriter: &mut R,
-) -> PlanResult<Option<ExpressionId>> {
-    match expr {
-        Some(e) => Ok(Some(rewriter.rewrite_expr(graph, e, scope, false)?)),
-        None => Ok(None),
+fn push_merge_clause_default_flags(clause: &MergeClause, flags: &mut Vec<bool>) {
+    if clause.condition.is_some() {
+        flags.push(false);
     }
-}
-
-fn rewrite_dml_assignments<R: DmlExprRewriter>(
-    graph: &mut PlanGraph,
-    assignments: &[DmlAssignment],
-    scope: DmlExprScope,
-    rewriter: &mut R,
-) -> PlanResult<Vec<DmlAssignment>> {
-    let mut out = Vec::with_capacity(assignments.len());
-    for assignment in assignments {
-        let value = rewriter.rewrite_expr(graph, assignment.value, scope, true)?;
-        out.push(DmlAssignment {
-            target_column: assignment.target_column.clone(),
-            value,
-        });
-    }
-    Ok(out)
-}
-
-fn clause_scope(kind: MergeClauseKind) -> DmlExprScope {
-    match kind {
-        MergeClauseKind::Matched => DmlExprScope::TargetAndSource,
-        MergeClauseKind::NotMatchedByTarget => DmlExprScope::Source,
-        MergeClauseKind::NotMatchedBySource => DmlExprScope::Target,
-    }
-}
-
-fn rewrite_merge_clauses<R: DmlExprRewriter>(
-    graph: &mut PlanGraph,
-    clauses: &[MergeClause],
-    rewriter: &mut R,
-) -> PlanResult<Vec<MergeClause>> {
-    let mut out = Vec::with_capacity(clauses.len());
-    for clause in clauses {
-        let scope = clause_scope(clause.kind);
-        let condition = rewrite_opt_dml_expr(graph, clause.condition, scope, rewriter)?;
-        let action = rewrite_merge_action(graph, &clause.action, scope, rewriter)?;
-        out.push(MergeClause {
-            kind: clause.kind,
-            condition,
-            action,
-        });
-    }
-    Ok(out)
-}
-
-fn rewrite_merge_action<R: DmlExprRewriter>(
-    graph: &mut PlanGraph,
-    action: &MergeActionKind,
-    scope: DmlExprScope,
-    rewriter: &mut R,
-) -> PlanResult<MergeActionKind> {
-    match action {
-        MergeActionKind::Delete => Ok(MergeActionKind::Delete),
-        MergeActionKind::UpdateAll => Ok(MergeActionKind::UpdateAll),
-        MergeActionKind::InsertAll => Ok(MergeActionKind::InsertAll),
-        MergeActionKind::UpdateSet(assignments) => Ok(MergeActionKind::UpdateSet(
-            rewrite_dml_assignments(graph, assignments.as_slice(), scope, rewriter)?,
-        )),
-        MergeActionKind::InsertColumns { columns, values } => {
-            let mut out_values = Vec::with_capacity(values.len());
-            for &val in values {
-                out_values.push(rewriter.rewrite_expr(graph, val, scope, true)?);
+    match &clause.action {
+        MergeActionKind::Delete | MergeActionKind::UpdateAll | MergeActionKind::InsertAll => {}
+        MergeActionKind::UpdateSet(assignments) => {
+            let mut i = 0usize;
+            while i < assignments.len() {
+                flags.push(true);
+                i += 1;
             }
-            Ok(MergeActionKind::InsertColumns {
-                columns: columns.clone(),
-                values: out_values,
-            })
+        }
+        MergeActionKind::InsertColumns { values, .. } => {
+            let mut i = 0usize;
+            while i < values.len() {
+                flags.push(true);
+                i += 1;
+            }
         }
     }
 }
 
-fn rewrite_scoped_dml_exprs<R: DmlExprRewriter>(
-    graph: &mut PlanGraph,
-    items: &[ScopedDmlExpr],
-    rewriter: &mut R,
-) -> PlanResult<Vec<ScopedDmlExpr>> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let expression = rewriter.rewrite_expr(graph, item.expression, item.scope, false)?;
-        out.push(ScopedDmlExpr {
-            expression,
-            scope: item.scope,
-        });
+/// Computes per-expression `allow_default_keyword` flags matching the order produced by
+/// `Command::push_scoped_expressions`. Only DML assignment / insert values allow unshadowed
+/// `DEFAULT`.
+fn collect_default_keyword_flags(kind: &CommandKind, expected_len: usize) -> Vec<bool> {
+    let CommandKind::Dml(dml) = kind else {
+        return vec![false; expected_len];
+    };
+    let mut flags = Vec::with_capacity(expected_len);
+    match dml {
+        DmlCommand::Delete { condition, .. } => {
+            if condition.is_some() {
+                flags.push(false);
+            }
+        }
+        DmlCommand::Update {
+            condition,
+            assignments,
+            ..
+        } => {
+            if condition.is_some() {
+                flags.push(false);
+            }
+            let mut i = 0usize;
+            while i < assignments.len() {
+                flags.push(true);
+                i += 1;
+            }
+        }
+        DmlCommand::Merge { clauses, .. } => {
+            flags.push(false);
+            let mut ci = 0usize;
+            while ci < clauses.len() {
+                push_merge_clause_default_flags(&clauses[ci], &mut flags);
+                ci += 1;
+            }
+        }
+        DmlCommand::ScopedExpressions { items, .. } => {
+            let mut i = 0usize;
+            while i < items.len() {
+                flags.push(false);
+                i += 1;
+            }
+        }
     }
-    Ok(out)
+    flags
 }

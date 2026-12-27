@@ -21,8 +21,8 @@ use crate::kernel::scalar::common_branch_type;
 pub(crate) fn is_type_metadata_key(key: &str) -> bool {
     matches!(
         key,
-        sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY
-            | sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY
+        sail_common::metadata::SAIL_SPARK_INTERVAL_METADATA_KEY
+            | sail_common::metadata::SAIL_SPARK_UDT_METADATA_KEY
             | "ARROW:extension:name"
             | "ARROW:extension:metadata"
     )
@@ -241,7 +241,11 @@ pub(crate) fn try_build_safe_expansion(
                         ret_dt,
                         input.argument_fields[1].is_nullable(),
                     )),
-                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    properties: Deferred::Ready(ExpressionProperties {
+                        constant: input.argument_constants[1].is_some(),
+                        volatile: false,
+                        fallible: input.ansi_mode,
+                    }),
                     origin: Origin::none(),
                 });
                 id
@@ -264,7 +268,11 @@ pub(crate) fn try_build_safe_expansion(
                         ret_dt,
                         input.argument_fields[2].is_nullable(),
                     )),
-                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    properties: Deferred::Ready(ExpressionProperties {
+                        constant: input.argument_constants[2].is_some(),
+                        volatile: false,
+                        fallible: input.ansi_mode,
+                    }),
                     origin: Origin::none(),
                 });
                 id

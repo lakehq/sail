@@ -14,7 +14,7 @@ use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, Operator, ScalarUDF};
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
-use sail_common::spec::SAIL_LIST_FIELD_NAME;
+use sail_common::metadata::SAIL_LIST_FIELD_NAME;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;

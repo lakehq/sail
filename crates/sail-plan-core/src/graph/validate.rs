@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::command::{
-    Command, CommandKind, DmlAssignment, DmlCommand, MergeActionKind, MergeClause, ScopedDmlExpr,
-};
+use crate::graph::command::Command;
 use crate::graph::data_type::{
     Attribute, DataType, Field, RelationSchema, Schema, TimestampZone, UnionField,
 };
@@ -505,135 +503,7 @@ impl PlanGraph {
         command: &Command,
         max_command_rank: usize,
     ) -> bool {
-        if let Deferred::Ready(schema) = &command.schema
-            && !self.is_valid_schema(schema)
-        {
-            return false;
-        }
-        match &command.kind {
-            CommandKind::Noop => true,
-            CommandKind::Explain { target } => match *target {
-                PlanRoot::Relation(relation_id) => (relation_id.0 as usize) < self.relations.len(),
-                PlanRoot::Command(command_id) => (command_id.0 as usize) < max_command_rank,
-            },
-            CommandKind::ShowString { input, .. } | CommandKind::HtmlString { input, .. } => {
-                (input.0 as usize) < self.relations.len()
-            }
-            CommandKind::Action { kind, inputs, .. } => {
-                self.symbols.contains(*kind)
-                    && Self::are_relations_below(inputs.as_slice(), self.relations.len())
-            }
-            CommandKind::Dml(dml) => self.is_valid_dml_command(dml),
-        }
-    }
-
-    fn is_opt_expression_in_bounds(&self, expr: Option<ExpressionId>) -> bool {
-        match expr {
-            Some(id) => (id.0 as usize) < self.expressions.len(),
-            None => true,
-        }
-    }
-
-    fn is_valid_dml_command(&self, dml: &DmlCommand) -> bool {
-        match dml {
-            DmlCommand::Delete {
-                target, condition, ..
-            } => {
-                (target.0 as usize) < self.relations.len()
-                    && self.is_opt_expression_in_bounds(*condition)
-            }
-            DmlCommand::Update {
-                target,
-                condition,
-                assignments,
-                ..
-            } => {
-                (target.0 as usize) < self.relations.len()
-                    && self.is_opt_expression_in_bounds(*condition)
-                    && self.are_dml_assignments_valid(assignments.as_slice())
-            }
-            DmlCommand::Merge {
-                target,
-                source,
-                match_condition,
-                clauses,
-                ..
-            } => {
-                (target.0 as usize) < self.relations.len()
-                    && (source.0 as usize) < self.relations.len()
-                    && (match_condition.0 as usize) < self.expressions.len()
-                    && self.are_merge_clauses_valid(clauses.as_slice())
-            }
-            DmlCommand::ScopedExpressions {
-                target,
-                source,
-                items,
-            } => {
-                let source_valid = match source {
-                    Some(src) => (src.0 as usize) < self.relations.len(),
-                    None => true,
-                };
-                (target.0 as usize) < self.relations.len()
-                    && source_valid
-                    && self.are_scoped_dml_exprs_valid(items.as_slice())
-            }
-        }
-    }
-
-    fn are_dml_assignments_valid(&self, assignments: &[DmlAssignment]) -> bool {
-        for assignment in assignments {
-            if assignment.target_column.is_empty()
-                || !self.are_symbols_valid(assignment.target_column.as_slice())
-                || (assignment.value.0 as usize) >= self.expressions.len()
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn are_merge_clauses_valid(&self, clauses: &[MergeClause]) -> bool {
-        for clause in clauses {
-            if !self.is_opt_expression_in_bounds(clause.condition)
-                || !self.is_merge_action_valid(&clause.action)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn is_merge_action_valid(&self, action: &MergeActionKind) -> bool {
-        match action {
-            MergeActionKind::Delete | MergeActionKind::UpdateAll | MergeActionKind::InsertAll => {
-                true
-            }
-            MergeActionKind::UpdateSet(assignments) => {
-                self.are_dml_assignments_valid(assignments.as_slice())
-            }
-            MergeActionKind::InsertColumns { columns, values } => {
-                self.are_symbol_paths_valid(columns.as_slice())
-                    && self.are_expression_ids_in_bounds(values.as_slice())
-            }
-        }
-    }
-
-    fn are_symbol_paths_valid(&self, paths: &[Vec<SymbolId>]) -> bool {
-        for path in paths {
-            if path.is_empty() || !self.are_symbols_valid(path.as_slice()) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn are_scoped_dml_exprs_valid(&self, items: &[ScopedDmlExpr]) -> bool {
-        for item in items {
-            if (item.expression.0 as usize) >= self.expressions.len() {
-                return false;
-            }
-        }
-        true
+        command.is_valid(self, max_command_rank)
     }
 
     fn is_valid_typed_value(&self, typed_value: &TypedValue) -> bool {

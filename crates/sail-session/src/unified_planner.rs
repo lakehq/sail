@@ -14,11 +14,10 @@ use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
 pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
-use sail_plan_service::execute::{
-    BuiltExecutionPlan, analyze_schema, build_physical_plan, build_physical_plan_with_placement,
-    execute_built_plan,
+use sail_plan_service::execute::{BuiltExecutionPlan, execute_built_plan};
+use sail_plan_service::migration::{
+    analyze_schema, build_physical_plan, build_physical_plan_with_placement, explain_plan,
 };
-use sail_plan_service::explain::explain_plan;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
 

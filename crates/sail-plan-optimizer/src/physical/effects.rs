@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CommandEffect, CommandId, CommandKind, DataType, Deferred, DmlCommand, Field, Origin,
-    PlanGraph, PlanRoot, Schema, TaskPlacement,
+    PlanGraph, Schema, TaskPlacement,
 };
 use sail_plan_macro::rule;
 
@@ -36,8 +36,14 @@ pub struct PlanEffects;
 
 impl PlanEffects {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        if let PlanRoot::Command(command_id) = graph.root() {
-            plan_root_command_effects(&mut graph, command_id)?;
+        let reachable = graph.reachable_commands();
+        let command_count = graph.commands().len();
+        let mut i = 0usize;
+        while i < command_count {
+            if i < reachable.len() && reachable[i] {
+                plan_root_command_effects(&mut graph, CommandId(i as u32))?;
+            }
+            i += 1;
         }
         Ok(graph)
     }
@@ -89,15 +95,6 @@ fn resolve_deferred_placement(
     }
 }
 
-fn dml_default_effect(dml: &DmlCommand) -> CommandEffect {
-    match dml {
-        DmlCommand::ScopedExpressions { .. } => CommandEffect::ReadOnly,
-        DmlCommand::Delete { .. } | DmlCommand::Update { .. } | DmlCommand::Merge { .. } => {
-            CommandEffect::DataPublication
-        }
-    }
-}
-
 fn inspect_command_kind(
     kind: &CommandKind,
     needs_schema: bool,
@@ -126,22 +123,8 @@ fn inspect_command_kind(
             CommandEffect::ReadOnly,
             TaskPlacement::Driver,
         ),
-        CommandKind::Action {
-            declared_effect, ..
-        } => {
-            let eff = resolve_deferred_effect(current_effect, *declared_effect);
-            let default_place = if requires_driver_handle {
-                TaskPlacement::Driver
-            } else {
-                TaskPlacement::Worker
-            };
-            let place = resolve_deferred_placement(current_placement, default_place);
-            let schema_kind = if needs_schema { 4 } else { 0 };
-            (schema_kind, eff, place)
-        }
         CommandKind::Dml(dml) => {
-            let default_eff = dml_default_effect(dml);
-            let eff = resolve_deferred_effect(current_effect, default_eff);
+            let eff = resolve_deferred_effect(current_effect, kind.declared_effect());
             let default_place = match dml {
                 DmlCommand::ScopedExpressions { .. } => TaskPlacement::Driver,
                 DmlCommand::Delete { .. }
@@ -153,6 +136,21 @@ fn inspect_command_kind(
                         TaskPlacement::Worker
                     }
                 }
+            };
+            let place = resolve_deferred_placement(current_placement, default_place);
+            let schema_kind = if needs_schema { 4 } else { 0 };
+            (schema_kind, eff, place)
+        }
+        CommandKind::Session(_)
+        | CommandKind::Catalog(_)
+        | CommandKind::Write(_)
+        | CommandKind::Procedure(_)
+        | CommandKind::Maintenance(_) => {
+            let eff = resolve_deferred_effect(current_effect, kind.declared_effect());
+            let default_place = if requires_driver_handle {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
             };
             let place = resolve_deferred_placement(current_placement, default_place);
             let schema_kind = if needs_schema { 4 } else { 0 };
