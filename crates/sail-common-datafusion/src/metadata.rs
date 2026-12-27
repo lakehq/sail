@@ -210,15 +210,6 @@ fn field_tree_any(field: &Field, pred: &impl Fn(&Field) -> bool) -> bool {
     pred(field) || data_type_tree_any(field.data_type(), pred)
 }
 
-/// Returns `true` if `field` or any nested child field carries time precision metadata.
-pub fn contains_time_precision_metadata(field: &Field) -> bool {
-    field_tree_any(field, &|f| {
-        f.metadata().contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
-            || f.metadata()
-                .contains_key(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY)
-    })
-}
-
 /// Attaches [`SPARK_TIME_PRECISION_METADATA_KEY`] to `field` when `precision` is narrower
 /// than the Arrow `Time32`/`Time64` unit's default precision (`0`, `3`, `6`, or `9`), and
 /// removes any redundant or stale time precision metadata otherwise.

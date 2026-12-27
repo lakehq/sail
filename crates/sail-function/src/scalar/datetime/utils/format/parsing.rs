@@ -326,15 +326,8 @@ impl WideParsedDateTime {
     }
 
     /// Localizes the parsed date-time to UTC epoch microseconds (`Timestamp(Microsecond, Some("UTC"))`),
-    /// honoring any parsed zone (`VV`/`z`/`zzzz`) before numeric offsets (`X`/`x`/`Z`/`O`) and
-    /// falling back to `default_zone`.
-    #[inline]
-    pub fn to_utc_micros(self, default_zone: &SparkTimeZone) -> Result<i64> {
-        let mut span = None;
-        self.to_utc_ticks_with_span(TimeUnit::Microsecond, default_zone, &mut span)
-    }
-
-    /// Batch-amortized [`Self::to_utc_micros`] reusing a [`LocalSafeSpan`] cache (`K2`).
+    /// honoring any parsed zone (`VV`/`z`/`zzzz`) before numeric offsets (`X`/`x`/`Z`/`O`),
+    /// falling back to `default_zone`, and reusing `default_span` (`LocalSafeSpan`) across rows.
     #[inline]
     pub fn to_utc_micros_with_span(
         self,
