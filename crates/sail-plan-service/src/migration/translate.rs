@@ -70,6 +70,42 @@ pub(crate) fn translate_expr_into_graph(
     Ok((translator.graph, translator.origins, expr_id))
 }
 
+/// Appends one `RelationKind::Project` translating `expressions` directly onto `input_rel` in
+/// `graph` without cloning or re-importing the existing subgraph.
+pub(crate) fn translate_project_onto_graph(
+    graph: PlanGraph,
+    catalog_state: &mut CatalogLookupState,
+    input_rel: RelationId,
+    expressions: &[spec::Expr],
+    plan_id: Option<i64>,
+) -> PlanServiceResult<PlanGraph> {
+    let mut translator = SpecTranslator {
+        graph,
+        origins: OriginMap::new(),
+        catalog_state,
+        next_lambda_id: 0,
+    };
+    let mut items = Vec::with_capacity(expressions.len());
+    for expr in expressions {
+        items.push(translator.translate_select_item(expr, plan_id)?);
+    }
+    let proj_id = translator
+        .graph
+        .add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: input_rel,
+                items,
+            }),
+            Origin::none(),
+        ))
+        .map_err(sail_plan_backend::error::PlanBackendError::from)?;
+    translator
+        .graph
+        .set_relation_root(proj_id)
+        .map_err(sail_plan_backend::error::PlanBackendError::from)?;
+    Ok(translator.graph)
+}
+
 /// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and diagnostic `OriginMap`.
 pub fn translate_plan(
     plan: &spec::Plan,
@@ -3906,9 +3942,6 @@ fn command_input_queries(node: &spec::CommandNode) -> Vec<&spec::QueryPlan> {
     match node {
         spec::CommandNode::CreateTableAsSelect { query, .. } => vec![query.as_ref()],
         spec::CommandNode::CreateView { definition, .. } => vec![definition.input.as_ref()],
-        spec::CommandNode::CreateTemporaryView { definition, .. } => {
-            vec![definition.input.as_ref()]
-        }
         spec::CommandNode::Write(w) => vec![w.input.as_ref()],
         spec::CommandNode::WriteTo(w) => vec![w.input.as_ref()],
         spec::CommandNode::InsertInto { input, .. } => vec![input.as_ref()],

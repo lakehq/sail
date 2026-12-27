@@ -2503,6 +2503,7 @@ impl DesugarPlanRelationRewriter {
                 site,
                 function: Deferred::Pending(FunctionSyntax::simple(function, false)),
                 arguments: desugared_args,
+                argument_constants: Vec::new(),
                 is_distinct: false,
                 ignore_nulls: None,
                 filter: None,
@@ -3687,6 +3688,7 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                         site: call.site,
                         function,
                         arguments,
+                        argument_constants: call.argument_constants,
                         is_distinct: call.is_distinct,
                         ignore_nulls: call.ignore_nulls,
                         filter: remap_mapped_opt_expr(call.filter, mapped, origin)?,
@@ -5381,6 +5383,8 @@ fn build_pivot_row_present_expr(
             generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
             higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
             is_volatile: false,
+            produces_map: false,
+            preserves_child_map_shape: false,
             target_handle: None,
         },
         origin,
@@ -5593,6 +5597,8 @@ fn inject_pivot_filter_expr(
                 generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
                 higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
                 is_volatile: false,
+                produces_map: false,
+                preserves_child_map_shape: false,
                 target_handle: None,
             },
             origin,
@@ -6058,27 +6064,6 @@ fn generator_arg_data_type(
     found
 }
 
-fn is_map_constructor_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("map")
-        || name.eq_ignore_ascii_case("map_from_arrays")
-        || name.eq_ignore_ascii_case("map_from_entries")
-        || name.eq_ignore_ascii_case("str_to_map")
-        || name.eq_ignore_ascii_case("map_concat")
-        || name.eq_ignore_ascii_case("map_filter")
-        || name.eq_ignore_ascii_case("transform_keys")
-        || name.eq_ignore_ascii_case("transform_values")
-        || name.eq_ignore_ascii_case("map_zip_with")
-}
-
-fn is_conditional_passthrough_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("if")
-        || name.eq_ignore_ascii_case("iff")
-        || name.eq_ignore_ascii_case("coalesce")
-        || name.eq_ignore_ascii_case("ifnull")
-        || name.eq_ignore_ascii_case("nvl")
-        || name.eq_ignore_ascii_case("nullif")
-}
-
 fn lookup_scope_column_data_type(
     graph: &PlanGraph,
     u: &UnresolvedColumn,
@@ -6113,12 +6098,13 @@ fn expr_is_map_producing(
     case_sensitive: bool,
 ) -> bool {
     let mut stack = vec![expr_id];
-    let mut visits = 0usize;
+    let mut visited = vec![false; graph.expressions().len()];
     while let Some(cur) = stack.pop() {
-        if visits >= 64 {
-            return false;
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
         }
-        visits += 1;
+        visited[idx] = true;
         let Some(expr) = graph.expression(cur) else {
             continue;
         };
@@ -6153,13 +6139,13 @@ fn expr_is_map_producing(
                 }
             }
             ExpressionKind::FunctionCall(call) => {
-                if let Some(name_sym) = extract_call_name_symbol(graph, &call.function)
-                    && let Some(name) = graph.symbols().get(name_sym)
+                if let Deferred::Pending(syntax) = &call.function
+                    && let Deferred::Ready(caps) = syntax.capabilities
                 {
-                    if is_map_constructor_name(name) {
+                    if caps.produces_map {
                         return true;
                     }
-                    if is_conditional_passthrough_name(name) {
+                    if caps.preserves_child_map_shape {
                         let mut i = 0usize;
                         while i < call.arguments.len() {
                             stack.push(call.arguments[i].expression);

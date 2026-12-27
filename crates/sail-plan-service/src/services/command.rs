@@ -80,6 +80,7 @@ use crate::operation::CatalogLookupState;
 pub async fn resolve_command_action(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    eval_context: &crate::operation::EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
     catalog_state: &CatalogLookupState,
     registry: &mut ResourceRegistry,
@@ -278,13 +279,19 @@ pub async fn resolve_command_action(
         )?,
         spec::CommandNode::CreateView { view, definition } => {
             let query_plan = spec::Plan::Query((*definition.input).clone());
-            let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+            let mut analyze_op = crate::operation::PlanningOperation::with_snapshot(
                 context,
                 config,
                 Arc::clone(&kernels),
+                eval_context.clone(),
+                catalog_state.clone(),
+            );
+            let (analyzed, _) = Box::pin(crate::compile::analyze_spec_with_operation(
+                &mut analyze_op,
                 &query_plan,
             ))
             .await?;
+            drop(analyze_op);
             let g = analyzed.graph();
             let sail_plan_core::graph::PlanRoot::Relation(root) = g.root() else {
                 return Err(PlanServiceError::InvalidInput(
@@ -369,23 +376,67 @@ pub async fn resolve_command_action(
                     }),
                 _ => None,
             };
-            let mut inlined_def = definition.clone();
             let mut captured_sources = Vec::new();
-            let inlined_input = inline_temp_views_in_query(
+            let stored_view = prepare_temp_view_graph(
                 context,
                 config,
                 manager.as_ref(),
-                *definition.input.clone(),
+                definition.input.as_ref(),
                 *is_global,
                 &mut captured_sources,
             )
-            .await;
-            inlined_def.input = Box::new(inlined_input);
+            .await?;
+            // Validate the view query and derive its analyzed Arrow schema via the analysis-only
+            // schedule using already-validated schemas for referenced temporary views so deep
+            // chains of temporary views validate in O(1) per level instead of re-analyzing all
+            // inner views on every CREATE TEMPORARY VIEW.
+            let mut analyze_op = crate::operation::PlanningOperation::with_snapshot(
+                context,
+                config,
+                Arc::clone(&kernels),
+                eval_context.clone(),
+                catalog_state.clone(),
+            );
+            let analyze_graph = build_temp_view_validation_graph(
+                &mut analyze_op,
+                manager.as_ref(),
+                definition.input.as_ref(),
+            )
+            .await?;
+            let analyzed = Box::pin(crate::compile::analyze_graph_with_operation(
+                &mut analyze_op,
+                analyze_graph,
+            ))
+            .await?;
+            let g = analyzed.graph();
+            let sail_plan_core::graph::PlanRoot::Relation(root) = g.root() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "CREATE TEMPORARY VIEW query did not analyze to relation".to_string(),
+                ));
+            };
+            let rel = g.relation(root).ok_or_else(|| {
+                PlanServiceError::InvalidInput(
+                    "CREATE TEMPORARY VIEW query relation missing".to_string(),
+                )
+            })?;
+            let sail_plan_core::graph::Deferred::Ready(rel_schema) = &rel.schema else {
+                return Err(PlanServiceError::InvalidInput(
+                    "CREATE TEMPORARY VIEW query schema not ready".to_string(),
+                ));
+            };
+            let orig_schema = Arc::new(sail_plan_backend::arrow::relation_schema_to_arrow(
+                g.symbols(),
+                g.data_types(),
+                rel_schema,
+            )?);
+            drop(analyze_op);
             let schema = bool_result_schema();
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTempViewBuilder {
                 view_name: view.as_ref().to_string(),
                 is_global: *is_global,
-                definition: inlined_def,
+                definition: definition.clone(),
+                orig_schema,
+                stored_view,
                 captured_sources,
                 source,
             });
@@ -1848,220 +1899,206 @@ fn looks_like_url_str(path: &str) -> bool {
     })
 }
 
-fn inline_temp_views_in_expr<'a>(
-    context: &'a SessionContext,
-    config: &'a ServicePlanConfig,
-    manager: &'a CatalogManager,
-    expr: spec::Expr,
-    is_global: bool,
-    captured: &'a mut Vec<UnifiedViewCapturedSource>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = spec::Expr> + Send + 'a>> {
-    Box::pin(async move {
-        match expr {
-            spec::Expr::ScalarSubquery { subquery } => spec::Expr::ScalarSubquery {
-                subquery: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *subquery, is_global, captured,
-                    )
-                    .await,
-                ),
-            },
-            spec::Expr::Exists { subquery, negated } => spec::Expr::Exists {
-                subquery: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *subquery, is_global, captured,
-                    )
-                    .await,
-                ),
-                negated,
-            },
-            spec::Expr::InSubquery {
-                expr,
-                subquery,
-                negated,
-            } => spec::Expr::InSubquery {
-                expr: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *expr, is_global, captured)
-                        .await,
-                ),
-                subquery: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *subquery, is_global, captured,
-                    )
-                    .await,
-                ),
-                negated,
-            },
-            spec::Expr::UnresolvedFunction(mut f) => {
-                let mut new_args = Vec::with_capacity(f.arguments.len());
-                for arg in f.arguments {
-                    new_args.push(
-                        inline_temp_views_in_expr(
-                            context, config, manager, arg, is_global, captured,
-                        )
-                        .await,
-                    );
-                }
-                f.arguments = new_args;
-                let mut new_named = Vec::with_capacity(f.named_arguments.len());
-                for (k, v) in f.named_arguments {
-                    new_named.push((
-                        k,
-                        inline_temp_views_in_expr(context, config, manager, v, is_global, captured)
-                            .await,
-                    ));
-                }
-                f.named_arguments = new_named;
-                if let Some(filter) = f.filter {
-                    f.filter = Some(Box::new(
-                        inline_temp_views_in_expr(
-                            context, config, manager, *filter, is_global, captured,
-                        )
-                        .await,
-                    ));
-                }
-                spec::Expr::UnresolvedFunction(f)
-            }
-            spec::Expr::Alias {
-                expr,
-                name,
-                metadata,
-            } => spec::Expr::Alias {
-                expr: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *expr, is_global, captured)
-                        .await,
-                ),
-                name,
-                metadata,
-            },
-            spec::Expr::Cast {
-                expr,
-                cast_to_type,
-                naming,
-                is_try,
-            } => spec::Expr::Cast {
-                expr: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *expr, is_global, captured)
-                        .await,
-                ),
-                cast_to_type,
-                naming,
-                is_try,
-            },
-            spec::Expr::IsNull(e) => spec::Expr::IsNull(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::IsNotNull(e) => spec::Expr::IsNotNull(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::IsTrue(e) => spec::Expr::IsTrue(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::IsNotTrue(e) => spec::Expr::IsNotTrue(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::IsFalse(e) => spec::Expr::IsFalse(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::IsNotFalse(e) => spec::Expr::IsNotFalse(Box::new(
-                inline_temp_views_in_expr(context, config, manager, *e, is_global, captured).await,
-            )),
-            spec::Expr::InList {
-                expr,
-                list,
-                negated,
-            } => {
-                let expr = Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *expr, is_global, captured)
-                        .await,
-                );
-                let mut new_list = Vec::with_capacity(list.len());
-                for item in list {
-                    new_list.push(
-                        inline_temp_views_in_expr(
-                            context, config, manager, item, is_global, captured,
-                        )
-                        .await,
-                    );
-                }
-                spec::Expr::InList {
-                    expr,
-                    list: new_list,
-                    negated,
-                }
-            }
-            spec::Expr::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => spec::Expr::Between {
-                expr: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *expr, is_global, captured)
-                        .await,
-                ),
-                negated,
-                low: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *low, is_global, captured)
-                        .await,
-                ),
-                high: Box::new(
-                    inline_temp_views_in_expr(context, config, manager, *high, is_global, captured)
-                        .await,
-                ),
-            },
-            spec::Expr::Window {
-                window_function,
-                window,
-            } => spec::Expr::Window {
-                window_function: Box::new(
-                    inline_temp_views_in_expr(
-                        context,
-                        config,
-                        manager,
-                        *window_function,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                ),
-                window,
-            },
-            other => other,
+/// Builds a compact validation `PlanGraph` for `CREATE TEMPORARY VIEW` where references to
+/// existing unified temporary views are substituted with their already-validated Arrow schemas,
+/// avoiding redundant re-analysis of deeply nested inner views during view creation.
+async fn build_temp_view_validation_graph(
+    analyze_op: &mut crate::operation::PlanningOperation,
+    manager: &CatalogManager,
+    input: &spec::QueryPlan,
+) -> PlanServiceResult<sail_plan_core::graph::PlanGraph> {
+    use sail_plan_analyzer::analysis::{
+        ExternalSourceDescription, ImportResolvedSources, ResolvedSourceEntry,
+        ResolvedSourcePayload,
+    };
+    use sail_plan_core::graph::{
+        Deferred, RelationId, RelationKind, SnapshotSelector, SourceCapabilities, SourceSyntax,
+        SymbolTable,
+    };
+    use sail_plan_core::rule::Rule;
+
+    let (mut graph, origins) = crate::migration::translate_plan_for_operation(
+        &spec::Plan::Query(input.clone()),
+        analyze_op.plan_context(),
+        &mut analyze_op.catalog_state,
+    )?;
+
+    let mut sampled_inputs = std::collections::HashSet::new();
+    for rel in graph.relations() {
+        if let RelationKind::Sample(sample) = &rel.kind {
+            sampled_inputs.insert(sample.input);
         }
-    })
+    }
+
+    let mut stub_entries: Vec<ResolvedSourceEntry> = Vec::new();
+    let rel_count = graph.relations().len();
+    for idx in 0..rel_count {
+        let rel_id = RelationId(idx as u32);
+        let scan_snapshot = match graph.relation(rel_id).map(|r| &r.kind) {
+            Some(RelationKind::Scan(scan)) => match &scan.source {
+                Deferred::Pending(SourceSyntax::NamedTable { name, options }) => Some((
+                    scan.site,
+                    scan.snapshot.clone(),
+                    name.clone(),
+                    options.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((site, snapshot, name, options)) = scan_snapshot else {
+            continue;
+        };
+        let is_latest = matches!(snapshot, Deferred::Pending(SnapshotSelector::Latest));
+        if !is_latest || sampled_inputs.contains(&rel_id) || !options.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = name
+            .iter()
+            .filter_map(|&s| graph.symbols().get(s).map(ToString::to_string))
+            .collect();
+        if let Ok(Some(status)) = manager.find_temporary_view(&parts).await {
+            let view_schema = match status.kind {
+                TableKind::TemporaryView {
+                    plan: TemporaryViewPlan::Unified { schema, .. },
+                    ..
+                }
+                | TableKind::GlobalTemporaryView {
+                    plan: TemporaryViewPlan::Unified { schema, .. },
+                    ..
+                } => Some(schema),
+                _ => None,
+            };
+            if let Some(schema) = view_schema {
+                let mut symbols = SymbolTable::new();
+                let mut data_types = Vec::new();
+                let portable_schema = sail_plan_backend::arrow::schema_from_arrow(
+                    &mut symbols,
+                    &mut data_types,
+                    schema.as_ref(),
+                )?;
+                let leaf = parts.last().map(String::as_str).unwrap_or("view");
+                let key_format = symbols
+                    .intern("temp_view")
+                    .map_err(PlanBackendError::from)?;
+                let key_identifier = symbols.intern(leaf).map_err(PlanBackendError::from)?;
+                stub_entries.push(ResolvedSourceEntry {
+                    relation: Some(rel_id),
+                    command: None,
+                    site,
+                    payload: ResolvedSourcePayload::Table(ExternalSourceDescription {
+                        symbols,
+                        data_types,
+                        key_format,
+                        key_identifier,
+                        schema: portable_schema,
+                        capabilities: SourceCapabilities::batch_default(),
+                        snapshot_version: None,
+                        snapshot_row_count_exact: None,
+                    }),
+                });
+            }
+        }
+    }
+
+    if !stub_entries.is_empty() {
+        graph = ImportResolvedSources {
+            resolved: stub_entries,
+        }
+        .apply(graph)
+        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
+    }
+    Ok(graph)
 }
 
-/// Replaces direct references to existing temporary views in `query` with their stored
-/// definitions so nested/replaced views keep the inner view definition they were created with
-/// without quadratic lookup round-trips. Base catalog tables remain live references, and their
-/// initial schemas are captured for whole-schema compatibility validation on read.
-fn inline_temp_views_in_query<'a>(
-    context: &'a SessionContext,
-    config: &'a ServicePlanConfig,
-    manager: &'a CatalogManager,
-    mut query: spec::QueryPlan,
+/// Translates a temporary view definition into a reusable portable `PlanGraph` with captured
+/// resource descriptors, expanding references to existing temporary views via `PlanGraph`
+/// fragment import and qualifying base catalog tables so subsequent `USE <db>` or view
+/// replacements preserve Spark view semantics.
+async fn prepare_temp_view_graph(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    manager: &CatalogManager,
+    input: &spec::QueryPlan,
     is_global: bool,
-    captured: &'a mut Vec<UnifiedViewCapturedSource>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = spec::QueryPlan> + Send + 'a>> {
-    Box::pin(async move {
-        let plan_id = query.plan_id;
-        query.node = match query.node {
-            spec::QueryNode::Read {
-                read_type: spec::ReadType::NamedTable(ref nt),
-                is_streaming,
-            } => {
-                let parts: Vec<String> = nt.name.clone().into();
-                if nt.temporal.is_none()
-                    && nt.sample.is_none()
-                    && nt.options.is_empty()
+    captured: &mut Vec<UnifiedViewCapturedSource>,
+) -> PlanServiceResult<crate::operation::StoredUnifiedView> {
+    use sail_plan_analyzer::analysis::{
+        ExternalViewDescription, ImportResolvedSources, ResolvedSourceEntry, ResolvedSourcePayload,
+    };
+    use sail_plan_core::graph::{
+        Deferred, PlanRoot, RelationId, RelationKind, SnapshotSelector, SourceOption, SourceSyntax,
+    };
+    use sail_plan_core::rule::Rule;
+
+    // Fast path for the common single-view wrapper (`SELECT ... FROM prev_view` or direct table
+    // view read): append the wrapper relation directly onto a clone of the inner view `PlanGraph`
+    // in O(wrapper) time rather than re-importing the entire inner graph into a tiny outer graph.
+    if let Some(fast) =
+        try_prepare_wrapped_temp_view_graph(manager, input, is_global, captured).await?
+    {
+        return Ok(fast);
+    }
+
+    let mut view_catalog = crate::operation::CatalogLookupState::new();
+    let (mut graph, origins) = crate::migration::translate_plan_for_operation(
+        &spec::Plan::Query(input.clone()),
+        config.plan_context_with(0, config.operation_timestamp_microseconds.unwrap_or(0)),
+        &mut view_catalog,
+    )?;
+
+    let mut sampled_inputs = std::collections::HashSet::new();
+    for rel in graph.relations() {
+        if let RelationKind::Sample(sample) = &rel.kind {
+            sampled_inputs.insert(sample.input);
+        }
+    }
+
+    let mut view_entries: Vec<ResolvedSourceEntry> = Vec::new();
+    let rel_count = graph.relations().len();
+    for idx in 0..rel_count {
+        let rel_id = RelationId(idx as u32);
+        let scan_snapshot = match graph.relation(rel_id).map(|r| &r.kind) {
+            Some(RelationKind::Scan(scan)) => match &scan.source {
+                Deferred::Pending(syntax) => {
+                    Some((scan.site, scan.snapshot.clone(), syntax.clone()))
+                }
+                Deferred::Ready(_) => None,
+            },
+            _ => None,
+        };
+        let Some((site, snapshot, syntax)) = scan_snapshot else {
+            continue;
+        };
+
+        match syntax {
+            SourceSyntax::NamedTable { name, options } => {
+                let parts: Vec<String> = name
+                    .iter()
+                    .filter_map(|&s| graph.symbols().get(s).map(ToString::to_string))
+                    .collect();
+                let opt_pairs: Vec<(String, String)> = options
+                    .iter()
+                    .filter_map(|opt| {
+                        Some((
+                            graph.symbols().get(opt.key)?.to_string(),
+                            graph.symbols().get(opt.value)?.to_string(),
+                        ))
+                    })
+                    .collect();
+                let is_latest = matches!(snapshot, Deferred::Pending(SnapshotSelector::Latest));
+                let is_sampled = sampled_inputs.contains(&rel_id);
+
+                if is_latest
+                    && !is_sampled
+                    && opt_pairs.is_empty()
                     && let Ok(Some(status)) = manager.find_temporary_view(&parts).await
                 {
                     let stored = match status.kind {
                         TableKind::TemporaryView {
                             plan:
                                 TemporaryViewPlan::Unified {
-                                    plan,
+                                    definition,
                                     captured_sources,
                                     ..
                                 },
@@ -2070,17 +2107,18 @@ fn inline_temp_views_in_query<'a>(
                         | TableKind::GlobalTemporaryView {
                             plan:
                                 TemporaryViewPlan::Unified {
-                                    plan,
+                                    definition,
                                     captured_sources,
                                     ..
                                 },
                             ..
-                        } => Some((plan, captured_sources)),
+                        } => definition
+                            .downcast_ref::<crate::operation::StoredUnifiedView>()
+                            .cloned()
+                            .map(|v| (v, captured_sources)),
                         _ => None,
                     };
-                    if let Some((plan, inner_sources)) = stored
-                        && let spec::Plan::Query(inner_q) = plan.as_ref()
-                    {
+                    if let Some((inner_view, inner_sources)) = stored {
                         for mut src in inner_sources {
                             if is_global
                                 && src.session_catalog.is_none()
@@ -2095,29 +2133,41 @@ fn inline_temp_views_in_query<'a>(
                             }
                             captured.push(src);
                         }
-                        let leaf = nt
-                            .name
-                            .parts()
-                            .last()
-                            .cloned()
-                            .unwrap_or_else(|| spec::Identifier::from("view"));
-                        let unwrapped_inner = match &inner_q.node {
-                            spec::QueryNode::SubqueryAlias { input, .. } => input.as_ref().clone(),
-                            _ => inner_q.clone(),
-                        };
-                        return spec::QueryPlan {
-                            node: spec::QueryNode::SubqueryAlias {
-                                input: Box::new(unwrapped_inner),
-                                alias: leaf,
-                                qualifier: Vec::new(),
-                            },
-                            plan_id,
-                        };
+                        let mut inner_graph = (*inner_view.graph).clone();
+                        view_catalog.import_captured_resources_into_graph(
+                            0,
+                            &inner_view.resources,
+                            &mut inner_graph,
+                        )?;
+                        if let PlanRoot::Relation(inner_root) = inner_graph.root()
+                            && let Some(RelationKind::SubqueryAlias(sub)) =
+                                inner_graph.relation(inner_root).map(|r| &r.kind)
+                        {
+                            let unwrapped = sub.input;
+                            inner_graph
+                                .set_relation_root(unwrapped)
+                                .map_err(PlanBackendError::from)?;
+                        }
+                        let leaf = parts.last().map(String::as_str).unwrap_or("view");
+                        let leaf_sym = inner_graph
+                            .intern_symbol(leaf)
+                            .map_err(PlanBackendError::from)?;
+                        view_entries.push(ResolvedSourceEntry {
+                            relation: Some(rel_id),
+                            command: None,
+                            site,
+                            payload: ResolvedSourcePayload::View(ExternalViewDescription {
+                                fragment: Box::new(inner_graph),
+                                alias: Some(leaf_sym),
+                                column_names: Vec::new(),
+                                view_identity: None,
+                            }),
+                        });
+                        continue;
                     }
                 }
-                let mut nt_cloned = nt.clone();
-                let is_pinned = nt.temporal.is_some() || has_time_travel_option_pairs(&nt.options);
-                // Check `<format>.<path>` lakehouse path syntax.
+
+                let is_pinned = !is_latest || has_time_travel_option_pairs(&opt_pairs);
                 if let [fmt_part, path_part] = parts.as_slice()
                     && let Ok(registry) = context.extension::<DataSourceRegistry>()
                     && registry
@@ -2125,13 +2175,13 @@ fn inline_temp_views_in_query<'a>(
                         .is_ok()
                 {
                     if !is_pinned
-                        && !has_cdf_option_pairs(&nt.options)
+                        && !has_cdf_option_pairs(&opt_pairs)
                         && let Some(src) = capture_live_lake_path_source(
                             context,
                             config,
                             fmt_part,
                             std::slice::from_ref(path_part),
-                            &nt.options,
+                            &opt_pairs,
                         )
                         .await
                     {
@@ -2140,46 +2190,58 @@ fn inline_temp_views_in_query<'a>(
                 } else if manager.get_table_or_view(&parts).await.is_ok()
                     && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&parts)
                 {
-                    // Qualify catalog tables/views with the active database at view-creation time
-                    // so subsequent `USE <other_db>` does not rebind the view to another database.
                     if parts.len() <= 2 {
-                        nt_cloned.name = spec::ObjectName::from(fqn.clone());
+                        let fqn_syms = fqn
+                            .iter()
+                            .map(|p| graph.intern_symbol(p))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(PlanBackendError::from)?;
+                        if let Some(rel) = graph.relation_mut(rel_id)
+                            && let RelationKind::Scan(ref mut scan) = rel.kind
+                            && let Deferred::Pending(SourceSyntax::NamedTable {
+                                ref mut name, ..
+                            }) = scan.source
+                        {
+                            *name = fqn_syms;
+                        }
                     }
                     if !is_pinned
-                        && !has_cdf_option_pairs(&nt.options)
+                        && !has_cdf_option_pairs(&opt_pairs)
                         && let Some(src) = capture_live_catalog_table_source(
-                            context,
-                            config,
-                            manager,
-                            &fqn,
-                            None,
-                            &nt.options,
-                            is_global,
+                            context, config, manager, &fqn, None, &opt_pairs, is_global,
                         )
                         .await
                     {
                         captured.push(src);
                     }
                 }
-                spec::QueryNode::Read {
-                    read_type: spec::ReadType::NamedTable(nt_cloned),
-                    is_streaming,
-                }
             }
-            spec::QueryNode::Read {
-                read_type: spec::ReadType::DataSource(mut ds),
-                is_streaming,
+            SourceSyntax::DataSource {
+                format: fmt_sym,
+                paths: path_syms,
+                options,
+                ..
             } => {
-                let format = ds
-                    .format
-                    .clone()
+                let format = fmt_sym
+                    .and_then(|s| graph.symbols().get(s).map(ToString::to_string))
                     .unwrap_or_else(|| config.default_table_file_format.clone())
                     .to_ascii_lowercase();
-                let is_pinned = has_time_travel_option_pairs(&ds.options);
-                let mut paths = ds.paths.clone();
+                let opt_pairs: Vec<(String, String)> = options
+                    .iter()
+                    .filter_map(|opt| {
+                        Some((
+                            graph.symbols().get(opt.key)?.to_string(),
+                            graph.symbols().get(opt.value)?.to_string(),
+                        ))
+                    })
+                    .collect();
+                let is_pinned = has_time_travel_option_pairs(&opt_pairs);
+                let mut paths: Vec<String> = path_syms
+                    .iter()
+                    .filter_map(|&s| graph.symbols().get(s).map(ToString::to_string))
+                    .collect();
                 if paths.is_empty()
-                    && let Some((_, p)) = ds
-                        .options
+                    && let Some((_, p)) = opt_pairs
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("path"))
                 {
@@ -2201,24 +2263,48 @@ fn inline_temp_views_in_query<'a>(
                     if manager.get_table_or_view(&name_parts).await.is_ok()
                         && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&name_parts)
                     {
+                        let mut remaining_opts = opt_pairs.clone();
                         if name_parts.len() <= 2 {
                             let qualified = fqn
                                 .iter()
                                 .map(|part| sail_catalog::utils::quote_name_if_needed(part))
                                 .collect::<Vec<_>>()
                                 .join(".");
-                            ds.paths = vec![qualified];
-                            ds.options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+                            remaining_opts.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+                            let qualified_sym = graph
+                                .intern_symbol(&qualified)
+                                .map_err(PlanBackendError::from)?;
+                            let new_opts: Vec<SourceOption> = remaining_opts
+                                .iter()
+                                .map(|(k, v)| {
+                                    Ok(SourceOption {
+                                        key: graph.intern_symbol(k)?,
+                                        value: graph.intern_symbol(v)?,
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, sail_plan_core::error::PlanError>>()
+                                .map_err(PlanBackendError::from)?;
+                            if let Some(rel) = graph.relation_mut(rel_id)
+                                && let RelationKind::Scan(ref mut scan) = rel.kind
+                                && let Deferred::Pending(SourceSyntax::DataSource {
+                                    ref mut paths,
+                                    ref mut options,
+                                    ..
+                                }) = scan.source
+                            {
+                                *paths = vec![qualified_sym];
+                                *options = new_opts;
+                            }
                         }
                         if !is_pinned
-                            && !has_cdf_option_pairs(&ds.options)
+                            && !has_cdf_option_pairs(&remaining_opts)
                             && let Some(src) = capture_live_catalog_table_source(
                                 context,
                                 config,
                                 manager,
                                 &fqn,
                                 Some(format.clone()),
-                                &ds.options,
+                                &remaining_opts,
                                 is_global,
                             )
                             .await
@@ -2226,9 +2312,8 @@ fn inline_temp_views_in_query<'a>(
                             captured.push(src);
                         }
                     }
-                } else if !is_pinned && !has_cdf_option_pairs(&ds.options) && !paths.is_empty() {
-                    let non_path_opts: Vec<(String, String)> = ds
-                        .options
+                } else if !is_pinned && !has_cdf_option_pairs(&opt_pairs) && !paths.is_empty() {
+                    let non_path_opts: Vec<(String, String)> = opt_pairs
                         .iter()
                         .filter(|(k, _)| !k.eq_ignore_ascii_case("path"))
                         .cloned()
@@ -2245,443 +2330,194 @@ fn inline_temp_views_in_query<'a>(
                         captured.push(src);
                     }
                 }
-                spec::QueryNode::Read {
-                    read_type: spec::ReadType::DataSource(ds),
-                    is_streaming,
-                }
             }
-            spec::QueryNode::Project { input, expressions } => {
-                let input = match input {
-                    Some(child) => Some(Box::new(
-                        inline_temp_views_in_query(
-                            context, config, manager, *child, is_global, captured,
-                        )
-                        .await,
-                    )),
-                    None => None,
-                };
-                let mut new_exprs = Vec::with_capacity(expressions.len());
-                for expr in expressions {
-                    new_exprs.push(
-                        inline_temp_views_in_expr(
-                            context, config, manager, expr, is_global, captured,
-                        )
-                        .await,
-                    );
-                }
-                spec::QueryNode::Project {
-                    input,
-                    expressions: new_exprs,
-                }
-            }
-            spec::QueryNode::Filter { input, condition } => {
-                let input = Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                );
-                let condition = inline_temp_views_in_expr(
-                    context, config, manager, condition, is_global, captured,
-                )
-                .await;
-                spec::QueryNode::Filter { input, condition }
-            }
-            spec::QueryNode::SubqueryAlias {
-                input,
-                alias,
-                qualifier,
-            } => spec::QueryNode::SubqueryAlias {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                alias,
-                qualifier,
-            },
-            spec::QueryNode::TableAlias {
-                input,
-                name,
-                columns,
-            } => spec::QueryNode::TableAlias {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                name,
-                columns,
-            },
-            spec::QueryNode::WithParameters {
-                input,
-                positional_arguments,
-                named_arguments,
-            } => spec::QueryNode::WithParameters {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                positional_arguments,
-                named_arguments,
-            },
-            spec::QueryNode::Join(mut join) => {
-                join.left = Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *join.left, is_global, captured,
-                    )
-                    .await,
-                );
-                join.right = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *join.right,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Join(join)
-            }
-            spec::QueryNode::SetOperation(mut set_op) => {
-                set_op.left = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *set_op.left,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                set_op.right = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *set_op.right,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::SetOperation(set_op)
-            }
-            spec::QueryNode::Aggregate(mut agg) => {
-                agg.input = Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *agg.input, is_global, captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Aggregate(agg)
-            }
-            spec::QueryNode::Sort {
-                input,
-                order,
-                is_global: sort_global,
-            } => spec::QueryNode::Sort {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                order,
-                is_global: sort_global,
-            },
-            spec::QueryNode::Limit { input, skip, limit } => spec::QueryNode::Limit {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                skip,
-                limit,
-            },
-            spec::QueryNode::Tail { input, limit } => spec::QueryNode::Tail {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                limit,
-            },
-            spec::QueryNode::WithColumns { input, aliases } => spec::QueryNode::WithColumns {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                aliases,
-            },
-            spec::QueryNode::WithColumnsRenamed {
-                input,
-                rename_columns_map,
-            } => spec::QueryNode::WithColumnsRenamed {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                rename_columns_map,
-            },
-            spec::QueryNode::Drop {
-                input,
-                columns,
-                column_names,
-            } => spec::QueryNode::Drop {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                columns,
-                column_names,
-            },
-            spec::QueryNode::Deduplicate(mut dedup) => {
-                dedup.input = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *dedup.input,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Deduplicate(dedup)
-            }
-            spec::QueryNode::Sample(mut sample) => {
-                sample.input = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *sample.input,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Sample(sample)
-            }
-            spec::QueryNode::TableSample { input, sample } => spec::QueryNode::TableSample {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                sample,
-            },
-            spec::QueryNode::Repartition {
-                input,
-                num_partitions,
-                shuffle,
-            } => spec::QueryNode::Repartition {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                num_partitions,
-                shuffle,
-            },
-            spec::QueryNode::RepartitionByExpression {
-                input,
-                partition_expressions,
-                num_partitions,
-            } => spec::QueryNode::RepartitionByExpression {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                partition_expressions,
-                num_partitions,
-            },
-            spec::QueryNode::ToDf {
-                input,
-                column_names,
-            } => spec::QueryNode::ToDf {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                column_names,
-            },
-            spec::QueryNode::Hint {
-                input,
-                name,
-                parameters,
-            } => spec::QueryNode::Hint {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                name,
-                parameters,
-            },
-            spec::QueryNode::NamedWindows { input, windows } => spec::QueryNode::NamedWindows {
-                input: Box::new(
-                    inline_temp_views_in_query(
-                        context, config, manager, *input, is_global, captured,
-                    )
-                    .await,
-                ),
-                windows,
-            },
-            spec::QueryNode::Pivot(mut pivot) => {
-                pivot.input = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *pivot.input,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Pivot(pivot)
-            }
-            spec::QueryNode::Unpivot(mut unpivot) => {
-                unpivot.input = Box::new(
-                    inline_temp_views_in_query(
-                        context,
-                        config,
-                        manager,
-                        *unpivot.input,
-                        is_global,
-                        captured,
-                    )
-                    .await,
-                );
-                spec::QueryNode::Unpivot(unpivot)
-            }
-            spec::QueryNode::LateralView {
-                input,
-                function,
-                arguments,
-                named_arguments,
-                table_alias,
-                column_aliases,
-                outer,
-            } => {
-                let input = match input {
-                    Some(child) => Some(Box::new(
-                        inline_temp_views_in_query(
-                            context, config, manager, *child, is_global, captured,
-                        )
-                        .await,
-                    )),
-                    None => None,
-                };
-                spec::QueryNode::LateralView {
-                    input,
-                    function,
-                    arguments,
-                    named_arguments,
-                    table_alias,
-                    column_aliases,
-                    outer,
-                }
-            }
-            spec::QueryNode::WithCtes {
-                input,
-                recursive,
-                ctes,
-            } => {
-                let mut new_ctes = Vec::with_capacity(ctes.len());
-                for (name, cte) in ctes {
-                    new_ctes.push((
-                        name,
-                        inline_temp_views_in_query(
-                            context, config, manager, cte, is_global, captured,
-                        )
-                        .await,
-                    ));
-                }
-                spec::QueryNode::WithCtes {
-                    input: Box::new(
-                        inline_temp_views_in_query(
-                            context, config, manager, *input, is_global, captured,
-                        )
-                        .await,
-                    ),
-                    recursive,
-                    ctes: new_ctes,
-                }
-            }
-            spec::QueryNode::WithRelations { root, references } => {
-                let mut new_refs = Vec::with_capacity(references.len());
-                for r in references {
-                    new_refs.push(
-                        inline_temp_views_in_query(
-                            context, config, manager, r, is_global, captured,
-                        )
-                        .await,
-                    );
-                }
-                spec::QueryNode::WithRelations {
-                    root: Box::new(
-                        inline_temp_views_in_query(
-                            context, config, manager, *root, is_global, captured,
-                        )
-                        .await,
-                    ),
-                    references: new_refs,
-                }
-            }
-            other => other,
-        };
-        query
+            _ => {}
+        }
+    }
+
+    let graph = if !view_entries.is_empty() {
+        let imported = ImportResolvedSources {
+            resolved: view_entries,
+        }
+        .apply(graph)
+        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
+        imported.compact().map_err(PlanBackendError::from)?
+    } else {
+        graph
+    };
+    Ok(crate::operation::StoredUnifiedView {
+        graph: Arc::new(graph),
+        resources: view_catalog.export_captured_resources(),
     })
 }
 
-fn query_may_change_output_columns(query: &spec::QueryPlan) -> bool {
-    match &query.node {
-        spec::QueryNode::Read { .. } => true,
-        spec::QueryNode::Project { expressions, .. } => expressions
+async fn try_prepare_wrapped_temp_view_graph(
+    manager: &CatalogManager,
+    input: &spec::QueryPlan,
+    is_global: bool,
+    captured: &mut Vec<UnifiedViewCapturedSource>,
+) -> PlanServiceResult<Option<crate::operation::StoredUnifiedView>> {
+    use sail_plan_core::graph::{Origin, PlanRoot, Relation, RelationKind, SubqueryAlias};
+
+    let (nt, project_exprs, plan_id) = match &input.node {
+        spec::QueryNode::Read {
+            read_type: spec::ReadType::NamedTable(nt),
+            is_streaming: false,
+        } => (nt.as_ref(), None, input.plan_id),
+        spec::QueryNode::Project {
+            input: Some(child),
+            expressions,
+        } if !expressions
             .iter()
-            .any(|e| matches!(e, spec::Expr::UnresolvedStar { .. })),
-        spec::QueryNode::Filter { input, .. }
-        | spec::QueryNode::SubqueryAlias { input, .. }
-        | spec::QueryNode::TableAlias { input, .. }
-        | spec::QueryNode::WithParameters { input, .. }
-        | spec::QueryNode::Sort { input, .. }
-        | spec::QueryNode::Limit { input, .. }
-        | spec::QueryNode::Tail { input, .. }
-        | spec::QueryNode::Hint { input, .. }
-        | spec::QueryNode::NamedWindows { input, .. }
-        | spec::QueryNode::Repartition { input, .. }
-        | spec::QueryNode::RepartitionByExpression { input, .. }
-        | spec::QueryNode::TableSample { input, .. }
-        | spec::QueryNode::WithCtes { input, .. } => query_may_change_output_columns(input),
-        spec::QueryNode::Sample(sample) => query_may_change_output_columns(&sample.input),
-        spec::QueryNode::Deduplicate(dedup) => query_may_change_output_columns(&dedup.input),
-        spec::QueryNode::WithRelations { root, .. } => query_may_change_output_columns(root),
-        _ => false,
+            .any(crate::services::dml::spec_expr_has_subquery) =>
+        {
+            match &child.node {
+                spec::QueryNode::Read {
+                    read_type: spec::ReadType::NamedTable(nt),
+                    is_streaming: false,
+                } => (nt.as_ref(), Some(expressions.as_slice()), input.plan_id),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    if nt.temporal.is_some() || nt.sample.is_some() || !nt.options.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<String> = nt.name.clone().into();
+    let Ok(Some(status)) = manager.find_temporary_view(&parts).await else {
+        return Ok(None);
+    };
+    let stored = match status.kind {
+        TableKind::TemporaryView {
+            plan:
+                TemporaryViewPlan::Unified {
+                    definition,
+                    captured_sources,
+                    ..
+                },
+            ..
+        }
+        | TableKind::GlobalTemporaryView {
+            plan:
+                TemporaryViewPlan::Unified {
+                    definition,
+                    captured_sources,
+                    ..
+                },
+            ..
+        } => definition
+            .downcast_ref::<crate::operation::StoredUnifiedView>()
+            .cloned()
+            .map(|v| (v, captured_sources)),
+        _ => None,
+    };
+    let Some((inner_view, inner_sources)) = stored else {
+        return Ok(None);
+    };
+
+    for mut src in inner_sources {
+        if is_global
+            && src.session_catalog.is_none()
+            && let Some(cat_name) = src.table_name.as_ref().and_then(|n| n.first())
+            && let Ok(Some(provider)) = manager.session_local_catalog_provider(cat_name)
+        {
+            src.session_catalog = Some(Arc::new(provider) as Arc<dyn std::any::Any + Send + Sync>);
+        }
+        captured.push(src);
+    }
+
+    let mut view_catalog = crate::operation::CatalogLookupState::new();
+    let mut graph = (*inner_view.graph).clone();
+    view_catalog.import_captured_resources_into_graph(0, &inner_view.resources, &mut graph)?;
+
+    let PlanRoot::Relation(mut inner_root) = graph.root() else {
+        return Ok(None);
+    };
+    if let Some(RelationKind::SubqueryAlias(sub)) = graph.relation(inner_root).map(|r| &r.kind) {
+        inner_root = sub.input;
+    }
+    let leaf = parts.last().map(String::as_str).unwrap_or("view");
+    let leaf_sym = graph.intern_symbol(leaf).map_err(PlanBackendError::from)?;
+    let alias_id = graph
+        .add_relation_detached(Relation::new(
+            RelationKind::SubqueryAlias(SubqueryAlias {
+                input: inner_root,
+                alias: leaf_sym,
+                qualifier: Vec::new(),
+                columns: Vec::new(),
+            }),
+            Origin::none(),
+        ))
+        .map_err(PlanBackendError::from)?;
+    graph
+        .set_relation_root(alias_id)
+        .map_err(PlanBackendError::from)?;
+
+    let final_graph = if let Some(exprs) = project_exprs {
+        crate::migration::translate_project_onto_graph(
+            graph,
+            &mut view_catalog,
+            alias_id,
+            exprs,
+            plan_id,
+        )?
+    } else {
+        graph
+    };
+
+    Ok(Some(crate::operation::StoredUnifiedView {
+        graph: Arc::new(final_graph),
+        resources: view_catalog.export_captured_resources(),
+    }))
+}
+
+fn graph_may_change_output_columns(graph: &sail_plan_core::graph::PlanGraph) -> bool {
+    use sail_plan_core::graph::{
+        ExpressionKind, PlanRoot, RelationKind, SelectItem, SurfaceRelationOp,
+    };
+
+    let PlanRoot::Relation(mut cur) = graph.root() else {
+        return false;
+    };
+    let mut visited = vec![false; graph.relations().len()];
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let Some(rel) = graph.relation(cur) else {
+            return false;
+        };
+        match &rel.kind {
+            RelationKind::Scan(_) => return true,
+            RelationKind::Project(project) => {
+                return project.items.iter().any(|item| match item {
+                    SelectItem::Wildcard { .. } | SelectItem::Regex { .. } => true,
+                    SelectItem::Expression { expression, .. } => matches!(
+                        graph.expression(*expression).map(|e| &e.kind),
+                        Some(ExpressionKind::Wildcard { .. })
+                    ),
+                });
+            }
+            RelationKind::Filter(f) => cur = f.input,
+            RelationKind::SubqueryAlias(s) => cur = s.input,
+            RelationKind::Sort(s) => cur = s.input,
+            RelationKind::Limit(l) => cur = l.input,
+            RelationKind::Tail(t) => cur = t.input,
+            RelationKind::Repartition(r) => cur = r.input,
+            RelationKind::Sample(s) => cur = s.input,
+            RelationKind::Distinct(d) => cur = d.input,
+            RelationKind::WithCtes(w) => cur = w.input,
+            RelationKind::WithRelations(w) => cur = w.root,
+            RelationKind::SurfaceOp(
+                SurfaceRelationOp::TableSample { input, .. }
+                | SurfaceRelationOp::Deduplicate { input, .. },
+            ) => cur = *input,
+            _ => return false,
+        }
     }
 }
 
@@ -2697,6 +2533,8 @@ struct CreateTempViewBuilder {
     view_name: String,
     is_global: bool,
     definition: spec::TemporaryViewDefinition,
+    orig_schema: Arc<arrow_schema::Schema>,
+    stored_view: crate::operation::StoredUnifiedView,
     captured_sources: Vec<UnifiedViewCapturedSource>,
     source: Option<TemporaryViewSource>,
 }
@@ -2709,15 +2547,10 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
 
     async fn build(
         &self,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let Some(input) = inputs.into_iter().next() else {
-            return Err(PlanBackendError::Admission(
-                "CreateTemporaryView requires one input plan".to_string(),
-            ));
-        };
-        let orig_schema = input.schema();
+        let orig_schema = Arc::clone(&self.orig_schema);
         let (schema, column_options) = if let Some(cols) = &self.definition.columns {
             if cols.len() != orig_schema.fields().len() {
                 return Err(PlanBackendError::Unsupported(format!(
@@ -2746,44 +2579,72 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
         } else {
             (Arc::clone(&orig_schema), Vec::new())
         };
-        let stored_query = if !orig_schema.fields().is_empty()
+        let stored_view = if !orig_schema.fields().is_empty()
             && has_unique_case_insensitive_fields(orig_schema.as_ref())
-            && (query_may_change_output_columns(&self.definition.input)
-                || !self.captured_sources.is_empty())
+            && (graph_may_change_output_columns(&self.stored_view.graph)
+                || !self.captured_sources.is_empty()
+                || self.definition.columns.is_some())
         {
-            let expressions = orig_schema
-                .fields()
-                .iter()
-                .zip(schema.fields().iter())
-                .map(|(orig_f, out_f)| {
-                    let metadata = out_f
-                        .metadata()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Vec<_>>();
-                    spec::Expr::Alias {
-                        expr: Box::new(spec::Expr::UnresolvedAttribute {
-                            name: spec::ObjectName::bare(orig_f.name().clone()),
-                            plan_id: None,
-                            is_metadata_column: false,
-                        }),
-                        name: vec![spec::Identifier::from(out_f.name().clone())],
-                        metadata: Some(metadata),
-                    }
-                })
-                .collect();
-            spec::QueryPlan::new(spec::QueryNode::Project {
-                input: Some(self.definition.input.clone()),
-                expressions,
-            })
+            let mut graph = (*self.stored_view.graph).clone();
+            if let sail_plan_core::graph::PlanRoot::Relation(root_rel) = graph.root() {
+                let mut items = Vec::with_capacity(orig_schema.fields().len());
+                for (orig_f, out_f) in orig_schema.fields().iter().zip(schema.fields().iter()) {
+                    let orig_sym = graph.intern_symbol(orig_f.name())?;
+                    let out_sym = graph.intern_symbol(out_f.name())?;
+                    let col_expr = graph.add_expression(sail_plan_core::graph::Expression::new(
+                        sail_plan_core::graph::ExpressionKind::Column(
+                            sail_plan_core::graph::ColumnReference::Unresolved(
+                                sail_plan_core::graph::UnresolvedColumn {
+                                    qualifier: Vec::new(),
+                                    name: orig_sym,
+                                    plan_id: None,
+                                    is_metadata_column: false,
+                                    resolved_index: None,
+                                },
+                            ),
+                        ),
+                        sail_plan_core::graph::Origin::none(),
+                    ))?;
+                    let metadata = if out_f.metadata().is_empty() {
+                        None
+                    } else {
+                        let mut entries = Vec::with_capacity(out_f.metadata().len());
+                        for (k, v) in out_f.metadata() {
+                            entries.push(sail_plan_core::graph::MetadataEntry {
+                                key: graph.intern_symbol(k)?,
+                                value: graph.intern_symbol(v)?,
+                            });
+                        }
+                        Some(sail_plan_core::graph::Metadata { entries })
+                    };
+                    items.push(sail_plan_core::graph::SelectItem::Expression {
+                        expression: col_expr,
+                        alias: Some(out_sym),
+                        metadata,
+                    });
+                }
+                let proj_id = graph.add_relation_detached(sail_plan_core::graph::Relation::new(
+                    sail_plan_core::graph::RelationKind::Project(sail_plan_core::graph::Project {
+                        input: root_rel,
+                        items,
+                    }),
+                    sail_plan_core::graph::Origin::none(),
+                ))?;
+                graph.set_relation_root(proj_id)?;
+                graph = graph.compact()?;
+            }
+            crate::operation::StoredUnifiedView {
+                graph: Arc::new(graph),
+                resources: self.stored_view.resources.clone(),
+            }
         } else {
-            *self.definition.input.clone()
+            self.stored_view.clone()
         };
-        let plan = Arc::new(spec::Plan::Query(stored_query));
+        let definition: Arc<dyn std::any::Any + Send + Sync> = Arc::new(stored_view);
         Ok(Arc::new(CreateUnifiedTempViewExec::new(
             self.view_name.clone(),
             self.is_global,
-            plan,
+            definition,
             schema,
             self.captured_sources.clone(),
             column_options,
@@ -2796,11 +2657,10 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
     }
 }
 
-#[derive(Debug)]
 struct CreateUnifiedTempViewExec {
     view_name: String,
     is_global: bool,
-    plan: Arc<spec::Plan>,
+    definition: Arc<dyn std::any::Any + Send + Sync>,
     view_schema: Arc<arrow_schema::Schema>,
     captured_sources: Vec<UnifiedViewCapturedSource>,
     columns: Vec<CreateTemporaryViewColumnOptions>,
@@ -2813,12 +2673,21 @@ struct CreateUnifiedTempViewExec {
     plan_properties: Arc<PlanProperties>,
 }
 
+impl std::fmt::Debug for CreateUnifiedTempViewExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateUnifiedTempViewExec")
+            .field("view_name", &self.view_name)
+            .field("is_global", &self.is_global)
+            .finish()
+    }
+}
+
 impl CreateUnifiedTempViewExec {
     #[expect(clippy::too_many_arguments)]
     fn new(
         view_name: String,
         is_global: bool,
-        plan: Arc<spec::Plan>,
+        definition: Arc<dyn std::any::Any + Send + Sync>,
         view_schema: Arc<arrow_schema::Schema>,
         captured_sources: Vec<UnifiedViewCapturedSource>,
         columns: Vec<CreateTemporaryViewColumnOptions>,
@@ -2838,7 +2707,7 @@ impl CreateUnifiedTempViewExec {
         Self {
             view_name,
             is_global,
-            plan,
+            definition,
             view_schema,
             captured_sources,
             columns,
@@ -2903,7 +2772,7 @@ impl ExecutionPlan for CreateUnifiedTempViewExec {
         let is_global = self.is_global;
         let options = CreateTemporaryViewOptions {
             input: TemporaryViewPlan::Unified {
-                plan: Arc::clone(&self.plan),
+                definition: Arc::clone(&self.definition),
                 schema: Arc::clone(&self.view_schema),
                 captured_sources: self.captured_sources.clone(),
             },
@@ -4913,7 +4782,7 @@ async fn resolve_replace_on_plan(
         }
     }
     let unique_source_schema = Arc::new(arrow_schema::Schema::new(unique_source_fields));
-    let resolved = crate::services::dml::resolve_merge_expr(
+    let resolved = crate::services::dml::resolve_scoped_merge_expr(
         session_ctx,
         config,
         kernels,
@@ -5217,12 +5086,7 @@ async fn resolve_effective_overwrite_mode(
     }
 
     if let Some(cond_expr) = explicit_condition {
-        if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), cond_expr) {
-            return Err(DataFusionError::Plan(
-                "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
-            ));
-        }
-        let resolved = crate::services::dml::resolve_row_level_expr(
+        let (resolved, is_volatile) = crate::services::dml::resolve_row_level_expr_with_volatility(
             session_ctx,
             config,
             kernels,
@@ -5233,7 +5097,7 @@ async fn resolve_effective_overwrite_mode(
         )
         .await
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-        if resolved.is_volatile() {
+        if is_volatile {
             return Err(DataFusionError::Plan(
                 "Non-deterministic expressions are not allowed in overwrite condition".to_string(),
             ));
@@ -5251,25 +5115,20 @@ async fn resolve_effective_overwrite_mode(
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
             let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
-            if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), &spec_expr) {
-                return Err(DataFusionError::Plan(
-                    "Non-deterministic expressions are not allowed in OVERWRITE conditions"
-                        .to_string(),
-                ));
-            }
             let target_alias = find_option_ci(options, &["targetAlias", "target_alias"]);
-            let resolved = crate::services::dml::resolve_row_level_expr(
-                session_ctx,
-                config,
-                kernels,
-                &spec_expr,
-                target_schema,
-                target_alias,
-                None,
-            )
-            .await
-            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            if resolved.is_volatile() {
+            let (resolved, is_volatile) =
+                crate::services::dml::resolve_row_level_expr_with_volatility(
+                    session_ctx,
+                    config,
+                    kernels,
+                    &spec_expr,
+                    target_schema,
+                    target_alias,
+                    None,
+                )
+                .await
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            if is_volatile {
                 return Err(DataFusionError::Plan(
                     "Non-deterministic expressions are not allowed in replaceWhere".to_string(),
                 ));
@@ -5382,6 +5241,190 @@ async fn resolve_insert_partition_clause(
     Ok(ResolvedInsertPartitions { static_values })
 }
 
+enum PathOrSinkTarget<'a> {
+    Path(&'a str),
+    Sink(&'a str),
+}
+
+impl<'a> PathOrSinkTarget<'a> {
+    fn path(&self) -> &'a str {
+        match self {
+            Self::Path(p) | Self::Sink(p) => p,
+        }
+    }
+
+    fn is_path(&self) -> bool {
+        matches!(self, Self::Path(_))
+    }
+}
+
+/// Shared write preparation path for `SaveType::Path` and `SaveType::Sink`: infers existing
+/// Delta target metadata when needed, validates `REPLACE ON`, resolves effective overwrite mode,
+/// aligns input columns (selective overwrite, generated columns, or case-insensitive alignment),
+/// enforces Delta constraints, and constructs the streaming writer.
+#[expect(clippy::too_many_arguments)]
+async fn prepare_and_build_path_or_sink_write(
+    session_ctx: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    input: Arc<dyn ExecutionPlan>,
+    format: String,
+    target: PathOrSinkTarget<'_>,
+    sink_mode: SinkMode,
+    source_alias: Option<&str>,
+    partition_by: Vec<CatalogPartitionField>,
+    options: Vec<(String, String)>,
+    clustering_columns: Vec<spec::Identifier>,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let path = target.path();
+    let raw_input_schema = input.schema();
+    let merge_schema = find_option_ci(&options, &["mergeSchema", "merge_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let overwrite_schema = find_option_ci(&options, &["overwriteSchema", "overwrite_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let has_selective_overwrite = has_replace_matching_options(&options)
+        || find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some();
+    let should_infer = format.eq_ignore_ascii_case("delta")
+        && match target {
+            PathOrSinkTarget::Path(_) => {
+                has_selective_overwrite
+                    || (!overwrite_schema
+                        && matches!(sink_mode, SinkMode::Append | SinkMode::Overwrite))
+            }
+            PathOrSinkTarget::Sink(p) => !p.is_empty() && has_selective_overwrite,
+        };
+    let inferred = if should_infer {
+        infer_lake_path_metadata(session_ctx, state, config, &format, path).await
+    } else {
+        None
+    };
+    let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
+    let inferred_parts = inferred
+        .as_ref()
+        .map(|(_, parts, _)| parts.clone())
+        .unwrap_or_default();
+    let inferred_props = inferred
+        .as_ref()
+        .map(|(_, _, props)| props.clone())
+        .unwrap_or_default();
+    if format.eq_ignore_ascii_case("delta")
+        && matches!(sink_mode, SinkMode::Overwrite)
+        && find_option_ci(&options, &["replaceOn", "replace_on"]).is_some()
+        && inferred_cols.is_none()
+    {
+        return Err(DataFusionError::Plan(
+            "REPLACE ON requires an existing Delta table".to_string(),
+        ));
+    }
+    let target_schema = inferred_cols
+        .as_ref()
+        .filter(|cols| !cols.is_empty())
+        .map(|cols| {
+            Arc::new(arrow_schema::Schema::new(
+                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+            ))
+        })
+        .unwrap_or_else(|| Arc::clone(&raw_input_schema));
+    let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
+        session_ctx,
+        config,
+        Arc::clone(&kernels),
+        sink_mode,
+        &target_schema,
+        &raw_input_schema,
+        source_alias,
+        true,
+        &options,
+        None,
+    )
+    .await?;
+    let input = if let Some(target_columns) = inferred_cols.as_deref()
+        && matches!(
+            sink_mode,
+            SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
+        )
+        && !overwrite_schema
+    {
+        prepare_delta_selective_overwrite_input(
+            session_ctx,
+            state,
+            config,
+            Arc::clone(&kernels),
+            input,
+            target_columns,
+            &inferred_props,
+            &inferred_parts,
+            &raw_input_schema,
+            &mut sink_mode,
+            merge_schema,
+            &replace_on_originals,
+        )
+        .await?
+    } else if target.is_path()
+        && let Some(target_columns) = inferred_cols.as_deref()
+        && !overwrite_schema
+        && target_columns
+            .iter()
+            .any(|c| c.generated_always_as.is_some())
+    {
+        let (aligned, _) = align_delta_save_as_table_input(
+            session_ctx,
+            config,
+            Arc::clone(&kernels),
+            input,
+            target_columns,
+            merge_schema,
+            has_selective_overwrite,
+            &replace_on_originals,
+        )
+        .await?;
+        aligned
+    } else if let Some(target_columns) = inferred_cols.as_deref()
+        && (!target.is_path() || has_selective_overwrite)
+    {
+        align_delta_path_input_case_insensitive(input, target_columns, &replace_on_originals)?
+    } else {
+        input
+    };
+    let input = if target.is_path() || !path.is_empty() {
+        enforce_delta_write_constraints(
+            session_ctx,
+            state,
+            config,
+            kernels,
+            input,
+            &format,
+            path,
+            &sink_mode,
+            &[],
+            &options,
+            &partition_by,
+            None,
+        )
+        .await?
+    } else {
+        input
+    };
+    let write_cluster_by = parse_cluster_by_identifiers(&clustering_columns)?;
+    build_streaming_writer_with_cluster(
+        session_ctx,
+        state,
+        config,
+        input,
+        format,
+        path.to_string(),
+        sink_mode,
+        Vec::new(),
+        options,
+        partition_by,
+        None,
+        false,
+        write_cluster_by,
+    )
+    .await
+}
+
 async fn resolve_insert_overwrite_mode(
     session_ctx: &SessionContext,
     config: &ServicePlanConfig,
@@ -5392,12 +5435,7 @@ async fn resolve_insert_overwrite_mode(
     target_schema: &Arc<arrow_schema::Schema>,
 ) -> datafusion_common::Result<SinkMode> {
     if let Some(cond) = replace_condition {
-        if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
-            return Err(DataFusionError::Plan(
-                "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
-            ));
-        }
-        let resolved = crate::services::dml::resolve_row_level_expr(
+        let (resolved, is_volatile) = crate::services::dml::resolve_row_level_expr_with_volatility(
             session_ctx,
             config,
             kernels,
@@ -5408,10 +5446,9 @@ async fn resolve_insert_overwrite_mode(
         )
         .await
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-        if resolved.is_volatile() {
+        if is_volatile {
             return Err(DataFusionError::Plan(
-                "Non-deterministic expressions are not allowed in REPLACE WHERE condition"
-                    .to_string(),
+                "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
             ));
         }
         return Ok(SinkMode::OverwriteIf {
@@ -6291,147 +6328,19 @@ async fn prepare_physical_writer(
                         .as_deref()
                         .unwrap_or(&config.default_table_file_format)
                         .to_ascii_lowercase();
-                    let p = path_arg.as_str();
-                    let raw_input_schema = input.schema();
-                    let merge_schema =
-                        find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let overwrite_schema =
-                        find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let has_selective_overwrite = has_replace_matching_options(&write.options)
-                        || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
-                            .is_some();
-                    let inferred = if format.eq_ignore_ascii_case("delta")
-                        && (has_selective_overwrite
-                            || (!overwrite_schema
-                                && matches!(sink_mode, SinkMode::Append | SinkMode::Overwrite)))
-                    {
-                        infer_lake_path_metadata(session_ctx, &state, config, &format, p).await
-                    } else {
-                        None
-                    };
-                    let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
-                    let inferred_parts = inferred
-                        .as_ref()
-                        .map(|(_, parts, _)| parts.clone())
-                        .unwrap_or_default();
-                    let inferred_props = inferred
-                        .as_ref()
-                        .map(|(_, _, props)| props.clone())
-                        .unwrap_or_default();
-                    if format.eq_ignore_ascii_case("delta")
-                        && matches!(sink_mode, SinkMode::Overwrite)
-                        && find_option_ci(&write.options, &["replaceOn", "replace_on"]).is_some()
-                        && inferred_cols.is_none()
-                    {
-                        return Err(DataFusionError::Plan(
-                            "REPLACE ON requires an existing Delta table".to_string(),
-                        ));
-                    }
-                    let target_schema = inferred_cols
-                        .as_ref()
-                        .filter(|cols| !cols.is_empty())
-                        .map(|cols| {
-                            Arc::new(arrow_schema::Schema::new(
-                                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                            ))
-                        })
-                        .unwrap_or_else(|| Arc::clone(&raw_input_schema));
-                    let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
-                        session_ctx,
-                        config,
-                        Arc::clone(&kernels),
-                        sink_mode,
-                        &target_schema,
-                        &raw_input_schema,
-                        source_alias.as_deref(),
-                        true,
-                        &write.options,
-                        None,
-                    )
-                    .await?;
-                    let input = if let Some(target_columns) = inferred_cols.as_deref()
-                        && matches!(
-                            sink_mode,
-                            SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
-                        )
-                        && !overwrite_schema
-                    {
-                        prepare_delta_selective_overwrite_input(
-                            session_ctx,
-                            &state,
-                            config,
-                            Arc::clone(&kernels),
-                            input,
-                            target_columns,
-                            &inferred_props,
-                            &inferred_parts,
-                            &raw_input_schema,
-                            &mut sink_mode,
-                            merge_schema,
-                            &replace_on_originals,
-                        )
-                        .await?
-                    } else if let Some(target_columns) = inferred_cols.as_deref()
-                        && !overwrite_schema
-                        && target_columns
-                            .iter()
-                            .any(|c| c.generated_always_as.is_some())
-                    {
-                        let (aligned, _) = align_delta_save_as_table_input(
-                            session_ctx,
-                            config,
-                            Arc::clone(&kernels),
-                            input,
-                            target_columns,
-                            merge_schema,
-                            has_selective_overwrite,
-                            &replace_on_originals,
-                        )
-                        .await?;
-                        aligned
-                    } else if let Some(target_columns) = inferred_cols.as_deref()
-                        && has_selective_overwrite
-                    {
-                        align_delta_path_input_case_insensitive(
-                            input,
-                            target_columns,
-                            &replace_on_originals,
-                        )?
-                    } else {
-                        input
-                    };
-                    let input = enforce_delta_write_constraints(
+                    prepare_and_build_path_or_sink_write(
                         session_ctx,
                         &state,
                         config,
                         kernels,
                         input,
-                        &format,
-                        p,
-                        &sink_mode,
-                        &[],
-                        &write.options,
-                        &partition_by,
-                        None,
-                    )
-                    .await?;
-                    let write_cluster_by = parse_cluster_by_identifiers(&write.clustering_columns)?;
-                    build_streaming_writer_with_cluster(
-                        session_ctx,
-                        &state,
-                        config,
-                        input,
                         format,
-                        p.to_string(),
+                        PathOrSinkTarget::Path(path_arg.as_str()),
                         sink_mode,
-                        Vec::new(),
-                        write.options,
+                        source_alias.as_deref(),
                         partition_by,
-                        None,
-                        false,
-                        write_cluster_by,
+                        write.options,
+                        write.clustering_columns,
                     )
                     .await
                 }
@@ -7344,129 +7253,19 @@ async fn prepare_physical_writer(
                         })
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default();
-                    let raw_input_schema = input.schema();
-                    let has_selective_overwrite = has_replace_matching_options(&write.options)
-                        || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
-                            .is_some();
-                    let inferred = if format.eq_ignore_ascii_case("delta")
-                        && !path.is_empty()
-                        && has_selective_overwrite
-                    {
-                        infer_lake_path_metadata(session_ctx, &state, config, &format, &path).await
-                    } else {
-                        None
-                    };
-                    let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
-                    let inferred_parts = inferred
-                        .as_ref()
-                        .map(|(_, parts, _)| parts.clone())
-                        .unwrap_or_default();
-                    let inferred_props = inferred
-                        .as_ref()
-                        .map(|(_, _, props)| props.clone())
-                        .unwrap_or_default();
-                    if format.eq_ignore_ascii_case("delta")
-                        && matches!(sink_mode, SinkMode::Overwrite)
-                        && find_option_ci(&write.options, &["replaceOn", "replace_on"]).is_some()
-                        && inferred_cols.is_none()
-                    {
-                        return Err(DataFusionError::Plan(
-                            "REPLACE ON requires an existing Delta table".to_string(),
-                        ));
-                    }
-                    let target_schema = inferred_cols
-                        .as_ref()
-                        .filter(|cols| !cols.is_empty())
-                        .map(|cols| {
-                            Arc::new(arrow_schema::Schema::new(
-                                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                            ))
-                        })
-                        .unwrap_or_else(|| Arc::clone(&raw_input_schema));
-                    let merge_schema =
-                        find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let overwrite_schema =
-                        find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
-                        session_ctx,
-                        config,
-                        Arc::clone(&kernels),
-                        sink_mode,
-                        &target_schema,
-                        &raw_input_schema,
-                        source_alias.as_deref(),
-                        true,
-                        &write.options,
-                        None,
-                    )
-                    .await?;
-                    let input = if let Some(target_columns) = inferred_cols.as_deref()
-                        && matches!(
-                            sink_mode,
-                            SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
-                        )
-                        && !overwrite_schema
-                    {
-                        prepare_delta_selective_overwrite_input(
-                            session_ctx,
-                            &state,
-                            config,
-                            Arc::clone(&kernels),
-                            input,
-                            target_columns,
-                            &inferred_props,
-                            &inferred_parts,
-                            &raw_input_schema,
-                            &mut sink_mode,
-                            merge_schema,
-                            &replace_on_originals,
-                        )
-                        .await?
-                    } else if let Some(target_columns) = inferred_cols.as_deref() {
-                        align_delta_path_input_case_insensitive(
-                            input,
-                            target_columns,
-                            &replace_on_originals,
-                        )?
-                    } else {
-                        input
-                    };
-                    let input = if !path.is_empty() {
-                        enforce_delta_write_constraints(
-                            session_ctx,
-                            &state,
-                            config,
-                            kernels,
-                            input,
-                            &format,
-                            &path,
-                            &sink_mode,
-                            &[],
-                            &write.options,
-                            &partition_by,
-                            None,
-                        )
-                        .await?
-                    } else {
-                        input
-                    };
-                    let write_cluster_by = parse_cluster_by_identifiers(&write.clustering_columns)?;
-                    build_streaming_writer_with_cluster(
+                    prepare_and_build_path_or_sink_write(
                         session_ctx,
                         &state,
                         config,
+                        kernels,
                         input,
                         format,
-                        path,
+                        PathOrSinkTarget::Sink(path.as_str()),
                         sink_mode,
-                        Vec::new(),
-                        write.options,
+                        source_alias.as_deref(),
                         partition_by,
-                        None,
-                        false,
-                        write_cluster_by,
+                        write.options,
+                        write.clustering_columns,
                     )
                     .await
                 }

@@ -974,10 +974,10 @@ fn build_physical_expression_inner(
                 argument_lambdas.push(lambda_params);
                 let constant = match &argument_node.kind {
                     ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
-                    _ if matches!(argument_node.properties, Deferred::Ready(p) if p.constant) => {
-                        eval_constant_physical_expr(&argument_expressions[arg_idx])
-                    }
-                    _ => None,
+                    _ => match call.argument_constants.get(arg_idx).and_then(|v| *v) {
+                        Some(tv) => Some(typed_value_to_scalar(graph, tv)?),
+                        None => None,
+                    },
                 };
                 argument_constants.push(constant);
             }
@@ -1658,23 +1658,6 @@ fn wrap_scalar_udf_call(
         return_field,
         Arc::new(datafusion_common::config::ConfigOptions::default()),
     )))
-}
-
-fn eval_constant_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let batch = arrow::record_batch::RecordBatch::try_new_with_options(
-        empty_schema,
-        Vec::new(),
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-    )
-    .ok()?;
-    match expr.evaluate(&batch).ok()? {
-        datafusion_expr::ColumnarValue::Scalar(s) => Some(s),
-        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-            ScalarValue::try_from_array(&arr, 0).ok()
-        }
-        _ => None,
-    }
 }
 
 fn is_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {

@@ -201,6 +201,7 @@ pub(crate) fn rebuild_expression_with_mapped_children(
                 site: call.site,
                 function,
                 arguments: remap_call_arguments(call.arguments.as_slice(), mapped, origin)?,
+                argument_constants: call.argument_constants,
                 is_distinct: call.is_distinct,
                 ignore_nulls: call.ignore_nulls,
                 filter: remap_mapped_opt_expr(call.filter, mapped, origin)?,

@@ -82,6 +82,8 @@ pub fn discover_function_request(
             generator_shape: GeneratorOutputShape::None,
             higher_order_signature: HigherOrderSignature::None,
             is_volatile: !deterministic,
+            produces_map: false,
+            preserves_child_map_shape: false,
             target_handle: Some(handle),
         });
     }
@@ -151,6 +153,8 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    produces_map: false,
+                    preserves_child_map_shape: false,
                     target_handle: Some(handle),
                 });
             }
@@ -175,6 +179,8 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    produces_map: false,
+                    preserves_child_map_shape: false,
                     target_handle: Some(handle),
                 });
             }
@@ -196,6 +202,8 @@ pub fn discover_function_request(
                     generator_shape: GeneratorOutputShape::None,
                     higher_order_signature: HigherOrderSignature::None,
                     is_volatile: volatile,
+                    produces_map: false,
+                    preserves_child_map_shape: false,
                     target_handle: Some(handle),
                 });
             }
@@ -238,6 +246,8 @@ pub fn discover_function_request(
                 generator_shape: GeneratorOutputShape::None,
                 higher_order_signature: HigherOrderSignature::None,
                 is_volatile: volatile,
+                produces_map: false,
+                preserves_child_map_shape: false,
                 target_handle: Some(handle),
             });
         }
@@ -258,6 +268,8 @@ pub fn discover_function_request(
                 generator_shape: GeneratorOutputShape::None,
                 higher_order_signature: HigherOrderSignature::None,
                 is_volatile: volatile,
+                produces_map: false,
+                preserves_child_map_shape: false,
                 target_handle: Some(handle),
             });
         }
@@ -281,6 +293,9 @@ pub fn bind_function_request(
 ) -> PlanServiceResult<ExternalFunctionBinding> {
     let mut argument_fields = Vec::with_capacity(request.arguments.len());
     let mut argument_constants = Vec::with_capacity(request.arguments.len());
+    let mut evaluated_argument_constants = Vec::with_capacity(request.arguments.len());
+    let mut constant_errors: Vec<Option<PlanServiceError>> =
+        Vec::with_capacity(request.arguments.len());
     let mut argument_names = Vec::with_capacity(request.arguments.len());
     let mut argument_aliases = Vec::with_capacity(request.arguments.len());
     let mut argument_lambdas = Vec::with_capacity(request.arguments.len());
@@ -295,19 +310,39 @@ pub fn bind_function_request(
         argument_aliases.push(arg.alias.clone());
         argument_fields.push(Arc::new(arrow_field));
         argument_lambdas.push(arg.lambda_params.clone());
-        let constant = if let Some(tv) = arg.literal_value {
-            Some(typed_value_to_scalar_from_tables(
+        if let Some(tv) = arg.literal_value {
+            let scalar = typed_value_to_scalar_from_tables(
                 &request.symbols,
                 &request.data_types,
                 &request.values,
                 tv,
-            )?)
+            )?;
+            argument_constants.push(Some(scalar));
+            evaluated_argument_constants.push(None);
+            constant_errors.push(None);
         } else if let Some(fragment) = &arg.constant_fragment {
-            try_evaluate_constant_fragment(fragment, kernels, registry)
+            match evaluate_constant_fragment_outcome(fragment, kernels, registry) {
+                ConstantEvalOutcome::Value(scalar) => {
+                    argument_constants.push(Some(scalar.clone()));
+                    evaluated_argument_constants.push(Some(scalar));
+                    constant_errors.push(None);
+                }
+                ConstantEvalOutcome::Error(err) => {
+                    argument_constants.push(None);
+                    evaluated_argument_constants.push(None);
+                    constant_errors.push(Some(err));
+                }
+                ConstantEvalOutcome::NotFoldable => {
+                    argument_constants.push(None);
+                    evaluated_argument_constants.push(None);
+                    constant_errors.push(None);
+                }
+            }
         } else {
-            None
-        };
-        argument_constants.push(constant);
+            argument_constants.push(None);
+            evaluated_argument_constants.push(None);
+            constant_errors.push(None);
+        }
     }
 
     let is_window = request.is_window;
@@ -462,9 +497,19 @@ pub fn bind_function_request(
                 if *is_system {
                     pinned_input.is_internal = Some(true);
                 }
-                encode_builtin_bind_output(kernels.bind_function(&pinned_input)?)
+                bind_builtin_with_constant_errors(
+                    kernels,
+                    &pinned_input,
+                    &evaluated_argument_constants,
+                    constant_errors,
+                )
             }
-            _ => encode_builtin_bind_output(kernels.bind_function(&bind_input)?),
+            _ => bind_builtin_with_constant_errors(
+                kernels,
+                &bind_input,
+                &evaluated_argument_constants,
+                constant_errors,
+            ),
         };
     }
 
@@ -579,7 +624,12 @@ pub fn bind_function_request(
         .discover_function(request.name.as_slice(), request.is_internal)
         .is_some()
     {
-        return encode_builtin_bind_output(kernels.bind_function(&bind_input)?);
+        return bind_builtin_with_constant_errors(
+            kernels,
+            &bind_input,
+            &evaluated_argument_constants,
+            constant_errors,
+        );
     }
 
     // 3. Fall back to session-registered DataFusion UDF / UDAF only on a bare-name lookup miss
@@ -604,11 +654,34 @@ pub fn bind_function_request(
         }
     }
 
-    encode_builtin_bind_output(kernels.bind_function(&bind_input)?)
+    bind_builtin_with_constant_errors(
+        kernels,
+        &bind_input,
+        &evaluated_argument_constants,
+        constant_errors,
+    )
+}
+
+fn bind_builtin_with_constant_errors(
+    kernels: &dyn FunctionKernels,
+    bind_input: &FunctionBindInput<'_>,
+    evaluated_argument_constants: &[Option<datafusion_common::ScalarValue>],
+    constant_errors: Vec<Option<PlanServiceError>>,
+) -> PlanServiceResult<ExternalFunctionBinding> {
+    match kernels.bind_function(bind_input) {
+        Ok(output) => encode_builtin_bind_output(output, evaluated_argument_constants),
+        Err(bind_err) => {
+            if let Some(eval_err) = constant_errors.into_iter().flatten().next() {
+                return Err(eval_err);
+            }
+            Err(bind_err.into())
+        }
+    }
 }
 
 fn encode_builtin_bind_output(
     output: sail_plan_backend::registry::FunctionBindOutput,
+    evaluated_argument_constants: &[Option<datafusion_common::ScalarValue>],
 ) -> PlanServiceResult<ExternalFunctionBinding> {
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
@@ -628,6 +701,23 @@ fn encode_builtin_bind_output(
                 .transpose()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let argument_constants = if evaluated_argument_constants.iter().any(Option::is_some) {
+        let encoded: Vec<Option<sail_plan_core::graph::TypedValue>> = evaluated_argument_constants
+            .iter()
+            .map(|opt| {
+                opt.as_ref().and_then(|scalar| {
+                    scalar_to_typed_value(&mut symbols, &mut data_types, &mut values, scalar).ok()
+                })
+            })
+            .collect();
+        if encoded.iter().any(Option::is_some) {
+            encoded
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let return_field = field_from_arrow(&mut symbols, &mut data_types, &output.return_field)?;
     let folded_literal = output
         .folded_literal
@@ -646,6 +736,7 @@ fn encode_builtin_bind_output(
         kind: output.kind,
         options: output.options,
         coercions,
+        argument_constants,
         return_field,
         properties: output.properties,
         folded_literal,
@@ -706,30 +797,88 @@ fn pin_and_encode_dynamic_udf(
 ) -> PlanServiceResult<ExternalFunctionBinding> {
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
-    let coercions = match &built {
+    let (coercions, coerced_fields) = match &built {
         BuiltPythonUdf::Scalar(udf) => {
-            if let Ok(coerced) = datafusion_expr::type_coercion::functions::fields_with_udf(
-                bind_input.argument_fields.as_slice(),
-                udf,
-            ) && coerced.len() == bind_input.argument_fields.len()
-            {
-                coerced
-                    .iter()
-                    .zip(bind_input.argument_fields.iter())
-                    .map(|(target, raw)| {
-                        if target.data_type() != raw.data_type() {
-                            data_type_from_arrow(&mut symbols, &mut data_types, target.data_type())
-                                .ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+            if udf.inner().downcast_ref::<PySparkUDF>().is_some() {
+                (
+                    vec![None; bind_input.argument_fields.len()],
+                    bind_input.argument_fields.clone(),
+                )
             } else {
-                vec![None; bind_input.argument_fields.len()]
+                let coerced = datafusion_expr::type_coercion::functions::fields_with_udf(
+                    bind_input.argument_fields.as_slice(),
+                    udf,
+                )
+                .map_err(PlanServiceError::DataFusion)?;
+                if coerced.len() == bind_input.argument_fields.len() {
+                    let targets = coerced
+                        .iter()
+                        .zip(bind_input.argument_fields.iter())
+                        .map(|(target, raw)| {
+                            if target.data_type() != raw.data_type() {
+                                data_type_from_arrow(
+                                    &mut symbols,
+                                    &mut data_types,
+                                    target.data_type(),
+                                )
+                                .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (targets, coerced)
+                } else {
+                    (
+                        vec![None; bind_input.argument_fields.len()],
+                        bind_input.argument_fields.clone(),
+                    )
+                }
             }
         }
-        BuiltPythonUdf::Aggregate(_) => vec![None; bind_input.argument_fields.len()],
+        BuiltPythonUdf::Aggregate(udaf) => {
+            if bind_input.argument_fields.is_empty()
+                || udaf
+                    .inner()
+                    .downcast_ref::<PySparkGroupAggregateUDF>()
+                    .is_some()
+            {
+                (
+                    vec![None; bind_input.argument_fields.len()],
+                    bind_input.argument_fields.clone(),
+                )
+            } else {
+                let coerced = datafusion_expr::type_coercion::functions::fields_with_udf(
+                    bind_input.argument_fields.as_slice(),
+                    udaf,
+                )
+                .map_err(PlanServiceError::DataFusion)?;
+                if coerced.len() == bind_input.argument_fields.len() {
+                    let targets = coerced
+                        .iter()
+                        .zip(bind_input.argument_fields.iter())
+                        .map(|(target, raw)| {
+                            if target.data_type() != raw.data_type() {
+                                data_type_from_arrow(
+                                    &mut symbols,
+                                    &mut data_types,
+                                    target.data_type(),
+                                )
+                                .map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (targets, coerced)
+                } else {
+                    (
+                        vec![None; bind_input.argument_fields.len()],
+                        bind_input.argument_fields.clone(),
+                    )
+                }
+            }
+        }
     };
     let (bound_id, primitive_name, kind, key_version, arrow_return_field) = match built {
         BuiltPythonUdf::Scalar(udf) => {
@@ -739,7 +888,32 @@ fn pin_and_encode_dynamic_udf(
                 )));
             }
             let udf = Arc::new(udf);
-            let field = kernels.infer_scalar_udf_field(Arc::clone(&udf), bind_input)?;
+            let coerced_input = FunctionBindInput {
+                session: bind_input.session,
+                name: bind_input.name,
+                argument_fields: coerced_fields,
+                argument_constants: bind_input.argument_constants.clone(),
+                argument_names: bind_input.argument_names.clone(),
+                argument_aliases: bind_input.argument_aliases.clone(),
+                argument_lambdas: bind_input.argument_lambdas.clone(),
+                order_by_fields: bind_input.order_by_fields.clone(),
+                is_distinct: bind_input.is_distinct,
+                is_user_defined: bind_input.is_user_defined,
+                is_internal: bind_input.is_internal,
+                ignore_nulls: bind_input.ignore_nulls,
+                has_filter: bind_input.has_filter,
+                has_order_by: bind_input.has_order_by,
+                is_window: bind_input.is_window,
+                is_generator: bind_input.is_generator,
+                ansi_mode: bind_input.ansi_mode,
+                session_timezone: bind_input.session_timezone.clone(),
+                operation_timestamp_microseconds: bind_input.operation_timestamp_microseconds,
+                default_catalog: bind_input.default_catalog.clone(),
+                default_database: bind_input.default_database.clone(),
+                session_user_id: bind_input.session_user_id.clone(),
+                policy_options: bind_input.policy_options,
+            };
+            let field = kernels.infer_scalar_udf_field(Arc::clone(&udf), &coerced_input)?;
             let id = registry
                 .register_bound_function(scope_id, BoundFunctionImplementation::Scalar(udf));
             (
@@ -752,14 +926,14 @@ fn pin_and_encode_dynamic_udf(
         }
         BuiltPythonUdf::Aggregate(udaf) => {
             let udaf = Arc::new(udaf);
-            let field_args: Vec<arrow_schema::FieldRef> = if bind_input.argument_fields.is_empty() {
+            let field_args: Vec<arrow_schema::FieldRef> = if coerced_fields.is_empty() {
                 vec![Arc::new(arrow_schema::Field::new(
                     "arg0",
                     arrow_schema::DataType::Int64,
                     false,
                 ))]
             } else {
-                bind_input.argument_fields.clone()
+                coerced_fields
             };
             let field = udaf
                 .return_field(&field_args)
@@ -807,6 +981,7 @@ fn pin_and_encode_dynamic_udf(
         kind,
         options,
         coercions,
+        argument_constants: Vec::new(),
         return_field,
         properties,
         folded_literal: None,
@@ -1032,23 +1207,23 @@ pub(crate) enum ConstantEvalOutcome {
     Error(PlanServiceError),
 }
 
-fn try_evaluate_constant_fragment(
+fn evaluate_constant_fragment_outcome(
     fragment: &ExpressionFragment,
     kernels: &dyn FunctionKernels,
     bound_functions: &dyn BoundFunctionLookup,
-) -> Option<datafusion_common::ScalarValue> {
+) -> ConstantEvalOutcome {
     if fragment.roots.len() != 1
         || fragment.input_schema.is_some()
         || !fragment.parameters.is_empty()
     {
-        return None;
+        return ConstantEvalOutcome::NotFoldable;
     }
-    let eval_graph = fragment.to_eval_graph().ok()?;
+    let eval_graph = match fragment.to_eval_graph() {
+        Ok(g) => g,
+        Err(_) => return ConstantEvalOutcome::NotFoldable,
+    };
     let root = fragment.roots[0];
-    match evaluate_constant_expression(&eval_graph, root, kernels, bound_functions) {
-        ConstantEvalOutcome::Value(v) => Some(v),
-        ConstantEvalOutcome::NotFoldable | ConstantEvalOutcome::Error(_) => None,
-    }
+    evaluate_constant_expression(&eval_graph, root, kernels, bound_functions)
 }
 
 pub(crate) fn evaluate_constant_expression(

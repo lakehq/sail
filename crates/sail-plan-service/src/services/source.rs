@@ -234,6 +234,7 @@ pub async fn resolve_source_request(
             let desc = resolve_command_action(
                 context,
                 config,
+                eval_context,
                 kernels,
                 catalog_state,
                 registry,
@@ -262,7 +263,10 @@ pub async fn resolve_source_request(
             Ok(ResolvedSourcePayload::Schema(desc))
         }
         SourceLookupSyntax::TableFunction {
-            name, payload_id, ..
+            name,
+            arguments,
+            payload_id,
+            ..
         } => {
             resolve_table_function_source(
                 context,
@@ -274,6 +278,7 @@ pub async fn resolve_source_request(
                 scope_id,
                 request.site.0,
                 *payload_id,
+                arguments.as_deref(),
                 name,
             )
             .await
@@ -1698,12 +1703,19 @@ impl SourceResolutionContext<'_> {
                         &pinned,
                     )?));
                 }
-                let Some((plan, _, captured_sources)) = plan.as_unified() else {
+                let Some((definition, _, captured_sources)) = plan.as_unified() else {
                     return Err(PlanServiceError::Unsupported(format!(
                         "temporary view '{identifier}' was not created by the unified planner"
                     )));
                 };
-                let plan = Arc::clone(plan);
+                let Some(stored_view) =
+                    definition.downcast_ref::<crate::operation::StoredUnifiedView>()
+                else {
+                    return Err(PlanServiceError::Unsupported(format!(
+                        "temporary view '{identifier}' has incompatible unified view payload"
+                    )));
+                };
+                let stored_view = stored_view.clone();
                 let captured_sources = captured_sources.to_vec();
                 let view_display =
                     quote_names(status.database.iter().chain(std::iter::once(&status.name)));
@@ -1729,13 +1741,11 @@ impl SourceResolutionContext<'_> {
                     )
                     .await?;
                 }
-                let (mut fragment, _) = translate_plan_for_operation(
-                    plan.as_ref(),
-                    self.config.plan_context_with(
-                        self.eval_context.operation_id,
-                        self.eval_context.operation_timestamp_microseconds,
-                    ),
-                    catalog_state,
+                let mut fragment = (*stored_view.graph).clone();
+                catalog_state.import_captured_resources_into_graph(
+                    self.eval_context.operation_id,
+                    &stored_view.resources,
+                    &mut fragment,
                 )?;
                 let alias = Some(
                     fragment
@@ -1752,7 +1762,10 @@ impl SourceResolutionContext<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let view_identity = Some(
                     fragment
-                        .intern_symbol(&format!("temp_view:{:x}", Arc::as_ptr(&plan) as usize))
+                        .intern_symbol(&format!(
+                            "temp_view:{:x}",
+                            Arc::as_ptr(&stored_view.graph) as usize
+                        ))
                         .map_err(PlanBackendError::from)?,
                 );
                 Ok(ResolvedSourcePayload::View(ExternalViewDescription {
@@ -2258,17 +2271,12 @@ async fn resolve_table_function_source(
     scope_id: u32,
     site: u32,
     payload_id: Option<u32>,
+    arguments: Option<&sail_plan_core::graph::ExpressionFragment>,
     name: &[String],
 ) -> PlanServiceResult<ResolvedSourcePayload> {
-    let Some(read_udtf) = payload_id
+    let read_udtf = payload_id
         .and_then(|id| catalog_state.table_function_payload(id))
-        .cloned()
-    else {
-        return Err(PlanServiceError::Unsupported(format!(
-            "table function {} is not yet supported in unified planner",
-            name.join(".")
-        )));
-    };
+        .cloned();
     let leaf = name
         .last()
         .map(|s| s.to_ascii_lowercase())
@@ -2284,6 +2292,7 @@ async fn resolve_table_function_source(
     //    and unknown qualifiers must never redirect to a bare session registration.
     if !is_explicit_system
         && name.len() == 1
+        && let Some(read_udtf) = read_udtf.as_ref()
         && let Ok(manager) = context.extension::<CatalogManager>()
         && let Ok(Some(func)) = manager
             .get_function(&name[0])
@@ -2300,10 +2309,10 @@ async fn resolve_table_function_source(
         )
     {
         let mut all_args = read_udtf.arguments.clone();
-        for (k, v) in read_udtf.named_arguments {
+        for (k, v) in &read_udtf.named_arguments {
             all_args.push(spec::Expr::NamedArgument {
-                key: k.into(),
-                value: Box::new(v),
+                key: k.clone().into(),
+                value: Box::new(v.clone()),
             });
         }
         let return_type = unresolved
@@ -2327,11 +2336,18 @@ async fn resolve_table_function_source(
         .await;
     }
 
-    // 2. Built-in `range` table function resolved through the same namespace policy.
+    // 2. Built-in `range` table function resolved through the same namespace policy using
+    //    portable graph arguments directly.
     if discovered_builtin
         .as_ref()
         .is_some_and(|d| d.canonical_name == "range")
-        && let Some(range) = try_resolve_range_table_function(&read_udtf)
+        && let Some(range) = arguments
+            .and_then(try_resolve_range_from_fragment)
+            .or_else(|| {
+                read_udtf
+                    .as_ref()
+                    .and_then(try_resolve_range_table_function)
+            })
     {
         let mut fragment = sail_plan_core::graph::PlanGraph::from_empty(
             config.plan_context_with(
@@ -2359,48 +2375,186 @@ async fn resolve_table_function_source(
     }
 
     // 3. Built-in SQL generator table functions discovered from the authoritative Rust registry.
-    //    Preserve the full qualified name and mark `is_internal = Some(true)` so a same-named
-    //    session scalar UDF cannot shadow the resolved built-in generator.
+    //    Consume portable graph arguments directly when available, preserving the full qualified
+    //    name and marking `is_internal = Some(true)` so user registrations cannot shadow it.
     if discovered_builtin
         .as_ref()
         .is_some_and(|d| d.capabilities.is_generator)
     {
-        let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
-                produce_one_row: true,
-            }))),
-            expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::from(name.to_vec()),
-                arguments: read_udtf.arguments.clone(),
-                named_arguments: read_udtf.named_arguments.clone(),
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: Some(true),
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            })],
-        }));
-        let (fragment, _) = translate_plan_for_operation(
-            &gen_plan,
-            config.plan_context_with(
-                eval_context.operation_id,
-                eval_context.operation_timestamp_microseconds,
-            ),
-            catalog_state,
-        )?;
-        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
-            fragment: Box::new(fragment),
-            alias: None,
-            column_names: Vec::new(),
-            view_identity: None,
-        }));
+        let has_named_args = read_udtf
+            .as_ref()
+            .is_some_and(|u| !u.named_arguments.is_empty());
+        if !has_named_args && let Some(arg_frag) = arguments {
+            let mut fragment = sail_plan_core::graph::PlanGraph::from_empty(
+                config.plan_context_with(
+                    eval_context.operation_id,
+                    eval_context.operation_timestamp_microseconds,
+                ),
+                false,
+                sail_plan_core::graph::Origin::none(),
+            );
+            let empty_id = fragment
+                .add_relation_detached(sail_plan_core::graph::Relation::new(
+                    sail_plan_core::graph::RelationKind::Empty(sail_plan_core::graph::Empty {
+                        produce_one_row: true,
+                    }),
+                    sail_plan_core::graph::Origin::none(),
+                ))
+                .map_err(PlanBackendError::from)?;
+            let imported_args = fragment
+                .import_expression_fragment(arg_frag, &[], None)
+                .map_err(PlanBackendError::from)?;
+            let call_args: Vec<sail_plan_core::graph::CallArgument> = imported_args
+                .into_iter()
+                .map(|expression| sail_plan_core::graph::CallArgument {
+                    name: None,
+                    expression,
+                })
+                .collect();
+            let name_syms = name
+                .iter()
+                .map(|part| fragment.intern_symbol(part))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(PlanBackendError::from)?;
+            let call_expr = fragment
+                .build_named_call(
+                    name_syms,
+                    call_args,
+                    false,
+                    false,
+                    Some(true),
+                    None,
+                    None,
+                    Vec::new(),
+                    sail_plan_core::graph::Origin::none(),
+                )
+                .map_err(PlanBackendError::from)?;
+            let proj_id = fragment
+                .add_relation_detached(sail_plan_core::graph::Relation::new(
+                    sail_plan_core::graph::RelationKind::Project(sail_plan_core::graph::Project {
+                        input: empty_id,
+                        items: vec![sail_plan_core::graph::SelectItem::Expression {
+                            expression: call_expr,
+                            alias: None,
+                            metadata: None,
+                        }],
+                    }),
+                    sail_plan_core::graph::Origin::none(),
+                ))
+                .map_err(PlanBackendError::from)?;
+            fragment
+                .set_relation_root(proj_id)
+                .map_err(PlanBackendError::from)?;
+            return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+                fragment: Box::new(fragment),
+                alias: None,
+                column_names: Vec::new(),
+                view_identity: None,
+            }));
+        }
+        if let Some(read_udtf) = read_udtf.as_ref() {
+            let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+                input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+                    produce_one_row: true,
+                }))),
+                expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                    function_name: spec::ObjectName::from(name.to_vec()),
+                    arguments: read_udtf.arguments.clone(),
+                    named_arguments: read_udtf.named_arguments.clone(),
+                    is_distinct: false,
+                    is_user_defined_function: false,
+                    is_internal: Some(true),
+                    ignore_nulls: None,
+                    filter: None,
+                    order_by: None,
+                })],
+            }));
+            let (fragment, _) = translate_plan_for_operation(
+                &gen_plan,
+                config.plan_context_with(
+                    eval_context.operation_id,
+                    eval_context.operation_timestamp_microseconds,
+                ),
+                catalog_state,
+            )?;
+            return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+                fragment: Box::new(fragment),
+                alias: None,
+                column_names: Vec::new(),
+                view_identity: None,
+            }));
+        }
     }
 
     Err(PlanServiceError::Unsupported(format!(
         "table function {} is not yet supported in unified planner",
         name.join(".")
     )))
+}
+
+fn try_extract_fragment_i64(
+    fragment: &sail_plan_core::graph::ExpressionFragment,
+    expr_id: sail_plan_core::graph::ExpressionId,
+) -> Option<i64> {
+    let expr = fragment.expressions.get(expr_id.0 as usize)?;
+    match &expr.kind {
+        sail_plan_core::graph::ExpressionKind::Literal(tv) => {
+            let vid = tv.value?;
+            match fragment.values.get(vid)? {
+                sail_plan_core::graph::Value::Int8(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::Int16(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::Int32(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::Int64(v) => Some(*v),
+                sail_plan_core::graph::Value::UInt8(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::UInt16(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::UInt32(v) => Some(i64::from(*v)),
+                sail_plan_core::graph::Value::UInt64(v) => i64::try_from(*v).ok(),
+                _ => None,
+            }
+        }
+        sail_plan_core::graph::ExpressionKind::Unary {
+            operator: sail_plan_core::graph::UnaryOperator::Negate,
+            expression,
+        } => try_extract_fragment_i64(fragment, *expression).and_then(i64::checked_neg),
+        _ => None,
+    }
+}
+
+fn try_resolve_range_from_fragment(
+    fragment: &sail_plan_core::graph::ExpressionFragment,
+) -> Option<sail_plan_core::graph::Range> {
+    let vals: Vec<i64> = fragment
+        .roots
+        .iter()
+        .map(|&root| try_extract_fragment_i64(fragment, root))
+        .collect::<Option<Vec<_>>>()?;
+    match vals.as_slice() {
+        [end] => Some(sail_plan_core::graph::Range {
+            start: 0,
+            end: *end,
+            step: 1,
+            num_partitions: None,
+        }),
+        [start, end] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: 1,
+            num_partitions: None,
+        }),
+        [start, end, step] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: *step,
+            num_partitions: None,
+        }),
+        [start, end, step, num_partitions] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: *step,
+            num_partitions: Some((*num_partitions).max(1) as u32),
+        }),
+        _ => None,
+    }
 }
 
 fn try_extract_spec_i64(expr: &spec::Expr) -> Option<i64> {

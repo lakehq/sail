@@ -252,16 +252,25 @@ pub(crate) async fn execute_graph_with_operation(
 
 /// Compiles and executes an already-constructed portable `PlanGraph` inside `op` (used by
 /// scoped host requests such as distinct pivot-value discovery), accumulating external request
-/// metrics into `metrics`.
-pub(crate) async fn execute_graph_with_operation_metrics(
+/// metrics into `metrics` and optionally forwarding observed child steps tagged with
+/// `scope_override`.
+pub(crate) async fn execute_graph_with_operation_observed(
     op: PlanningOperation,
     graph: PlanGraph,
     metrics: &mut crate::compile::PlanningMetrics,
+    scope_override: Option<sail_plan_engine::runtime::ScopeId>,
+    observer: Option<crate::compile::StepObserver<'_, '_>>,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let context = op.context.clone();
-    let compiled =
-        crate::compile::compile_graph_with_operation_metrics(op, OriginMap::new(), graph, metrics)
-            .await?;
+    let compiled = crate::compile::compile_graph_with_operation_observed(
+        op,
+        OriginMap::new(),
+        graph,
+        metrics,
+        scope_override,
+        observer,
+    )
+    .await?;
     let placement = compiled.plan.root_placement();
     let state = context.state();
     let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
@@ -286,6 +295,16 @@ pub(crate) async fn execute_graph_with_operation_metrics(
         },
     )
     .await
+}
+
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`, accumulating
+/// external request metrics into `metrics`.
+pub(crate) async fn execute_graph_with_operation_metrics(
+    op: PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut crate::compile::PlanningMetrics,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    execute_graph_with_operation_observed(op, graph, metrics, None, None).await
 }
 
 /// Compiles and executes `plan` inside an existing `PlanningOperation`.

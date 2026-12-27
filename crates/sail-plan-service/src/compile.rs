@@ -86,20 +86,33 @@ impl CompiledPlan {
     }
 }
 
-/// Prepares a `spec::Plan` once inside `op` (write target qualification, INSERT default
-/// substitution, and translation into `PlanGraph`) so both analysis and compilation share one
-/// entry path.
+/// Prepares a `spec::Plan` once inside `op` (write target qualification, translation into
+/// `PlanGraph`, and graph-level INSERT default resolution) so both analysis and compilation share
+/// one entry path.
 async fn prepare_spec_for_operation(
     op: &mut PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
-    let resolved_plan =
-        resolve_insert_defaults_in_plan(&op.context, &op.config, &op.eval_context, effective_plan)
-            .await?;
-    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)
+    let (mut graph, mut origins) =
+        translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
+    if graph
+        .expressions()
+        .iter()
+        .any(|e| matches!(e.kind, ExpressionKind::DefaultColumnValue))
+        && let spec::Plan::Command(cmd) = effective_plan
+        && let spec::CommandNode::InsertInto {
+            table,
+            mode,
+            partition,
+            ..
+        } = &cmd.node
+    {
+        (graph, origins) =
+            resolve_insert_defaults_in_graph(op, graph, origins, table, mode, partition).await?;
+    }
+    Ok((graph, origins))
 }
 
 /// Finalizes a `Compile` output into a `CompiledPlan` through one shared resource-collection,
@@ -162,22 +175,27 @@ pub(crate) async fn analyze_graph_with_operation(
     analyze_graph_with_operation_metrics(op, graph, &mut metrics).await
 }
 
+pub(crate) type StepObserver<'a, 'b> = &'a mut (dyn FnMut(&PlanningStep, &PlanGraph) + Send + 'b);
+
 /// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`,
-/// accumulating external request metrics into `metrics`.
-pub(crate) async fn analyze_graph_with_operation_metrics(
+/// accumulating external request metrics into `metrics` and optionally forwarding child steps to
+/// `observer` tagged with `scope_override`.
+pub(crate) async fn analyze_graph_with_operation_observed(
     op: &mut PlanningOperation,
     graph: PlanGraph,
     metrics: &mut PlanningMetrics,
+    scope_override: Option<sail_plan_engine::runtime::ScopeId>,
+    observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<AnalyzedPlan> {
     let origins = OriginMap::new();
     let output = drive_schedule_observed(
         op,
         &origins,
         ScheduleMode::Analyze,
-        false,
         graph,
         metrics,
-        &mut |_, _| {},
+        scope_override,
+        observer,
     )
     .await?;
     match output {
@@ -186,6 +204,16 @@ pub(crate) async fn analyze_graph_with_operation_metrics(
             "expected analyzed output from Analyze schedule".to_string(),
         )),
     }
+}
+
+/// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`,
+/// accumulating external request metrics into `metrics`.
+pub(crate) async fn analyze_graph_with_operation_metrics(
+    op: &mut PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+) -> PlanServiceResult<AnalyzedPlan> {
+    analyze_graph_with_operation_observed(op, graph, metrics, None, None).await
 }
 
 /// Runs the analysis-only schedule on `plan`, returning the analyzed plan, origin map, and
@@ -249,21 +277,23 @@ where
     let mut analyzed_graph: Option<String> = None;
     let mut steps: Vec<(PlanningStep, String)> = Vec::new();
     let mut metrics = PlanningMetrics::default();
+    let mut step_cb = |step: &PlanningStep, current_graph: &PlanGraph| {
+        if options.capture_analyzed && step.rule == "CheckTypes" && step.scope.0 == 0 {
+            analyzed_graph = Some(render_graph(current_graph));
+        }
+        if options.record_steps {
+            steps.push((step.clone(), render_graph(current_graph)));
+        }
+    };
+    let observer: Option<StepObserver<'_, '_>> = if observable { Some(&mut step_cb) } else { None };
     let output = drive_schedule_observed(
         &mut op,
         &origins,
         ScheduleMode::Compile,
-        observable,
         graph,
         &mut metrics,
-        &mut |step, current_graph| {
-            if options.capture_analyzed && step.rule == "CheckTypes" {
-                analyzed_graph = Some(render_graph(current_graph));
-            }
-            if options.record_steps {
-                steps.push((step.clone(), render_graph(current_graph)));
-            }
-        },
+        None,
+        observer,
     )
     .await?;
     let compiled = finalize_compiled_plan(op, origins, output).await?;
@@ -287,24 +317,38 @@ pub(crate) async fn compile_graph_with_operation(
 }
 
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`,
-/// accumulating external request metrics into `metrics`.
-pub(crate) async fn compile_graph_with_operation_metrics(
+/// accumulating external request metrics into `metrics` and optionally forwarding child steps to
+/// `observer` tagged with `scope_override`.
+pub(crate) async fn compile_graph_with_operation_observed(
     mut op: PlanningOperation,
     origins: OriginMap,
     graph: PlanGraph,
     metrics: &mut PlanningMetrics,
+    scope_override: Option<sail_plan_engine::runtime::ScopeId>,
+    observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<CompiledPlan> {
     let output = drive_schedule_observed(
         &mut op,
         &origins,
         ScheduleMode::Compile,
-        false,
         graph,
         metrics,
-        &mut |_, _| {},
+        scope_override,
+        observer,
     )
     .await?;
     finalize_compiled_plan(op, origins, output).await
+}
+
+/// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`,
+/// accumulating external request metrics into `metrics`.
+pub(crate) async fn compile_graph_with_operation_metrics(
+    op: PlanningOperation,
+    origins: OriginMap,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+) -> PlanServiceResult<CompiledPlan> {
+    compile_graph_with_operation_observed(op, origins, graph, metrics, None, None).await
 }
 
 /// Runs the full compilation schedule on `plan` and returns both the compiled plan and external
@@ -347,35 +391,23 @@ fn drive_schedule<'a>(
 > {
     Box::pin(async move {
         let mut metrics = PlanningMetrics::default();
-        drive_schedule_observed(
-            op,
-            origins,
-            mode,
-            false,
-            graph,
-            &mut metrics,
-            &mut |_, _| {},
-        )
-        .await
+        drive_schedule_observed(op, origins, mode, graph, &mut metrics, None, None).await
     })
 }
 
-fn drive_schedule_observed<'a, F>(
+fn drive_schedule_observed<'a, 'b>(
     op: &'a mut PlanningOperation,
     origins: &'a OriginMap,
     mode: ScheduleMode,
-    observable: bool,
     graph: PlanGraph,
     metrics: &'a mut PlanningMetrics,
-    on_step: &'a mut F,
+    scope_override: Option<sail_plan_engine::runtime::ScopeId>,
+    mut observer: Option<StepObserver<'a, 'b>>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>,
->
-where
-    F: FnMut(&PlanningStep, &PlanGraph) + Send,
-{
+> {
     Box::pin(async move {
-        let mut progress = if observable {
+        let mut progress = if observer.is_some() {
             start_observable(mode, graph)
         } else {
             start(mode, graph)
@@ -383,7 +415,16 @@ where
         loop {
             match progress {
                 PlanningProgress::Advanced { state, step } => {
-                    on_step(&step, state.graph());
+                    if let Some(cb) = observer.as_deref_mut() {
+                        let effective_step = match scope_override {
+                            Some(parent_scope) if step.scope.0 == 0 => PlanningStep {
+                                scope: parent_scope,
+                                rule: step.rule,
+                            },
+                            _ => step,
+                        };
+                        cb(&effective_step, state.graph());
+                    }
                     progress = advance(state);
                 }
                 PlanningProgress::Suspended {
@@ -394,7 +435,8 @@ where
                     for scope in retired_scopes {
                         op.retire_scope(scope.0);
                     }
-                    let responses = fulfill_requests(op, requests, metrics).await?;
+                    let responses =
+                        fulfill_requests(op, requests, metrics, observer.as_deref_mut()).await?;
                     progress = resume(state, responses);
                 }
                 PlanningProgress::Complete(output) => return Ok(output),
@@ -410,6 +452,7 @@ async fn fulfill_requests(
     op: &mut PlanningOperation,
     requests: Vec<Request>,
     metrics: &mut PlanningMetrics,
+    mut observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<Vec<Response>> {
     // Validate native DML targets and policy before resolving target/source scan relations in the
     // same batch so invalid DML targets (e.g., views or disallowed store assignment policy) report
@@ -453,7 +496,14 @@ async fn fulfill_requests(
             }
             RequestPayload::ResolvePivot(pivot_request) => {
                 metrics.pivot_requests += 1;
-                let resolved = resolve_pivot_request(op, pivot_request, metrics).await?;
+                let resolved = resolve_pivot_request(
+                    op,
+                    request.scope,
+                    pivot_request,
+                    metrics,
+                    observer.as_deref_mut(),
+                )
+                .await?;
                 ResponsePayload::PivotResolved(resolved)
             }
             RequestPayload::BindFunction(function_request) => {
@@ -627,119 +677,222 @@ async fn qualify_write_target_in_plan(
     Some(cloned)
 }
 
-/// Resolves `spec::Expr::DefaultColumnValue` inside `INSERT INTO ... VALUES` / `Project` inputs
-/// against the target table column defaults using the operation snapshot before translation.
-async fn resolve_insert_defaults_in_plan(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    eval_context: &EvaluationContext,
-    plan: &spec::Plan,
-) -> PlanServiceResult<Option<spec::Plan>> {
-    let spec::Plan::Command(cmd) = plan else {
-        return Ok(None);
-    };
-    let spec::CommandNode::InsertInto {
-        input,
-        table,
-        mode,
-        partition,
-        ..
-    } = &cmd.node
-    else {
-        return Ok(None);
-    };
-    if !query_plan_has_default_value(input) {
-        return Ok(None);
-    }
+/// Resolves `ExpressionKind::DefaultColumnValue` nodes directly inside the translated `PlanGraph`
+/// for `INSERT INTO` commands against target table column defaults using the operation snapshot.
+async fn resolve_insert_defaults_in_graph(
+    op: &mut PlanningOperation,
+    mut graph: PlanGraph,
+    mut origins: OriginMap,
+    table: &spec::ObjectName,
+    mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     let parts: Vec<String> = table
         .parts()
         .iter()
         .map(|p| p.as_ref().to_string())
         .collect();
-    let qualified_table = eval_context
+    let qualified_table = op
+        .eval_context
         .qualify_object_name(&parts)
         .map(spec::ObjectName::from)
         .unwrap_or_else(|| table.clone());
     let target_columns =
-        crate::services::lookup_insert_target_columns(context, config, &qualified_table).await;
-    let mut cloned = plan.clone();
-    if let spec::Plan::Command(ref mut cloned_cmd) = cloned
-        && let spec::CommandNode::InsertInto { ref mut input, .. } = cloned_cmd.node
-    {
-        replace_defaults_in_query_plan(
-            input,
-            &target_columns,
-            mode,
-            partition,
-            config.case_sensitive,
-        )?;
+        crate::services::lookup_insert_target_columns(&op.context, &op.config, &qualified_table)
+            .await;
+
+    let root_input = match graph.root() {
+        PlanRoot::Command(cmd_id) => match graph.command(cmd_id).map(|c| &c.kind) {
+            Some(CommandKind::Action { inputs, .. }) => inputs.first().copied(),
+            _ => None,
+        },
+        PlanRoot::Relation(rel_id) => Some(rel_id),
+    };
+    let Some(start_rel) = root_input else {
+        return Ok((graph, origins));
+    };
+
+    let mut stack = vec![start_rel];
+    let mut visited = vec![false; graph.relations().len()];
+    while let Some(rel_id) = stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let kind_snapshot = graph.relation(rel_id).map(|r| r.kind.clone());
+        let Some(kind) = kind_snapshot else {
+            continue;
+        };
+        match kind {
+            RelationKind::Values(mut values) => {
+                let mut modified = false;
+                for row in &mut values.rows {
+                    for (slot_idx, expr_id) in row.iter_mut().enumerate() {
+                        if graph_expr_contains_default(&graph, *expr_id) {
+                            if !graph_expr_is_standalone_default(&graph, *expr_id) {
+                                return Err(PlanServiceError::InvalidInput(
+                                    "DEFAULT must be a standalone INSERT value".to_string(),
+                                ));
+                            }
+                            let target = map_slot_to_target_column(
+                                slot_idx,
+                                &target_columns,
+                                mode,
+                                partition,
+                                op.config.case_sensitive,
+                            );
+                            let default_spec = resolve_target_default_expr(target)?;
+                            let (next_graph, next_origins, new_expr_id) =
+                                crate::migration::translate_expr_into_graph(
+                                    graph,
+                                    origins,
+                                    &mut op.catalog_state,
+                                    &default_spec,
+                                    None,
+                                )?;
+                            graph = next_graph;
+                            origins = next_origins;
+                            *expr_id = new_expr_id;
+                            modified = true;
+                        }
+                    }
+                }
+                if modified && let Some(rel) = graph.relation_mut(rel_id) {
+                    rel.kind = RelationKind::Values(values);
+                }
+            }
+            RelationKind::Project(mut project) => {
+                let mut modified = false;
+                for (slot_idx, item) in project.items.iter_mut().enumerate() {
+                    if let sail_plan_core::graph::SelectItem::Expression { expression, .. } = item
+                        && graph_expr_contains_default(&graph, *expression)
+                    {
+                        if !graph_expr_is_standalone_default(&graph, *expression) {
+                            return Err(PlanServiceError::InvalidInput(
+                                "DEFAULT must be a standalone INSERT value".to_string(),
+                            ));
+                        }
+                        let target = map_slot_to_target_column(
+                            slot_idx,
+                            &target_columns,
+                            mode,
+                            partition,
+                            op.config.case_sensitive,
+                        );
+                        let default_spec = resolve_target_default_expr(target)?;
+                        let (next_graph, next_origins, new_expr_id) =
+                            crate::migration::translate_expr_into_graph(
+                                graph,
+                                origins,
+                                &mut op.catalog_state,
+                                &default_spec,
+                                None,
+                            )?;
+                        graph = next_graph;
+                        origins = next_origins;
+                        *expression = replace_standalone_default_in_graph(
+                            &mut graph,
+                            *expression,
+                            new_expr_id,
+                        )?;
+                        modified = true;
+                    }
+                }
+                if modified && let Some(rel) = graph.relation_mut(rel_id) {
+                    rel.kind = RelationKind::Project(project.clone());
+                }
+                stack.push(project.input);
+            }
+            RelationKind::SubqueryAlias(s) => stack.push(s.input),
+            RelationKind::Limit(l) => stack.push(l.input),
+            RelationKind::Sort(s) => stack.push(s.input),
+            RelationKind::Filter(f) => stack.push(f.input),
+            RelationKind::SetOperation(s) => {
+                stack.push(s.left);
+                stack.push(s.right);
+            }
+            _ => {}
+        }
     }
-    Ok(Some(cloned))
+    Ok((graph, origins))
 }
 
-fn query_plan_has_default_value(plan: &spec::QueryPlan) -> bool {
-    match &plan.node {
-        spec::QueryNode::Values(rows) => rows
-            .iter()
-            .any(|row| row.iter().any(expr_has_default_value)),
-        spec::QueryNode::Project { input, expressions } => {
-            expressions.iter().any(expr_has_default_value)
-                || input.as_deref().is_some_and(query_plan_has_default_value)
+fn graph_expr_contains_default(
+    graph: &PlanGraph,
+    root: sail_plan_core::graph::ExpressionId,
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
         }
-        spec::QueryNode::SubqueryAlias { input, .. }
-        | spec::QueryNode::Limit { input, .. }
-        | spec::QueryNode::Sort { input, .. }
-        | spec::QueryNode::Filter { input, .. } => query_plan_has_default_value(input),
-        spec::QueryNode::SetOperation(op) => {
-            query_plan_has_default_value(&op.left) || query_plan_has_default_value(&op.right)
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        if matches!(expr.kind, ExpressionKind::DefaultColumnValue) {
+            return true;
         }
-        _ => false,
+        expr.push_children(&mut stack);
+    }
+    false
+}
+
+fn graph_expr_is_standalone_default(
+    graph: &PlanGraph,
+    mut cur: sail_plan_core::graph::ExpressionId,
+) -> bool {
+    let mut visited = vec![false; graph.expressions().len()];
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(cur) else {
+            return false;
+        };
+        match &expr.kind {
+            ExpressionKind::DefaultColumnValue => return true,
+            ExpressionKind::Alias(a) => cur = a.expression,
+            ExpressionKind::Cast(c) => cur = c.expression,
+            _ => return false,
+        }
     }
 }
 
-fn expr_is_standalone_default(expr: &spec::Expr) -> bool {
-    match expr {
-        spec::Expr::DefaultColumnValue => true,
-        spec::Expr::Alias { expr, .. } | spec::Expr::Cast { expr, .. } => {
-            expr_is_standalone_default(expr)
+fn replace_standalone_default_in_graph(
+    graph: &mut PlanGraph,
+    root: sail_plan_core::graph::ExpressionId,
+    replacement: sail_plan_core::graph::ExpressionId,
+) -> PlanServiceResult<sail_plan_core::graph::ExpressionId> {
+    let Some(expr) = graph.expression(root).cloned() else {
+        return Ok(replacement);
+    };
+    match expr.kind {
+        ExpressionKind::DefaultColumnValue => Ok(replacement),
+        ExpressionKind::Alias(mut a) => {
+            a.expression = replace_standalone_default_in_graph(graph, a.expression, replacement)?;
+            Ok(graph
+                .add_expression(sail_plan_core::graph::Expression::new(
+                    ExpressionKind::Alias(a),
+                    expr.origin,
+                ))
+                .map_err(sail_plan_backend::error::PlanBackendError::from)?)
         }
-        _ => false,
-    }
-}
-
-fn expr_has_default_value(expr: &spec::Expr) -> bool {
-    match expr {
-        spec::Expr::DefaultColumnValue => true,
-        spec::Expr::Alias { expr, .. }
-        | spec::Expr::Cast { expr, .. }
-        | spec::Expr::IsNull(expr)
-        | spec::Expr::IsNotNull(expr)
-        | spec::Expr::IsTrue(expr)
-        | spec::Expr::IsNotTrue(expr)
-        | spec::Expr::IsFalse(expr)
-        | spec::Expr::IsNotFalse(expr)
-        | spec::Expr::IsUnknown(expr)
-        | spec::Expr::IsNotUnknown(expr) => expr_has_default_value(expr),
-        spec::Expr::UnresolvedFunction(f) => f.arguments.iter().any(expr_has_default_value),
-        spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            expr_has_default_value(child) || expr_has_default_value(extraction)
+        ExpressionKind::Cast(mut c) => {
+            c.expression = replace_standalone_default_in_graph(graph, c.expression, replacement)?;
+            Ok(graph
+                .add_expression(sail_plan_core::graph::Expression::new(
+                    ExpressionKind::Cast(c),
+                    expr.origin,
+                ))
+                .map_err(sail_plan_backend::error::PlanBackendError::from)?)
         }
-        spec::Expr::InList { expr, list, .. } => {
-            expr_has_default_value(expr) || list.iter().any(expr_has_default_value)
-        }
-        spec::Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_default_value(expr)
-                || expr_has_default_value(low)
-                || expr_has_default_value(high)
-        }
-        spec::Expr::IsDistinctFrom { left, right }
-        | spec::Expr::IsNotDistinctFrom { left, right } => {
-            expr_has_default_value(left) || expr_has_default_value(right)
-        }
-        spec::Expr::LambdaFunction { function, .. } => expr_has_default_value(function),
-        _ => false,
+        _ => Ok(replacement),
     }
 }
 
@@ -812,7 +965,7 @@ pub(crate) fn scalar_value_to_spec_expr(
                 named_arguments: Vec::new(),
                 is_distinct: false,
                 is_user_defined_function: false,
-                is_internal: None,
+                is_internal: Some(true),
                 ignore_nulls: None,
                 filter: None,
                 order_by: None,
@@ -832,7 +985,7 @@ pub(crate) fn scalar_value_to_spec_expr(
                 named_arguments: Vec::new(),
                 is_distinct: false,
                 is_user_defined_function: false,
-                is_internal: None,
+                is_internal: Some(true),
                 ignore_nulls: None,
                 filter: None,
                 order_by: None,
@@ -907,100 +1060,5 @@ fn map_slot_to_target_column<'a>(
                     .collect();
             non_static.get(slot_idx).copied()
         }
-    }
-}
-
-fn replace_defaults_in_query_plan(
-    plan: &mut spec::QueryPlan,
-    target_columns: &[sail_common_datafusion::catalog::TableColumnStatus],
-    mode: &spec::InsertMode,
-    partition: &[(spec::Identifier, Option<spec::Expr>)],
-    case_sensitive: bool,
-) -> PlanServiceResult<()> {
-    match &mut plan.node {
-        spec::QueryNode::Values(rows) => {
-            for row in rows.iter_mut() {
-                for (slot_idx, expr) in row.iter_mut().enumerate() {
-                    if expr_has_default_value(expr) {
-                        if !expr_is_standalone_default(expr) {
-                            return Err(PlanServiceError::InvalidInput(
-                                "DEFAULT must be a standalone INSERT value".to_string(),
-                            ));
-                        }
-                        let target = map_slot_to_target_column(
-                            slot_idx,
-                            target_columns,
-                            mode,
-                            partition,
-                            case_sensitive,
-                        );
-                        *expr = resolve_target_default_expr(target)?;
-                    }
-                }
-            }
-        }
-        spec::QueryNode::Project { input, expressions } => {
-            for (slot_idx, expr) in expressions.iter_mut().enumerate() {
-                if expr_has_default_value(expr) {
-                    if !expr_is_standalone_default(expr) {
-                        return Err(PlanServiceError::InvalidInput(
-                            "DEFAULT must be a standalone INSERT value".to_string(),
-                        ));
-                    }
-                    let target = map_slot_to_target_column(
-                        slot_idx,
-                        target_columns,
-                        mode,
-                        partition,
-                        case_sensitive,
-                    );
-                    let replacement = resolve_target_default_expr(target)?;
-                    replace_default_in_expr(expr, replacement);
-                }
-            }
-            if let Some(child) = input.as_deref_mut() {
-                replace_defaults_in_query_plan(
-                    child,
-                    target_columns,
-                    mode,
-                    partition,
-                    case_sensitive,
-                )?;
-            }
-        }
-        spec::QueryNode::SubqueryAlias { input, .. }
-        | spec::QueryNode::Limit { input, .. }
-        | spec::QueryNode::Sort { input, .. }
-        | spec::QueryNode::Filter { input, .. } => {
-            replace_defaults_in_query_plan(input, target_columns, mode, partition, case_sensitive)?;
-        }
-        spec::QueryNode::SetOperation(op) => {
-            replace_defaults_in_query_plan(
-                &mut op.left,
-                target_columns,
-                mode,
-                partition,
-                case_sensitive,
-            )?;
-            replace_defaults_in_query_plan(
-                &mut op.right,
-                target_columns,
-                mode,
-                partition,
-                case_sensitive,
-            )?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn replace_default_in_expr(expr: &mut spec::Expr, replacement: spec::Expr) {
-    match expr {
-        spec::Expr::DefaultColumnValue => *expr = replacement,
-        spec::Expr::Alias { expr: inner, .. } | spec::Expr::Cast { expr: inner, .. } => {
-            replace_default_in_expr(inner, replacement);
-        }
-        _ => {}
     }
 }

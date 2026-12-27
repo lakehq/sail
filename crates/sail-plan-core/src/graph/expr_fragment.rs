@@ -242,9 +242,47 @@ impl ExpressionFragment {
         };
         fn_valid
             && are_call_args_valid(&self.symbols, call.arguments.as_slice(), max_expr_rank)
+            && are_opt_typed_values_valid(
+                self.data_types.len(),
+                self.values.len(),
+                call.argument_constants.as_slice(),
+            )
             && opt_expr_below(call.filter, max_expr_rank)
             && are_sort_orders_below(call.order_by.as_slice(), max_expr_rank)
     }
+}
+
+fn is_opt_typed_value_valid(
+    type_count: usize,
+    value_count: usize,
+    opt: &Option<TypedValue>,
+) -> bool {
+    match opt {
+        Some(tv) => {
+            let dt_ok = (tv.data_type.0 as usize) < type_count;
+            let val_ok = match tv.value {
+                Some(vid) => (vid.0 as usize) < value_count,
+                None => true,
+            };
+            dt_ok && val_ok
+        }
+        None => true,
+    }
+}
+
+fn are_opt_typed_values_valid(
+    type_count: usize,
+    value_count: usize,
+    values: &[Option<TypedValue>],
+) -> bool {
+    let mut i = 0usize;
+    while i < values.len() {
+        if !is_opt_typed_value_valid(type_count, value_count, &values[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Compact local table builder for copying selected `Field` and `TypedValue` descriptors
@@ -1839,10 +1877,16 @@ fn copy_expression_kind_into_fragment(
                 expr_map,
                 origin,
             )?;
+            let argument_constants = copy_opt_typed_values_into_fragment(
+                graph,
+                tables,
+                call.argument_constants.as_slice(),
+            )?;
             Ok(ExpressionKind::FunctionCall(FunctionCall {
                 site: call.site,
                 function,
                 arguments,
+                argument_constants,
                 is_distinct: call.is_distinct,
                 ignore_nulls: call.ignore_nulls,
                 filter: map_opt_expr_id(expr_map, call.filter, origin)?,
@@ -2496,10 +2540,13 @@ fn import_fragment_expression_kind(
             };
             let arguments =
                 import_call_args(call.arguments.as_slice(), symbol_map, expr_map, origin)?;
+            let argument_constants =
+                import_opt_typed_values(call.argument_constants.as_slice(), type_map, value_map)?;
             Ok(ExpressionKind::FunctionCall(FunctionCall {
                 site,
                 function,
                 arguments,
+                argument_constants,
                 is_distinct: call.is_distinct,
                 ignore_nulls: call.ignore_nulls,
                 filter: map_opt_expr_id(expr_map, call.filter, origin)?,
@@ -2609,4 +2656,70 @@ fn import_fragment_expression_kind(
         | ExpressionKind::TableArgument { .. }
         | ExpressionKind::SubqueryRef { .. } => Err(PlanError::InvalidFragment { origin }),
     }
+}
+
+fn copy_opt_typed_value_into_fragment(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    opt: &Option<TypedValue>,
+) -> PlanResult<Option<TypedValue>> {
+    match opt {
+        Some(tv) => Ok(Some(tables.copy_typed_value(
+            &graph.symbols,
+            graph.data_types.as_slice(),
+            &graph.values,
+            *tv,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn copy_opt_typed_values_into_fragment(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    values: &[Option<TypedValue>],
+) -> PlanResult<Vec<Option<TypedValue>>> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut i = 0usize;
+    while i < values.len() {
+        out.push(copy_opt_typed_value_into_fragment(
+            graph, tables, &values[i],
+        )?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn import_opt_typed_value(
+    opt: &Option<TypedValue>,
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Option<TypedValue>> {
+    match opt {
+        Some(tv) => {
+            let value = match tv.value {
+                Some(vid) => Some(require_val(value_map, vid)?),
+                None => None,
+            };
+            Ok(Some(TypedValue {
+                data_type: require_dt(type_map, tv.data_type)?,
+                value,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn import_opt_typed_values(
+    values: &[Option<TypedValue>],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<Option<TypedValue>>> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut i = 0usize;
+    while i < values.len() {
+        out.push(import_opt_typed_value(&values[i], type_map, value_map)?);
+        i += 1;
+    }
+    Ok(out)
 }

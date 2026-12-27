@@ -916,6 +916,7 @@ fn remap_expression(
                 site: call.site,
                 function,
                 arguments,
+                argument_constants: call.argument_constants.clone(),
                 is_distinct: call.is_distinct,
                 ignore_nulls: call.ignore_nulls,
                 filter: remap_optional_expression(call.filter, expression_map)?,

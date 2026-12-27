@@ -585,6 +585,10 @@ impl ExecutionLease {
                      plan belongs to operation {plan_op}"
                 )));
             }
+        } else if self.has_any_resources() {
+            return Err(PlanBackendError::Admission(
+                "execution lease with resources is missing operation provenance".to_string(),
+            ));
         }
         Ok(())
     }

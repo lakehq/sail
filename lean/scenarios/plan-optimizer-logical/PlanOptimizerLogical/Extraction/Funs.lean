@@ -631,7 +631,7 @@ def logical.helpers.remap_relation_children
       graph1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 355:4-359:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 356:4-360:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_expr_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -664,7 +664,7 @@ def logical.helpers.remap_expr_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 355:4-359:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 356:4-360:1 -/
 @[rust_loop]
 def logical.helpers.remap_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -680,7 +680,7 @@ def logical.helpers.remap_expr_list_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 349:0-359:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 350:0-360:1 -/
 def logical.helpers.remap_expr_list
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -697,7 +697,7 @@ def logical.helpers.remap_expr_list
   logical.helpers.remap_expr_list_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 445:4-449:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 446:4-450:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_grouping_sets_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -731,7 +731,7 @@ def logical.helpers.remap_grouping_sets_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 445:4-449:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 446:4-450:1 -/
 @[rust_loop]
 def logical.helpers.remap_grouping_sets_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -748,7 +748,7 @@ def logical.helpers.remap_grouping_sets_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 439:0-449:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 440:0-450:1 -/
 def logical.helpers.remap_grouping_sets
   (sets : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -766,7 +766,7 @@ def logical.helpers.remap_grouping_sets
   logical.helpers.remap_grouping_sets_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_boundary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 420:0-437:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 421:0-438:1 -/
 def logical.helpers.remap_window_boundary
   (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -825,7 +825,7 @@ def logical.helpers.remap_window_boundary
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_frame]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 405:0-418:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 406:0-419:1 -/
 def logical.helpers.remap_window_frame
   (frame : core.option.Option sail_plan_core.graph.expression.WindowFrame)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -858,7 +858,7 @@ def logical.helpers.remap_window_frame
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 393:4-403:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 394:4-404:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_sort_orders_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -892,7 +892,7 @@ def logical.helpers.remap_sort_orders_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 393:4-403:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 394:4-404:1 -/
 @[rust_loop]
 def logical.helpers.remap_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -909,7 +909,7 @@ def logical.helpers.remap_sort_orders_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 387:0-403:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 388:0-404:1 -/
 def logical.helpers.remap_sort_orders
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -927,7 +927,7 @@ def logical.helpers.remap_sort_orders
   logical.helpers.remap_sort_orders_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 378:4-385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 379:4-386:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_case_branches_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -980,7 +980,7 @@ def logical.helpers.remap_case_branches_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 378:4-385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 379:4-386:1 -/
 @[rust_loop]
 def logical.helpers.remap_case_branches_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -999,7 +999,7 @@ def logical.helpers.remap_case_branches_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 372:0-385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 373:0-386:1 -/
 def logical.helpers.remap_case_branches
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -1019,7 +1019,7 @@ def logical.helpers.remap_case_branches
   logical.helpers.remap_case_branches_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_opt_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 361:0-370:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 362:0-371:1 -/
 def logical.helpers.remap_opt_expr
   (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1044,7 +1044,7 @@ def logical.helpers.remap_opt_expr
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression_kind]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 186:0-332:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 186:0-333:1 -/
 def logical.helpers.rebuild_analyzed_expression_kind
   (kind : sail_plan_core.graph.expression.ExpressionKind)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1472,7 +1472,7 @@ def logical.helpers.rebuild_analyzed_expression_kind
       (sail_plan_core.error.PlanError.ConstraintViolation origin))
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 334:0-347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 335:0-348:1 -/
 def logical.helpers.rebuild_analyzed_expression
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.expression.Expression)

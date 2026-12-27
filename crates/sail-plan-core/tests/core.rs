@@ -602,6 +602,7 @@ fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanE
         site: SiteId(0),
         function: Deferred::Ready(fn_id),
         arguments: vec![],
+        argument_constants: vec![],
         is_distinct: false,
         ignore_nulls: None,
         filter: None,

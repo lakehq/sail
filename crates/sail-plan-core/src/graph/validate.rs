@@ -180,6 +180,24 @@ impl PlanGraph {
         }
     }
 
+    fn is_optional_typed_value_valid(&self, opt: &Option<TypedValue>) -> bool {
+        match opt {
+            Some(tv) => self.is_valid_typed_value(tv),
+            None => true,
+        }
+    }
+
+    pub(crate) fn are_optional_typed_values_valid(&self, values: &[Option<TypedValue>]) -> bool {
+        let mut i = 0usize;
+        while i < values.len() {
+            if !self.is_optional_typed_value_valid(&values[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     pub(crate) fn are_expression_edges_valid(
         &self,
         expression: &Expression,
@@ -274,6 +292,7 @@ impl PlanGraph {
                     && filter_valid
                     && self.are_sort_orders_below(call.order_by.as_slice(), max_expression_rank)
                     && self.are_call_arguments_valid(call.arguments.as_slice(), max_expression_rank)
+                    && self.are_optional_typed_values_valid(call.argument_constants.as_slice())
             }
             ExpressionKind::Window(window) => {
                 (window.function.0 as usize) < max_expression_rank

@@ -95,36 +95,50 @@ impl SailFlightSqlService {
             .execution
             .time_zone
             .clone();
-        let config = match time_zone {
+        let config = match &time_zone {
             Some(time_zone) => {
                 Arc::new((*config).clone().with_session_timezone(time_zone.as_str()))
             }
             None => config,
         };
-        let plan = match Planner::from_context(&ctx).as_ref() {
-            Planner::Legacy => {
-                resolve_and_execute_plan(&ctx, config, plan)
-                    .await
-                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
-                    .0
-            }
-            Planner::Unified(unified) => unified
-                .build_physical_plan(&ctx, &plan)
-                .await
-                .map_err(|e| Status::internal(format!("plan error: {e}")))?,
-        };
-        let schema = plan.schema();
-        let service = ctx
-            .extension::<JobService>()
-            .map_err(|e| Status::internal(format!("job service not found: {e}")))?;
         let session = ctx
             .extension::<FlightSession>()
             .map_err(|e| Status::internal(format!("session not found: {e}")))?;
-        let stream = service
-            .runner()
-            .execute(&ctx, plan)
-            .await
-            .map_err(|e| Status::internal(format!("execution error: {e}")))?;
+        let (schema, stream) = match Planner::from_context(&ctx).as_ref() {
+            Planner::Legacy => {
+                let plan = resolve_and_execute_plan(&ctx, config, plan)
+                    .await
+                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
+                    .0;
+                let schema = plan.schema();
+                let service = ctx
+                    .extension::<JobService>()
+                    .map_err(|e| Status::internal(format!("job service not found: {e}")))?;
+                let stream = service
+                    .runner()
+                    .execute(&ctx, plan)
+                    .await
+                    .map_err(|e| Status::internal(format!("execution error: {e}")))?;
+                (schema, stream)
+            }
+            Planner::Unified(unified) => {
+                let mut unified_config =
+                    sail_session::unified_planner::ServicePlanConfig::from_session(&ctx);
+                if let Some(tz) = &time_zone {
+                    unified_config.session_timezone = tz.as_str().to_string();
+                }
+                let built = unified
+                    .build_physical_plan_with_placement_and_config(&ctx, &unified_config, &plan)
+                    .await
+                    .map_err(|e| Status::internal(format!("plan error: {e}")))?;
+                let schema = built.plan.schema();
+                let stream = unified
+                    .execute_built_plan(&ctx, built)
+                    .await
+                    .map_err(|e| Status::internal(format!("execution error: {e}")))?;
+                (schema, stream)
+            }
+        };
 
         let stream: SendableRecordBatchStream = if let Some(metrics) = metrics {
             Box::pin(MetricsRecordingStream::new(

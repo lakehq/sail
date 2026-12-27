@@ -2899,3 +2899,290 @@ async fn date_arithmetic_keeps_internal_cast_private_while_coalesce_hoists_coerc
 
     Ok(())
 }
+
+#[tokio::test]
+async fn computed_constant_arguments_carried_from_binding_and_ansi_errors_preserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::{Float64Array, Int32Array, StructArray};
+    use datafusion::physical_plan::collect;
+    use sail_plan_service::execute::build_physical_plan_with_placement;
+
+    let session = create_test_context()?;
+    let ansi_config = ServicePlanConfig {
+        ansi_mode: true,
+        ..Default::default()
+    };
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // Non-literal constant expressions (`1 - 2` and `lower('A')`) are evaluated during binding
+    // and carried forward on the bound call so backend construction performs no evaluation.
+    let round_query = parse_sql(
+        "SELECT round(CAST(123.45 AS DOUBLE), 1 - 2) AS r, named_struct(lower('A'), 7) AS s",
+    )?;
+    let built = build_physical_plan_with_placement(
+        &session,
+        &ansi_config,
+        Arc::clone(&kernels),
+        &round_query,
+    )
+    .await?;
+    let batches = collect(built.plan, session.task_ctx()).await?;
+    let r = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or("expected float64")?;
+    assert!((r.value(0) - 120.0).abs() < 1e-6);
+    let s = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or("expected struct")?;
+    assert_eq!(s.column_names(), vec!["a"]);
+
+    // Unreachable ANSI cast error inside a lazy conditional branch must not fail planning or run.
+    let lazy_query = parse_sql("SELECT if(false, cast('bad' as int), 7) AS v")?;
+    let built = build_physical_plan_with_placement(
+        &session,
+        &ansi_config,
+        Arc::clone(&kernels),
+        &lazy_query,
+    )
+    .await?;
+    let batches = collect(built.plan, session.task_ctx()).await?;
+    let v = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32")?;
+    assert_eq!(v.value(0), 7);
+
+    // Failing ANSI cast inside a required constant argument must preserve the cast diagnostic.
+    let bad_const = parse_sql("SELECT sha2('hello', cast('bad' as int)) AS h")?;
+    let err = build_physical_plan_with_placement(
+        &session,
+        &ansi_config,
+        Arc::clone(&kernels),
+        &bad_const,
+    )
+    .await
+    .err()
+    .ok_or("expected failing ANSI cast error")?;
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("cast") || msg.contains("int") || msg.contains("bad"),
+        "expected original cast diagnostic, got: {err}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn nonempty_lease_without_operation_provenance_is_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_backend::registry::{
+        BoundFunctionImplementation, ReachableResources, ResourceRegistry,
+    };
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let plan = parse_sql("SELECT 1 AS x")?;
+    let compiled =
+        sail_plan_service::compile::compile_spec(&session, &config, Arc::clone(&kernels), &plan)
+            .await?;
+
+    // Construct a nonempty lease without operation provenance via `ResourceRegistry::new()`.
+    let mut unowned_registry = ResourceRegistry::new();
+    let udf = datafusion_expr::create_udf(
+        "unowned_udf",
+        vec![arrow_schema::DataType::Int32],
+        arrow_schema::DataType::Int32,
+        datafusion_expr::Volatility::Immutable,
+        Arc::new(|args| Ok(args[0].clone())),
+    );
+    let bound_id = unowned_registry
+        .register_bound_function(0, BoundFunctionImplementation::Scalar(Arc::new(udf)));
+    let mut reachable = ReachableResources::default();
+    reachable.bound_functions.insert(bound_id);
+    let unowned_lease = unowned_registry.into_execution_lease(&reachable)?;
+    assert!(unowned_lease.operation_id().is_none());
+    assert!(unowned_lease.has_any_resources());
+
+    let err = unowned_lease
+        .validate_provenance(compiled.graph())
+        .err()
+        .ok_or("expected nonempty lease without provenance to be rejected")?;
+    assert!(
+        err.to_string().contains("missing operation provenance"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn observed_pivot_records_child_scope_steps_with_identical_request_counts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_service::compile::{
+        ExplainObservationOptions, compile_spec_observed_with_operation, compile_spec_with_metrics,
+    };
+    use sail_plan_service::operation::PlanningOperation;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let pivot_sql = parse_sql(
+        "SELECT * FROM (SELECT k, g, v FROM VALUES ('a', 1, 10), ('b', 1, 20) AS t(k, g, v)) \
+         PIVOT (SUM(v) FOR k IN ('a', 'b'))",
+    )?;
+
+    let (_, ordinary_metrics) =
+        compile_spec_with_metrics(&session, &config, Arc::clone(&kernels), &pivot_sql).await?;
+
+    let op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let observed = compile_spec_observed_with_operation(
+        op,
+        &pivot_sql,
+        ExplainObservationOptions {
+            capture_input: true,
+            capture_analyzed: true,
+            record_steps: true,
+        },
+        |_| String::new(),
+    )
+    .await?;
+
+    assert!(observed.analyzed_graph.is_some());
+    assert_eq!(observed.metrics, ordinary_metrics);
+    assert!(
+        observed.steps.iter().any(|(step, _)| step.scope.0 > 0),
+        "expected observed pivot compilation to record nested child-scope steps"
+    );
+    assert!(
+        observed.steps.iter().any(|(step, _)| step.scope.0 == 0),
+        "expected observed pivot compilation to record top-level steps"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn reusable_temp_view_plan_graph_preserves_replacement_and_local_id_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::physical_plan::collect;
+    use sail_plan_service::execute::build_physical_plan_with_placement;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. View replacement preserves outer view definition while updating inner view.
+    for sql in [
+        "CREATE TEMP VIEW v_inner AS SELECT 10 AS x",
+        "CREATE TEMP VIEW v_outer AS SELECT x + 5 AS y FROM v_inner",
+        "CREATE OR REPLACE TEMP VIEW v_inner AS SELECT 99 AS x",
+    ] {
+        let cmd = parse_sql(sql)?;
+        let built =
+            build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &cmd)
+                .await?;
+        let _ = collect(built.plan, session.task_ctx()).await?;
+    }
+
+    let query =
+        parse_sql("SELECT (SELECT y FROM v_outer) AS outer_y, (SELECT x FROM v_inner) AS inner_x")?;
+    let built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &query).await?;
+    let batches = collect(built.plan, session.task_ctx()).await?;
+    let outer_y = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32")?
+        .value(0);
+    let inner_x = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32")?
+        .value(0);
+    assert_eq!(
+        outer_y, 15,
+        "outer view must keep original inner definition"
+    );
+    assert_eq!(inner_x, 99, "replaced inner view must return new value");
+
+    // 2. Two independent temp views backed by LocalRelation payloads (colliding initial IDs)
+    //    must register afresh and remap cleanly when joined in one query.
+    let make_local_ipc = |val: i32| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![val]))],
+        )?;
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut buf, &schema)?;
+            writer.write(&batch)?;
+            writer.finish()?;
+        }
+        Ok(buf)
+    };
+    for (view_name, val) in [("local_v1", 11), ("local_v2", 22)] {
+        let ipc = make_local_ipc(val)?;
+        let local_plan = spec::Plan::Command(spec::CommandPlan::new(
+            spec::CommandNode::CreateTemporaryView {
+                view: spec::Identifier::from(view_name),
+                is_global: false,
+                definition: spec::TemporaryViewDefinition {
+                    input: Box::new(spec::QueryPlan::new(spec::QueryNode::LocalRelation {
+                        data: Some(ipc),
+                        schema: None,
+                    })),
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                },
+            },
+        ));
+        let built = build_physical_plan_with_placement(
+            &session,
+            &config,
+            Arc::clone(&kernels),
+            &local_plan,
+        )
+        .await?;
+        let _ = collect(built.plan, session.task_ctx()).await?;
+    }
+    let join_local =
+        parse_sql("SELECT a.id AS a_id, b.id AS b_id FROM local_v1 a CROSS JOIN local_v2 b")?;
+    let built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &join_local)
+            .await?;
+    let batches = collect(built.plan, session.task_ctx()).await?;
+    let a_id = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32")?
+        .value(0);
+    let b_id = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected int32")?
+        .value(0);
+    assert_eq!((a_id, b_id), (11, 22));
+
+    Ok(())
+}

@@ -1723,6 +1723,8 @@ fn import_function_call(
     graph: &mut PlanGraph,
     call: &FunctionCall,
     symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
     function_map: &[FunctionId],
     expr_map: &[Option<ExpressionId>],
     origin: Origin,
@@ -1743,15 +1745,43 @@ fn import_function_call(
             capabilities: syntax.capabilities,
         }),
     };
+    let argument_constants =
+        remap_opt_typed_values_full(call.argument_constants.as_slice(), type_map, value_map)?;
     Ok(FunctionCall {
         site,
         function,
         arguments: remap_call_args_full(call.arguments.as_slice(), symbol_map, expr_map, origin)?,
+        argument_constants,
         is_distinct: call.is_distinct,
         ignore_nulls: call.ignore_nulls,
         filter: remap_opt_expr(call.filter, expr_map, origin)?,
         order_by: remap_sort_orders_full(call.order_by.as_slice(), expr_map, origin)?,
     })
+}
+
+fn remap_opt_typed_value_full(
+    opt: &Option<TypedValue>,
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Option<TypedValue>> {
+    match opt {
+        Some(tv) => Ok(Some(remap_typed_value(*tv, type_map, value_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_opt_typed_values_full(
+    values: &[Option<TypedValue>],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<Option<TypedValue>>> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut i = 0usize;
+    while i < values.len() {
+        out.push(remap_opt_typed_value_full(&values[i], type_map, value_map)?);
+        i += 1;
+    }
+    Ok(out)
 }
 
 fn remap_grouping_set_expr(
@@ -1903,6 +1933,8 @@ fn import_expression(
                 graph,
                 call,
                 symbol_map,
+                type_map,
+                value_map,
                 function_map,
                 expr_map,
                 origin,

@@ -164,7 +164,7 @@ pub fn build_window_execution_plan(
         let mut argument_fields = Vec::with_capacity(call.arguments.len());
         let mut argument_constants = Vec::with_capacity(call.arguments.len());
         let mut argument_names = Vec::with_capacity(call.arguments.len());
-        for a in &call.arguments {
+        for (arg_idx, a) in call.arguments.iter().enumerate() {
             let arg_node = graph.expression(a.expression).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid window arg {}", a.expression.0))
             })?;
@@ -178,7 +178,10 @@ pub fn build_window_execution_plan(
             argument_fields.push(Arc::new(arrow_field));
             let constant = match &arg_node.kind {
                 ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
-                _ => None,
+                _ => match call.argument_constants.get(arg_idx).and_then(|v| *v) {
+                    Some(tv) => Some(typed_value_to_scalar(graph, tv)?),
+                    None => None,
+                },
             };
             argument_constants.push(constant);
         }

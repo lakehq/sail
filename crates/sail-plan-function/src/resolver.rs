@@ -95,13 +95,16 @@ impl FunctionResolver {
             entry.is_public = true;
         }
 
-        // Apply explicit stability, plan-time foldability, higher-order signature, and visibility.
+        // Apply explicit stability, plan-time foldability, higher-order signature, map shape, and visibility.
         for (name, entry) in &mut resolver.entries {
             let stability = stability_for_builtin(name.as_str());
             entry.stability = stability;
             entry.capabilities.is_volatile = stability == FunctionStability::Volatile;
             entry.capabilities.higher_order_signature =
                 higher_order_signature_for_name(name.as_str());
+            entry.capabilities.produces_map = is_map_producing_builtin(name.as_str());
+            entry.capabilities.preserves_child_map_shape =
+                is_map_passthrough_builtin(name.as_str());
             entry.foldable_at_plan_time = is_foldable_builtin(name.as_str(), stability);
             if INTERNAL_HELPER_NAMES.contains(&name.as_str()) {
                 entry.is_public = false;
@@ -277,6 +280,28 @@ fn higher_order_signature_for_name(name: &str) -> HigherOrderSignature {
         "map_zip_with" => HigherOrderSignature::MapZipWith,
         _ => HigherOrderSignature::None,
     }
+}
+
+fn is_map_producing_builtin(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "map"
+            | "map_from_arrays"
+            | "map_from_entries"
+            | "str_to_map"
+            | "map_concat"
+            | "map_filter"
+            | "transform_keys"
+            | "transform_values"
+            | "map_zip_with"
+    )
+}
+
+fn is_map_passthrough_builtin(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "if" | "iff" | "coalesce" | "ifnull" | "nvl" | "nullif"
+    )
 }
 
 fn stability_for_builtin(canonical: &str) -> FunctionStability {

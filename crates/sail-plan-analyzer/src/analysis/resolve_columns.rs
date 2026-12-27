@@ -4805,6 +4805,7 @@ fn digit_str(d: usize) -> &'static str {
 
 enum TypeFormatWork {
     Type(DataTypeId),
+    ExitType(DataTypeId),
     FieldType(Field),
     Static(&'static str),
     Symbol(SymbolId),
@@ -4840,14 +4841,16 @@ fn is_uuid_field_metadata(graph: &PlanGraph, field: &Field) -> bool {
 #[expect(clippy::single_char_add_str)]
 fn format_spark_sql_type(graph: &PlanGraph, type_id: DataTypeId, out: &mut alloc::string::String) {
     let mut work: Vec<TypeFormatWork> = Vec::new();
+    let mut active = vec![false; graph.data_types().len()];
     work.push(TypeFormatWork::Type(type_id));
-    let mut steps = 0usize;
     while let Some(item) = work.pop() {
-        if steps >= 256 {
-            break;
-        }
-        steps += 1;
         match item {
+            TypeFormatWork::ExitType(dt_id) => {
+                let idx = dt_id.0 as usize;
+                if idx < active.len() {
+                    active[idx] = false;
+                }
+            }
             TypeFormatWork::Static(s) => out.push_str(s),
             TypeFormatWork::Symbol(sym) => {
                 if let Some(s) = graph.symbols().get(sym) {
@@ -4862,9 +4865,15 @@ fn format_spark_sql_type(graph: &PlanGraph, type_id: DataTypeId, out: &mut alloc
                 }
             }
             TypeFormatWork::Type(dt_id) => {
+                let idx = dt_id.0 as usize;
+                if idx >= active.len() || active[idx] {
+                    continue;
+                }
                 let Some(dt) = graph.data_type(dt_id) else {
                     continue;
                 };
+                active[idx] = true;
+                work.push(TypeFormatWork::ExitType(dt_id));
                 match dt {
                     DataType::Null => out.push_str("VOID"),
                     DataType::Boolean => out.push_str("BOOLEAN"),

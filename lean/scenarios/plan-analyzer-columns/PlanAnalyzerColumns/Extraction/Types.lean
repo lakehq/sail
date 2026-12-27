@@ -93,10 +93,13 @@ structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
   allow_dml_default : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::TypeFormatWork]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4806:0-4811:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4806:0-4812:1 -/
 @[discriminant isize]
 inductive analysis.resolve_columns.TypeFormatWork where
 | «Type» :
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.resolve_columns.TypeFormatWork
+| ExitType :
   sail_plan_core.graph.id.DataTypeId →
   analysis.resolve_columns.TypeFormatWork
 | FieldType :

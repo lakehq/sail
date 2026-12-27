@@ -251,6 +251,8 @@ pub struct FunctionInvocationCapabilities {
     pub generator_shape: GeneratorOutputShape,
     pub higher_order_signature: HigherOrderSignature,
     pub is_volatile: bool,
+    pub produces_map: bool,
+    pub preserves_child_map_shape: bool,
     pub target_handle: Option<u32>,
 }
 
@@ -266,6 +268,8 @@ impl FunctionInvocationCapabilities {
             generator_shape: GeneratorOutputShape::None,
             higher_order_signature: HigherOrderSignature::None,
             is_volatile: false,
+            produces_map: false,
+            preserves_child_map_shape: false,
             target_handle: None,
         }
     }
@@ -336,6 +340,7 @@ pub struct FunctionCall {
     pub site: SiteId,
     pub function: Deferred<FunctionId, FunctionSyntax>,
     pub arguments: Vec<CallArgument>,
+    pub argument_constants: Vec<Option<TypedValue>>,
     pub is_distinct: bool,
     pub ignore_nulls: Option<bool>,
     pub filter: Option<ExpressionId>,

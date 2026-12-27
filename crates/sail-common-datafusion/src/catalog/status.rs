@@ -7,7 +7,6 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, SchemaRef};
 use datafusion::datasource::TableProvider;
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
-use sail_common::spec;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::display::PropertyRedactor;
@@ -221,10 +220,11 @@ impl Eq for UnifiedViewCapturedSource {}
 
 /// Stored definition of a temporary or global temporary view.
 ///
-/// The unified planner stores a lazy `spec::Plan` with its analyzed Arrow schema so that
-/// temporary views compose natively into `PlanGraph` without materializing into `MemTable`
-/// or bridging through DataFusion `LogicalPlan`.
-#[derive(Debug, Clone)]
+/// The unified planner stores a portable `PlanGraph` definition and captured resource descriptors
+/// with its analyzed Arrow schema so temporary views compose natively into `PlanGraph` without
+/// materializing into `MemTable`, re-translating `spec::Plan`, or bridging through DataFusion
+/// `LogicalPlan`.
+#[derive(Clone)]
 pub enum TemporaryViewPlan {
     Logical(Arc<LogicalPlan>),
     TableProvider {
@@ -232,10 +232,32 @@ pub enum TemporaryViewPlan {
         provider: Arc<dyn TableProvider>,
     },
     Unified {
-        plan: Arc<spec::Plan>,
+        definition: Arc<dyn std::any::Any + Send + Sync>,
         schema: SchemaRef,
         captured_sources: Vec<UnifiedViewCapturedSource>,
     },
+}
+
+impl std::fmt::Debug for TemporaryViewPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Logical(plan) => f.debug_tuple("Logical").field(plan).finish(),
+            Self::TableProvider { logical, provider } => f
+                .debug_struct("TableProvider")
+                .field("logical", logical)
+                .field("provider", provider)
+                .finish(),
+            Self::Unified {
+                schema,
+                captured_sources,
+                ..
+            } => f
+                .debug_struct("Unified")
+                .field("schema", schema)
+                .field("captured_sources", captured_sources)
+                .finish(),
+        }
+    }
 }
 
 impl PartialEq for TemporaryViewPlan {
@@ -247,16 +269,16 @@ impl PartialEq for TemporaryViewPlan {
             }
             (
                 Self::Unified {
-                    plan: p1,
+                    definition: d1,
                     schema: s1,
                     captured_sources: c1,
                 },
                 Self::Unified {
-                    plan: p2,
+                    definition: d2,
                     schema: s2,
                     captured_sources: c2,
                 },
-            ) => p1 == p2 && s1 == s2 && c1 == c2,
+            ) => Arc::ptr_eq(d1, d2) && s1 == s2 && c1 == c2,
             _ => false,
         }
     }
@@ -289,13 +311,17 @@ impl TemporaryViewPlan {
 
     pub fn as_unified(
         &self,
-    ) -> Option<(&Arc<spec::Plan>, &SchemaRef, &[UnifiedViewCapturedSource])> {
+    ) -> Option<(
+        &Arc<dyn std::any::Any + Send + Sync>,
+        &SchemaRef,
+        &[UnifiedViewCapturedSource],
+    )> {
         match self {
             Self::Unified {
-                plan,
+                definition,
                 schema,
                 captured_sources,
-            } => Some((plan, schema, captured_sources.as_slice())),
+            } => Some((definition, schema, captured_sources.as_slice())),
             _ => None,
         }
     }

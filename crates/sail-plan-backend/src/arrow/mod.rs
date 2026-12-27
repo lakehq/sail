@@ -680,6 +680,9 @@ pub fn typed_value_to_scalar_from_tables(
         (Value::Binary(bytes), arrow_schema::DataType::BinaryView) => {
             Ok(ScalarValue::BinaryView(Some(bytes.clone())))
         }
+        (Value::Binary(bytes), arrow_schema::DataType::FixedSizeBinary(size)) => {
+            Ok(ScalarValue::FixedSizeBinary(*size, Some(bytes.clone())))
+        }
         (Value::Date32(days), arrow_schema::DataType::Date32) => {
             Ok(ScalarValue::Date32(Some(*days)))
         }

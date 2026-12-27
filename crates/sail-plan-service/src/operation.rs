@@ -101,6 +101,33 @@ pub enum DiscoveredFunctionTarget {
     },
 }
 
+/// Portable captured opaque resources bundled with a stored temporary view `PlanGraph` so
+/// each import into a future planning operation registers external resources afresh and remaps
+/// graph-local payload IDs without collisions.
+#[derive(Clone, Default)]
+pub struct CapturedViewResources {
+    pub local_relations: HashMap<String, LocalRelationPayload>,
+    pub inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
+    pub extensions: HashMap<u32, spec::QueryNode>,
+    pub table_functions: HashMap<u32, spec::ReadUdtf>,
+}
+
+impl CapturedViewResources {
+    pub fn is_empty(&self) -> bool {
+        self.local_relations.is_empty()
+            && self.inline_udfs.is_empty()
+            && self.extensions.is_empty()
+            && self.table_functions.is_empty()
+    }
+}
+
+/// Reusable portable definition of a temporary or global temporary view backed by `PlanGraph`.
+#[derive(Clone)]
+pub struct StoredUnifiedView {
+    pub graph: Arc<sail_plan_core::graph::PlanGraph>,
+    pub resources: CapturedViewResources,
+}
+
 /// Operation-scoped catalog lookup cache, scoped creating-session catalog providers, and
 /// operation-wide opaque payload registrations.
 #[derive(Default, Clone)]
@@ -265,6 +292,117 @@ impl CatalogLookupState {
 
     pub fn table_function_payload(&self, id: u32) -> Option<&spec::ReadUdtf> {
         self.table_functions.get(&id)
+    }
+
+    /// Exports portable captured resource payloads referenced by a translated view `PlanGraph`
+    /// so the view can be stored and imported afresh into future operations without ID collisions.
+    pub fn export_captured_resources(&self) -> CapturedViewResources {
+        CapturedViewResources {
+            local_relations: self.local_relations.clone(),
+            inline_udfs: self.inline_udfs.clone(),
+            extensions: self.extensions.clone(),
+            table_functions: self.table_functions.clone(),
+        }
+    }
+
+    /// Registers `resources` afresh into this operation and remaps all graph-local opaque
+    /// resource references (`LocalRelation`, inline UDFs, extensions, and table functions) inside
+    /// `graph` so repeated or nested view imports never collide on local IDs.
+    pub fn import_captured_resources_into_graph(
+        &mut self,
+        operation_id: u64,
+        resources: &CapturedViewResources,
+        graph: &mut sail_plan_core::graph::PlanGraph,
+    ) -> crate::error::PlanServiceResult<()> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let mut local_rel_map: HashMap<String, String> =
+            HashMap::with_capacity(resources.local_relations.len());
+        for (old_key, payload) in &resources.local_relations {
+            let new_key = self.register_local_relation(operation_id, payload.clone());
+            local_rel_map.insert(old_key.clone(), new_key);
+        }
+        let mut inline_udf_map: HashMap<u32, u32> =
+            HashMap::with_capacity(resources.inline_udfs.len());
+        for (&old_id, udf) in &resources.inline_udfs {
+            let new_id = self.register_inline_udf(udf.clone());
+            inline_udf_map.insert(old_id, new_id);
+        }
+        let mut ext_map: HashMap<u32, u32> = HashMap::with_capacity(resources.extensions.len());
+        for (&old_id, node) in &resources.extensions {
+            let new_id = self.register_extension_payload(node.clone());
+            ext_map.insert(old_id, new_id);
+        }
+        let mut tf_map: HashMap<u32, u32> = HashMap::with_capacity(resources.table_functions.len());
+        for (&old_id, udtf) in &resources.table_functions {
+            let new_id = self.register_table_function_payload(udtf.clone());
+            tf_map.insert(old_id, new_id);
+        }
+
+        let rel_count = graph.relations().len();
+        for idx in 0..rel_count {
+            let rel_id = sail_plan_core::graph::RelationId(idx as u32);
+            let new_binding_sym = match graph.relation(rel_id).map(|r| &r.kind) {
+                Some(sail_plan_core::graph::RelationKind::LocalRelation(local)) => graph
+                    .symbols()
+                    .get(local.binding_id)
+                    .and_then(|old| local_rel_map.get(old))
+                    .cloned(),
+                _ => None,
+            };
+            if let Some(new_key) = new_binding_sym {
+                let sym = graph
+                    .intern_symbol(&new_key)
+                    .map_err(sail_plan_backend::error::PlanBackendError::from)?;
+                if let Some(rel) = graph.relation_mut(rel_id)
+                    && let sail_plan_core::graph::RelationKind::LocalRelation(ref mut local) =
+                        rel.kind
+                {
+                    local.binding_id = sym;
+                }
+                continue;
+            }
+            if let Some(rel) = graph.relation_mut(rel_id) {
+                match &mut rel.kind {
+                    sail_plan_core::graph::RelationKind::Extension(ext) => {
+                        if let Some(&mapped) = ext_map.get(&ext.payload_id) {
+                            ext.payload_id = mapped;
+                        }
+                    }
+                    sail_plan_core::graph::RelationKind::Scan(scan) => {
+                        if let sail_plan_core::graph::Deferred::Pending(
+                            sail_plan_core::graph::SourceSyntax::TableFunction {
+                                payload_id: Some(ref mut pid),
+                                ..
+                            },
+                        ) = scan.source
+                            && let Some(&mapped) = tf_map.get(pid)
+                        {
+                            *pid = mapped;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !inline_udf_map.is_empty() {
+            let expr_count = graph.expressions().len();
+            for idx in 0..expr_count {
+                let expr_id = sail_plan_core::graph::ExpressionId(idx as u32);
+                if let Some(expr) = graph.expression_mut(expr_id)
+                    && let sail_plan_core::graph::ExpressionKind::FunctionCall(ref mut call) =
+                        expr.kind
+                    && let sail_plan_core::graph::Deferred::Pending(ref mut syntax) = call.function
+                    && let Some(ref mut inline_id) = syntax.inline_id
+                    && let Some(&mapped) = inline_udf_map.get(inline_id)
+                {
+                    *inline_id = mapped;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Pins resolved row-level target metadata for a native DML command site within this operation.

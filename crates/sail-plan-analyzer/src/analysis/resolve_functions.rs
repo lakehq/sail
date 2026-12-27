@@ -150,6 +150,7 @@ pub struct ExternalFunctionBinding {
     pub kind: FunctionKind,
     pub options: FunctionOptions,
     pub coercions: Vec<Option<DataTypeId>>,
+    pub argument_constants: Vec<Option<TypedValue>>,
     pub return_field: Field,
     pub properties: ExpressionProperties,
     pub folded_literal: Option<TypedValue>,
@@ -1005,6 +1006,13 @@ fn import_bound_call(
         default_name,
         origin,
     )?;
+    let argument_constants = remap_optional_typed_values(
+        graph,
+        binding.argument_constants.as_slice(),
+        &binding.values,
+        symbol_map,
+        type_map,
+    )?;
     let any_coerced = arguments_changed(call.arguments.as_slice(), new_arguments.as_slice());
     let combined_props = combine_call_properties(
         graph,
@@ -1018,6 +1026,7 @@ fn import_bound_call(
         copy_pending_call_modifiers(&mut call);
         call.function = Deferred::Ready(function_id);
         call.arguments = new_arguments;
+        call.argument_constants = argument_constants;
         let replacement = graph.add_expression(Expression {
             kind: ExpressionKind::FunctionCall(call),
             field: Deferred::Ready(return_field),
@@ -1031,6 +1040,7 @@ fn import_bound_call(
             entry.expression,
             function_id,
             new_arguments,
+            argument_constants,
             return_field,
             combined_props,
         );
@@ -1119,6 +1129,7 @@ fn apply_bound_call_to_expr(
     expr_id: ExpressionId,
     function_id: sail_plan_core::graph::FunctionId,
     new_arguments: Vec<CallArgument>,
+    argument_constants: Vec<Option<TypedValue>>,
     return_field: Field,
     properties: ExpressionProperties,
 ) {
@@ -1128,9 +1139,53 @@ fn apply_bound_call_to_expr(
         copy_pending_call_modifiers(call_mut);
         call_mut.function = Deferred::Ready(function_id);
         call_mut.arguments = new_arguments;
+        call_mut.argument_constants = argument_constants;
         expr.field = Deferred::Ready(return_field);
         expr.properties = Deferred::Ready(properties);
     }
+}
+
+fn remap_optional_typed_value_entry(
+    opt: &Option<TypedValue>,
+    type_map: &[DataTypeId],
+    value_map: &[sail_plan_core::graph::ValueId],
+) -> PlanResult<Option<TypedValue>> {
+    match opt {
+        Some(tv) => Ok(Some(remap_typed_value(*tv, type_map, value_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_optional_typed_values(
+    graph: &mut PlanGraph,
+    values: &[Option<TypedValue>],
+    source_values: &ValueStore,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<Option<TypedValue>>> {
+    let mut has_any = false;
+    let mut i = 0usize;
+    while i < values.len() && !has_any {
+        if values[i].is_some() {
+            has_any = true;
+        }
+        i += 1;
+    }
+    if !has_any {
+        return Ok(Vec::new());
+    }
+    let value_map = remap_value_store(graph, source_values, symbol_map)?;
+    let mut out = Vec::with_capacity(values.len());
+    let mut j = 0usize;
+    while j < values.len() {
+        out.push(remap_optional_typed_value_entry(
+            &values[j],
+            type_map,
+            value_map.as_slice(),
+        )?);
+        j += 1;
+    }
+    Ok(out)
 }
 
 fn remap_coercion_targets(

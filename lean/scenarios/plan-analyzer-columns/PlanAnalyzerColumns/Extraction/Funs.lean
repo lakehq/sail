@@ -7295,7 +7295,7 @@ def
     iter self graph resolved_aggs child_schema pc.semantic.group_by_ordinal out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_metadata_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4813:0-4824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4814:0-4825:1 -/
 def analysis.resolve_columns.is_uuid_metadata_entry
   (graph : sail_plan_core.graph.PlanGraph)
   (key : sail_plan_core.graph.id.SymbolId)
@@ -7320,7 +7320,7 @@ def analysis.resolve_columns.is_uuid_metadata_entry
         core.Str.Insts.CoreCmpPartialEqStr.eq vs (toStr "arrow.uuid")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4829:4-4836:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4830:4-4837:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.is_uuid_field_metadata_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7348,7 +7348,7 @@ def analysis.resolve_columns.is_uuid_field_metadata_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4829:4-4836:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4830:4-4837:5 -/
 @[rust_loop]
 def analysis.resolve_columns.is_uuid_field_metadata_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7363,7 +7363,7 @@ def analysis.resolve_columns.is_uuid_field_metadata_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4826:0-4838:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4827:0-4839:1 -/
 @[reducible]
 def analysis.resolve_columns.is_uuid_field_metadata
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7439,7 +7439,7 @@ def analysis.resolve_columns.push_i8_decimal
     analysis.resolve_columns.push_u8_decimal out i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4924:24-4933:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4933:24-4942:25 -/
 @[rust_loop_body]
 def analysis.resolve_columns.format_spark_sql_type_loop0_loop0.body
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7476,7 +7476,7 @@ def analysis.resolve_columns.format_spark_sql_type_loop0_loop0.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4924:24-4933:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4933:24-4942:25 -/
 @[rust_loop]
 def analysis.resolve_columns.format_spark_sql_type_loop0_loop0
   (work : alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
@@ -7491,255 +7491,324 @@ def analysis.resolve_columns.format_spark_sql_type_loop0_loop0
     (work, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4845:4-4939:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4846:4-4948:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.format_spark_sql_type_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
   (work : alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
-  (out : alloc.string.String) (steps : Std.Usize) :
+  (out : alloc.string.String) (active : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
-    × alloc.string.String × Std.Usize) alloc.string.String)
+    × alloc.string.String × (alloc.vec.Vec Bool)) alloc.string.String)
   := do
   let (o, work1) ← alloc.vec.Vec.pop work
   match o with
   | core.option.Option.None => ok (done out)
   | core.option.Option.Some item =>
-    if steps >= 256#usize
-    then ok (done out)
-    else
-      let steps1 ← steps + 1#usize
-      match item with
-      | analysis.resolve_columns.TypeFormatWork.Type dt_id =>
-        let o1 ← sail_plan_core.graph.access.PlanGraph.data_type graph dt_id
-        match o1 with
-        | core.option.Option.None => ok (cont (work1, out, steps1))
-        | core.option.Option.Some dt =>
-          match dt with
-          | sail_plan_core.graph.data_type.DataType.Null =>
-            let out1 ← alloc.string.String.push_str out (toStr "VOID")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Boolean =>
-            let out1 ← alloc.string.String.push_str out (toStr "BOOLEAN")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Int8 =>
-            let out1 ← alloc.string.String.push_str out (toStr "TINYINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Int16 =>
-            let out1 ← alloc.string.String.push_str out (toStr "SMALLINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Int32 =>
-            let out1 ← alloc.string.String.push_str out (toStr "INT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Int64 =>
-            let out1 ← alloc.string.String.push_str out (toStr "BIGINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.UInt8 =>
-            let out1 ← alloc.string.String.push_str out (toStr "TINYINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.UInt16 =>
-            let out1 ← alloc.string.String.push_str out (toStr "SMALLINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.UInt32 =>
-            let out1 ← alloc.string.String.push_str out (toStr "INT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.UInt64 =>
-            let out1 ← alloc.string.String.push_str out (toStr "BIGINT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Float16 =>
-            let out1 ← alloc.string.String.push_str out (toStr "FLOAT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Float32 =>
-            let out1 ← alloc.string.String.push_str out (toStr "FLOAT")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Float64 =>
-            let out1 ← alloc.string.String.push_str out (toStr "DOUBLE")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Decimal128 precision scale
-            =>
-            let out1 ← alloc.string.String.push_str out (toStr "DECIMAL(")
-            let out2 ←
-              analysis.resolve_columns.push_u8_decimal out1 precision
-            let out3 ← alloc.string.String.push_str out2 (toStr ",")
-            let out4 ← analysis.resolve_columns.push_i8_decimal out3 scale
-            let out5 ← alloc.string.String.push_str out4 (toStr ")")
-            ok (cont (work1, out5, steps1))
-          | sail_plan_core.graph.data_type.DataType.Decimal256 precision scale
-            =>
-            let out1 ← alloc.string.String.push_str out (toStr "DECIMAL(")
-            let out2 ←
-              analysis.resolve_columns.push_u8_decimal out1 precision
-            let out3 ← alloc.string.String.push_str out2 (toStr ",")
-            let out4 ← analysis.resolve_columns.push_i8_decimal out3 scale
-            let out5 ← alloc.string.String.push_str out4 (toStr ")")
-            ok (cont (work1, out5, steps1))
-          | sail_plan_core.graph.data_type.DataType.Utf8 =>
-            let out1 ← alloc.string.String.push_str out (toStr "STRING")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-            let out1 ← alloc.string.String.push_str out (toStr "STRING")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Utf8View =>
-            let out1 ← alloc.string.String.push_str out (toStr "STRING")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Binary =>
-            let out1 ← alloc.string.String.push_str out (toStr "BINARY")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-            let out1 ← alloc.string.String.push_str out (toStr "BINARY")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.BinaryView =>
-            let out1 ← alloc.string.String.push_str out (toStr "BINARY")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-            let out1 ← alloc.string.String.push_str out (toStr "BINARY")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Date32 =>
-            let out1 ← alloc.string.String.push_str out (toStr "DATE")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Date64 =>
-            let out1 ← alloc.string.String.push_str out (toStr "DATE")
-            ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-            ok (cont (work1, out, steps1))
-          | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-            ok (cont (work1, out, steps1))
-          | sail_plan_core.graph.data_type.DataType.Timestamp _ zone =>
-            match zone with
-            | sail_plan_core.graph.data_type.TimestampZone.None =>
-              let out1 ←
-                alloc.string.String.push_str out (toStr "TIMESTAMP_NTZ")
-              ok (cont (work1, out1, steps1))
-            | sail_plan_core.graph.data_type.TimestampZone.Local =>
-              let out1 ← alloc.string.String.push_str out (toStr "TIMESTAMP")
-              ok (cont (work1, out1, steps1))
-            | sail_plan_core.graph.data_type.TimestampZone.Named _ =>
-              let out1 ← alloc.string.String.push_str out (toStr "TIMESTAMP")
-              ok (cont (work1, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Duration _ =>
-            ok (cont (work1, out, steps1))
-          | sail_plan_core.graph.data_type.DataType.Interval _ =>
-            ok (cont (work1, out, steps1))
-          | sail_plan_core.graph.data_type.DataType.List item1 =>
-            let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
-            let work2 ←
-              alloc.vec.Vec.push work1
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
-            let f ←
-              sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
-                item1
-            let work3 ←
-              alloc.vec.Vec.push work2
-                (analysis.resolve_columns.TypeFormatWork.FieldType f)
-            ok (cont (work3, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.LargeList item1 =>
-            let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
-            let work2 ←
-              alloc.vec.Vec.push work1
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
-            let f ←
-              sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
-                item1
-            let work3 ←
-              alloc.vec.Vec.push work2
-                (analysis.resolve_columns.TypeFormatWork.FieldType f)
-            ok (cont (work3, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.FixedSizeList item1 _ =>
-            let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
-            let work2 ←
-              alloc.vec.Vec.push work1
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
-            let f ←
-              sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
-                item1
-            let work3 ←
-              alloc.vec.Vec.push work2
-                (analysis.resolve_columns.TypeFormatWork.FieldType f)
-            ok (cont (work3, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Struct fields =>
-            let out1 ← alloc.string.String.push_str out (toStr "STRUCT<")
-            let work2 ←
-              alloc.vec.Vec.push work1
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
-            let i ← alloc.vec.Vec.len fields
-            let work3 ←
-              analysis.resolve_columns.format_spark_sql_type_loop0_loop0 work2
-                fields i
-            ok (cont (work3, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Map _ key value _ =>
-            let out1 ← alloc.string.String.push_str out (toStr "MAP<")
-            let work2 ←
-              alloc.vec.Vec.push work1
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
-            let f ←
-              sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
-                value
-            let work3 ←
-              alloc.vec.Vec.push work2
-                (analysis.resolve_columns.TypeFormatWork.FieldType f)
-            let work4 ←
-              alloc.vec.Vec.push work3
-                (analysis.resolve_columns.TypeFormatWork.Static (toStr ","))
-            let f1 ←
-              sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
-                key
-            let work5 ←
-              alloc.vec.Vec.push work4
-                (analysis.resolve_columns.TypeFormatWork.FieldType f1)
-            ok (cont (work5, out1, steps1))
-          | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-            ok (cont (work1, out, steps1))
-          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-            ok (cont (work1, out, steps1))
-      | analysis.resolve_columns.TypeFormatWork.FieldType field =>
-        let b ← analysis.resolve_columns.is_uuid_field_metadata graph field
+    match item with
+    | analysis.resolve_columns.TypeFormatWork.Type dt_id =>
+      let idx ← lift (UScalar.cast .Usize dt_id)
+      let i ← alloc.vec.Vec.len active
+      if idx >= i
+      then ok (cont (work1, out, active))
+      else
+        let b ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
         if b
-        then
-          let out1 ← alloc.string.String.push_str out (toStr "UUID")
-          ok (cont (work1, out1, steps1))
+        then ok (cont (work1, out, active))
         else
-          let work2 ←
-            alloc.vec.Vec.push work1
-              (analysis.resolve_columns.TypeFormatWork.Type field.data_type)
-          ok (cont (work2, out, steps1))
-      | analysis.resolve_columns.TypeFormatWork.Static s =>
+          let o1 ←
+            sail_plan_core.graph.access.PlanGraph.data_type graph dt_id
+          match o1 with
+          | core.option.Option.None => ok (cont (work1, out, active))
+          | core.option.Option.Some dt =>
+            let (_, index_mut_back) ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active
+                idx
+            let work2 ←
+              alloc.vec.Vec.push work1
+                (analysis.resolve_columns.TypeFormatWork.ExitType dt_id)
+            match dt with
+            | sail_plan_core.graph.data_type.DataType.Null =>
+              let out1 ← alloc.string.String.push_str out (toStr "VOID")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Boolean =>
+              let out1 ← alloc.string.String.push_str out (toStr "BOOLEAN")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Int8 =>
+              let out1 ← alloc.string.String.push_str out (toStr "TINYINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Int16 =>
+              let out1 ← alloc.string.String.push_str out (toStr "SMALLINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Int32 =>
+              let out1 ← alloc.string.String.push_str out (toStr "INT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Int64 =>
+              let out1 ← alloc.string.String.push_str out (toStr "BIGINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.UInt8 =>
+              let out1 ← alloc.string.String.push_str out (toStr "TINYINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.UInt16 =>
+              let out1 ← alloc.string.String.push_str out (toStr "SMALLINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.UInt32 =>
+              let out1 ← alloc.string.String.push_str out (toStr "INT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.UInt64 =>
+              let out1 ← alloc.string.String.push_str out (toStr "BIGINT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Float16 =>
+              let out1 ← alloc.string.String.push_str out (toStr "FLOAT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Float32 =>
+              let out1 ← alloc.string.String.push_str out (toStr "FLOAT")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Float64 =>
+              let out1 ← alloc.string.String.push_str out (toStr "DOUBLE")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Decimal128 precision
+              scale =>
+              let out1 ← alloc.string.String.push_str out (toStr "DECIMAL(")
+              let out2 ←
+                analysis.resolve_columns.push_u8_decimal out1 precision
+              let out3 ← alloc.string.String.push_str out2 (toStr ",")
+              let out4 ← analysis.resolve_columns.push_i8_decimal out3 scale
+              let out5 ← alloc.string.String.push_str out4 (toStr ")")
+              let active1 := index_mut_back true
+              ok (cont (work2, out5, active1))
+            | sail_plan_core.graph.data_type.DataType.Decimal256 precision
+              scale =>
+              let out1 ← alloc.string.String.push_str out (toStr "DECIMAL(")
+              let out2 ←
+                analysis.resolve_columns.push_u8_decimal out1 precision
+              let out3 ← alloc.string.String.push_str out2 (toStr ",")
+              let out4 ← analysis.resolve_columns.push_i8_decimal out3 scale
+              let out5 ← alloc.string.String.push_str out4 (toStr ")")
+              let active1 := index_mut_back true
+              ok (cont (work2, out5, active1))
+            | sail_plan_core.graph.data_type.DataType.Utf8 =>
+              let out1 ← alloc.string.String.push_str out (toStr "STRING")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+              let out1 ← alloc.string.String.push_str out (toStr "STRING")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Utf8View =>
+              let out1 ← alloc.string.String.push_str out (toStr "STRING")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Binary =>
+              let out1 ← alloc.string.String.push_str out (toStr "BINARY")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+              let out1 ← alloc.string.String.push_str out (toStr "BINARY")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.BinaryView =>
+              let out1 ← alloc.string.String.push_str out (toStr "BINARY")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+              let out1 ← alloc.string.String.push_str out (toStr "BINARY")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Date32 =>
+              let out1 ← alloc.string.String.push_str out (toStr "DATE")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Date64 =>
+              let out1 ← alloc.string.String.push_str out (toStr "DATE")
+              let active1 := index_mut_back true
+              ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+            | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+            | sail_plan_core.graph.data_type.DataType.Timestamp _ zone =>
+              match zone with
+              | sail_plan_core.graph.data_type.TimestampZone.None =>
+                let out1 ←
+                  alloc.string.String.push_str out (toStr "TIMESTAMP_NTZ")
+                let active1 := index_mut_back true
+                ok (cont (work2, out1, active1))
+              | sail_plan_core.graph.data_type.TimestampZone.Local =>
+                let out1 ←
+                  alloc.string.String.push_str out (toStr "TIMESTAMP")
+                let active1 := index_mut_back true
+                ok (cont (work2, out1, active1))
+              | sail_plan_core.graph.data_type.TimestampZone.Named _ =>
+                let out1 ←
+                  alloc.string.String.push_str out (toStr "TIMESTAMP")
+                let active1 := index_mut_back true
+                ok (cont (work2, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Duration _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+            | sail_plan_core.graph.data_type.DataType.Interval _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+            | sail_plan_core.graph.data_type.DataType.List item1 =>
+              let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
+              let work3 ←
+                alloc.vec.Vec.push work2
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
+              let f ←
+                sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                  item1
+              let work4 ←
+                alloc.vec.Vec.push work3
+                  (analysis.resolve_columns.TypeFormatWork.FieldType f)
+              let active1 := index_mut_back true
+              ok (cont (work4, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.LargeList item1 =>
+              let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
+              let work3 ←
+                alloc.vec.Vec.push work2
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
+              let f ←
+                sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                  item1
+              let work4 ←
+                alloc.vec.Vec.push work3
+                  (analysis.resolve_columns.TypeFormatWork.FieldType f)
+              let active1 := index_mut_back true
+              ok (cont (work4, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.FixedSizeList item1 _ =>
+              let out1 ← alloc.string.String.push_str out (toStr "ARRAY<")
+              let work3 ←
+                alloc.vec.Vec.push work2
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
+              let f ←
+                sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                  item1
+              let work4 ←
+                alloc.vec.Vec.push work3
+                  (analysis.resolve_columns.TypeFormatWork.FieldType f)
+              let active1 := index_mut_back true
+              ok (cont (work4, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Struct fields =>
+              let out1 ← alloc.string.String.push_str out (toStr "STRUCT<")
+              let work3 ←
+                alloc.vec.Vec.push work2
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
+              let i1 ← alloc.vec.Vec.len fields
+              let active1 := index_mut_back true
+              let work4 ←
+                analysis.resolve_columns.format_spark_sql_type_loop0_loop0
+                  work3 fields i1
+              ok (cont (work4, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Map _ key value _ =>
+              let out1 ← alloc.string.String.push_str out (toStr "MAP<")
+              let work3 ←
+                alloc.vec.Vec.push work2
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ">"))
+              let f ←
+                sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                  value
+              let work4 ←
+                alloc.vec.Vec.push work3
+                  (analysis.resolve_columns.TypeFormatWork.FieldType f)
+              let work5 ←
+                alloc.vec.Vec.push work4
+                  (analysis.resolve_columns.TypeFormatWork.Static (toStr ","))
+              let f1 ←
+                sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                  key
+              let work6 ←
+                alloc.vec.Vec.push work5
+                  (analysis.resolve_columns.TypeFormatWork.FieldType f1)
+              let active1 := index_mut_back true
+              ok (cont (work6, out1, active1))
+            | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+            | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+              let active1 := index_mut_back true
+              ok (cont (work2, out, active1))
+    | analysis.resolve_columns.TypeFormatWork.ExitType dt_id =>
+      let idx ← lift (UScalar.cast .Usize dt_id)
+      let i ← alloc.vec.Vec.len active
+      if idx < i
+      then
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+        let active1 := index_mut_back false
+        ok (cont (work1, out, active1))
+      else ok (cont (work1, out, active))
+    | analysis.resolve_columns.TypeFormatWork.FieldType field =>
+      let b ← analysis.resolve_columns.is_uuid_field_metadata graph field
+      if b
+      then
+        let out1 ← alloc.string.String.push_str out (toStr "UUID")
+        ok (cont (work1, out1, active))
+      else
+        let work2 ←
+          alloc.vec.Vec.push work1
+            (analysis.resolve_columns.TypeFormatWork.Type field.data_type)
+        ok (cont (work2, out, active))
+    | analysis.resolve_columns.TypeFormatWork.Static s =>
+      let out1 ← alloc.string.String.push_str out s
+      ok (cont (work1, out1, active))
+    | analysis.resolve_columns.TypeFormatWork.Symbol sym =>
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+      let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st sym
+      match o1 with
+      | core.option.Option.None => ok (cont (work1, out, active))
+      | core.option.Option.Some s =>
         let out1 ← alloc.string.String.push_str out s
-        ok (cont (work1, out1, steps1))
-      | analysis.resolve_columns.TypeFormatWork.Symbol sym =>
-        let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-        let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st sym
-        match o1 with
-        | core.option.Option.None => ok (cont (work1, out, steps1))
-        | core.option.Option.Some s =>
-          let out1 ← alloc.string.String.push_str out s
-          ok (cont (work1, out1, steps1))
+        ok (cont (work1, out1, active))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4845:4-4939:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4846:4-4948:5 -/
 @[rust_loop]
 def analysis.resolve_columns.format_spark_sql_type_loop0
   (work : alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
   (graph : sail_plan_core.graph.PlanGraph) (out : alloc.string.String)
-  (steps : Std.Usize) :
+  (active : alloc.vec.Vec Bool) :
   RustM alloc.string.String
   := do
   loop
-    (fun (work1, out1, steps1) =>
+    (fun (work1, out1, active1) =>
       analysis.resolve_columns.format_spark_sql_type_loop0.body graph work1
-      out1 steps1)
-    (work, out, steps)
+      out1 active1)
+    (work, out, active)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4841:0-4940:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4842:0-4949:1 -/
 def analysis.resolve_columns.format_spark_sql_type
   (graph : sail_plan_core.graph.PlanGraph)
   (type_id : sail_plan_core.graph.id.DataTypeId) (out : alloc.string.String) :
   RustM alloc.string.String
   := do
   let work ← alloc.vec.Vec.new analysis.resolve_columns.TypeFormatWork
+  let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+  let i ← core.slice.Slice.len s
+  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
   let work1 ←
     alloc.vec.Vec.push work (analysis.resolve_columns.TypeFormatWork.Type
       type_id)
-  analysis.resolve_columns.format_spark_sql_type_loop0 work1 graph out 0#usize
+  analysis.resolve_columns.format_spark_sql_type_loop0 work1 graph out active
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::binary_op_display]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3858:0-3884:1 -/

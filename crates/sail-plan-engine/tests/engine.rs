@@ -901,6 +901,8 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
                                 higher_order_signature:
                                     sail_plan_core::graph::HigherOrderSignature::None,
                                 is_volatile: false,
+                                produces_map: false,
+                                preserves_child_map_shape: false,
                                 target_handle: None,
                             })
                         }
@@ -920,6 +922,7 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
                                 kind: FunctionKind::Scalar,
                                 options: FunctionOptions::pure_total(),
                                 coercions: vec![None],
+                                argument_constants: Vec::new(),
                                 return_field: Field::new(out_name, DataTypeId(0), true),
                                 properties: ExpressionProperties {
                                     constant: false,

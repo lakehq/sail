@@ -1703,12 +1703,16 @@ fn push_struct_field_types(fields: &[Field], stack: &mut Vec<DataTypeId>) {
 
 fn data_type_contains_map(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
     let mut stack = vec![dt_id];
-    let mut steps = 0usize;
+    let mut visited = vec![false; graph.data_types().len()];
     let mut found = false;
-    while !found && steps < 256 {
-        steps += 1;
+    while !found {
         match stack.pop() {
             Some(cur_id) => {
+                let idx = cur_id.0 as usize;
+                if idx >= visited.len() || visited[idx] {
+                    continue;
+                }
+                visited[idx] = true;
                 if let Some(dt) = graph.data_type(cur_id) {
                     match dt {
                         DataType::Map { .. } => {
@@ -1727,7 +1731,7 @@ fn data_type_contains_map(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
                 }
             }
             None => {
-                steps = 256;
+                break;
             }
         }
     }
@@ -5918,6 +5922,7 @@ fn simplify_in_function_call_arm(
             site: call.site,
             function: call.function,
             arguments: mapped_args,
+            argument_constants: call.argument_constants,
             is_distinct: call.is_distinct,
             ignore_nulls: call.ignore_nulls,
             filter: call.filter,
@@ -6656,6 +6661,7 @@ fn add_pending_system_call(
                 capabilities: Deferred::Ready(FunctionInvocationCapabilities::unknown()),
             }),
             arguments,
+            argument_constants: Vec::new(),
             is_distinct: false,
             ignore_nulls: None,
             filter: None,

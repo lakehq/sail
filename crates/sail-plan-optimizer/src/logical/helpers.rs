@@ -252,6 +252,7 @@ pub(crate) fn rebuild_analyzed_expression_kind(
             site: call.site,
             function: call.function,
             arguments: remap_call_arguments(call.arguments.as_slice(), mapped, origin)?,
+            argument_constants: call.argument_constants,
             is_distinct: call.is_distinct,
             ignore_nulls: call.ignore_nulls,
             filter: remap_opt_expr(call.filter, mapped, origin)?,
