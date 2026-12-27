@@ -87,6 +87,7 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                 let child = child.clone();
                 match child.kind {
                     RelationKind::Filter(inner_filter) => {
+                        self.changed = true;
                         let combined = combine_and(
                             graph,
                             inner_filter.predicate,
@@ -116,6 +117,7 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                             None
                         };
                         if let Some(substitution) = substitution {
+                            self.changed = true;
                             let predicate = substitute_attributes(
                                 graph,
                                 filter.predicate,

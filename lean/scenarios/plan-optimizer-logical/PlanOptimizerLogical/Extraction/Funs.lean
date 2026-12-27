@@ -2301,7 +2301,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 490:4-496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 492:4-498:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.all_attrs_in_schema_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2322,7 +2322,7 @@ def logical.push_down_filter.all_attrs_in_schema_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 490:4-496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 492:4-498:1 -/
 @[rust_loop]
 def logical.push_down_filter.all_attrs_in_schema_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -2335,7 +2335,7 @@ def logical.push_down_filter.all_attrs_in_schema_loop
     iter
 
 /-- [sail_plan_optimizer::logical::push_down_filter::all_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 489:0-496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 491:0-498:1 -/
 def logical.push_down_filter.all_attrs_in_schema
   (attrs : Slice sail_plan_core.graph.id.AttributeId)
   (schema : sail_plan_core.graph.data_type.RelationSchema) :
@@ -2347,7 +2347,7 @@ def logical.push_down_filter.all_attrs_in_schema
   logical.push_down_filter.all_attrs_in_schema_loop iter schema
 
 /-- [sail_plan_optimizer::logical::push_down_filter::try_extract_join_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 498:0-542:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 500:0-544:1 -/
 def logical.push_down_filter.try_extract_join_equi_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -2617,7 +2617,7 @@ def logical.push_down_filter.try_extract_join_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 557:4-589:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 559:4-591:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2917,7 +2917,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop.body
           top_residuals1))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 557:4-589:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 559:4-591:1 -/
 @[rust_loop]
 def logical.push_down_filter.classify_join_filter_conjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2946,7 +2946,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts_loop
     (iter, left_only, right_only, new_equi, join_residuals, top_residuals)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::classify_join_filter_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 545:0-589:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 547:0-591:1 -/
 def logical.push_down_filter.classify_join_filter_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjuncts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -2973,7 +2973,7 @@ def logical.push_down_filter.classify_join_filter_conjuncts
     join_residuals top_residuals
 
 /-- [sail_plan_optimizer::logical::push_down_filter::is_inner_or_cross_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 485:0-487:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 487:0-489:1 -/
 def logical.push_down_filter.is_inner_or_cross_join
   (kind : sail_plan_core.graph.relation.join.JoinKind) : RustM Bool := do
   match kind with
@@ -2990,7 +2990,7 @@ def logical.push_down_filter.is_inner_or_cross_join
   | sail_plan_core.graph.relation.join.JoinKind.RightMark => ok false
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_wrap_top_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 373:4-399:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 375:4-401:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_wrap_top_filter
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3028,7 +3028,7 @@ def
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_merge_join_residuals]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 337:4-371:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 339:4-373:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_merge_join_residuals
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3099,7 +3099,7 @@ def
     ok (r1, self, graph2, cond, kind)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 328:12-330:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 330:12-332:13 -/
 @[rust_loop_body]
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop.body
@@ -3120,7 +3120,7 @@ def
     ok (cont (iter1, { cond with equi_keys := v }))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 328:12-330:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 330:12-332:13 -/
 @[rust_loop]
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys_loop
@@ -3136,7 +3136,7 @@ def
     (iter, cond)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_apply_new_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 320:4-335:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 322:4-337:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_apply_new_equi_keys
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3167,7 +3167,7 @@ def
     else ok ({ self with changed := true }, cond1, kind)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::maybe_wrap_side_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 291:4-318:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 293:4-320:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.maybe_wrap_side_filter
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3209,7 +3209,7 @@ def
     ok (r1, self, graph2)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::push_filter_into_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 401:4-482:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 403:4-484:5 -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.push_filter_into_join
   (self : logical.push_down_filter.PushDownFilterRelationRewriter)
@@ -3380,7 +3380,7 @@ def
       ok (r1, self, graph1)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::find_substitution]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 282:4-288:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 284:4-290:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.find_substitution_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -3404,7 +3404,7 @@ def logical.push_down_filter.find_substitution_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::find_substitution]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 282:4-288:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 284:4-290:1 -/
 @[rust_loop]
 def logical.push_down_filter.find_substitution_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.AttributeId ×
@@ -3418,7 +3418,7 @@ def logical.push_down_filter.find_substitution_loop
     iter
 
 /-- [sail_plan_optimizer::logical::push_down_filter::find_substitution]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 278:0-288:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 280:0-290:1 -/
 def logical.push_down_filter.find_substitution
   (substitution : Slice (sail_plan_core.graph.id.AttributeId ×
   sail_plan_core.graph.id.AttributeId))
@@ -3431,7 +3431,7 @@ def logical.push_down_filter.find_substitution
   logical.push_down_filter.find_substitution_loop iter target
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::push_down_filter::PushDownFilterExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 204:4-224:5
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 206:4-226:5
     Visibility: public -/
 def
   logical.push_down_filter.PushDownFilterExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -3601,7 +3601,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::push_down_filter::PushDownFilterExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 203:0-225:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 205:0-227:1 -/
 @[reducible]
 def
   logical.push_down_filter.PushDownFilterExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -3612,7 +3612,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::push_down_filter::substitute_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 269:0-276:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 271:0-278:1 -/
 def logical.push_down_filter.substitute_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -3628,7 +3628,7 @@ def logical.push_down_filter.substitute_attributes
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::resolve_passthrough_attribute]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 249:0-267:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 251:0-269:1 -/
 def logical.push_down_filter.resolve_passthrough_attribute
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -3751,7 +3751,7 @@ def logical.push_down_filter.resolve_passthrough_attribute
       sail_plan_core.graph.id.AttributeId residual
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_passthrough_substitution]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 238:4-247:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 240:4-249:1 -/
 @[rust_loop_body]
 def logical.push_down_filter.build_passthrough_substitution_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3783,7 +3783,7 @@ def logical.push_down_filter.build_passthrough_substitution_loop.body
       ok (cont (iter1, substitution1))
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_passthrough_substitution]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 238:4-247:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 240:4-249:1 -/
 @[rust_loop]
 def logical.push_down_filter.build_passthrough_substitution_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.AttributeId)
@@ -3802,7 +3802,7 @@ def logical.push_down_filter.build_passthrough_substitution_loop
     (iter, substitution)
 
 /-- [sail_plan_optimizer::logical::push_down_filter::build_passthrough_substitution]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 227:0-247:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 229:0-249:1 -/
 def logical.push_down_filter.build_passthrough_substitution
   (graph1 : sail_plan_core.graph.PlanGraph)
   (project : sail_plan_core.graph.relation.project.Project)
@@ -3841,7 +3841,7 @@ def logical.push_down_filter.build_passthrough_substitution
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 72:4-196:5
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 72:4-198:5
     Visibility: public -/
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -3984,28 +3984,28 @@ def
                                 (sail_plan_core.graph.relation.RelationKind.Project
                                   { project with input := val4 })
                           }
-                      ok (r5, self, graph4)
+                      ok (r5, { self with changed := true }, graph4)
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       let r5 ←
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                           sail_plan_core.graph.id.RelationId
                           (core.convert.From.Blanket
                           sail_plan_core.error.PlanError) residual
-                      ok (r5, self, graph3)
+                      ok (r5, { self with changed := true }, graph3)
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r4 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                         sail_plan_core.graph.id.RelationId
                         (core.convert.From.Blanket
                         sail_plan_core.error.PlanError) residual
-                    ok (r4, self, graph2)
+                    ok (r4, { self with changed := true }, graph2)
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   let r3 ←
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                       sail_plan_core.graph.id.RelationId
                       (core.convert.From.Blanket
                       sail_plan_core.error.PlanError) residual
-                  ok (r3, self, graph2)
+                  ok (r3, { self with changed := true }, graph2)
             | core.ops.control_flow.ControlFlow.Break residual =>
               let r2 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -4043,13 +4043,13 @@ def
                         { inner_filter with predicate := val1 }),
                     schema := child1.schema
                 }
-            ok (r2, self, graph3)
+            ok (r2, { self with changed := true }, graph3)
           | core.ops.control_flow.ControlFlow.Break residual =>
             let r2 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                 sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
                 sail_plan_core.error.PlanError) residual
-            ok (r2, self, graph2)
+            ok (r2, { self with changed := true }, graph2)
         | sail_plan_core.graph.relation.RelationKind.Join join =>
           let (jk, b) ←
             match join.kind with
@@ -4586,7 +4586,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::push_down_filter::PushDownFilterRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 71:0-197:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 71:0-199:1 -/
 @[reducible]
 def
   logical.push_down_filter.PushDownFilterRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter

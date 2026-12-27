@@ -1023,3 +1023,440 @@ fn test_observable_steps_match_ordinary_compile_and_expose_readonly_graph() -> R
     assert!(obs_rules.iter().any(|r| r == "ValidateExchanges"));
     Ok(())
 }
+
+#[test]
+fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
+    use sail_plan_core::graph::{Attribute, RelationSchema};
+    use sail_plan_core::rule::TrackedRule;
+    use sail_plan_optimizer::logical::PushDownFilter;
+
+    let build_ready_scan = |graph: &mut PlanGraph| -> Result<
+        (
+            sail_plan_core::graph::RelationId,
+            sail_plan_core::graph::AttributeId,
+            DataTypeId,
+        ),
+        PlanError,
+    > {
+        let int64_ty = graph.add_data_type(DataType::Int64)?;
+        let col_a = graph.intern_symbol("a")?;
+        let attr_a = graph.allocate_attribute_id()?;
+        let format = graph.intern_symbol("parquet")?;
+        let ident = graph.intern_symbol("t")?;
+        let source_id = graph.add_source(sail_plan_core::graph::SourceDefinition {
+            key: sail_plan_core::graph::SourceKey {
+                format,
+                identifier: ident,
+            },
+            schema: Schema::new(vec![Field::new(col_a, int64_ty, false)]),
+            capabilities: SourceCapabilities::batch_default(),
+        })?;
+        let scan_schema = RelationSchema::new(vec![Attribute {
+            id: attr_a,
+            field: Field::new(col_a, int64_ty, false),
+        }]);
+        let scan_id = graph.add_relation_detached(Relation {
+            kind: RelationKind::Scan(Scan {
+                site: SiteId(0),
+                source: Deferred::Ready(source_id),
+                snapshot: Deferred::Ready(None),
+                read: Deferred::pending(),
+            }),
+            schema: Deferred::Ready(scan_schema),
+            origin: Origin::none(),
+        })?;
+        Ok((scan_id, attr_a, int64_ty))
+    };
+
+    let make_gt_lit = |graph: &mut PlanGraph,
+                       attr_id: sail_plan_core::graph::AttributeId,
+                       int64_ty: DataTypeId,
+                       rhs_val: i64|
+     -> Result<sail_plan_core::graph::ExpressionId, PlanError> {
+        let bool_ty = graph.add_data_type(DataType::Boolean)?;
+        let col_name = graph.intern_symbol("a")?;
+        let pred_name = graph.intern_symbol("gt")?;
+        let col_expr = graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+            field: Deferred::Ready(Field::new(col_name, int64_ty, false)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin: Origin::none(),
+        })?;
+        let v = graph.add_value(Value::Int64(rhs_val))?;
+        let lit = graph.build_literal(
+            TypedValue {
+                data_type: int64_ty,
+                value: Some(v),
+            },
+            col_name,
+            Origin::none(),
+        )?;
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Binary {
+                operator: BinaryOperator::GreaterThan,
+                left: col_expr,
+                right: lit,
+            },
+            field: Deferred::Ready(Field::new(pred_name, bool_ty, false)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin: Origin::none(),
+        })
+    };
+
+    // 1. Merging adjacent filters must report changed = true, then changed = false on re-run.
+    let mut g_merge = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let (scan_id, attr_a, int64_ty) = build_ready_scan(&mut g_merge)?;
+    let scan_schema = g_merge.relation_schema(scan_id).cloned().expect("schema");
+    let p1 = make_gt_lit(&mut g_merge, attr_a, int64_ty, 1)?;
+    let p2 = make_gt_lit(&mut g_merge, attr_a, int64_ty, 2)?;
+    let f1 = g_merge.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: scan_id,
+            predicate: p1,
+        }),
+        schema: Deferred::Ready(scan_schema.clone()),
+        origin: Origin::none(),
+    })?;
+    let f2 = g_merge.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: f1,
+            predicate: p2,
+        }),
+        schema: Deferred::Ready(scan_schema),
+        origin: Origin::none(),
+    })?;
+    g_merge.set_relation_root(f2)?;
+    let (g_merge_after, changed) = PushDownFilter.apply_tracked(g_merge)?;
+    assert!(changed, "merging adjacent filters must report progress");
+    let (g_merge_second, changed_second) = PushDownFilter.apply_tracked(g_merge_after)?;
+    assert!(
+        !changed_second,
+        "second pass on merged filter must report no change"
+    );
+    let _ = g_merge_second;
+
+    // 2. Pushing a pure predicate through a passthrough projection must report changed = true,
+    //    then changed = false on re-run.
+    let mut g_proj = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let (scan_id, attr_a, int64_ty) = build_ready_scan(&mut g_proj)?;
+    let col_a = g_proj.intern_symbol("a")?;
+    let attr_a_proj = g_proj.allocate_attribute_id()?;
+    let col_ref = g_proj.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(attr_a)),
+        field: Deferred::Ready(Field::new(col_a, int64_ty, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: Origin::none(),
+    })?;
+    let proj_schema = RelationSchema::new(vec![Attribute {
+        id: attr_a_proj,
+        field: Field::new(col_a, int64_ty, false),
+    }]);
+    let proj_id = g_proj.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: scan_id,
+            items: vec![SelectItem::Expression {
+                expression: col_ref,
+                alias: Some(col_a),
+                metadata: None,
+            }],
+        }),
+        schema: Deferred::Ready(proj_schema.clone()),
+        origin: Origin::none(),
+    })?;
+    let pred = make_gt_lit(&mut g_proj, attr_a_proj, int64_ty, 5)?;
+    let filt_id = g_proj.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: proj_id,
+            predicate: pred,
+        }),
+        schema: Deferred::Ready(proj_schema),
+        origin: Origin::none(),
+    })?;
+    g_proj.set_relation_root(filt_id)?;
+    let (g_proj_after, changed) = PushDownFilter.apply_tracked(g_proj)?;
+    assert!(
+        changed,
+        "pushing through passthrough projection must report progress"
+    );
+    let (_, changed_second) = PushDownFilter.apply_tracked(g_proj_after)?;
+    assert!(
+        !changed_second,
+        "second pass after projection pushdown must report no change"
+    );
+
+    // 3. Ineligible projection (computed expression) must report changed = false.
+    let mut g_inelig = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let (scan_id, attr_a, int64_ty) = build_ready_scan(&mut g_inelig)?;
+    let col_a = g_inelig.intern_symbol("a")?;
+    let col_b = g_inelig.intern_symbol("b")?;
+    let attr_b = g_inelig.allocate_attribute_id()?;
+    let col_ref = g_inelig.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(attr_a)),
+        field: Deferred::Ready(Field::new(col_a, int64_ty, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: Origin::none(),
+    })?;
+    let one = g_inelig.add_value(Value::Int64(1))?;
+    let lit_one = g_inelig.build_literal(
+        TypedValue {
+            data_type: int64_ty,
+            value: Some(one),
+        },
+        col_a,
+        Origin::none(),
+    )?;
+    let computed = g_inelig.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Add,
+            left: col_ref,
+            right: lit_one,
+        },
+        field: Deferred::Ready(Field::new(col_b, int64_ty, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: Origin::none(),
+    })?;
+    let proj_schema = RelationSchema::new(vec![Attribute {
+        id: attr_b,
+        field: Field::new(col_b, int64_ty, false),
+    }]);
+    let proj_id = g_inelig.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: scan_id,
+            items: vec![SelectItem::Expression {
+                expression: computed,
+                alias: Some(col_b),
+                metadata: None,
+            }],
+        }),
+        schema: Deferred::Ready(proj_schema.clone()),
+        origin: Origin::none(),
+    })?;
+    let pred = make_gt_lit(&mut g_inelig, attr_b, int64_ty, 5)?;
+    let filt_id = g_inelig.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: proj_id,
+            predicate: pred,
+        }),
+        schema: Deferred::Ready(proj_schema),
+        origin: Origin::none(),
+    })?;
+    g_inelig.set_relation_root(filt_id)?;
+    let (_, changed_inelig) = PushDownFilter.apply_tracked(g_inelig)?;
+    assert!(
+        !changed_inelig,
+        "ineligible computed projection must not report progress"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_push_down_filter_through_two_passthrough_projections_and_disabled_rule()
+-> Result<(), PlanError> {
+    let invalid = || PlanError::InvalidResponse {
+        origin: Origin::none(),
+    };
+    let build_two_proj_graph = |enable_pushdown: bool| -> Result<PlanGraph, PlanError> {
+        let mut ctx = PlanContext::default();
+        ctx.planning.enable_projection_pruning = false;
+        ctx.planning.enable_filter_pushdown = enable_pushdown;
+        ctx.planning.max_optimization_rounds = 4;
+        let mut graph = PlanGraph::from_empty(ctx, false, Origin::none());
+        let table = graph.intern_symbol("items")?;
+        let id_col = graph.intern_symbol("id")?;
+        let val_col = graph.intern_symbol("val")?;
+
+        let scan_id = graph.add_relation_detached(Relation::new(
+            RelationKind::Scan(Scan {
+                site: SiteId(0),
+                source: Deferred::Pending(SourceSyntax::NamedTable {
+                    name: vec![table],
+                    options: vec![],
+                }),
+                snapshot: Deferred::Pending(SnapshotSelector::Latest),
+                read: Deferred::pending(),
+            }),
+            Origin::none(),
+        ))?;
+
+        let make_col = |g: &mut PlanGraph, name: SymbolId| {
+            g.add_expression(Expression::new(
+                ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                    qualifier: vec![],
+                    name,
+                    plan_id: None,
+                    is_metadata_column: false,
+                    resolved_index: None,
+                })),
+                Origin::none(),
+            ))
+        };
+
+        let p1_id = make_col(&mut graph, id_col)?;
+        let p1_val = make_col(&mut graph, val_col)?;
+        let proj1 = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: scan_id,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: p1_id,
+                        alias: Some(id_col),
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: p1_val,
+                        alias: Some(val_col),
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        ))?;
+
+        let p2_id = make_col(&mut graph, id_col)?;
+        let p2_val = make_col(&mut graph, val_col)?;
+        let proj2 = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: proj1,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: p2_id,
+                        alias: Some(id_col),
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: p2_val,
+                        alias: Some(val_col),
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        ))?;
+
+        let f_id = make_col(&mut graph, id_col)?;
+        let int64_ty = graph.add_data_type(DataType::Int64)?;
+        let ten_v = graph.add_value(Value::Int64(10))?;
+        let ten_lit = graph.add_expression(Expression::new(
+            ExpressionKind::Literal(TypedValue {
+                data_type: int64_ty,
+                value: Some(ten_v),
+            }),
+            Origin::none(),
+        ))?;
+        let pred = graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::GreaterThan,
+                left: f_id,
+                right: ten_lit,
+            },
+            Origin::none(),
+        ))?;
+        let filt = graph.add_relation_detached(Relation::new(
+            RelationKind::Filter(Filter {
+                input: proj2,
+                predicate: pred,
+            }),
+            Origin::none(),
+        ))?;
+        graph.set_relation_root(filt)?;
+        Ok(graph)
+    };
+
+    let run = |enable_pushdown: bool,
+               observable: bool|
+     -> Result<(PlanGraph, Vec<String>), PlanError> {
+        let graph = build_two_proj_graph(enable_pushdown)?;
+        let mut progress = if observable {
+            start_observable(ScheduleMode::Compile, graph)
+        } else {
+            start(ScheduleMode::Compile, graph)
+        };
+        let mut rules = Vec::new();
+        loop {
+            match progress {
+                PlanningProgress::Advanced { state, step } => {
+                    rules.push(step.rule);
+                    progress = advance(state);
+                }
+                PlanningProgress::Suspended {
+                    state, requests, ..
+                } => {
+                    let mut responses = Vec::with_capacity(requests.len());
+                    for req in requests {
+                        let payload = match req.kind {
+                            RequestKind::ResolveSource => ResponsePayload::SourceResolved(
+                                ResolvedSourcePayload::Table(sample_source_description()?),
+                            ),
+                            RequestKind::PlanScanRead => {
+                                let filter_count = match &req.payload {
+                                    RequestPayload::PlanScanRead(r) => r.candidate_indices.len(),
+                                    _ => 0,
+                                };
+                                ResponsePayload::ScanReadPlanned(ScanReadLookupResponse {
+                                    filter_statuses: vec![
+                                        FilterPushdownStatus::Unsupported;
+                                        filter_count
+                                    ],
+                                    partition_count: 1,
+                                })
+                            }
+                            _ => return Err(invalid()),
+                        };
+                        responses.push(Response {
+                            id: req.id,
+                            operation_id: req.operation_id,
+                            scope: req.scope,
+                            kind: req.kind,
+                            payload,
+                        });
+                    }
+                    progress = resume(state, responses);
+                }
+                PlanningProgress::Complete(PlanningOutput::Physical(physical)) => {
+                    return Ok((physical.into_graph(), rules));
+                }
+                PlanningProgress::Failed(err) => return Err(err),
+                _ => return Err(invalid()),
+            }
+        }
+    };
+
+    let (pushed_fast, _) = run(true, false)?;
+    let (pushed_obs, pushed_rules) = run(true, true)?;
+    assert_eq!(pushed_fast, pushed_obs);
+    assert!(pushed_rules.iter().any(|r| r == "PushDownFilter"));
+    // Root must be Project -> Project -> Filter -> Scan.
+    let sail_plan_core::graph::PlanRoot::Relation(root_id) = pushed_fast.root() else {
+        panic!("expected relation root");
+    };
+    let RelationKind::Project(outer_p) = &pushed_fast.relation(root_id).expect("root").kind else {
+        panic!("expected outer Project at root after pushing filter below both projections");
+    };
+    let RelationKind::Project(inner_p) = &pushed_fast.relation(outer_p.input).expect("inner").kind
+    else {
+        panic!("expected inner Project below outer Project");
+    };
+    let RelationKind::Filter(pushed_f) = &pushed_fast.relation(inner_p.input).expect("filter").kind
+    else {
+        panic!("expected Filter pushed below both passthrough projections");
+    };
+    assert!(matches!(
+        pushed_fast.relation(pushed_f.input).expect("scan").kind,
+        RelationKind::Scan(_)
+    ));
+
+    // When disabled, PushDownFilter must not run or claim progress, and Filter stays at root.
+    let (disabled_fast, _) = run(false, false)?;
+    let (disabled_obs, disabled_rules) = run(false, true)?;
+    assert_eq!(disabled_fast, disabled_obs);
+    assert!(!disabled_rules.iter().any(|r| r == "PushDownFilter"));
+    let sail_plan_core::graph::PlanRoot::Relation(d_root) = disabled_fast.root() else {
+        panic!("expected relation root");
+    };
+    assert!(matches!(
+        disabled_fast.relation(d_root).expect("root").kind,
+        RelationKind::Filter(_)
+    ));
+    Ok(())
+}
