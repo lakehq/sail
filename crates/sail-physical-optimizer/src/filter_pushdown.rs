@@ -24,9 +24,7 @@ use datafusion::physical_plan::joins::{
     HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-use sail_common_datafusion::fallibility::{
-    PhysicalColumnResolver, physical_expr_can_fail_with, physical_expr_is_volatile,
-};
+use sail_common_datafusion::fallibility::{physical_expr_can_fail_with, physical_expr_is_volatile};
 use sail_common_datafusion::input_file::InputFileMetadataSource;
 use sail_common_datafusion::session::time_zone::session_ansi_mode;
 use sail_common_datafusion::udf::{sail_barrier_order_physical, strip_sail_barriers_physical};
@@ -209,14 +207,14 @@ fn phys_can_fail(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     ansi_mode: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> bool {
     physical_expr_can_fail_with(
         expr,
         schema,
         ansi_mode,
         physical_fallibility_overrides(),
-        col_resolver,
+        input_plan,
     )
 }
 
@@ -225,9 +223,9 @@ fn phys_needs_short_circuit_rhs(
     schema: &Schema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> bool {
-    phys_can_fail(rhs, schema, ansi_mode, col_resolver)
+    phys_can_fail(rhs, schema, ansi_mode, input_plan)
         || (include_volatile && physical_expr_is_volatile(rhs))
 }
 
@@ -237,7 +235,7 @@ fn build_phys_3vl_short_circuit(
     right: Arc<dyn PhysicalExpr>,
     schema: &Schema,
     ansi_mode: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let g_nullable = left.nullable(schema).unwrap_or(true);
     if !g_nullable {
@@ -279,7 +277,7 @@ fn build_phys_3vl_short_circuit(
     }
 
     let g_must_eval_once =
-        physical_expr_is_volatile(&left) || phys_can_fail(&left, schema, ansi_mode, col_resolver);
+        physical_expr_is_volatile(&left) || phys_can_fail(&left, schema, ansi_mode, input_plan);
     if !g_must_eval_once {
         Ok(match op {
             Operator::And => {
@@ -359,7 +357,7 @@ fn lower_phys_case_preserving_non_nullable(
     schema: &Schema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     if case_expr.expr().is_none()
         && case_expr.when_then_expr().len() == 1
@@ -382,14 +380,14 @@ fn lower_phys_case_preserving_non_nullable(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         let lr = lower_phys_expr_3vl(
             Arc::clone(bin.right()),
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         if !lg.transformed && !lr.transformed {
             return Ok(Transformed::no(Arc::clone(orig_arc)));
@@ -422,7 +420,7 @@ fn lower_phys_case_preserving_non_nullable(
                     schema,
                     ansi_mode,
                     include_volatile,
-                    col_resolver,
+                    input_plan,
                 )?;
                 changed |= lb.transformed;
                 Some(lb.data)
@@ -436,14 +434,14 @@ fn lower_phys_case_preserving_non_nullable(
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )?;
             let lt = lower_phys_expr_3vl(
                 Arc::clone(t),
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )?;
             changed |= lw.transformed || lt.transformed;
             wt.push((lw.data, lt.data));
@@ -455,7 +453,7 @@ fn lower_phys_case_preserving_non_nullable(
                     schema,
                     ansi_mode,
                     include_volatile,
-                    col_resolver,
+                    input_plan,
                 )?;
                 changed |= le.transformed;
                 Some(le.data)
@@ -478,7 +476,7 @@ fn lower_phys_case_preserving_non_nullable(
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )?;
             changed |= le.transformed;
             Some(le.data)
@@ -497,7 +495,7 @@ fn lower_phys_case_preserving_non_nullable(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         changed |= lt.transformed;
         let t_nullable = lt.data.nullable(schema).unwrap_or(true);
@@ -515,7 +513,7 @@ fn lower_phys_case_preserving_non_nullable(
                     schema,
                     ansi_mode,
                     include_volatile,
-                    col_resolver,
+                    input_plan,
                 )?;
                 changed |= lp.transformed;
                 lowered_parts.push(lp.data);
@@ -526,14 +524,8 @@ fn lower_phys_case_preserving_non_nullable(
                 .skip(1)
                 .rev()
                 .find_map(|(i, p)| {
-                    phys_needs_short_circuit_rhs(
-                        p,
-                        schema,
-                        ansi_mode,
-                        include_volatile,
-                        col_resolver,
-                    )
-                    .then_some(i)
+                    phys_needs_short_circuit_rhs(p, schema, ansi_mode, include_volatile, input_plan)
+                        .then_some(i)
                 });
             if let (Some(last_sc), Some(else_arc)) = (last_sc, cur_else.as_ref()) {
                 let rest_expr: Arc<dyn PhysicalExpr> = if acc_branches.is_empty() {
@@ -571,7 +563,7 @@ fn lower_phys_case_preserving_non_nullable(
                             schema,
                             ansi_mode,
                             include_volatile,
-                            col_resolver,
+                            input_plan,
                         )?;
                         acc_branches.push((lowered_guard.data, rest_expr));
                         changed = true;
@@ -589,7 +581,7 @@ fn lower_phys_case_preserving_non_nullable(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         changed |= lw.transformed;
         if t_nullable
@@ -603,7 +595,7 @@ fn lower_phys_case_preserving_non_nullable(
             )?;
             if probe.nullable(schema).unwrap_or(true) {
                 let c_null = unwrap_phys_certainly_null_expr(&lt.data);
-                if !phys_can_fail(c_null, schema, ansi_mode, col_resolver)
+                if !phys_can_fail(c_null, schema, ansi_mode, input_plan)
                     && !physical_expr_is_volatile(c_null)
                 {
                     let not_null: Arc<dyn PhysicalExpr> =
@@ -631,7 +623,7 @@ fn lower_phys_expr_3vl(
     schema: &Schema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     let stripped = strip_sail_barriers_physical(expr)?;
     let mut was_stripped = stripped.transformed;
@@ -644,7 +636,7 @@ fn lower_phys_expr_3vl(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         return Ok(Transformed::new_transformed(
             res.data,
@@ -661,14 +653,14 @@ fn lower_phys_expr_3vl(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         let lr = lower_phys_expr_3vl(
             Arc::clone(bin.right()),
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         was_stripped |= ll.transformed || lr.transformed;
 
@@ -678,17 +670,11 @@ fn lower_phys_expr_3vl(
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )
         {
-            let sc = build_phys_3vl_short_circuit(
-                ll.data,
-                op,
-                lr.data,
-                schema,
-                ansi_mode,
-                col_resolver,
-            )?;
+            let sc =
+                build_phys_3vl_short_circuit(ll.data, op, lr.data, schema, ansi_mode, input_plan)?;
             return Ok(Transformed::yes(sc));
         }
         if !was_stripped {
@@ -711,7 +697,7 @@ fn lower_phys_expr_3vl(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         child_changed |= lc.transformed;
         new_children.push(lc.data);
@@ -727,7 +713,7 @@ fn unwrap_and_lower_conjunction(
     schema: &Schema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     let raw_parts = split_conjunction(&predicate);
     let mut has_barrier = false;
@@ -755,11 +741,47 @@ fn unwrap_and_lower_conjunction(
     let Some(rebuilt) = combine_phys_conjunction(lowered_parts) else {
         return Ok(Transformed::no(predicate));
     };
-    let lowered = lower_phys_expr_3vl(rebuilt, schema, ansi_mode, include_volatile, col_resolver)?;
+    let lowered = lower_phys_expr_3vl(rebuilt, schema, ansi_mode, include_volatile, input_plan)?;
     if !changed && !lowered.transformed {
         return Ok(Transformed::no(predicate));
     }
     Ok(Transformed::yes(lowered.data))
+}
+
+fn lower_join_filter(jf: &JoinFilter, ansi_mode: bool) -> Result<Option<JoinFilter>> {
+    let res = unwrap_and_lower_conjunction(
+        Arc::clone(jf.expression()),
+        jf.schema(),
+        ansi_mode,
+        true,
+        None,
+    )?;
+    Ok(res.transformed.then(|| {
+        JoinFilter::new(
+            res.data,
+            jf.column_indices().to_vec(),
+            Arc::clone(jf.schema()),
+        )
+    }))
+}
+
+fn lower_parquet_source_filter(
+    pq: &ParquetSource,
+    ansi_mode: bool,
+) -> Result<Option<Arc<dyn FileSource>>> {
+    let Some(pred) = pq.filter() else {
+        return Ok(None);
+    };
+    let res = unwrap_and_lower_conjunction(
+        pred,
+        pq.table_schema().table_schema().as_ref(),
+        ansi_mode,
+        false,
+        None,
+    )?;
+    Ok(res
+        .transformed
+        .then(|| Arc::new(pq.clone().with_predicate(res.data)) as Arc<dyn FileSource>))
 }
 
 fn unwrap_barriers_and_lower_short_circuits(
@@ -770,23 +792,12 @@ fn unwrap_barriers_and_lower_short_circuits(
     plan.transform_up(|node| {
         if let Some(filter) = node.downcast_ref::<FilterExec>() {
             let input_schema = filter.input().schema();
-            let child_proj = filter.input().downcast_ref::<ProjectionExec>();
-            let child_proj_input_schema = child_proj.map(|p| p.input().schema());
-            let resolver_fn = |idx: usize| -> Option<(&Arc<dyn PhysicalExpr>, &Schema)> {
-                let p = child_proj?;
-                let pe = p.expr().get(idx)?;
-                let cs = child_proj_input_schema.as_ref()?;
-                Some((&pe.expr, cs.as_ref()))
-            };
-            let resolver: Option<PhysicalColumnResolver<'_>> =
-                child_proj.map(|_| &resolver_fn as PhysicalColumnResolver<'_>);
-
             let res = unwrap_and_lower_conjunction(
                 Arc::clone(filter.predicate()),
                 input_schema.as_ref(),
                 ansi_mode,
                 false,
-                resolver,
+                Some(filter.input().as_ref()),
             )?;
             if !res.transformed {
                 return Ok(Transformed::no(node));
@@ -804,7 +815,7 @@ fn unwrap_barriers_and_lower_short_circuits(
                 input_schema.as_ref(),
                 ansi_mode,
                 false,
-                None,
+                Some(sf.input().as_ref()),
             )?;
             if !res.transformed {
                 return Ok(Transformed::no(node));
@@ -815,6 +826,7 @@ fn unwrap_barriers_and_lower_short_circuits(
 
         if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
             let input_schema = projection.input().schema();
+            let input_plan = projection.input().as_ref();
             let mut changed = false;
             let exprs = projection
                 .expr()
@@ -825,7 +837,7 @@ fn unwrap_barriers_and_lower_short_circuits(
                         input_schema.as_ref(),
                         ansi_mode,
                         true,
-                        None,
+                        Some(input_plan),
                     )?;
                     changed |= res.transformed;
                     Ok(ProjectionExpr::new(res.data, pe.alias.clone()))
@@ -844,22 +856,8 @@ fn unwrap_barriers_and_lower_short_circuits(
 
         if let Some(hj) = node.downcast_ref::<HashJoinExec>()
             && let Some(jf) = hj.filter()
+            && let Some(new_jf) = lower_join_filter(jf, ansi_mode)?
         {
-            let res = unwrap_and_lower_conjunction(
-                Arc::clone(jf.expression()),
-                jf.schema(),
-                ansi_mode,
-                true,
-                None,
-            )?;
-            if !res.transformed {
-                return Ok(Transformed::no(node));
-            }
-            let new_jf = JoinFilter::new(
-                res.data,
-                jf.column_indices().to_vec(),
-                Arc::clone(jf.schema()),
-            );
             return Ok(Transformed::yes(
                 hj.builder().with_filter(Some(new_jf)).build_exec()?,
             ));
@@ -867,22 +865,8 @@ fn unwrap_barriers_and_lower_short_circuits(
 
         if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>()
             && let Some(jf) = smj.filter()
+            && let Some(new_jf) = lower_join_filter(jf, ansi_mode)?
         {
-            let res = unwrap_and_lower_conjunction(
-                Arc::clone(jf.expression()),
-                jf.schema(),
-                ansi_mode,
-                true,
-                None,
-            )?;
-            if !res.transformed {
-                return Ok(Transformed::no(node));
-            }
-            let new_jf = JoinFilter::new(
-                res.data,
-                jf.column_indices().to_vec(),
-                Arc::clone(jf.schema()),
-            );
             let rebuilt = SortMergeJoinExec::try_new(
                 Arc::clone(smj.left()),
                 Arc::clone(smj.right()),
@@ -898,22 +882,8 @@ fn unwrap_barriers_and_lower_short_circuits(
 
         if let Some(nlj) = node.downcast_ref::<NestedLoopJoinExec>()
             && let Some(jf) = nlj.filter()
+            && let Some(new_jf) = lower_join_filter(jf, ansi_mode)?
         {
-            let res = unwrap_and_lower_conjunction(
-                Arc::clone(jf.expression()),
-                jf.schema(),
-                ansi_mode,
-                true,
-                None,
-            )?;
-            if !res.transformed {
-                return Ok(Transformed::no(node));
-            }
-            let new_jf = JoinFilter::new(
-                res.data,
-                jf.column_indices().to_vec(),
-                Arc::clone(jf.schema()),
-            );
             let rebuilt = NestedLoopJoinExec::try_new(
                 Arc::clone(nlj.left()),
                 Arc::clone(nlj.right()),
@@ -926,22 +896,8 @@ fn unwrap_barriers_and_lower_short_circuits(
 
         if let Some(shj) = node.downcast_ref::<SymmetricHashJoinExec>()
             && let Some(jf) = shj.filter()
+            && let Some(new_jf) = lower_join_filter(jf, ansi_mode)?
         {
-            let res = unwrap_and_lower_conjunction(
-                Arc::clone(jf.expression()),
-                jf.schema(),
-                ansi_mode,
-                true,
-                None,
-            )?;
-            if !res.transformed {
-                return Ok(Transformed::no(node));
-            }
-            let new_jf = JoinFilter::new(
-                res.data,
-                jf.column_indices().to_vec(),
-                Arc::clone(jf.schema()),
-            );
             let rebuilt = SymmetricHashJoinExec::try_new(
                 Arc::clone(shj.left()),
                 Arc::clone(shj.right()),
@@ -960,43 +916,22 @@ fn unwrap_barriers_and_lower_short_circuits(
             && let Some(scan) = ds.data_source().downcast_ref::<FileScanConfig>()
         {
             if let Some(pq) = scan.file_source.downcast_ref::<ParquetSource>()
-                && let Some(pred) = pq.filter()
+                && let Some(updated_pq) = lower_parquet_source_filter(pq, ansi_mode)?
             {
-                let res = unwrap_and_lower_conjunction(
-                    pred,
-                    pq.table_schema().table_schema().as_ref(),
-                    ansi_mode,
-                    false,
-                    None,
-                )?;
-                if res.transformed {
-                    let mut new_scan = scan.clone();
-                    new_scan.file_source =
-                        Arc::new(pq.clone().with_predicate(res.data)) as Arc<dyn FileSource>;
-                    return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
-                }
+                let mut new_scan = scan.clone();
+                new_scan.file_source = updated_pq;
+                return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
             } else if let Some(meta) = scan.file_source.downcast_ref::<InputFileMetadataSource>()
                 && let Some(pq) = meta.file_source().downcast_ref::<ParquetSource>()
-                && let Some(pred) = pq.filter()
+                && let Some(updated_pq) = lower_parquet_source_filter(pq, ansi_mode)?
             {
-                let res = unwrap_and_lower_conjunction(
-                    pred,
-                    pq.table_schema().table_schema().as_ref(),
-                    ansi_mode,
-                    false,
-                    None,
+                let updated_meta = InputFileMetadataSource::try_new_with_projection(
+                    updated_pq,
+                    meta.metadata_projection().clone(),
                 )?;
-                if res.transformed {
-                    let updated_pq =
-                        Arc::new(pq.clone().with_predicate(res.data)) as Arc<dyn FileSource>;
-                    let updated_meta = InputFileMetadataSource::try_new_with_projection(
-                        updated_pq,
-                        meta.metadata_projection().clone(),
-                    )?;
-                    let mut new_scan = scan.clone();
-                    new_scan.file_source = Arc::new(updated_meta);
-                    return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
-                }
+                let mut new_scan = scan.clone();
+                new_scan.file_source = Arc::new(updated_meta);
+                return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
             }
         }
 

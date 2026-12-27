@@ -38,7 +38,9 @@ use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, internal_datafusion_err, internal_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::expr::{Alias, Cast, NullTreatment, WindowFunction, WindowFunctionParams};
+use datafusion_expr::expr::{
+    Alias, Case, Cast, NullTreatment, WindowFunction, WindowFunctionParams,
+};
 use datafusion_expr::logical_plan::{Projection, Window};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
@@ -51,6 +53,9 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
+use sail_common_datafusion::udf::{
+    PreserveTypeMetadataUdf, maybe_preserve_top_level_type_metadata,
+};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
 use sail_function::scalar::datetime::timestamp_add_interval::{
@@ -1152,25 +1157,13 @@ fn rewrite_window_node(
                     }
                 };
                 let inner_arg_count = wf.params.args.len();
-                let mut inner_args = wf.params.args;
-                let filter_opt = wf.params.filter.map(|f| *f);
-                if let Some(ref filter_expr) = filter_opt {
-                    let ansi_mode =
-                        sail_common_datafusion::session::time_zone::session_ansi_mode(config);
-                    inner_args = inner_args
-                        .into_iter()
-                        .map(|arg| {
-                            Ok(crate::short_circuit::mask_filtered_window_arg(
-                                arg,
-                                filter_expr,
-                                new_input_schema,
-                                ansi_mode,
-                            )?
-                            .data)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                }
-                let mut packed_args = inner_args;
+                let filter_opt = wf.params.filter.take().map(|f| *f);
+                let mut packed_args = match filter_opt.as_ref() {
+                    Some(filter_expr) => {
+                        guard_filtered_inner_args(wf.params.args, filter_expr, new_input_schema)?
+                    }
+                    None => wf.params.args,
+                };
                 packed_args.push(udwf_order_expr);
                 if let Some(expr) = start_expr {
                     packed_args.push(expr);
@@ -1178,8 +1171,8 @@ fn rewrite_window_node(
                 if let Some(expr) = end_expr {
                     packed_args.push(expr);
                 }
-                let has_filter = if let Some(filter) = filter_opt {
-                    packed_args.push(filter);
+                let has_filter = if let Some(filter_expr) = filter_opt {
+                    packed_args.push(filter_expr);
                     true
                 } else {
                     false
@@ -1252,6 +1245,73 @@ fn rewrite_window_node(
     Ok(Transformed::yes(LogicalPlan::Projection(
         Projection::try_new_with_schema(post_exprs, Arc::new(new_window), orig_window_schema)?,
     )))
+}
+
+fn is_already_filter_guarded(arg: &Expr, filter_expr: &Expr) -> bool {
+    let peeled = match arg {
+        Expr::ScalarFunction(sf)
+            if sf.func.inner().is::<PreserveTypeMetadataUdf>() && sf.args.len() == 1 =>
+        {
+            sf.args.first().unwrap_or(arg)
+        }
+        other => other,
+    };
+    matches!(
+        peeled,
+        Expr::Case(Case {
+            expr: None,
+            when_then_expr,
+            else_expr,
+        }) if when_then_expr.len() == 1
+            && when_then_expr
+                .first()
+                .is_some_and(|(w, _)| w.as_ref() == filter_expr)
+            && else_expr
+                .as_ref()
+                .is_none_or(|e| matches!(e.as_ref(), Expr::Literal(sv, _) if sv.is_null()))
+    )
+}
+
+fn guard_filtered_inner_args(
+    args: Vec<Expr>,
+    filter_expr: &Expr,
+    schema: &DFSchema,
+) -> Result<Vec<Expr>> {
+    if matches!(
+        filter_expr,
+        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+    ) {
+        return Ok(args);
+    }
+    args.into_iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            // Bare literals and bare columns never fail during batch-wide window argument
+            // evaluation and are never hoisted by `CommonSubexprEliminate`. For trailing
+            // configuration arguments (`idx > 0`), also keep column-free deterministic
+            // expressions (e.g. `array(0.25, 0.75)` or `CAST(0.5 AS DOUBLE)` in
+            // `percentile`/`percentile_approx`/`histogram_numeric`/`mode`) unwrapped so
+            // `collect_columns(expr).is_empty()` continues to hold inside
+            // `SparkTemporalRangeUdwf::partition_evaluator`.
+            if matches!(arg, Expr::Literal(_, _) | Expr::Column(_))
+                || (idx > 0 && arg.column_refs().is_empty() && !arg.is_volatile())
+                || is_already_filter_guarded(&arg, filter_expr)
+            {
+                return Ok(arg);
+            }
+            let (_, arg_field) = arg.to_field(schema)?;
+            let case_expr = Expr::Case(Case {
+                expr: None,
+                when_then_expr: vec![(Box::new(filter_expr.clone()), Box::new(arg))],
+                else_expr: None,
+            });
+            maybe_preserve_top_level_type_metadata(
+                case_expr,
+                std::slice::from_ref(&arg_field),
+                arg_field.data_type(),
+            )
+        })
+        .collect()
 }
 
 fn widen_int32_bound_to_int64(bound: WindowFrameBound) -> WindowFrameBound {

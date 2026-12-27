@@ -253,3 +253,47 @@ Feature: SPARK-60315 3-valued logic ANSI short-circuiting and guarded filter/joi
         | id | dec_ok | bin_ok | elt_ok | round_ok | url_dec_ok | ym_ok | dtrunc_ok |
         | 1  | false  | false  | false  | false    | false      | false | false     |
         | 2  | true   | true   | true   | true     | true       | true  | true      |
+
+    Scenario: Upstream bitwise, math, string, and extreme-date functions short-circuit on FALSE guards under ANSI mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          flag AND (bit_get(5, bit_pos) = 1Y) AS bit_ok,
+          flag AND (pow(pow_base, pow_exp) > 0.0D) AS pow_ok,
+          flag AND (split_part(csv_s, ',', part_num) = 'a') AS split_ok,
+          flag AND (substr(str_s, 1, sub_len) = 'ab') AS substr_ok,
+          flag AND (trunc(date_from_unix_date(min_d), 'WEEK') IS NOT NULL) AS trunc_ok,
+          flag AND (last_day(date_from_unix_date(max_d)) IS NOT NULL) AS lday_ok
+        FROM VALUES
+          (1, false, -1, 0.0D, -1.0D, 'a,b', 0, 'abcd', -1, -2147483648, 2147483647),
+          (2, true, 0, 2.0D, 3.0D, 'a,b', 1, 'abcd', 2, 19723, 19723)
+        AS t(id, flag, bit_pos, pow_base, pow_exp, csv_s, part_num, str_s, sub_len, min_d, max_d)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | bit_ok | pow_ok | split_ok | substr_ok | trunc_ok | lday_ok |
+        | 1  | false  | false  | false    | false     | false    | false   |
+        | 2  | true   | true   | true     | true      | true     | true    |
+
+    @sail-only
+    Scenario: Literal-argument fallible functions and multi-char mask short-circuit on FALSE guards under ANSI mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          flag AND (bit_get(5, -1) = 1Y) AS bit_lit,
+          flag AND (pow(0.0D, -1.0D) > 0.0D) AS pow_lit,
+          flag AND (split_part('a,b', ',', 0) = 'a') AS split_lit,
+          flag AND (substr('abcd', 1, -1) = 'ab') AS substr_lit,
+          flag AND (trunc(date_from_unix_date(-2147483648), 'WEEK') IS NOT NULL) AS trunc_lit,
+          flag AND (last_day(date_from_unix_date(2147483647)) IS NOT NULL) AS lday_lit,
+          flag AND (mask(s, 'XX') IS NOT NULL) AS mask_bad
+        FROM VALUES
+          (false, 'Abc123')
+        AS t(flag, s)
+        """
+      Then query result
+        | bit_lit | pow_lit | split_lit | substr_lit | trunc_lit | lday_lit | mask_bad |
+        | false   | false   | false     | false      | false     | false    | false    |

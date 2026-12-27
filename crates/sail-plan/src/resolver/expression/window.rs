@@ -161,23 +161,23 @@ impl PlanResolver<'_> {
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;
-                    let function = get_built_in_window_function(&canonical_function_name)?;
-                    let input = WinFunctionInput {
-                        arguments,
-                        partition_by,
-                        order_by: sorts,
-                        window_frame,
-                        ignore_nulls,
-                        distinct: is_distinct,
-                        filter,
-                        function_context: FunctionContextInput {
-                            argument_display_names: &argument_display_names,
-                            plan_config: &self.config,
-                            session_context: self.ctx,
-                            schema,
+                    let resolved_window = get_built_in_window_function(&canonical_function_name)?(
+                        WinFunctionInput {
+                            arguments,
+                            partition_by,
+                            order_by: sorts,
+                            window_frame,
+                            ignore_nulls,
+                            distinct: is_distinct,
+                            filter,
+                            function_context: FunctionContextInput {
+                                argument_display_names: &argument_display_names,
+                                plan_config: &self.config,
+                                session_context: self.ctx,
+                                schema,
+                            },
                         },
-                    };
-                    let resolved_window = function(input)?;
+                    )?;
                     (
                         resolved_window,
                         function_name,

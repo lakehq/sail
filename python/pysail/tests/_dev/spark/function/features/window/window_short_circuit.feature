@@ -196,43 +196,64 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
         | 4  | 60      | 50      | 3        | [10, 10] | 10 | 20 | 10 |
         | 5  | 60      | 30      | 3        | [10, 10] | 10 | 30 | 10 |
 
-    Scenario: Temporal RANGE windows with FILTER short-circuit fallible inner arguments across DST timezones
+    Scenario: DATE RANGE INTERVAL 1 MONTH window aggregates with FILTER short-circuit fallible arguments, prevent CSE hoisting, and discard filtered-out rows in mode
       Given config spark.sql.ansi.enabled = true
-      Given config spark.sql.session.timeZone = America/Los_Angeles
       When query
         """
-        WITH t(id, ts, x, s, ok) AS (
-          VALUES
-            (1, TIMESTAMP '2024-03-09 01:30:00', 10, '10', true),
-            (2, TIMESTAMP '2024-03-09 12:00:00', 99, 'bad', false),
-            (3, TIMESTAMP '2024-03-10 01:30:00', CAST(NULL AS INT), '20', true),
-            (4, TIMESTAMP '2024-03-10 03:30:00', 10, '30', true),
-            (5, TIMESTAMP '2024-03-11 01:00:00', 99, 'bad2', false)
-        )
         SELECT
-          id,
+          dt,
           sum(CAST(s AS INT)) FILTER (WHERE ok) OVER (
-            ORDER BY ts RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
-          ) AS s_range,
-          mode(x) FILTER (WHERE ok) OVER (
-            ORDER BY ts RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
-          ) AS md_range,
-          first_value(CAST(s AS INT)) FILTER (WHERE ok) OVER (
-            ORDER BY ts RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
-          ) AS fv_range,
-          last_value(x) IGNORE NULLS FILTER (WHERE ok) OVER (
-            ORDER BY ts RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
-          ) AS lv_range
-        FROM t
-        ORDER BY id
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS s_cast
+        FROM VALUES
+          (DATE '2024-01-10', false, 'bad'),
+          (DATE '2024-01-20', true, '10')
+        AS t(dt, ok, s)
+        ORDER BY dt
         """
       Then query result ordered
-        | id | s_range | md_range | fv_range | lv_range |
-        | 1  | 10      | 10       | 10       | 10       |
-        | 2  | 10      | 10       | 10       | 10       |
-        | 3  | 30      | 10       | 10       | 10       |
-        | 4  | 50      | 10       | 20       | 10       |
-        | 5  | 50      | 10       | 20       | 10       |
+        | dt         | s_cast |
+        | 2024-01-10 | NULL   |
+        | 2024-01-20 | 10     |
+      When query
+        """
+        SELECT
+          dt,
+          sum(10 / x) FILTER (WHERE x > 0) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS sum_div,
+          max(10 / x) FILTER (WHERE x > 0) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS max_div
+        FROM VALUES
+          (DATE '2024-01-10', 0),
+          (DATE '2024-01-20', 2)
+        AS t(dt, x)
+        ORDER BY dt
+        """
+      Then query result ordered
+        | dt         | sum_div | max_div |
+        | 2024-01-10 | NULL    | NULL    |
+        | 2024-01-20 | 5.0     | 5.0     |
+      When query
+        """
+        SELECT
+          dt,
+          mode(v) FILTER (WHERE ok) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS md
+        FROM VALUES
+          (DATE '2024-01-05', false, 99),
+          (DATE '2024-01-10', false, 99),
+          (DATE '2024-01-20', true, 7)
+        AS t(dt, ok, v)
+        ORDER BY dt
+        """
+      Then query result ordered
+        | dt         | md   |
+        | 2024-01-05 | NULL |
+        | 2024-01-10 | NULL |
+        | 2024-01-20 | 7    |
 
     Scenario: Co-located lag and nth_value with volatile short-circuit arguments are evaluated independently
       Given config spark.sql.ansi.enabled = true

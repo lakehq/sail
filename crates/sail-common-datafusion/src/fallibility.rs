@@ -2,23 +2,34 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, i256};
 use datafusion::functions::core::nullif::NullIfFunc;
-use datafusion::functions::math::factorial::FactorialFunc;
-use datafusion::functions::string::chr::ChrFunc;
+use datafusion::functions_window::rank::{dense_rank_udwf, rank_udwf};
+use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CaseExpr as PhysicalCaseExpr, CastExpr as PhysicalCastExpr,
     Column as PhysicalColumn, Literal as PhysicalLiteral, NegativeExpr as PhysicalNegativeExpr,
     NotExpr as PhysicalNotExpr, TryCastExpr as PhysicalTryCastExpr,
 };
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
+use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec, WindowUDFExpr};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, ScalarValue};
+use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::expr::{BinaryExpr, Case, Cast, HigherOrderFunction, ScalarFunction};
+use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{
     Expr, ExprSchemable, HigherOrderUDF, HigherOrderUDFImpl, Operator, ScalarUDF, ScalarUDFImpl,
-    Volatility,
+    Volatility, WindowFunctionDefinition, WindowUDF,
 };
 
 use crate::data_type::{
@@ -27,12 +38,10 @@ use crate::data_type::{
 };
 use crate::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
 use crate::udf::{MetadataPreservingScalarUdf, PreserveTypeMetadataUdf, SailBarrier};
-use crate::uuid::UuidCast;
 
 /// Call-site argument metadata passed to [`SailScalarUdfFallibility::can_fail`].
 pub struct ScalarUdfFallibilityArgs<'a> {
     pub arg_types: &'a [DataType],
-    pub arg_nullable: &'a [bool],
     pub scalar_args: &'a [Option<&'a ScalarValue>],
     pub return_field: Option<&'a Field>,
     pub ansi_mode: bool,
@@ -54,22 +63,48 @@ pub type UdfFallibilityOverride = fn(&ScalarUDF, &ScalarUdfFallibilityArgs<'_>) 
 
 pub type HigherOrderUdfFallibilityOverride = fn(&HigherOrderUDF, bool) -> Option<bool>;
 
+pub type RankingWindowUdfCheck = fn(&WindowUDF) -> bool;
+
 #[derive(Clone, Copy, Default)]
 pub struct FallibilityOverrides {
     pub scalar_udf: Option<UdfFallibilityOverride>,
     pub higher_order_udf: Option<HigherOrderUdfFallibilityOverride>,
+    pub is_ranking_window_udf: Option<RankingWindowUdfCheck>,
 }
-
-pub type LogicalColumnResolver<'a> = &'a dyn Fn(&Column) -> Option<(&'a Expr, &'a DFSchema)>;
-
-pub type PhysicalColumnResolver<'a> =
-    &'a dyn Fn(usize) -> Option<(&'a Arc<dyn PhysicalExpr>, &'a Schema)>;
 
 fn peel_udf_wrappers(mut udf: &ScalarUDF) -> &ScalarUDF {
     while let Some(wrapper) = udf.inner().downcast_ref::<MetadataPreservingScalarUdf>() {
         udf = wrapper.inner_udf().as_ref();
     }
     udf
+}
+
+fn is_ranking_udwf(udwf: &WindowUDF, overrides: FallibilityOverrides) -> bool {
+    udwf == rank_udwf().as_ref()
+        || udwf == dense_rank_udwf().as_ref()
+        || udwf == row_number_udwf().as_ref()
+        || overrides.is_ranking_window_udf.is_some_and(|f| f(udwf))
+}
+
+fn is_physical_ranking_window_expr(
+    we: &Arc<dyn WindowExpr>,
+    overrides: FallibilityOverrides,
+) -> bool {
+    we.as_any()
+        .downcast_ref::<StandardWindowExpr>()
+        .and_then(|swe| {
+            swe.get_standard_func_expr()
+                .as_any()
+                .downcast_ref::<WindowUDFExpr>()
+        })
+        .is_some_and(|udf| is_ranking_udwf(udf.fun(), overrides))
+}
+
+fn is_physical_schema_passthrough(plan: &dyn ExecutionPlan) -> bool {
+    plan.is::<RepartitionExec>()
+        || plan.is::<SortExec>()
+        || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<CoalescePartitionsExec>()
 }
 
 fn is_comparison_op(op: Operator) -> bool {
@@ -109,6 +144,71 @@ fn decimal_precision_scale(dt: &DataType) -> Option<(u8, i8)> {
     }
 }
 
+fn decimal_max_precision_and_shape(dt: &DataType) -> Option<(u8, u8, i8)> {
+    match unwrap_dictionary_and_ree(dt) {
+        DataType::Decimal32(p, s) => Some((9, *p, *s)),
+        DataType::Decimal64(p, s) => Some((18, *p, *s)),
+        DataType::Decimal128(p, s) => Some((38, *p, *s)),
+        DataType::Decimal256(p, s) => Some((76, *p, *s)),
+        _ => None,
+    }
+}
+
+fn i256_decimal_digits(v: i256) -> i32 {
+    if v == i256::ZERO {
+        return 0;
+    }
+    let ten = i256::from_i128(10);
+    let mut rem = if v == i256::MIN {
+        // |i256::MIN| has 78 digits (5.78e76)
+        return 78;
+    } else if v < i256::ZERO {
+        v.wrapping_neg()
+    } else {
+        v
+    };
+    let mut digits = 0;
+    while rem != i256::ZERO && digits < 78 {
+        rem = rem.wrapping_div(ten);
+        digits += 1;
+    }
+    digits
+}
+
+fn scalar_decimal_int_digits(sv: &ScalarValue) -> Option<(bool, i32)> {
+    match sv {
+        ScalarValue::Decimal32(Some(v), _, s) if *s >= 0 => {
+            if *v == 0 {
+                return Some((true, 0));
+            }
+            let d = i128::from(*v).unsigned_abs().ilog10() as i32 + 1;
+            Some((false, (d - i32::from(*s)).max(0)))
+        }
+        ScalarValue::Decimal64(Some(v), _, s) if *s >= 0 => {
+            if *v == 0 {
+                return Some((true, 0));
+            }
+            let d = i128::from(*v).unsigned_abs().ilog10() as i32 + 1;
+            Some((false, (d - i32::from(*s)).max(0)))
+        }
+        ScalarValue::Decimal128(Some(v), _, s) if *s >= 0 => {
+            if *v == 0 {
+                return Some((true, 0));
+            }
+            let d = v.unsigned_abs().ilog10() as i32 + 1;
+            Some((false, (d - i32::from(*s)).max(0)))
+        }
+        ScalarValue::Decimal256(Some(v), _, s) if *s >= 0 => {
+            if *v == i256::ZERO {
+                return Some((true, 0));
+            }
+            let d = i256_decimal_digits(*v);
+            Some((false, (d - i32::from(*s)).max(0)))
+        }
+        _ => None,
+    }
+}
+
 fn primitive_max_digits(dt: &DataType) -> Option<(i32, i32)> {
     match unwrap_dictionary_and_ree(dt) {
         DataType::Boolean => Some((1, 0)),
@@ -126,7 +226,6 @@ fn primitive_max_digits(dt: &DataType) -> Option<(i32, i32)> {
 }
 
 fn is_negative_finite_scalar(scalar: &ScalarValue) -> bool {
-    use arrow::datatypes::i256;
     match scalar {
         ScalarValue::Int8(Some(v)) => *v < 0,
         ScalarValue::Int16(Some(v)) => *v < 0,
@@ -240,7 +339,7 @@ struct ScalarUdfView<'a, N> {
 
 trait FallibleExprNode: Clone + PartialEq + Sized + 'static {
     type Schema: ?Sized + 'static;
-    type Resolver<'a>: Copy;
+    type Plan: ?Sized + 'static;
 
     fn peel_alias(&self) -> &Self;
     fn data_type(&self, schema: &Self::Schema) -> Result<DataType>;
@@ -248,12 +347,18 @@ trait FallibleExprNode: Clone + PartialEq + Sized + 'static {
     fn extract_literal(&self) -> Option<&ScalarValue>;
     fn peel_numeric_cast<'a>(&'a self, schema: &Self::Schema) -> &'a Self;
     fn is_column(&self) -> bool;
-    fn resolve_column<'a>(
+    fn resolve_projected_column<'a>(
         &self,
-        resolver: Self::Resolver<'a>,
-    ) -> Option<(&'a Self, &'a Self::Schema)>;
+        outer_schema: &Self::Schema,
+        plan: &'a Self::Plan,
+    ) -> Option<(&'a Self, &'a Self::Schema, &'a Self::Plan)>;
+    fn is_ranking_window_output(
+        &self,
+        schema: &Self::Schema,
+        plan: Option<&Self::Plan>,
+        overrides: FallibilityOverrides,
+    ) -> bool;
     fn is_infallible_leaf(&self) -> bool;
-    fn is_always_fallible_node(&self) -> bool;
     fn as_not(&self) -> Option<&Self>;
     fn as_negative(&self) -> Option<&Self>;
     fn as_try_cast(&self) -> Option<&Self>;
@@ -267,7 +372,7 @@ trait FallibleExprNode: Clone + PartialEq + Sized + 'static {
 
 impl FallibleExprNode for Expr {
     type Schema = DFSchema;
-    type Resolver<'a> = LogicalColumnResolver<'a>;
+    type Plan = LogicalPlan;
 
     fn peel_alias(&self) -> &Self {
         let mut cur = self;
@@ -317,17 +422,108 @@ impl FallibleExprNode for Expr {
         matches!(self, Expr::Column(_))
     }
 
-    fn resolve_column<'a>(
+    fn resolve_projected_column<'a>(
         &self,
-        resolver: Self::Resolver<'a>,
-    ) -> Option<(&'a Self, &'a Self::Schema)> {
-        match self {
-            Expr::Column(col) => resolver(col),
-            _ => None,
+        outer_schema: &DFSchema,
+        mut plan: &'a LogicalPlan,
+    ) -> Option<(&'a Self, &'a DFSchema, &'a LogicalPlan)> {
+        let Expr::Column(col) = self else {
+            return None;
+        };
+        loop {
+            match plan {
+                LogicalPlan::SubqueryAlias(sa) => plan = sa.input.as_ref(),
+                LogicalPlan::Projection(proj) => {
+                    let idx = outer_schema
+                        .index_of_column(col)
+                        .ok()
+                        .or_else(|| proj.schema.index_of_column_by_name(None, &col.name))?;
+                    let resolved = proj.expr.get(idx)?.peel_alias();
+                    return Some((resolved, proj.input.schema().as_ref(), proj.input.as_ref()));
+                }
+                _ => return None,
+            }
         }
     }
 
+    fn is_ranking_window_output(
+        &self,
+        schema: &DFSchema,
+        plan: Option<&LogicalPlan>,
+        overrides: FallibilityOverrides,
+    ) -> bool {
+        let cur = self.peel_alias();
+        if let Expr::WindowFunction(wf) = cur {
+            return matches!(
+                &wf.fun,
+                WindowFunctionDefinition::WindowUDF(udwf) if is_ranking_udwf(udwf, overrides)
+            );
+        }
+        let (Expr::Column(col), Some(mut cur_plan)) = (cur, plan) else {
+            return false;
+        };
+        let Ok(mut idx) = schema.index_of_column(col) else {
+            return false;
+        };
+        for _ in 0..16 {
+            match cur_plan {
+                LogicalPlan::SubqueryAlias(sa) => cur_plan = sa.input.as_ref(),
+                LogicalPlan::Sort(s) => cur_plan = s.input.as_ref(),
+                LogicalPlan::Repartition(r) => cur_plan = r.input.as_ref(),
+                LogicalPlan::Filter(f) => cur_plan = f.input.as_ref(),
+                LogicalPlan::Projection(p) => {
+                    let Some(e) = p.expr.get(idx).map(Self::peel_alias) else {
+                        return false;
+                    };
+                    match e {
+                        Expr::WindowFunction(wf) => {
+                            return matches!(
+                                &wf.fun,
+                                WindowFunctionDefinition::WindowUDF(udwf)
+                                    if is_ranking_udwf(udwf, overrides)
+                            );
+                        }
+                        Expr::Column(c) => {
+                            let Ok(next_idx) = p.input.schema().index_of_column(c) else {
+                                return false;
+                            };
+                            idx = next_idx;
+                            cur_plan = p.input.as_ref();
+                        }
+                        _ => return false,
+                    }
+                }
+                LogicalPlan::Window(w) => {
+                    let input_len = w.input.schema().fields().len();
+                    if idx < input_len {
+                        cur_plan = w.input.as_ref();
+                    } else {
+                        let Some(we) = w.window_expr.get(idx - input_len).map(Self::peel_alias)
+                        else {
+                            return false;
+                        };
+                        return matches!(
+                            we,
+                            Expr::WindowFunction(wf)
+                                if matches!(
+                                    &wf.fun,
+                                    WindowFunctionDefinition::WindowUDF(udwf)
+                                        if is_ranking_udwf(udwf, overrides)
+                                )
+                        );
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn is_infallible_leaf(&self) -> bool {
+        // Correlated scalar subqueries that can return >1 row per outer key are wrapped in
+        // `ScalarSubqueryResult` (`can_fail = true`) during resolution; `Expr::ScalarSubquery`
+        // itself is either uncorrelated (evaluated once up front by `ScalarSubqueryExec`) or
+        // single-row aggregate/limit.
         matches!(
             self,
             Expr::Literal(_, _)
@@ -335,12 +531,8 @@ impl FallibleExprNode for Expr {
                 | Expr::ScalarVariable(_, _)
                 | Expr::Placeholder(_)
                 | Expr::LambdaVariable(_)
+                | Expr::ScalarSubquery(_)
         )
-    }
-
-    fn is_always_fallible_node(&self) -> bool {
-        // `[SCALAR_SUBQUERY_TOO_MANY_ROWS]` can raise at runtime when >1 row is returned.
-        matches!(self, Expr::ScalarSubquery(_))
     }
 
     fn as_not(&self) -> Option<&Self> {
@@ -439,7 +631,7 @@ impl FallibleExprNode for Expr {
 
 impl FallibleExprNode for Arc<dyn PhysicalExpr> {
     type Schema = Schema;
-    type Resolver<'a> = PhysicalColumnResolver<'a>;
+    type Plan = dyn ExecutionPlan;
 
     fn peel_alias(&self) -> &Self {
         self
@@ -490,20 +682,99 @@ impl FallibleExprNode for Arc<dyn PhysicalExpr> {
         self.is::<PhysicalColumn>()
     }
 
-    fn resolve_column<'a>(
+    fn resolve_projected_column<'a>(
         &self,
-        resolver: Self::Resolver<'a>,
-    ) -> Option<(&'a Self, &'a Self::Schema)> {
-        self.downcast_ref::<PhysicalColumn>()
-            .and_then(|c| resolver(c.index()))
+        _outer_schema: &Schema,
+        mut plan: &'a dyn ExecutionPlan,
+    ) -> Option<(&'a Self, &'a Schema, &'a dyn ExecutionPlan)> {
+        let col = self.downcast_ref::<PhysicalColumn>()?;
+        for _ in 0..8 {
+            if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+                let pe = proj.expr().get(col.index())?;
+                return Some((
+                    &pe.expr,
+                    proj.input().properties().eq_properties.schema().as_ref(),
+                    proj.input().as_ref(),
+                ));
+            }
+            if is_physical_schema_passthrough(plan) {
+                plan = plan.children().first().copied()?.as_ref();
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn is_ranking_window_output(
+        &self,
+        _schema: &Schema,
+        plan: Option<&dyn ExecutionPlan>,
+        overrides: FallibilityOverrides,
+    ) -> bool {
+        let (Some(col), Some(mut cur_plan)) = (self.downcast_ref::<PhysicalColumn>(), plan) else {
+            return false;
+        };
+        let mut idx = col.index();
+        for _ in 0..16 {
+            if let Some(proj) = cur_plan.downcast_ref::<ProjectionExec>() {
+                let Some(pe) = proj.expr().get(idx) else {
+                    return false;
+                };
+                let Some(c) = pe.expr.downcast_ref::<PhysicalColumn>() else {
+                    return false;
+                };
+                idx = c.index();
+                cur_plan = proj.input().as_ref();
+            } else if let Some(bw) = cur_plan.downcast_ref::<BoundedWindowAggExec>() {
+                let input_len = bw.input().schema().fields().len();
+                if idx < input_len {
+                    cur_plan = bw.input().as_ref();
+                } else {
+                    return bw
+                        .window_expr()
+                        .get(idx - input_len)
+                        .is_some_and(|we| is_physical_ranking_window_expr(we, overrides));
+                }
+            } else if let Some(w) = cur_plan.downcast_ref::<WindowAggExec>() {
+                let input_len = w.input().schema().fields().len();
+                if idx < input_len {
+                    cur_plan = w.input().as_ref();
+                } else {
+                    return w
+                        .window_expr()
+                        .get(idx - input_len)
+                        .is_some_and(|we| is_physical_ranking_window_expr(we, overrides));
+                }
+            } else if let Some(topk) = cur_plan.downcast_ref::<PartitionedTopKExec>() {
+                let input_len = topk.input().schema().fields().len();
+                if idx < input_len {
+                    cur_plan = topk.input().as_ref();
+                } else {
+                    return idx == input_len;
+                }
+            } else if let Some(f) = cur_plan.downcast_ref::<FilterExec>() {
+                if let Some(proj) = f.projection() {
+                    let Some(&orig_idx) = proj.get(idx) else {
+                        return false;
+                    };
+                    idx = orig_idx;
+                }
+                cur_plan = f.input().as_ref();
+            } else if is_physical_schema_passthrough(cur_plan) {
+                let Some(child) = cur_plan.children().first().copied() else {
+                    return false;
+                };
+                cur_plan = child.as_ref();
+            } else {
+                return false;
+            }
+        }
+        false
     }
 
     fn is_infallible_leaf(&self) -> bool {
-        self.is::<PhysicalLiteral>()
-    }
-
-    fn is_always_fallible_node(&self) -> bool {
-        self.is::<ScalarSubqueryExpr>()
+        self.is::<PhysicalLiteral>() || self.is::<ScalarSubqueryExpr>()
     }
 
     fn as_not(&self) -> Option<&Self> {
@@ -570,6 +841,89 @@ impl FallibleExprNode for Arc<dyn PhysicalExpr> {
 
     fn any_child_fails(&self, pred: impl FnMut(&Self) -> bool) -> bool {
         self.children().into_iter().any(pred)
+    }
+}
+
+fn decimal_binary_op_cannot_overflow<N: FallibleExprNode>(
+    left: &N,
+    l_dt: &DataType,
+    op: Operator,
+    right: &N,
+    r_dt: &DataType,
+    out_dt: &DataType,
+) -> bool {
+    let (Some((max_p, p1, s1)), Some((max_p2, p2, s2)), Some((max_p_out, p_out, s_out))) = (
+        decimal_max_precision_and_shape(l_dt),
+        decimal_max_precision_and_shape(r_dt),
+        decimal_max_precision_and_shape(out_dt),
+    ) else {
+        return false;
+    };
+    if max_p != max_p2
+        || max_p != max_p_out
+        || s1 < 0
+        || s2 < 0
+        || s_out < 0
+        || i32::from(p1) < i32::from(s1)
+        || i32::from(p2) < i32::from(s2)
+        || i32::from(p_out) < i32::from(s_out)
+        || p_out > max_p
+    {
+        return false;
+    }
+
+    let operand_bounds = |operand: &N, dt: &DataType, p: u8, s: i8| -> Option<(bool, i32)> {
+        let mut int_digits = i32::from(p) - i32::from(s);
+        let mut is_zero = false;
+        if let Some(sv) = operand.extract_literal()
+            && let Ok(casted) = sv.cast_to(unwrap_dictionary_and_ree(dt))
+        {
+            if casted.is_null() {
+                return None;
+            }
+            if let Some((z, lit_int)) = scalar_decimal_int_digits(&casted) {
+                is_zero = z;
+                int_digits = int_digits.min(lit_int);
+            }
+        }
+        Some((is_zero, int_digits))
+    };
+
+    let Some((l_zero, int1)) = operand_bounds(left, l_dt, p1, s1) else {
+        return true;
+    };
+    let Some((r_zero, int2)) = operand_bounds(right, r_dt, p2, s2) else {
+        return true;
+    };
+
+    let out_int = i32::from(p_out) - i32::from(s_out);
+    let s_out_i32 = i32::from(s_out);
+    let max_p_i32 = i32::from(max_p);
+
+    match op {
+        Operator::Multiply => {
+            if s_out_i32 != i32::from(s1) + i32::from(s2) || s_out_i32 > max_p_i32 {
+                return false;
+            }
+            l_zero || r_zero || int1 + int2 <= out_int
+        }
+        Operator::Plus | Operator::Minus => {
+            if s_out_i32 != i32::from(s1).max(i32::from(s2))
+                || int1 + s_out_i32 > max_p_i32
+                || int2 + s_out_i32 > max_p_i32
+            {
+                return false;
+            }
+            let needed_int = if l_zero {
+                int2
+            } else if r_zero {
+                int1
+            } else {
+                int1.max(int2) + 1
+            };
+            needed_int <= out_int
+        }
+        _ => false,
     }
 }
 
@@ -776,12 +1130,12 @@ fn is_nullif_zero<N: FallibleExprNode>(expr: &N, schema: &N::Schema) -> bool {
             .is_some_and(is_zero_scalar)
 }
 
-fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
+fn can_fail_rec<N: FallibleExprNode>(
     expr: &N,
     schema: &N::Schema,
     ansi_mode: bool,
     overrides: FallibilityOverrides,
-    col_resolver: Option<N::Resolver<'r>>,
+    plan: Option<&N::Plan>,
     guards: &mut Vec<GuardKind<N>>,
     in_comparison_operand: bool,
     col_depth: u8,
@@ -789,8 +1143,9 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
     let expr = expr.peel_alias();
     if expr.is_column() {
         if col_depth < 4
-            && let Some(resolve) = col_resolver
-            && let Some((resolved_expr, child_schema)) = expr.resolve_column(resolve)
+            && let Some(cur_plan) = plan
+            && let Some((resolved_expr, child_schema, child_plan)) =
+                expr.resolve_projected_column(schema, cur_plan)
         {
             let mut child_guards = Vec::new();
             return can_fail_rec::<N>(
@@ -798,7 +1153,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
                 child_schema,
                 ansi_mode,
                 overrides,
-                None,
+                Some(child_plan),
                 &mut child_guards,
                 in_comparison_operand,
                 col_depth + 1,
@@ -809,31 +1164,14 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
     if expr.is_infallible_leaf() {
         return false;
     }
-    if expr.is_always_fallible_node() {
-        return true;
-    }
     if let Some(inner) = expr.as_try_cast() {
         return can_fail_rec(
-            inner,
-            schema,
-            ansi_mode,
-            overrides,
-            col_resolver,
-            guards,
-            false,
-            col_depth,
+            inner, schema, ansi_mode, overrides, plan, guards, false, col_depth,
         );
     }
     if let Some(cast) = expr.as_cast(schema) {
         if can_fail_rec(
-            cast.inner,
-            schema,
-            ansi_mode,
-            overrides,
-            col_resolver,
-            guards,
-            false,
-            col_depth,
+            cast.inner, schema, ansi_mode, overrides, plan, guards, false, col_depth,
         ) {
             return true;
         }
@@ -852,6 +1190,16 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
         {
             return false;
         }
+        if matches!(
+            unwrap_dictionary_and_ree(dst_field.data_type()),
+            DataType::Int32 | DataType::Int64
+        ) && matches!(
+            unwrap_dictionary_and_ree(src_field.data_type()),
+            DataType::UInt64
+        ) && cast.inner.is_ranking_window_output(schema, plan, overrides)
+        {
+            return false;
+        }
         if let Some((dst_p, dst_s)) = decimal_precision_scale(dst_field.data_type())
             && dst_s >= 0
             && let Some((max_int, _)) = expr_max_decimal_digits(cast.inner, schema, 0)
@@ -864,14 +1212,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
     }
     if let Some(inner) = expr.as_negative() {
         if can_fail_rec(
-            inner,
-            schema,
-            ansi_mode,
-            overrides,
-            col_resolver,
-            guards,
-            false,
-            col_depth,
+            inner, schema, ansi_mode, overrides, plan, guards, false, col_depth,
         ) {
             return true;
         }
@@ -890,14 +1231,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
     if let Some(case_view) = expr.as_case() {
         if let Some(b) = case_view.base
             && can_fail_rec(
-                b,
-                schema,
-                ansi_mode,
-                overrides,
-                col_resolver,
-                guards,
-                false,
-                col_depth,
+                b, schema, ansi_mode, overrides, plan, guards, false, col_depth,
             )
         {
             return true;
@@ -906,14 +1240,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
         let mut failed = false;
         for (w, t) in case_view.branches {
             if can_fail_rec(
-                w,
-                schema,
-                ansi_mode,
-                overrides,
-                col_resolver,
-                guards,
-                false,
-                col_depth,
+                w, schema, ansi_mode, overrides, plan, guards, false, col_depth,
             ) {
                 failed = true;
                 break;
@@ -926,14 +1253,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
                 extract_positive_guards(w, schema, guards);
             }
             let then_failed = can_fail_rec(
-                t,
-                schema,
-                ansi_mode,
-                overrides,
-                col_resolver,
-                guards,
-                false,
-                col_depth,
+                t, schema, ansi_mode, overrides, plan, guards, false, col_depth,
             );
             guards.truncate(branch_saved);
             if then_failed {
@@ -950,14 +1270,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
         }
         if !failed && let Some(e) = case_view.else_expr {
             failed = can_fail_rec(
-                e,
-                schema,
-                ansi_mode,
-                overrides,
-                col_resolver,
-                guards,
-                false,
-                col_depth,
+                e, schema, ansi_mode, overrides, plan, guards, false, col_depth,
             );
         }
         guards.truncate(saved_len);
@@ -970,7 +1283,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
             schema,
             ansi_mode,
             overrides,
-            col_resolver,
+            plan,
             guards,
             cmp_operand,
             col_depth,
@@ -988,7 +1301,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
             schema,
             ansi_mode,
             overrides,
-            col_resolver,
+            plan,
             guards,
             cmp_operand,
             col_depth,
@@ -1010,28 +1323,35 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
                 Operator::Plus | Operator::Minus | Operator::Multiply => {
                     if fail_on_overflow {
                         true
+                    } else if let (Ok(l_dt), Ok(r_dt), Ok(out_dt)) = (
+                        left.data_type(schema),
+                        right.data_type(schema),
+                        expr.data_type(schema),
+                    ) {
+                        let l_raw = unwrap_dictionary_and_ree(&l_dt);
+                        let r_raw = unwrap_dictionary_and_ree(&r_dt);
+                        let out_raw = unwrap_dictionary_and_ree(&out_dt);
+                        let is_checked_temporal =
+                            matches!(l_raw, DataType::Duration(_) | DataType::Interval(_))
+                                || matches!(r_raw, DataType::Duration(_) | DataType::Interval(_))
+                                || matches!(out_raw, DataType::Duration(_) | DataType::Interval(_))
+                                || (op == Operator::Minus
+                                    && (matches!(l_raw, DataType::Timestamp(_, _))
+                                        || matches!(r_raw, DataType::Timestamp(_, _))));
+                        if is_checked_temporal {
+                            true
+                        } else if decimal_precision_scale(out_raw).is_some()
+                            || decimal_precision_scale(l_raw).is_some()
+                            || decimal_precision_scale(r_raw).is_some()
+                        {
+                            !decimal_binary_op_cannot_overflow(
+                                left, l_raw, op, right, r_raw, out_raw,
+                            )
+                        } else {
+                            false
+                        }
                     } else {
-                        // Arrow 60.2 performs checked overflow arithmetic on `Decimal*`,
-                        // `Duration`/`Interval`, and `Timestamp - Timestamp` even in wrapping mode.
-                        let is_checked_dt = |dt: &DataType| {
-                            let raw = unwrap_dictionary_and_ree(dt);
-                            matches!(
-                                raw,
-                                DataType::Duration(_)
-                                    | DataType::Interval(_)
-                                    | DataType::Decimal32(_, _)
-                                    | DataType::Decimal64(_, _)
-                                    | DataType::Decimal128(_, _)
-                                    | DataType::Decimal256(_, _)
-                            ) || (op == Operator::Minus && matches!(raw, DataType::Timestamp(_, _)))
-                        };
-                        left.data_type(schema)
-                            .ok()
-                            .is_none_or(|dt| is_checked_dt(&dt))
-                            || right
-                                .data_type(schema)
-                                .ok()
-                                .is_none_or(|dt| is_checked_dt(&dt))
+                        true
                     }
                 }
                 _ => false,
@@ -1053,7 +1373,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
                     schema,
                     ansi_mode,
                     overrides,
-                    col_resolver,
+                    plan,
                     guards,
                     in_comparison_operand,
                     col_depth,
@@ -1062,38 +1382,20 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
         }
         for arg in args {
             if can_fail_rec(
-                arg,
-                schema,
-                ansi_mode,
-                overrides,
-                col_resolver,
-                guards,
-                false,
-                col_depth,
+                arg, schema, ansi_mode, overrides, plan, guards, false, col_depth,
             ) {
                 return true;
             }
         }
         let peeled = peel_udf_wrappers(func);
         let mut arg_types = Vec::with_capacity(args.len());
-        let mut arg_nullable = Vec::with_capacity(args.len());
         let mut scalar_args = Vec::with_capacity(args.len());
         for arg in args {
-            match arg.return_field(schema) {
-                Ok(f) => {
-                    arg_types.push(f.data_type().clone());
-                    arg_nullable.push(f.is_nullable());
-                }
-                Err(_) => {
-                    arg_types.push(DataType::Null);
-                    arg_nullable.push(true);
-                }
-            }
+            arg_types.push(arg.data_type(schema).unwrap_or(DataType::Null));
             scalar_args.push(arg.extract_literal());
         }
         let call_args = ScalarUdfFallibilityArgs {
             arg_types: &arg_types,
-            arg_nullable: &arg_nullable,
             scalar_args: &scalar_args,
             return_field: ret_field.as_deref(),
             ansi_mode,
@@ -1103,7 +1405,7 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
         {
             return can_fail;
         }
-        return builtin_udf_can_fail(peeled, &call_args);
+        return builtin_udf_can_fail(peeled);
     }
     if let Some(hof) = expr.as_higher_order_udf() {
         let hof_fails = match overrides.higher_order_udf {
@@ -1116,37 +1418,36 @@ fn can_fail_rec<'r, N: FallibleExprNode + 'r>(
     }
     expr.any_child_fails(|child| {
         can_fail_rec(
-            child,
-            schema,
-            ansi_mode,
-            overrides,
-            col_resolver,
-            guards,
-            false,
-            col_depth,
+            child, schema, ansi_mode, overrides, plan, guards, false, col_depth,
         )
     })
 }
 
-fn substitute_columns<'a, N>(expr: &N, resolve: N::Resolver<'a>) -> Option<(N, &'a N::Schema)>
+fn substitute_columns_once<'a, N>(
+    expr: &N,
+    outer_schema: &N::Schema,
+    plan: &'a N::Plan,
+) -> Option<(N, &'a N::Schema, &'a N::Plan)>
 where
     N: FallibleExprNode + TreeNode + 'a,
 {
-    let mut target_schema: Option<&'a N::Schema> = None;
+    let mut target: Option<(&'a N::Schema, &'a N::Plan)> = None;
     let mut any_resolved = false;
     let mut mismatch = false;
     let transformed = expr
         .clone()
         .transform_up(|node| {
             if node.is_column() {
-                if let Some((resolved, child_schema)) = node.resolve_column(resolve) {
-                    if let Some(prev) = target_schema {
-                        if !std::ptr::eq(prev, child_schema) {
+                if let Some((resolved, child_schema, child_plan)) =
+                    node.resolve_projected_column(outer_schema, plan)
+                {
+                    if let Some((prev_schema, _)) = target {
+                        if !std::ptr::eq(prev_schema, child_schema) {
                             mismatch = true;
                             return Ok(Transformed::no(node));
                         }
                     } else {
-                        target_schema = Some(child_schema);
+                        target = Some((child_schema, child_plan));
                     }
                     any_resolved = true;
                     Ok(Transformed::yes(resolved.clone()))
@@ -1162,88 +1463,84 @@ where
     if !any_resolved || mismatch {
         return None;
     }
-    Some((transformed.data, target_schema?))
+    let (child_schema, child_plan) = target?;
+    Some((transformed.data, child_schema, child_plan))
+}
+
+fn expr_can_fail_with<N: FallibleExprNode + TreeNode>(
+    expr: &N,
+    schema: &N::Schema,
+    ansi_mode: bool,
+    overrides: FallibilityOverrides,
+    plan: Option<&N::Plan>,
+) -> bool {
+    let mut guards = Vec::new();
+    if let Some(mut cur_plan) = plan
+        && let Some((mut cur_expr, mut cur_schema, next_plan)) =
+            substitute_columns_once(expr, schema, cur_plan)
+    {
+        cur_plan = next_plan;
+        if let Some((sub2, schema2, plan2)) =
+            substitute_columns_once(&cur_expr, cur_schema, cur_plan)
+        {
+            cur_expr = sub2;
+            cur_schema = schema2;
+            cur_plan = plan2;
+        }
+        return can_fail_rec(
+            &cur_expr,
+            cur_schema,
+            ansi_mode,
+            overrides,
+            Some(cur_plan),
+            &mut guards,
+            false,
+            0,
+        );
+    }
+    can_fail_rec(
+        expr,
+        schema,
+        ansi_mode,
+        overrides,
+        plan,
+        &mut guards,
+        false,
+        0,
+    )
 }
 
 /// Evaluates whether logical `expr` can fail at runtime under `ansi_mode`, optionally resolving
-/// column references through child projections (`col_resolver`).
+/// projected and window columns through `input_plan`.
 pub fn logical_expr_can_fail_with(
     expr: &Expr,
     schema: &DFSchema,
     ansi_mode: bool,
     overrides: FallibilityOverrides,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> bool {
-    if let Some(resolve) = col_resolver
-        && let Some((substituted, child_schema)) = substitute_columns(expr, resolve)
-    {
-        let mut guards = Vec::new();
-        return can_fail_rec(
-            &substituted,
-            child_schema,
-            ansi_mode,
-            overrides,
-            None,
-            &mut guards,
-            false,
-            0,
-        );
-    }
-    let mut guards = Vec::new();
-    can_fail_rec(
-        expr,
-        schema,
-        ansi_mode,
-        overrides,
-        col_resolver,
-        &mut guards,
-        false,
-        0,
-    )
+    expr_can_fail_with(expr, schema, ansi_mode, overrides, input_plan)
 }
 
 /// Evaluates whether physical `expr` can fail at runtime under `ansi_mode`, optionally resolving
-/// column indices through a 1-level child `ProjectionExec`.
+/// projected and window columns through `input_plan`.
 pub fn physical_expr_can_fail_with(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     ansi_mode: bool,
     overrides: FallibilityOverrides,
-    col_resolver: Option<PhysicalColumnResolver<'_>>,
+    input_plan: Option<&dyn ExecutionPlan>,
 ) -> bool {
-    if let Some(resolve) = col_resolver
-        && let Some((substituted, child_schema)) = substitute_columns(expr, resolve)
-    {
-        let mut guards = Vec::new();
-        return can_fail_rec(
-            &substituted,
-            child_schema,
-            ansi_mode,
-            overrides,
-            None,
-            &mut guards,
-            false,
-            0,
-        );
-    }
-    let mut guards = Vec::new();
-    can_fail_rec(
-        expr,
-        schema,
-        ansi_mode,
-        overrides,
-        col_resolver,
-        &mut guards,
-        false,
-        0,
-    )
+    expr_can_fail_with(expr, schema, ansi_mode, overrides, input_plan)
 }
 
-/// Returns `true` if physical `expr` contains any volatile scalar function call.
+/// Returns `true` if physical `expr` contains any volatile scalar function call
+/// (ignoring transient [`SailBarrier`] compile-time markers).
 pub fn physical_expr_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.exists(|node| {
         if let Some(sf) = node.downcast_ref::<ScalarFunctionExpr>() {
-            return Ok(sf.fun().signature().volatility == Volatility::Volatile);
+            return Ok(!sf.fun().inner().is::<SailBarrier>()
+                && sf.fun().signature().volatility == Volatility::Volatile);
         }
         if let Some(hof) = node.downcast_ref::<HigherOrderFunctionExpr>() {
             return Ok(hof.fun().signature().volatility == Volatility::Volatile);
@@ -1253,64 +1550,11 @@ pub fn physical_expr_is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
     .unwrap_or(false)
 }
 
-/// Conservative total-function allowlist for upstream DataFusion / `datafusion-spark` UDFs
+/// Conservative fallback for UDFs not handled by `overrides`
 /// (matching Spark `Expression.scala:190`, where `isTotal` defaults to `false`).
-fn builtin_udf_can_fail(udf: &ScalarUDF, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+fn builtin_udf_can_fail(udf: &ScalarUDF) -> bool {
     let inner = udf.inner();
-    if inner.is::<InputFileBlockStartFunc>()
+    !(inner.is::<InputFileBlockStartFunc>()
         || inner.is::<InputFileBlockLengthFunc>()
-        || inner.is::<NullIfFunc>()
-    {
-        return false;
-    }
-    if inner.is::<UuidCast>() || inner.is::<FactorialFunc>() || inner.is::<ChrFunc>() {
-        return true;
-    }
-
-    match udf.name() {
-        // Conditional / null handling
-        "coalesce" | "nvl" | "nvl2" | "ifnull" | "nullif" | "nanvl" | "isnan" | "iszero"
-        | "greatest" | "least" => false,
-        // Struct / field extraction
-        "struct" | "named_struct" | "get_field" => false,
-        // Total array / map constructors & inspectors (note: Sail's ANSI `element_at` uses `RaiseError`)
-        "make_array" | "array" | "array_append" | "array_push_back" | "list_append"
-        | "list_push_back" | "array_prepend" | "array_push_front" | "list_prepend"
-        | "list_push_front" | "array_concat" | "array_cat" | "list_concat" | "list_cat"
-        | "array_has" | "array_has_all" | "array_has_any" | "list_has" | "list_has_all"
-        | "list_has_any" | "array_position" | "list_position" | "array_positions"
-        | "list_positions" | "array_dims" | "list_dims" | "array_ndims" | "list_ndims"
-        | "array_length" | "list_length" | "cardinality" | "array_empty" | "empty"
-        | "list_empty" | "flatten" | "array_distinct" | "list_distinct" | "array_except"
-        | "list_except" | "array_intersect" | "list_intersect" | "array_union" | "list_union"
-        | "array_remove" | "list_remove" | "array_remove_n" | "list_remove_n"
-        | "array_remove_all" | "list_remove_all" | "array_replace" | "list_replace"
-        | "array_replace_n" | "list_replace_n" | "array_replace_all" | "list_replace_all"
-        | "array_reverse" | "list_reverse" | "array_sort" | "list_sort" | "array_slice"
-        | "list_slice" | "array_element" | "array_extract" | "list_element" | "list_extract"
-        | "array_to_string" | "array_join" | "list_to_string" | "map_keys" | "map_values"
-        | "map_entries" | "map_extract" => false,
-        // Total string, URL-encode, & hash functions
-        "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "character_length"
-        | "char_length" | "length" | "spark_length" | "octet_length" | "bit_length" | "ascii"
-        | "concat" | "concat_ws" | "reverse" | "initcap" | "starts_with" | "ends_with"
-        | "contains" | "strpos" | "instr" | "locate" | "substr" | "substring" | "left"
-        | "right" | "lpad" | "rpad" | "repeat" | "replace" | "translate" | "split_part"
-        | "levenshtein" | "soundex" | "overlay" | "space" | "find_in_set" | "input_file_name"
-        | "md5" | "sha1" | "sha" | "sha2" | "sha224" | "sha256" | "sha384" | "sha512"
-        | "xxhash64" | "spark_xxhash64" | "crc32" | "hex" | "spark_hex" | "unhex"
-        | "spark_unhex" | "url_encode" | "try_url_decode" | "uuid" => false,
-        // Total floating-point / trig math & total bitwise functions
-        "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "atan2" | "cbrt" | "ceil"
-        | "cot" | "cos" | "cosh" | "degrees" | "exp" | "expm1" | "floor" | "ln" | "log"
-        | "log2" | "log10" | "pi" | "power" | "pow" | "radians" | "random" | "signum" | "sin"
-        | "sinh" | "sqrt" | "tan" | "tanh" | "trunc" | "e" | "bit_count" | "bit_get"
-        | "shiftrightunsigned" => false,
-        "abs" => !args
-            .arg_types
-            .first()
-            .map(unwrap_dictionary_and_ree)
-            .is_some_and(|dt| dt.is_floating() || dt.is_unsigned_integer()),
-        _ => true,
-    }
+        || inner.is::<NullIfFunc>())
 }

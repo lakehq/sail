@@ -48,6 +48,20 @@ impl FilteredAggregateUDF {
     }
 }
 
+fn strip_filter_accumulator_args(acc_args: AccumulatorArgs) -> Result<AccumulatorArgs> {
+    let Some((_filter_expr, inner_exprs)) = acc_args.exprs.split_last() else {
+        return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
+    };
+    let Some((_filter_field, inner_fields)) = acc_args.expr_fields.split_last() else {
+        return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
+    };
+    Ok(AccumulatorArgs {
+        exprs: inner_exprs,
+        expr_fields: inner_fields,
+        ..acc_args
+    })
+}
+
 impl AggregateUDFImpl for FilteredAggregateUDF {
     fn name(&self) -> &str {
         self.inner.name()
@@ -93,18 +107,9 @@ impl AggregateUDFImpl for FilteredAggregateUDF {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let Some((_filter_expr, inner_exprs)) = acc_args.exprs.split_last() else {
-            return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
-        };
-        let Some((_filter_field, inner_fields)) = acc_args.expr_fields.split_last() else {
-            return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
-        };
-        let inner_args = AccumulatorArgs {
-            exprs: inner_exprs,
-            expr_fields: inner_fields,
-            ..acc_args
-        };
-        let inner = self.inner.accumulator(inner_args)?;
+        let inner = self
+            .inner
+            .accumulator(strip_filter_accumulator_args(acc_args)?)?;
         Ok(Box::new(FilteredAccumulator { inner }))
     }
 
@@ -112,18 +117,9 @@ impl AggregateUDFImpl for FilteredAggregateUDF {
         &self,
         acc_args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        let Some((_filter_expr, inner_exprs)) = acc_args.exprs.split_last() else {
-            return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
-        };
-        let Some((_filter_field, inner_fields)) = acc_args.expr_fields.split_last() else {
-            return internal_err!("FilteredAggregateUDF requires a trailing boolean filter");
-        };
-        let inner_args = AccumulatorArgs {
-            exprs: inner_exprs,
-            expr_fields: inner_fields,
-            ..acc_args
-        };
-        let inner = self.inner.create_sliding_accumulator(inner_args)?;
+        let inner = self
+            .inner
+            .create_sliding_accumulator(strip_filter_accumulator_args(acc_args)?)?;
         Ok(Box::new(FilteredAccumulator { inner }))
     }
 
@@ -139,6 +135,18 @@ impl AggregateUDFImpl for FilteredAggregateUDF {
 
     fn order_sensitivity(&self) -> AggregateOrderSensitivity {
         self.inner.order_sensitivity()
+    }
+
+    fn with_beneficial_ordering(
+        self: Arc<Self>,
+        beneficial_ordering: bool,
+    ) -> Result<Option<Arc<dyn AggregateUDFImpl>>> {
+        Ok(self
+            .inner
+            .as_ref()
+            .clone()
+            .with_beneficial_ordering(beneficial_ordering)?
+            .map(|updated| Arc::new(Self::new(Arc::new(updated))) as Arc<dyn AggregateUDFImpl>))
     }
 
     fn reverse_expr(&self) -> ReversedUDAF {
@@ -238,15 +246,17 @@ fn lower_window_expr_filters(expr: Expr) -> Result<Transformed<Expr>> {
             if wf.params.filter.is_some()
                 && matches!(wf.fun, WindowFunctionDefinition::AggregateUDF(_)) =>
         {
-            if let WindowFunctionDefinition::AggregateUDF(ref udaf) = wf.fun
-                && let Some(filter) = wf.params.filter.take()
-            {
-                let wrapped = FilteredAggregateUDF::wrap(Arc::clone(udaf));
-                wf.fun = WindowFunctionDefinition::AggregateUDF(wrapped);
-                wf.params.args.push(*filter);
-                return Ok(Transformed::yes(Expr::WindowFunction(wf)));
-            }
-            Ok(Transformed::no(Expr::WindowFunction(wf)))
+            let WindowFunctionDefinition::AggregateUDF(ref udaf) = wf.fun else {
+                return Ok(Transformed::no(Expr::WindowFunction(wf)));
+            };
+            let Some(filter) = wf.params.filter.take() else {
+                return Ok(Transformed::no(Expr::WindowFunction(wf)));
+            };
+            wf.fun = WindowFunctionDefinition::AggregateUDF(FilteredAggregateUDF::wrap(
+                Arc::clone(udaf),
+            ));
+            wf.params.args.push(*filter);
+            Ok(Transformed::yes(Expr::WindowFunction(wf)))
         }
         other => Ok(Transformed::no(other)),
     })

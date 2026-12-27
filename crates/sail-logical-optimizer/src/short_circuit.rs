@@ -6,24 +6,25 @@ use datafusion::optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDownFilter;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, Result, ScalarValue};
-use datafusion_expr::expr::{AggregateFunction, Alias, BinaryExpr, Case, Sort, WindowFunction};
+use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::expr::{AggregateFunction, BinaryExpr, Case, Sort, WindowFunction};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::logical_plan::{
-    Aggregate, Distinct, Filter, JoinType, LogicalPlan, Projection, Sort as LogicalSort, Window,
+    Aggregate, Filter, JoinType, LogicalPlan, Projection, Sort as LogicalSort, Window,
 };
 use datafusion_expr::utils::{conjunction, merge_schema, split_conjunction_owned};
 use datafusion_expr::{Expr, ExprSchemable, Operator, ScalarUDF, lit};
 use sail_common_datafusion::fallibility::{
-    FallibilityOverrides, LogicalColumnResolver, ScalarUdfFallibilityArgs,
-    logical_expr_can_fail_with,
+    FallibilityOverrides, ScalarUdfFallibilityArgs, logical_expr_can_fail_with,
 };
 use sail_common_datafusion::session::time_zone::session_ansi_mode;
 use sail_common_datafusion::udf::{
     PreserveTypeMetadataUdf, contains_sail_barrier_logical, maybe_preserve_top_level_type_metadata,
     sail_barrier_order_logical, strip_sail_barriers_logical, wrap_sail_barrier,
 };
-use sail_function::scalar::fallibility::{hof_can_fail_override, udf_can_fail_override};
+use sail_function::scalar::fallibility::{
+    hof_can_fail_override, is_sail_ranking_window_udf, udf_can_fail_override,
+};
 use sail_python_udf::udf::pyspark_udf_can_fail;
 
 fn is_trivial_true(expr: &Expr) -> bool {
@@ -162,6 +163,7 @@ fn fallibility_overrides() -> FallibilityOverrides {
     FallibilityOverrides {
         scalar_udf: Some(combined_scalar_udf_override),
         higher_order_udf: Some(hof_can_fail_override),
+        is_ranking_window_udf: Some(is_sail_ranking_window_udf),
     }
 }
 
@@ -169,49 +171,22 @@ fn expr_can_fail(
     expr: &Expr,
     schema: &DFSchema,
     ansi_mode: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> bool {
-    logical_expr_can_fail_with(
-        expr,
-        schema,
-        ansi_mode,
-        fallibility_overrides(),
-        col_resolver,
-    )
+    logical_expr_can_fail_with(expr, schema, ansi_mode, fallibility_overrides(), input_plan)
 }
 
-fn find_child_projection(mut plan: &LogicalPlan) -> Option<&Projection> {
-    loop {
-        match plan {
-            LogicalPlan::Projection(p) => return Some(p),
-            LogicalPlan::SubqueryAlias(sa) => plan = sa.input.as_ref(),
-            _ => return None,
-        }
-    }
-}
-
-fn resolve_col_from_projection<'a>(
-    proj: &'a Projection,
-    outer_schema: &DFSchema,
-    col: &Column,
-) -> Option<(&'a Expr, &'a DFSchema)> {
-    let idx = outer_schema
-        .index_of_column(col)
-        .ok()
-        .or_else(|| proj.schema.index_of_column_by_name(None, &col.name))?;
-    let expr = proj.expr.get(idx)?;
-    let unaliased = match expr {
-        Expr::Alias(Alias { expr, .. }) => expr.as_ref(),
-        other => other,
-    };
-    Some((unaliased, proj.input.schema().as_ref()))
-}
-
-/// Returns `true` when `plan` contains a row-filtering operator whose filtering effect must not
-/// be overtaken by a parent `Filter`'s fallible predicate.
+/// Returns `true` when `plan` has an adjacent row-filtering operator along a direct pipeline
+/// (`Filter`, `Unnest`, or a `Join` with a join filter / semi-anti semantics / filtered child)
+/// across operators that `PushDownFilter` pushes predicates through (`Projection`,
+/// `SubqueryAlias`, `Sort`, `Repartition`).
+///
+/// Operators that establish a stage/subquery boundary (`Aggregate`, `Window`, `Distinct`, `Union`,
+/// `Limit`, `Extension`, `TableScan`) stop recursion so leaf `WHERE` clauses inside CTEs,
+/// aggregations, or window inputs never prevent outer unguarded predicates from pushing down.
 fn input_has_row_filter(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Filter(_) | LogicalPlan::Unnest(_) | LogicalPlan::Limit(_) => true,
+        LogicalPlan::Filter(_) | LogicalPlan::Unnest(_) => true,
         LogicalPlan::Join(j) => {
             j.filter.is_some()
                 || matches!(
@@ -230,14 +205,6 @@ fn input_has_row_filter(plan: &LogicalPlan) -> bool {
         LogicalPlan::SubqueryAlias(sa) => input_has_row_filter(&sa.input),
         LogicalPlan::Sort(s) => input_has_row_filter(&s.input),
         LogicalPlan::Repartition(r) => input_has_row_filter(&r.input),
-        LogicalPlan::Window(w) => input_has_row_filter(&w.input),
-        LogicalPlan::Aggregate(a) => input_has_row_filter(&a.input),
-        LogicalPlan::Distinct(d) => match d {
-            Distinct::All(input) => input_has_row_filter(input),
-            Distinct::On(on) => input_has_row_filter(&on.input),
-        },
-        LogicalPlan::Extension(ext) => ext.node.inputs().into_iter().any(input_has_row_filter),
-        LogicalPlan::Union(u) => u.inputs.iter().any(|i| input_has_row_filter(i)),
         _ => false,
     }
 }
@@ -255,7 +222,7 @@ fn wrap_conjunct_list(
     has_prior_guard: bool,
     schema: &DFSchema,
     ansi_mode: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
     next_order: &mut u32,
 ) -> (Vec<Expr>, bool) {
     let had_existing_barriers = max_barrier_order(&conjuncts) > 0;
@@ -267,7 +234,7 @@ fn wrap_conjunct_list(
     for conjunct in conjuncts {
         if sail_barrier_order_logical(&conjunct).is_some() {
             if !seen_barrier
-                && !expr_can_fail(&conjunct, schema, ansi_mode, col_resolver)
+                && !expr_can_fail(&conjunct, schema, ansi_mode, input_plan)
                 && let Ok(stripped) = strip_sail_barriers_logical(conjunct.clone())
                 && stripped.transformed
             {
@@ -284,7 +251,7 @@ fn wrap_conjunct_list(
             continue;
         }
         let (rewritten, inner_changed) =
-            wrap_or_branches(conjunct, schema, ansi_mode, col_resolver, next_order);
+            wrap_or_branches(conjunct, schema, ansi_mode, input_plan, next_order);
         changed |= inner_changed;
         if contains_sail_barrier_logical(&rewritten) {
             seen_barrier = true;
@@ -294,7 +261,7 @@ fn wrap_conjunct_list(
             && !contains_sail_barrier_logical(&rewritten)
             && !is_trivial_true(&rewritten)
             && ((!had_existing_barriers && seen_barrier)
-                || (seen_guard && expr_can_fail(&rewritten, schema, ansi_mode, col_resolver)));
+                || (seen_guard && expr_can_fail(&rewritten, schema, ansi_mode, input_plan)));
 
         let final_conjunct = if needs_barrier {
             let order = *next_order;
@@ -319,7 +286,7 @@ fn wrap_or_branches(
     expr: Expr,
     schema: &DFSchema,
     ansi_mode: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
     next_order: &mut u32,
 ) -> (Expr, bool) {
     match expr {
@@ -328,8 +295,8 @@ fn wrap_or_branches(
             op: Operator::Or,
             right,
         }) => {
-            let (l, lc) = wrap_or_branch_arm(*left, schema, ansi_mode, col_resolver, next_order);
-            let (r, rc) = wrap_or_branch_arm(*right, schema, ansi_mode, col_resolver, next_order);
+            let (l, lc) = wrap_or_branch_arm(*left, schema, ansi_mode, input_plan, next_order);
+            let (r, rc) = wrap_or_branch_arm(*right, schema, ansi_mode, input_plan, next_order);
             (
                 Expr::BinaryExpr(BinaryExpr::new(Box::new(l), Operator::Or, Box::new(r))),
                 lc || rc,
@@ -343,19 +310,19 @@ fn wrap_or_branch_arm(
     expr: Expr,
     schema: &DFSchema,
     ansi_mode: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
     next_order: &mut u32,
 ) -> (Expr, bool) {
     match expr {
         Expr::BinaryExpr(BinaryExpr {
             op: Operator::Or, ..
-        }) => wrap_or_branches(expr, schema, ansi_mode, col_resolver, next_order),
+        }) => wrap_or_branches(expr, schema, ansi_mode, input_plan, next_order),
         Expr::BinaryExpr(BinaryExpr {
             op: Operator::And, ..
         }) => {
             let parts = split_conjunction_owned(expr);
             let (wrapped, changed) =
-                wrap_conjunct_list(parts, false, schema, ansi_mode, col_resolver, next_order);
+                wrap_conjunct_list(parts, false, schema, ansi_mode, input_plan, next_order);
             match conjunction(wrapped) {
                 Some(rebuilt) => (rebuilt, changed),
                 None => (lit(true), changed),
@@ -383,13 +350,6 @@ pub(crate) fn insert_short_circuit_barriers_node(
             }
             let has_prior_guard = input_has_row_filter(&filter.input);
             let input_schema = Arc::clone(filter.input.schema());
-            let child_proj = find_child_projection(&filter.input);
-            let resolver_fn = |col: &Column| -> Option<(&Expr, &DFSchema)> {
-                resolve_col_from_projection(child_proj?, input_schema.as_ref(), col)
-            };
-            let resolver: Option<LogicalColumnResolver<'_>> =
-                child_proj.map(|_| &resolver_fn as LogicalColumnResolver<'_>);
-
             let parts = split_conjunction_owned(filter.predicate);
             let mut next_order = max_barrier_order(&parts).saturating_add(1);
             let (wrapped, changed) = wrap_conjunct_list(
@@ -397,7 +357,7 @@ pub(crate) fn insert_short_circuit_barriers_node(
                 has_prior_guard,
                 input_schema.as_ref(),
                 ansi_mode,
-                resolver,
+                Some(filter.input.as_ref()),
                 &mut next_order,
             );
             let Some(new_pred) = conjunction(wrapped) else {
@@ -447,7 +407,7 @@ fn prune_conjunction_barriers(
     expr: Expr,
     schema: &DFSchema,
     ansi_mode: bool,
-    resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> Result<Transformed<Expr>> {
     if !contains_sail_barrier_logical(&expr) {
         return Ok(Transformed::no(expr));
@@ -470,7 +430,7 @@ fn prune_conjunction_barriers(
             continue;
         }
         if sail_barrier_order_logical(&part).is_some() {
-            if !expr_can_fail(&part, schema, ansi_mode, resolver) {
+            if !expr_can_fail(&part, schema, ansi_mode, input_plan) {
                 let stripped = strip_sail_barriers_logical(part)?;
                 changed |= stripped.transformed;
                 out.push(stripped.data);
@@ -484,8 +444,8 @@ fn prune_conjunction_barriers(
             right,
         }) = part
         {
-            let l = prune_conjunction_barriers(*left, schema, ansi_mode, resolver)?;
-            let r = prune_conjunction_barriers(*right, schema, ansi_mode, resolver)?;
+            let l = prune_conjunction_barriers(*left, schema, ansi_mode, input_plan)?;
+            let r = prune_conjunction_barriers(*right, schema, ansi_mode, input_plan)?;
             changed |= l.transformed || r.transformed;
             let rebuilt = Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(l.data),
@@ -520,17 +480,11 @@ pub(crate) fn prune_infallible_barriers_node(
                 return Ok(Transformed::no(LogicalPlan::Filter(filter)));
             }
             let input_schema = Arc::clone(filter.input.schema());
-            let child_proj = find_child_projection(&filter.input);
-            let resolver_fn = |col: &Column| -> Option<(&Expr, &DFSchema)> {
-                resolve_col_from_projection(child_proj?, input_schema.as_ref(), col)
-            };
-            let resolver: Option<LogicalColumnResolver<'_>> =
-                child_proj.map(|_| &resolver_fn as LogicalColumnResolver<'_>);
             let res = prune_conjunction_barriers(
                 filter.predicate,
                 input_schema.as_ref(),
                 ansi_mode,
-                resolver,
+                Some(filter.input.as_ref()),
             )?;
             filter.predicate = res.data;
             Ok(Transformed::new_transformed(
@@ -897,9 +851,9 @@ fn expr_needs_short_circuit_rhs(
     schema: &DFSchema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> bool {
-    expr_can_fail(rhs, schema, ansi_mode, col_resolver) || (include_volatile && rhs.is_volatile())
+    expr_can_fail(rhs, schema, ansi_mode, input_plan) || (include_volatile && rhs.is_volatile())
 }
 
 fn negate_logical_guard_for_and_3vl(g: &Expr, schema: &DFSchema) -> Expr {
@@ -916,7 +870,7 @@ fn build_logical_3vl_short_circuit(
     right: Expr,
     schema: &DFSchema,
     ansi_mode: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> Expr {
     let g_nullable = left.nullable(schema).unwrap_or(true);
     if !g_nullable {
@@ -958,7 +912,7 @@ fn build_logical_3vl_short_circuit(
     }
 
     let g_must_eval_once =
-        left.is_volatile() || expr_can_fail(&left, schema, ansi_mode, col_resolver);
+        left.is_volatile() || expr_can_fail(&left, schema, ansi_mode, input_plan);
     if !g_must_eval_once {
         match op {
             Operator::And => Expr::Case(Case {
@@ -1022,7 +976,7 @@ fn lower_logical_case_preserving_non_nullable(
     schema: &DFSchema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> Result<(Expr, bool)> {
     // Idempotence check for already-lowered Subcase 2A `CASE WHEN g IS NOT FALSE THEN g AND rhs ELSE false END`
     // and `CASE WHEN g IS NOT TRUE THEN g OR rhs ELSE true END`.
@@ -1049,14 +1003,14 @@ fn lower_logical_case_preserving_non_nullable(
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         let lr = lower_logical_expr_3vl(
             right.as_ref().clone(),
             schema,
             ansi_mode,
             include_volatile,
-            col_resolver,
+            input_plan,
         )?;
         if !lg.transformed && !lr.transformed {
             return Ok((Expr::Case(case), false));
@@ -1091,7 +1045,7 @@ fn lower_logical_case_preserving_non_nullable(
         let base = match case.expr {
             Some(b) => {
                 let lb =
-                    lower_logical_expr_3vl(*b, schema, ansi_mode, include_volatile, col_resolver)?;
+                    lower_logical_expr_3vl(*b, schema, ansi_mode, include_volatile, input_plan)?;
                 changed |= lb.transformed;
                 Some(Box::new(lb.data))
             }
@@ -1099,15 +1053,15 @@ fn lower_logical_case_preserving_non_nullable(
         };
         let mut wt = Vec::with_capacity(case.when_then_expr.len());
         for (w, t) in case.when_then_expr {
-            let lw = lower_logical_expr_3vl(*w, schema, ansi_mode, include_volatile, col_resolver)?;
-            let lt = lower_logical_expr_3vl(*t, schema, ansi_mode, include_volatile, col_resolver)?;
+            let lw = lower_logical_expr_3vl(*w, schema, ansi_mode, include_volatile, input_plan)?;
+            let lt = lower_logical_expr_3vl(*t, schema, ansi_mode, include_volatile, input_plan)?;
             changed |= lw.transformed || lt.transformed;
             wt.push((Box::new(lw.data), Box::new(lt.data)));
         }
         let else_e = match case.else_expr {
             Some(e) => {
                 let le =
-                    lower_logical_expr_3vl(*e, schema, ansi_mode, include_volatile, col_resolver)?;
+                    lower_logical_expr_3vl(*e, schema, ansi_mode, include_volatile, input_plan)?;
                 changed |= le.transformed;
                 Some(Box::new(le.data))
             }
@@ -1127,7 +1081,7 @@ fn lower_logical_case_preserving_non_nullable(
     // `then` by splicing early guard negation branches returning the proven-non-nullable remainder.
     let lowered_else = match case.else_expr {
         Some(e) => {
-            let le = lower_logical_expr_3vl(*e, schema, ansi_mode, include_volatile, col_resolver)?;
+            let le = lower_logical_expr_3vl(*e, schema, ansi_mode, include_volatile, input_plan)?;
             (Some(Box::new(le.data)), le.transformed)
         }
         None => (None, false),
@@ -1143,7 +1097,7 @@ fn lower_logical_case_preserving_non_nullable(
         };
         let w = w_ref.as_ref().clone();
         let t = t_ref.as_ref().clone();
-        let lt = lower_logical_expr_3vl(t, schema, ansi_mode, include_volatile, col_resolver)?;
+        let lt = lower_logical_expr_3vl(t, schema, ansi_mode, include_volatile, input_plan)?;
         changed |= lt.transformed;
         let t_nullable = lt.data.nullable(schema).unwrap_or(true);
 
@@ -1160,7 +1114,7 @@ fn lower_logical_case_preserving_non_nullable(
             let mut lowered_parts = Vec::with_capacity(parts.len());
             for p in parts {
                 let lp =
-                    lower_logical_expr_3vl(p, schema, ansi_mode, include_volatile, col_resolver)?;
+                    lower_logical_expr_3vl(p, schema, ansi_mode, include_volatile, input_plan)?;
                 changed |= lp.transformed;
                 lowered_parts.push(lp.data);
             }
@@ -1170,14 +1124,8 @@ fn lower_logical_case_preserving_non_nullable(
                 .skip(1)
                 .rev()
                 .find_map(|(i, p)| {
-                    expr_needs_short_circuit_rhs(
-                        p,
-                        schema,
-                        ansi_mode,
-                        include_volatile,
-                        col_resolver,
-                    )
-                    .then_some(i)
+                    expr_needs_short_circuit_rhs(p, schema, ansi_mode, include_volatile, input_plan)
+                        .then_some(i)
                 });
 
             if let (Some(last_sc), Some(else_box)) = (last_sc, cur_else.as_ref()) {
@@ -1228,7 +1176,7 @@ fn lower_logical_case_preserving_non_nullable(
                             schema,
                             ansi_mode,
                             include_volatile,
-                            col_resolver,
+                            input_plan,
                         )?;
                         acc_branches.push((Box::new(lowered_guard.data), Box::new(rest_expr)));
                         changed = true;
@@ -1242,7 +1190,7 @@ fn lower_logical_case_preserving_non_nullable(
             }
         }
 
-        let mut lw = lower_logical_expr_3vl(w, schema, ansi_mode, include_volatile, col_resolver)?;
+        let mut lw = lower_logical_expr_3vl(w, schema, ansi_mode, include_volatile, input_plan)?;
         changed |= lw.transformed;
         if t_nullable
             && lw.transformed
@@ -1255,8 +1203,7 @@ fn lower_logical_case_preserving_non_nullable(
             });
             if probe.nullable(schema).unwrap_or(true) {
                 let c_null = unwrap_logical_certainly_null_expr(&lt.data);
-                if !expr_can_fail(c_null, schema, ansi_mode, col_resolver) && !c_null.is_volatile()
-                {
+                if !expr_can_fail(c_null, schema, ansi_mode, input_plan) && !c_null.is_volatile() {
                     lw.data = Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(lw.data),
                         Operator::And,
@@ -1279,22 +1226,13 @@ fn lower_logical_case_preserving_non_nullable(
     ))
 }
 
-pub(crate) fn mask_filtered_window_arg(
-    arg: Expr,
-    filter_expr: &Expr,
-    schema: &DFSchema,
-    ansi_mode: bool,
-) -> Result<Transformed<Expr>> {
-    mask_filtered_arg_if_needed(arg, filter_expr, schema, ansi_mode, true, None)
-}
-
 fn mask_filtered_arg_if_needed(
     arg: Expr,
     filter_expr: &Expr,
     schema: &DFSchema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> Result<Transformed<Expr>> {
     let peeled = match &arg {
         Expr::ScalarFunction(sf)
@@ -1319,7 +1257,7 @@ fn mask_filtered_arg_if_needed(
     {
         return Ok(Transformed::no(arg));
     }
-    if !expr_needs_short_circuit_rhs(&arg, schema, ansi_mode, include_volatile, col_resolver) {
+    if !expr_needs_short_circuit_rhs(&arg, schema, ansi_mode, include_volatile, input_plan) {
         return Ok(Transformed::no(arg));
     }
     let (_, arg_field) = arg.to_field(schema)?;
@@ -1336,12 +1274,76 @@ fn mask_filtered_arg_if_needed(
     Ok(Transformed::yes(preserved))
 }
 
+fn lower_filtered_call_parts(
+    args: &mut Vec<Expr>,
+    filter: &mut Option<Box<Expr>>,
+    order_by: &mut Vec<Sort>,
+    schema: &DFSchema,
+    ansi_mode: bool,
+    include_volatile: bool,
+    input_plan: Option<&LogicalPlan>,
+    changed: &mut bool,
+) -> Result<()> {
+    let lowered_filter = match filter.take() {
+        Some(filter_box) => {
+            let lf = lower_logical_expr_3vl(
+                *filter_box,
+                schema,
+                ansi_mode,
+                include_volatile,
+                input_plan,
+            )?;
+            *changed |= lf.transformed;
+            Some(lf.data)
+        }
+        None => None,
+    };
+    let mut lowered_args = args
+        .drain(..)
+        .map(|a| {
+            let la = lower_logical_expr_3vl(a, schema, ansi_mode, include_volatile, input_plan)?;
+            *changed |= la.transformed;
+            Ok(la.data)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(ref lf) = lowered_filter {
+        lowered_args = lowered_args
+            .into_iter()
+            .map(|a| {
+                let masked = mask_filtered_arg_if_needed(
+                    a,
+                    lf,
+                    schema,
+                    ansi_mode,
+                    include_volatile,
+                    input_plan,
+                )?;
+                *changed |= masked.transformed;
+                Ok(masked.data)
+            })
+            .collect::<Result<Vec<_>>>()?;
+    }
+    *args = lowered_args;
+    *filter = lowered_filter.map(Box::new);
+    *order_by = order_by
+        .drain(..)
+        .map(|mut s| {
+            let ls =
+                lower_logical_expr_3vl(s.expr, schema, ansi_mode, include_volatile, input_plan)?;
+            *changed |= ls.transformed;
+            s.expr = ls.data;
+            Ok(s)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(())
+}
+
 fn lower_logical_expr_3vl(
     expr: Expr,
     schema: &DFSchema,
     ansi_mode: bool,
     include_volatile: bool,
-    col_resolver: Option<LogicalColumnResolver<'_>>,
+    input_plan: Option<&LogicalPlan>,
 ) -> Result<Transformed<Expr>> {
     let stripped = strip_sail_barriers_logical(expr)?;
     let mut was_stripped = stripped.transformed;
@@ -1354,7 +1356,7 @@ fn lower_logical_expr_3vl(
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )?;
             alias.expr = Box::new(inner.data);
             Ok(Transformed::new_transformed(
@@ -1368,7 +1370,7 @@ fn lower_logical_expr_3vl(
                 schema,
                 ansi_mode,
                 include_volatile,
-                col_resolver,
+                input_plan,
             )?;
             Ok(Transformed::new_transformed(
                 lowered,
@@ -1379,9 +1381,9 @@ fn lower_logical_expr_3vl(
             if matches!(op, Operator::And | Operator::Or) =>
         {
             let ll =
-                lower_logical_expr_3vl(*left, schema, ansi_mode, include_volatile, col_resolver)?;
+                lower_logical_expr_3vl(*left, schema, ansi_mode, include_volatile, input_plan)?;
             let lr =
-                lower_logical_expr_3vl(*right, schema, ansi_mode, include_volatile, col_resolver)?;
+                lower_logical_expr_3vl(*right, schema, ansi_mode, include_volatile, input_plan)?;
             was_stripped |= ll.transformed || lr.transformed;
 
             if !is_bool_null_literal(&ll.data)
@@ -1390,16 +1392,11 @@ fn lower_logical_expr_3vl(
                     schema,
                     ansi_mode,
                     include_volatile,
-                    col_resolver,
+                    input_plan,
                 )
             {
                 let sc = build_logical_3vl_short_circuit(
-                    ll.data,
-                    op,
-                    lr.data,
-                    schema,
-                    ansi_mode,
-                    col_resolver,
+                    ll.data, op, lr.data, schema, ansi_mode, input_plan,
                 );
                 Ok(Transformed::yes(sc))
             } else {
@@ -1410,86 +1407,25 @@ fn lower_logical_expr_3vl(
             }
         }
         Expr::WindowFunction(mut wf) => {
-            let WindowFunction { fun, params } = wf.as_mut();
+            let WindowFunction { fun: _, params } = wf.as_mut();
             let mut changed = false;
-            let lowered_filter = match params.filter.take() {
-                Some(filter_box) => {
-                    let lf =
-                        lower_logical_expr_3vl(*filter_box, schema, ansi_mode, true, col_resolver)?;
-                    changed |= lf.transformed;
-                    Some(lf.data)
-                }
-                None => None,
-            };
-
-            let mut lowered_args = params
-                .args
-                .drain(..)
-                .map(|a| {
-                    let la = lower_logical_expr_3vl(a, schema, ansi_mode, true, col_resolver)?;
-                    changed |= la.transformed;
-                    Ok(la.data)
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            if let Some(ref lf) = lowered_filter {
-                lowered_args = lowered_args
-                    .into_iter()
-                    .map(|a| {
-                        let masked = mask_filtered_arg_if_needed(
-                            a,
-                            lf,
-                            schema,
-                            ansi_mode,
-                            true,
-                            col_resolver,
-                        )?;
-                        changed |= masked.transformed;
-                        Ok(masked.data)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-            } else if let datafusion_expr::WindowFunctionDefinition::WindowUDF(udwf) = fun
-                && let Some(tr) = udwf
-                    .inner()
-                    .downcast_ref::<sail_function::window::SparkTemporalRangeUdwf>()
-                && tr.config().has_filter
-                && let Some(packed_filter) = lowered_args.last().cloned()
-            {
-                let inner_count = tr.config().inner_arg_count;
-                for arg in lowered_args.iter_mut().take(inner_count) {
-                    let taken = std::mem::replace(arg, Expr::Literal(ScalarValue::Null, None));
-                    let masked = mask_filtered_arg_if_needed(
-                        taken,
-                        &packed_filter,
-                        schema,
-                        ansi_mode,
-                        true,
-                        col_resolver,
-                    )?;
-                    changed |= masked.transformed;
-                    *arg = masked.data;
-                }
-            }
-            params.args = lowered_args;
-            params.filter = lowered_filter.map(Box::new);
-
+            lower_filtered_call_parts(
+                &mut params.args,
+                &mut params.filter,
+                &mut params.order_by,
+                schema,
+                ansi_mode,
+                true,
+                input_plan,
+                &mut changed,
+            )?;
             params.partition_by = params
                 .partition_by
                 .drain(..)
                 .map(|p| {
-                    let lp = lower_logical_expr_3vl(p, schema, ansi_mode, true, col_resolver)?;
+                    let lp = lower_logical_expr_3vl(p, schema, ansi_mode, true, input_plan)?;
                     changed |= lp.transformed;
                     Ok(lp.data)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            params.order_by = params
-                .order_by
-                .drain(..)
-                .map(|mut s| {
-                    let ls = lower_logical_expr_3vl(s.expr, schema, ansi_mode, true, col_resolver)?;
-                    changed |= ls.transformed;
-                    s.expr = ls.data;
-                    Ok(s)
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Transformed::new_transformed(
@@ -1500,70 +1436,16 @@ fn lower_logical_expr_3vl(
         Expr::AggregateFunction(mut af) => {
             let AggregateFunction { func: _, params } = &mut af;
             let mut changed = false;
-            let lowered_filter = match params.filter.take() {
-                Some(filter_box) => {
-                    let lf = lower_logical_expr_3vl(
-                        *filter_box,
-                        schema,
-                        ansi_mode,
-                        include_volatile,
-                        col_resolver,
-                    )?;
-                    changed |= lf.transformed;
-                    Some(lf.data)
-                }
-                None => None,
-            };
-            let mut lowered_args = params
-                .args
-                .drain(..)
-                .map(|a| {
-                    let la = lower_logical_expr_3vl(
-                        a,
-                        schema,
-                        ansi_mode,
-                        include_volatile,
-                        col_resolver,
-                    )?;
-                    changed |= la.transformed;
-                    Ok(la.data)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if let Some(ref lf) = lowered_filter {
-                lowered_args = lowered_args
-                    .into_iter()
-                    .map(|a| {
-                        let masked = mask_filtered_arg_if_needed(
-                            a,
-                            lf,
-                            schema,
-                            ansi_mode,
-                            include_volatile,
-                            col_resolver,
-                        )?;
-                        changed |= masked.transformed;
-                        Ok(masked.data)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-            }
-            params.args = lowered_args;
-            params.filter = lowered_filter.map(Box::new);
-            params.order_by = params
-                .order_by
-                .drain(..)
-                .map(|mut s| {
-                    let ls = lower_logical_expr_3vl(
-                        s.expr,
-                        schema,
-                        ansi_mode,
-                        include_volatile,
-                        col_resolver,
-                    )?;
-                    changed |= ls.transformed;
-                    s.expr = ls.data;
-                    Ok(s)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            lower_filtered_call_parts(
+                &mut params.args,
+                &mut params.filter,
+                &mut params.order_by,
+                schema,
+                ansi_mode,
+                include_volatile,
+                input_plan,
+                &mut changed,
+            )?;
             Ok(Transformed::new_transformed(
                 Expr::AggregateFunction(af),
                 was_stripped || changed,
@@ -1582,7 +1464,7 @@ fn lower_logical_expr_3vl(
         }
         other => {
             let mapped = other.map_children(|child| {
-                lower_logical_expr_3vl(child, schema, ansi_mode, include_volatile, col_resolver)
+                lower_logical_expr_3vl(child, schema, ansi_mode, include_volatile, input_plan)
             })?;
             Ok(Transformed::new_transformed(
                 mapped.data,
@@ -1603,13 +1485,7 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
     plan.transform_up(|node| match node {
         LogicalPlan::Projection(proj) => {
             let input_schema = Arc::clone(proj.input.schema());
-            let child_proj = find_child_projection(&proj.input);
-            let resolver_fn = |col: &Column| -> Option<(&Expr, &DFSchema)> {
-                resolve_col_from_projection(child_proj?, input_schema.as_ref(), col)
-            };
-            let resolver: Option<LogicalColumnResolver<'_>> =
-                child_proj.map(|_| &resolver_fn as LogicalColumnResolver<'_>);
-
+            let input_plan = proj.input.as_ref();
             let names = NamePreserver::new_for_projection();
             let mut changed = false;
             let new_exprs = proj
@@ -1622,7 +1498,7 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
                         input_schema.as_ref(),
                         ansi_mode,
                         true,
-                        resolver,
+                        Some(input_plan),
                     )?;
                     changed |= res.transformed;
                     Ok(saved.restore(res.data))
@@ -1639,6 +1515,7 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
         }
         LogicalPlan::Window(win) => {
             let input_schema = Arc::clone(win.input.schema());
+            let input_plan = win.input.as_ref();
             let names = NamePreserver::new_for_projection();
             let mut changed = false;
             let new_exprs = win
@@ -1646,8 +1523,13 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
                 .into_iter()
                 .map(|e| {
                     let saved = names.save(&e);
-                    let res =
-                        lower_logical_expr_3vl(e, input_schema.as_ref(), ansi_mode, true, None)?;
+                    let res = lower_logical_expr_3vl(
+                        e,
+                        input_schema.as_ref(),
+                        ansi_mode,
+                        true,
+                        Some(input_plan),
+                    )?;
                     changed |= res.transformed;
                     Ok(saved.restore(res.data))
                 })
@@ -1663,16 +1545,29 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
         }
         LogicalPlan::Aggregate(agg) => {
             let input_schema = Arc::clone(agg.input.schema());
+            let input_plan = agg.input.as_ref();
             let names = NamePreserver::new_for_projection();
             let mut changed = false;
             let rewrite_one = |e: Expr, changed: &mut bool| -> Result<Expr> {
                 let saved = names.save(&e);
                 let res = if matches!(e, Expr::GroupingSet(_)) {
                     e.map_children(|c| {
-                        lower_logical_expr_3vl(c, input_schema.as_ref(), ansi_mode, true, None)
+                        lower_logical_expr_3vl(
+                            c,
+                            input_schema.as_ref(),
+                            ansi_mode,
+                            true,
+                            Some(input_plan),
+                        )
                     })?
                 } else {
-                    lower_logical_expr_3vl(e, input_schema.as_ref(), ansi_mode, true, None)?
+                    lower_logical_expr_3vl(
+                        e,
+                        input_schema.as_ref(),
+                        ansi_mode,
+                        true,
+                        Some(input_plan),
+                    )?
                 };
                 *changed |= res.transformed;
                 Ok(saved.restore(res.data))
@@ -1696,6 +1591,7 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
         }
         LogicalPlan::Sort(mut sort) => {
             let input_schema = Arc::clone(sort.input.schema());
+            let input_plan = sort.input.as_ref();
             let mut changed = false;
             sort.expr = sort
                 .expr
@@ -1711,7 +1607,7 @@ pub(crate) fn lower_post_optimizer_value_short_circuits(
                             input_schema.as_ref(),
                             ansi_mode,
                             true,
-                            None,
+                            Some(input_plan),
                         )?;
                         changed |= res.transformed;
                         Ok(Sort {
