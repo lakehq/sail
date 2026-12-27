@@ -6,15 +6,21 @@ use datafusion::arrow::array::{ListArray, new_empty_array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::expr::NullTreatment;
+use datafusion::optimizer::AnalyzerRule;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
-use datafusion_common::tree_node::TreeNode;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
+use datafusion_expr::simplify::SimplifyContextBuilder;
 use datafusion_expr::{
-    AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
-    WindowFunctionDefinition, WindowUDF, cast, expr, lit,
+    AggregateUDF, BinaryExpr, EmptyRelation, ExprSchemable, LogicalPlan, Operator, Projection,
+    ScalarUDF, ScalarUDFImpl, WindowFrame, WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::metadata::{cast_with_type_metadata, field_with_type_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
@@ -35,6 +41,104 @@ pub struct FunctionContextInput<'a> {
     pub plan_config: &'a Arc<PlanConfig>,
     pub session_context: &'a SessionContext,
     pub schema: &'a DFSchemaRef,
+}
+
+impl FunctionContextInput<'_> {
+    pub(crate) fn evaluate_constant(&self, expr: expr::Expr) -> PlanResult<ScalarValue> {
+        if let expr::Expr::Literal(scalar, _) = expr {
+            return Ok(scalar);
+        }
+        let state = self.session_context.state();
+        let config_options = Arc::clone(state.config_options());
+        let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(self.schema),
+        });
+        let plan = LogicalPlan::Projection(Projection::try_new(
+            vec![expr.alias("__sail_constant_expr")],
+            Arc::new(empty),
+        )?);
+        let analyzed = sail_logical_optimizer::type_coercion::TypeCoercion::new()
+            .analyze(plan, &config_options)?;
+        let LogicalPlan::Projection(mut proj) = analyzed else {
+            return Err(PlanError::internal(
+                "expected Projection after constant expression analysis",
+            ));
+        };
+        let coerced = proj
+            .expr
+            .pop()
+            .ok_or_else(|| PlanError::internal("missing analyzed constant expression"))?;
+        let coerced = match coerced {
+            expr::Expr::Alias(alias) if alias.name == "__sail_constant_expr" => *alias.expr,
+            other => other,
+        };
+        let context = SimplifyContextBuilder::default()
+            .with_schema(Arc::clone(self.schema))
+            .with_config_options(Arc::clone(&config_options))
+            .build();
+        let simplified = ExprSimplifier::new(context)
+            .with_max_cycles(10)
+            .simplify(coerced)?;
+        if let expr::Expr::Literal(scalar, _) = simplified {
+            return Ok(scalar);
+        }
+        Ok(LiteralEvaluator::with_config_options(config_options).evaluate(&simplified)?)
+    }
+}
+
+/// Preserves SQL interval qualifier metadata on `expr` when intermediate arithmetic stripped it
+/// from `field`, so downstream functions (such as `date_part`) see the exact Spark interval qualifier.
+pub(crate) fn annotate_interval_expr(
+    expr: expr::Expr,
+    field: &Field,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    if field
+        .metadata()
+        .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
+    {
+        return Ok(expr);
+    }
+    let raw_dt = unwrap_dictionary_and_ree(field.data_type());
+    if !matches!(raw_dt, DataType::Duration(_) | DataType::Interval(_)) {
+        return Ok(expr);
+    }
+    let interval_type = field.data_type().clone();
+    let mut combined = None::<SparkIntervalMetadata>;
+    expr.apply(|candidate| {
+        let candidate_field = candidate.to_field(schema.as_ref())?.1;
+        if candidate_field.data_type() != &interval_type {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        let Some(value) = candidate_field
+            .metadata()
+            .get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+        else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let parsed = SparkIntervalMetadata::from_json(value)
+            .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
+        combined = Some(match combined {
+            None => parsed,
+            Some(current) => current.wider(parsed).ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan(
+                    "incompatible Spark interval metadata in expression".to_string(),
+                )
+            })?,
+        });
+        Ok(TreeNodeRecursion::Jump)
+    })?;
+    if let Some(meta) = combined {
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+            meta.to_json()?,
+        );
+        let tagged = field.clone().with_metadata(metadata);
+        return Ok(cast_with_type_metadata(expr, &tagged));
+    }
+    Ok(expr)
 }
 
 pub struct ScalarFunctionInput<'a> {

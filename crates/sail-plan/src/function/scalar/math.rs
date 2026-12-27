@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, i256};
@@ -11,20 +12,33 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common::datetime::calendar::MICROS_PER_DAY;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::spec::{
+    DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
+};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    cast_with_type_metadata, coerced_type_field, widen_mixed_time_arguments,
+    cast_with_type_metadata, coerced_type_field, field_spark_interval_metadata,
+    field_time_precision, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::interval::DayTimeIntervalToCalendarInterval;
+use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::time::{TimeAddInterval, compute_time_add_precision};
+use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
+use sail_function::scalar::datetime::timestamp::numeric::{EpochConvert, EpochConvertKind};
+use sail_function::scalar::datetime::timestamp_add_interval::{
+    DateAddInterval, TimestampAddInterval, TimestampDiff,
+};
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+};
 use sail_function::scalar::math::abs::Abs;
 use sail_function::scalar::math::bin::Bin;
 use sail_function::scalar::math::bround::BRound;
@@ -49,15 +63,230 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_values, is_interval, session_timestamp_interval_arithmetic,
-    session_timestamp_subtraction,
-};
+use crate::function::datetime_utils::coerce_timestamp_ntz_values;
 
-fn resolve_time_add_sub(
+fn utc_epoch_zero() -> Expr {
+    Expr::Literal(
+        ScalarValue::TimestampMicrosecond(Some(0), Some(Arc::from("UTC"))),
+        None,
+    )
+}
+
+fn duration_micros_to_i64(dur: Expr) -> Expr {
+    ScalarUDF::from(EpochConvert::new(EpochConvertKind::UnixMicros))
+        .call(vec![utc_epoch_zero() + dur])
+}
+
+fn i64_micros_to_duration(micros: Expr) -> Expr {
+    ScalarUDF::from(EpochConvert::new(EpochConvertKind::TimestampMicros)).call(vec![micros])
+        - utc_epoch_zero()
+}
+
+fn day_time_interval_field(
+    start_field: DayTimeIntervalField,
+    end_field: DayTimeIntervalField,
+) -> PlanResult<Field> {
+    let meta = SparkIntervalMetadata::DayTime {
+        start_field,
+        end_field,
+    }
+    .to_json()?;
+    Ok(
+        Field::new("interval", DataType::Duration(TimeUnit::Microsecond), true).with_metadata(
+            HashMap::from([(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), meta)]),
+        ),
+    )
+}
+
+fn with_day_time_interval_metadata(
+    expr: Expr,
+    start_field: DayTimeIntervalField,
+    end_field: DayTimeIntervalField,
+) -> PlanResult<Expr> {
+    let field = day_time_interval_field(start_field, end_field)?;
+    Ok(cast_with_type_metadata(expr, &field))
+}
+
+fn is_interval(data_type: &DataType) -> bool {
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Duration(_) | DataType::Interval(_)
+    )
+}
+
+fn timestamp_add_interval_udf(
+    timestamp: Expr,
+    interval: Expr,
+    is_sub: bool,
+    is_try: bool,
+    is_ltz: bool,
+    session_timezone: &Arc<str>,
+    ansi_mode: bool,
+) -> Expr {
+    let tz_opt = is_ltz.then(|| Arc::clone(session_timezone));
+    let udf = if is_try {
+        TimestampAddInterval::try_variant().with_timezone(tz_opt)
+    } else {
+        TimestampAddInterval::new()
+            .with_ansi_mode(ansi_mode)
+            .with_timezone(tz_opt)
+    };
+    ScalarUDF::from(udf).call(vec![timestamp, interval, lit(is_sub)])
+}
+
+fn unwrap_encoded_expr(expr: Expr, outer: &DataType, raw: &DataType) -> Expr {
+    if outer == raw {
+        expr
+    } else {
+        cast(expr, raw.clone())
+    }
+}
+
+fn is_time_data_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Time32(_) | DataType::Time64(_))
+}
+
+fn is_date_data_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Date32 | DataType::Date64)
+}
+
+fn add_interval_to_string(
+    string: Expr,
+    interval: Expr,
+    string_type: &DataType,
+    interval_outer: &DataType,
+    is_sub: bool,
+    is_try: bool,
+    context: &FunctionContextInput<'_>,
+) -> PlanResult<Expr> {
+    let string_raw = unwrap_dictionary_and_ree(string_type);
+    let interval_raw = unwrap_dictionary_and_ree(interval_outer);
+    let session_timezone = Arc::clone(&context.plan_config.session_timezone);
+    let tz_label = context.plan_config.session_timezone_label();
+    let ansi_mode = context.plan_config.ansi_mode;
+    let unpacked_str = unwrap_encoded_expr(string, string_type, string_raw);
+    let parsed = ScalarUDF::from(Timestamp::try_new(
+        Some(Arc::clone(&session_timezone)),
+        ansi_mode && !is_try,
+        is_try,
+    )?)
+    .call(vec![unpacked_str]);
+    let timestamp = if matches!(interval_raw, DataType::Duration(TimeUnit::Nanosecond)) {
+        let target_ts = DataType::Timestamp(TimeUnit::Nanosecond, Some(tz_label));
+        if is_try {
+            try_cast(parsed, target_ts)
+        } else {
+            cast(parsed, target_ts)
+        }
+    } else {
+        parsed
+    };
+    let interval = unwrap_encoded_expr(interval, interval_outer, interval_raw);
+    let shifted = timestamp_add_interval_udf(
+        timestamp,
+        interval,
+        is_sub,
+        is_try,
+        true,
+        &session_timezone,
+        ansi_mode,
+    );
+    let tz_opt = Some(session_timezone);
+    match string_raw {
+        DataType::Utf8 => {
+            Ok(ScalarUDF::from(ToUtf8::new().with_timezone(tz_opt)).call(vec![shifted]))
+        }
+        DataType::LargeUtf8 => {
+            Ok(ScalarUDF::from(ToLargeUtf8::new().with_timezone(tz_opt)).call(vec![shifted]))
+        }
+        DataType::Utf8View => {
+            Ok(ScalarUDF::from(ToUtf8View::new().with_timezone(tz_opt)).call(vec![shifted]))
+        }
+        data_type => Err(PlanError::internal(format!(
+            "expected string type for interval arithmetic, got {data_type}"
+        ))),
+    }
+}
+
+fn timestamp_operand_to_wall_micros(
+    expr: Expr,
+    outer_type: &DataType,
+    target_is_ltz: bool,
+    use_ltz_micros: bool,
+    is_try: bool,
+    context: &FunctionContextInput<'_>,
+) -> PlanResult<Expr> {
+    let raw_type = unwrap_dictionary_and_ree(outer_type);
+    let session_timezone = &context.plan_config.session_timezone;
+    let tz_label = context.plan_config.session_timezone_label();
+    let ansi_mode = context.plan_config.ansi_mode;
+    let ntz_micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let ltz_micros = DataType::Timestamp(TimeUnit::Microsecond, Some(tz_label.clone()));
+    let target_wall = if use_ltz_micros {
+        ltz_micros.clone()
+    } else {
+        ntz_micros.clone()
+    };
+    let cast_or_try = |e: Expr, dt: DataType| if is_try { try_cast(e, dt) } else { cast(e, dt) };
+    match raw_type {
+        DataType::Timestamp(unit, tz) => {
+            let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
+            if tz.is_some() {
+                if use_ltz_micros {
+                    if *unit == TimeUnit::Microsecond && tz.as_ref() == Some(&tz_label) {
+                        Ok(unpacked)
+                    } else {
+                        Ok(cast_or_try(unpacked, ltz_micros))
+                    }
+                } else {
+                    Ok(cast_timestamp_ltz_to_ntz(
+                        unpacked,
+                        session_timezone,
+                        is_try,
+                    ))
+                }
+            } else if *unit == TimeUnit::Microsecond {
+                Ok(unpacked)
+            } else {
+                Ok(cast_or_try(unpacked, ntz_micros))
+            }
+        }
+        DataType::Date32 | DataType::Date64 => {
+            let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
+            if target_is_ltz {
+                let as_ltz = cast_timestamp_ntz_to_ltz(unpacked, session_timezone, is_try);
+                if use_ltz_micros {
+                    Ok(as_ltz)
+                } else {
+                    Ok(cast_timestamp_ltz_to_ntz(as_ltz, session_timezone, is_try))
+                }
+            } else {
+                Ok(cast_or_try(unpacked, ntz_micros))
+            }
+        }
+        d if d.is_string() => {
+            let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
+            let tz_opt = target_is_ltz.then(|| Arc::clone(session_timezone));
+            let parsed = ScalarUDF::from(Timestamp::try_new(tz_opt, ansi_mode && !is_try, is_try)?)
+                .call(vec![unpacked]);
+            if target_is_ltz && !use_ltz_micros {
+                Ok(cast_timestamp_ltz_to_ntz(parsed, session_timezone, is_try))
+            } else {
+                Ok(parsed)
+            }
+        }
+        DataType::Null => Ok(cast(expr, target_wall)),
+        other => Err(PlanError::internal(format!(
+            "unexpected SubtractTimestamps operand type: {other:?}"
+        ))),
+    }
+}
+
+fn resolve_temporal_add_sub(
     left: &Expr,
     right: &Expr,
     is_sub: bool,
+    is_try: bool,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<Option<Expr>> {
     let (Ok((_, left_field)), Ok((_, right_field))) = (
@@ -66,99 +295,409 @@ fn resolve_time_add_sub(
     ) else {
         return Ok(None);
     };
-    let left_raw = unwrap_dictionary_and_ree(left_field.data_type());
-    let right_raw = unwrap_dictionary_and_ree(right_field.data_type());
-    let is_time = |dt: &DataType| matches!(dt, DataType::Time32(_) | DataType::Time64(_));
+    let left_type = left_field.data_type();
+    let right_type = right_field.data_type();
+    let left_raw = unwrap_dictionary_and_ree(left_type);
+    let right_raw = unwrap_dictionary_and_ree(right_type);
+    let session_tz = &context.plan_config.session_timezone;
+    let tz_label = context.plan_config.session_timezone_label();
+    let spark_tz = &context.plan_config.spark_timezone;
+    let ansi_mode = context.plan_config.ansi_mode;
+
+    // 1. TIMESTAMP +/- Interval (and commuted Interval + TIMESTAMP, or TIMESTAMP + NULL)
+    let ts_interval_match = match (left_raw, right_raw) {
+        (DataType::Timestamp(unit, tz), r) if is_interval(r) || (!is_sub && r.is_null()) => {
+            Some((left, left_type, *unit, tz, right, right_type, r))
+        }
+        (l, DataType::Timestamp(unit, tz)) if !is_sub && (is_interval(l) || l.is_null()) => {
+            Some((right, right_type, *unit, tz, left, left_type, l))
+        }
+        _ => None,
+    };
+    if let Some((ts_e, ts_outer, unit, tz, iv_e, iv_outer, iv_raw)) = ts_interval_match {
+        let (iv_coerced_e, iv_coerced_outer, iv_coerced_raw) = if iv_raw.is_null() {
+            let dt = DataType::Duration(TimeUnit::Microsecond);
+            (cast(iv_e.clone(), dt.clone()), dt.clone(), dt)
+        } else {
+            (iv_e.clone(), iv_outer.clone(), iv_raw.clone())
+        };
+        let is_ltz = tz.is_some();
+        let ts_raw = unwrap_dictionary_and_ree(ts_outer);
+        let has_encoded_wrapper = ts_outer != ts_raw || iv_coerced_outer != iv_coerced_raw;
+        let arrow_tz_safe =
+            !is_ltz || tz.as_ref() == Some(&tz_label) || tz.as_deref() == Some("UTC");
+        let arrow_native_iv =
+            matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Microsecond)) && !is_sub;
+        if !is_try && !has_encoded_wrapper && unit == TimeUnit::Microsecond && arrow_native_iv {
+            let direct_arrow_ok = arrow_tz_safe
+                && (!is_ltz
+                    || spark_tz.is_fixed_zero_offset()
+                    || matches!(spark_tz, SparkTimeZone::FixedOffset(_)));
+            if direct_arrow_ok {
+                if iv_raw.is_null() {
+                    return Ok(Some(ts_e.clone() + iv_coerced_e));
+                }
+                return Ok(None);
+            }
+        }
+        let target_unit = if unit == TimeUnit::Nanosecond
+            || matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Nanosecond))
+        {
+            TimeUnit::Nanosecond
+        } else {
+            TimeUnit::Microsecond
+        };
+        let ts_unwrapped = unwrap_encoded_expr(ts_e.clone(), ts_outer, ts_raw);
+        let target_tz = is_ltz.then(|| tz.clone().unwrap_or_else(|| tz_label.clone()));
+        let target_ts_type = DataType::Timestamp(target_unit, target_tz);
+        let timestamp = if ts_raw == &target_ts_type {
+            ts_unwrapped
+        } else {
+            cast(ts_unwrapped, target_ts_type)
+        };
+        let interval = unwrap_encoded_expr(iv_coerced_e, &iv_coerced_outer, &iv_coerced_raw);
+        if !is_try
+            && is_ltz
+            && arrow_tz_safe
+            && target_unit == TimeUnit::Microsecond
+            && let Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = &interval
+            && micros.unsigned_abs() < 86_400_000_000
+        {
+            return Ok(Some(if is_sub {
+                timestamp - interval
+            } else {
+                timestamp + interval
+            }));
+        }
+        return Ok(Some(timestamp_add_interval_udf(
+            timestamp, interval, is_sub, is_try, is_ltz, session_tz, ansi_mode,
+        )));
+    }
+
+    // 2. DATE +/- Interval | Duration (and commuted Interval | Duration + DATE, or DATE + NULL)
+    let date_interval_match = match (left_raw, right_raw) {
+        (d, r) if is_date_data_type(d) && (is_interval(r) || (!is_sub && r.is_null())) => {
+            Some((left, left_type, d, right, right_field.as_ref(), r))
+        }
+        (l, d) if !is_sub && is_date_data_type(d) && (is_interval(l) || l.is_null()) => {
+            Some((right, right_type, d, left, left_field.as_ref(), l))
+        }
+        _ => None,
+    };
+    if let Some((date_e, date_outer, date_raw, iv_e, iv_field, iv_raw)) = date_interval_match {
+        match iv_raw {
+            DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) | DataType::Null => {
+                let meta = field_spark_interval_metadata(iv_field)?;
+                let is_day_only = matches!(
+                    meta,
+                    Some(SparkIntervalMetadata::DayTime {
+                        start_field: DayTimeIntervalField::Day,
+                        end_field: DayTimeIntervalField::Day,
+                    })
+                );
+                if is_day_only {
+                    return Ok(Some(
+                        ScalarUDF::from(DateAddInterval::new(
+                            Arc::clone(session_tz),
+                            is_sub,
+                            ansi_mode,
+                            is_try,
+                        ))
+                        .call(vec![date_e.clone(), iv_e.clone()]),
+                    ));
+                }
+                let unpacked_date = unwrap_encoded_expr(date_e.clone(), date_outer, date_raw);
+                let date_ltz = cast_timestamp_ntz_to_ltz(unpacked_date, session_tz, is_try);
+                let date_as_ltz = if matches!(iv_raw, DataType::Duration(TimeUnit::Nanosecond)) {
+                    let target_ts = DataType::Timestamp(TimeUnit::Nanosecond, Some(tz_label));
+                    if is_try {
+                        try_cast(date_ltz, target_ts)
+                    } else {
+                        cast(date_ltz, target_ts)
+                    }
+                } else {
+                    date_ltz
+                };
+                let iv_arg = if iv_raw.is_null() {
+                    cast(iv_e.clone(), DataType::Duration(TimeUnit::Microsecond))
+                } else {
+                    unwrap_encoded_expr(iv_e.clone(), iv_field.data_type(), iv_raw)
+                };
+                return Ok(Some(timestamp_add_interval_udf(
+                    date_as_ltz,
+                    iv_arg,
+                    is_sub,
+                    is_try,
+                    true,
+                    session_tz,
+                    ansi_mode,
+                )));
+            }
+            DataType::Interval(IntervalUnit::MonthDayNano | IntervalUnit::YearMonth) => {
+                return Ok(Some(
+                    ScalarUDF::from(DateAddInterval::new(
+                        Arc::clone(session_tz),
+                        is_sub,
+                        ansi_mode,
+                        is_try,
+                    ))
+                    .call(vec![date_e.clone(), iv_e.clone()]),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // 3. TIME +/- DayTimeInterval (and commuted DayTimeInterval + TIME, or TIME + NULL)
     let is_dt_iv = |dt: &DataType| {
         matches!(
             dt,
             DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime)
         )
     };
-    let matched = match (left_raw, right_raw) {
-        (t, r) if is_time(t) && (is_dt_iv(r) || r.is_null()) => {
+    let time_interval_match = match (left_raw, right_raw) {
+        (t, r) if is_time_data_type(t) && (is_dt_iv(r) || (!is_sub && r.is_null())) => {
             Some((left, left_field.as_ref(), right, right_field.as_ref(), r))
         }
-        (l, t) if !is_sub && is_time(t) && (is_dt_iv(l) || l.is_null()) => {
+        (l, t) if !is_sub && is_time_data_type(t) && (is_dt_iv(l) || l.is_null()) => {
             Some((right, right_field.as_ref(), left, left_field.as_ref(), l))
         }
         _ => None,
     };
-    let Some((time_e, time_field, iv_e, iv_field, iv_raw)) = matched else {
-        return Ok(None);
+    if let Some((time_e, time_field, iv_e, iv_field, iv_raw)) = time_interval_match {
+        let target_precision = compute_time_add_precision(time_field, iv_field)?;
+        let iv_arg = if iv_raw.is_null() {
+            cast(iv_e.clone(), DataType::Duration(TimeUnit::Microsecond))
+        } else {
+            iv_e.clone()
+        };
+        return Ok(Some(
+            ScalarUDF::from(TimeAddInterval::new(is_sub, is_try, target_precision))
+                .call(vec![time_e.clone(), iv_arg]),
+        ));
+    }
+
+    // 4. STRING +/- (DayTimeInterval | CalendarInterval) (and commuted +)
+    let is_str_iv = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Duration(_)
+                | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::MonthDayNano)
+        )
     };
-    let target_precision = compute_time_add_precision(time_field, iv_field)?;
-    let iv_arg = if iv_raw.is_null() {
-        cast(iv_e.clone(), DataType::Duration(TimeUnit::Microsecond))
-    } else {
-        iv_e.clone()
-    };
-    Ok(Some(
-        ScalarUDF::from(TimeAddInterval::new(is_sub, false, target_precision))
-            .call(vec![time_e.clone(), iv_arg]),
-    ))
+    match (left_raw, right_raw) {
+        (s, iv) if s.is_string() && is_str_iv(iv) => {
+            return Ok(Some(add_interval_to_string(
+                left.clone(),
+                right.clone(),
+                left_type,
+                right_type,
+                is_sub,
+                is_try,
+                context,
+            )?));
+        }
+        (iv, s) if !is_sub && s.is_string() && is_str_iv(iv) => {
+            return Ok(Some(add_interval_to_string(
+                right.clone(),
+                left.clone(),
+                right_type,
+                left_type,
+                false,
+                is_try,
+                context,
+            )?));
+        }
+        _ => {}
+    }
+
+    if is_sub {
+        // 5. SubtractTimestamps: (Timestamp, Timestamp | Date | String | Null) and commuted
+        let is_ts_peer = |dt: &DataType| {
+            matches!(dt, DataType::Timestamp(..) | DataType::Null)
+                || is_date_data_type(dt)
+                || dt.is_string()
+        };
+        if (matches!(left_raw, DataType::Timestamp(..)) && is_ts_peer(right_raw))
+            || (matches!(right_raw, DataType::Timestamp(..)) && is_ts_peer(left_raw))
+        {
+            let has_ltz = matches!(left_raw, DataType::Timestamp(_, Some(_)))
+                || matches!(right_raw, DataType::Timestamp(_, Some(_)));
+            let has_ntz = matches!(left_raw, DataType::Timestamp(_, None))
+                || matches!(right_raw, DataType::Timestamp(_, None));
+            let use_ltz_micros = has_ltz && !has_ntz && spark_tz.is_fixed_zero_offset();
+            let l_wall = timestamp_operand_to_wall_micros(
+                left.clone(),
+                left_type,
+                has_ltz,
+                use_ltz_micros,
+                is_try,
+                context,
+            )?;
+            let r_wall = timestamp_operand_to_wall_micros(
+                right.clone(),
+                right_type,
+                has_ltz,
+                use_ltz_micros,
+                is_try,
+                context,
+            )?;
+            let diff = if is_try {
+                let l_us = ScalarUDF::from(EpochConvert::new(EpochConvertKind::UnixMicros))
+                    .call(vec![l_wall]);
+                let r_us = ScalarUDF::from(EpochConvert::new(EpochConvertKind::UnixMicros))
+                    .call(vec![r_wall]);
+                let diff_us = ScalarUDF::from(TrySubtract::new()).call(vec![l_us, r_us]);
+                i64_micros_to_duration(diff_us)
+            } else {
+                l_wall - r_wall
+            };
+            return Ok(Some(with_day_time_interval_metadata(
+                diff,
+                DayTimeIntervalField::Day,
+                DayTimeIntervalField::Second,
+            )?));
+        }
+
+        // 6. SubtractDates: (Date, Date | String | Null) and (String | Null, Date)
+        let is_date_peer = |dt: &DataType| is_date_data_type(dt) || dt.is_string() || dt.is_null();
+        if (is_date_data_type(left_raw) && is_date_peer(right_raw))
+            || (is_date_data_type(right_raw) && is_date_peer(left_raw))
+        {
+            let coerce_to_date32 = |e: Expr, outer: &DataType, raw: &DataType| -> Expr {
+                match raw {
+                    DataType::Date32 => unwrap_encoded_expr(e, outer, raw),
+                    DataType::Date64 => {
+                        let unpacked = unwrap_encoded_expr(e, outer, raw);
+                        if is_try {
+                            try_cast(unpacked, DataType::Date32)
+                        } else {
+                            cast(unpacked, DataType::Date32)
+                        }
+                    }
+                    s if s.is_string() => {
+                        let unpacked = unwrap_encoded_expr(e, outer, raw);
+                        ScalarUDF::from(Date::new(is_try || !ansi_mode)).call(vec![unpacked])
+                    }
+                    _ => cast(e, DataType::Date32),
+                }
+            };
+            let l_d = coerce_to_date32(left.clone(), left_type, left_raw);
+            let r_d = coerce_to_date32(right.clone(), right_type, right_raw);
+            let day_field =
+                day_time_interval_field(DayTimeIntervalField::Day, DayTimeIntervalField::Day)?;
+            let diff_us = if is_try {
+                let diff_days = cast(cast(l_d, DataType::Int32), DataType::Int64)
+                    - cast(cast(r_d, DataType::Int32), DataType::Int64);
+                ScalarUDF::from(TryMult::new()).call(vec![diff_days, lit(MICROS_PER_DAY)])
+            } else {
+                ScalarUDF::from(TimestampDiff::new(Arc::clone(session_tz))).call(vec![
+                    lit("MICROSECOND"),
+                    r_d,
+                    l_d,
+                ])
+            };
+            return Ok(Some(cast_with_type_metadata(
+                i64_micros_to_duration(diff_us),
+                &day_field,
+            )));
+        }
+
+        // 7. SubtractTimes: (Time, Time | String | Null) and (String | Null, Time)
+        let is_time_peer = |dt: &DataType| is_time_data_type(dt) || dt.is_string() || dt.is_null();
+        if (is_time_data_type(left_raw) && is_time_peer(right_raw))
+            || (is_time_data_type(right_raw) && is_time_peer(left_raw))
+        {
+            let (target_dt, peer_precision) = if is_time_data_type(left_raw) {
+                (
+                    left_raw.clone(),
+                    field_time_precision(left_field.as_ref())
+                        .unwrap_or(6)
+                        .min(9),
+                )
+            } else {
+                (
+                    right_raw.clone(),
+                    field_time_precision(right_field.as_ref())
+                        .unwrap_or(6)
+                        .min(9),
+                )
+            };
+            let coerce_to_time = |e: Expr, outer: &DataType, raw: &DataType| -> Expr {
+                if is_time_data_type(raw) {
+                    unwrap_encoded_expr(e, outer, raw)
+                } else if raw.is_string() {
+                    let unpacked = unwrap_encoded_expr(e, outer, raw);
+                    let parsed_ns = if is_try || !ansi_mode {
+                        try_cast(unpacked, DataType::Time64(TimeUnit::Nanosecond))
+                    } else {
+                        cast(unpacked, DataType::Time64(TimeUnit::Nanosecond))
+                    };
+                    if peer_precision == 9 {
+                        parsed_ns
+                    } else if peer_precision >= 7 {
+                        let step = 10_i64.pow(9 - u32::from(peer_precision));
+                        cast(
+                            (cast(parsed_ns, DataType::Int64) / lit(step)) * lit(step),
+                            DataType::Time64(TimeUnit::Nanosecond),
+                        )
+                    } else if peer_precision == 6 {
+                        cast(
+                            cast(parsed_ns, DataType::Int64) / lit(1_000_i64),
+                            DataType::Time64(TimeUnit::Microsecond),
+                        )
+                    } else {
+                        let step_ns = 10_i64.pow(9 - u32::from(peer_precision));
+                        let scale_us = 10_i64.pow(6 - u32::from(peer_precision));
+                        cast(
+                            (cast(parsed_ns, DataType::Int64) / lit(step_ns)) * lit(scale_us),
+                            DataType::Time64(TimeUnit::Microsecond),
+                        )
+                    }
+                } else {
+                    cast(e, target_dt.clone())
+                }
+            };
+            let l_t = coerce_to_time(left.clone(), left_type, left_raw);
+            let r_t = coerce_to_time(right.clone(), right_type, right_raw);
+            let diff_us = ScalarUDF::from(TimeDiff::new()).call(vec![lit("MICROSECOND"), r_t, l_t]);
+            return Ok(Some(with_day_time_interval_metadata(
+                i64_micros_to_duration(diff_us),
+                DayTimeIntervalField::Hour,
+                DayTimeIntervalField::Second,
+            )?));
+        }
+    }
+
+    Ok(None)
+}
+
+fn coerce_numeric_for_date_add(expr: Expr, ty: &DataType) -> Expr {
+    match unwrap_dictionary_and_ree(ty) {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32 => expr,
+        _ => cast(expr, DataType::Int32),
+    }
 }
 
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
     let (left, right) = input.arguments.two()?;
-    let context = input.function_context;
-    let left_type = left.get_type(context.schema)?;
-    let right_type = right.get_type(context.schema)?;
-    let (timestamp, label, interval) = match (&left_type, &right_type) {
-        (DataType::Timestamp(TimeUnit::Microsecond, label), ty) if is_interval(ty) => {
-            (left, label, right)
-        }
-        (ty, DataType::Timestamp(TimeUnit::Microsecond, label)) if !subtract && is_interval(ty) => {
-            (right, label, left)
-        }
-        _ => {
-            let udf = if subtract {
-                ScalarUDF::from(TrySubtract::new())
-            } else {
-                ScalarUDF::from(TryAdd::new())
-            };
-            return Ok(udf.call(vec![left, right]));
-        }
-    };
-    let zone = if label.is_some() {
-        context.plan_config.session_timezone.as_ref()
-    } else {
-        "UTC"
-    };
-    Ok(
-        ScalarUDF::from(TimestampAddInterval::try_variant()).call(vec![
-            timestamp,
-            interval,
-            lit(zone),
-            lit(subtract),
-        ]),
-    )
-}
-
-fn add_day_time_interval_to_string(
-    string: Expr,
-    interval: Expr,
-    string_type: DataType,
-    session_timezone: Arc<str>,
-    ansi_mode: bool,
-) -> PlanResult<Expr> {
-    let timestamp = ScalarUDF::from(Timestamp::try_new(
-        Some(session_timezone),
-        ansi_mode,
-        false,
-    )?)
-    .call(vec![string]);
-    let calendar_interval =
-        ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
-    let shifted = timestamp + calendar_interval;
-    match string_type {
-        DataType::Utf8 => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![shifted])),
-        DataType::LargeUtf8 => Ok(ScalarUDF::from(ToLargeUtf8::new()).call(vec![shifted])),
-        DataType::Utf8View => Ok(ScalarUDF::from(ToUtf8View::new()).call(vec![shifted])),
-        data_type => Err(PlanError::internal(format!(
-            "expected string type for interval arithmetic, got {data_type}"
-        ))),
+    if let Some(expr) =
+        resolve_temporal_add_sub(&left, &right, subtract, true, &input.function_context)?
+    {
+        return Ok(expr);
     }
+    let udf = if subtract {
+        ScalarUDF::from(TrySubtract::new())
+    } else {
+        ScalarUDF::from(TryAdd::new())
+    };
+    Ok(udf.call(vec![left, right]))
 }
 
 /// Arguments:
@@ -184,57 +723,39 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         Ok(arguments.one()?)
     } else {
         let (left, right) = arguments.two()?;
-        if let Some(expr) = resolve_time_add_sub(&left, &right, false, &function_context)? {
+        if let Some(expr) =
+            resolve_temporal_add_sub(&left, &right, false, false, &function_context)?
+        {
             return Ok(expr);
         }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
         );
-        if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
-            && let Some(expr) = session_timestamp_interval_arithmetic(
-                &left,
-                left_type,
-                Operator::Plus,
-                &right,
-                right_type,
-                &function_context.plan_config.session_timezone_label(),
-            )
-        {
-            return Ok(expr);
-        }
         Ok(match (left_type, right_type) {
-            (
-                Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
-                Ok(DataType::Duration(TimeUnit::Microsecond)),
-            ) => add_day_time_interval_to_string(
-                left,
-                right,
-                string_type,
-                Arc::clone(&function_context.plan_config.session_timezone),
-                function_context.plan_config.ansi_mode,
-            )?,
-            (
-                Ok(DataType::Duration(TimeUnit::Microsecond)),
-                Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
-            ) => add_day_time_interval_to_string(
-                right,
-                left,
-                string_type,
-                Arc::clone(&function_context.plan_config.session_timezone),
-                function_context.plan_config.ansi_mode,
-            )?,
-            (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left + cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
+            (Ok(left_type), Ok(right_type))
+                if is_date_data_type(unwrap_dictionary_and_ree(&right_type))
+                    && unwrap_dictionary_and_ree(&left_type).is_numeric() =>
+            {
+                ScalarUDF::from(DateAddInterval::new(
+                    Arc::clone(&function_context.plan_config.session_timezone),
+                    false,
+                    function_context.plan_config.ansi_mode,
+                    false,
+                ))
+                .call(vec![right, coerce_numeric_for_date_add(left, &left_type)])
             }
-            (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(DataType::Date32)) => {
-                cast(left, DataType::Interval(IntervalUnit::MonthDayNano)) + right
-            }
-            (Ok(left_type), Ok(DataType::Date32)) if left_type.is_numeric() => {
-                cast(left + cast(right, DataType::Int32), DataType::Date32)
-            }
-            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
-                cast(cast(left, DataType::Int32) + right, DataType::Date32)
+            (Ok(left_type), Ok(right_type))
+                if is_date_data_type(unwrap_dictionary_and_ree(&left_type))
+                    && unwrap_dictionary_and_ree(&right_type).is_numeric() =>
+            {
+                ScalarUDF::from(DateAddInterval::new(
+                    Arc::clone(&function_context.plan_config.session_timezone),
+                    false,
+                    function_context.plan_config.ansi_mode,
+                    false,
+                ))
+                .call(vec![left, coerce_numeric_for_date_add(right, &right_type)])
             }
             // TODO: In case getting the type fails, we don't want to fail the query.
             //  Future work is needed here, ideally we create something like `Operator::SparkPlus`.
@@ -276,42 +797,26 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         ))
     } else {
         let (left, right) = arguments.two()?;
-        if let Some(expr) = resolve_time_add_sub(&left, &right, true, &function_context)? {
+        if let Some(expr) = resolve_temporal_add_sub(&left, &right, true, false, &function_context)?
+        {
             return Ok(expr);
         }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
         );
-        if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
-            && let Some(expr) = session_timestamp_interval_arithmetic(
-                &left,
-                left_type,
-                Operator::Minus,
-                &right,
-                right_type,
-                &function_context.plan_config.session_timezone_label(),
-            )
-        {
-            return Ok(expr);
-        }
-        if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
-            && let Some(expr) = session_timestamp_subtraction(
-                &left,
-                left_type,
-                &right,
-                right_type,
-                &function_context.plan_config.session_timezone_label(),
-            )
-        {
-            return Ok(expr);
-        }
         Ok(match (left_type, right_type) {
-            (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
-            }
-            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
-                cast(cast(left, DataType::Int32) - right, DataType::Date32)
+            (Ok(left_type), Ok(right_type))
+                if is_date_data_type(unwrap_dictionary_and_ree(&left_type))
+                    && unwrap_dictionary_and_ree(&right_type).is_numeric() =>
+            {
+                ScalarUDF::from(DateAddInterval::new(
+                    Arc::clone(&function_context.plan_config.session_timezone),
+                    true,
+                    function_context.plan_config.ansi_mode,
+                    false,
+                ))
+                .call(vec![left, coerce_numeric_for_date_add(right, &right_type)])
             }
             // TODO: In case getting the type fails, we don't want to fail the query.
             //  Future work is needed here, ideally we create something like `Operator::SparkMinus`.
@@ -351,17 +856,11 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
         //  Seems to be a bug in DataFusion.
         (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
             // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(left, DataType::Int64) * right,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
+            i64_micros_to_duration(cast(duration_micros_to_i64(left) * right, DataType::Int64))
         }
         (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
             // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                left * cast(right, DataType::Int64),
-                DataType::Duration(TimeUnit::Microsecond),
-            )
+            i64_micros_to_duration(cast(left * duration_micros_to_i64(right), DataType::Int64))
         }
         // TODO: In case getting the type fails, we don't want to fail the query.
         //  Future work is needed here, ideally we create something like `Operator::SparkMultiply`.
@@ -429,7 +928,10 @@ fn make_safe_divisor(
     error_message: &str,
 ) -> Expr {
     // Skip wrapping for Interval/Duration types (cannot be compared to lit(0)).
-    if matches!(divisor_type, DataType::Interval(_) | DataType::Duration(_)) {
+    if matches!(
+        unwrap_dictionary_and_ree(divisor_type),
+        DataType::Interval(_) | DataType::Duration(_)
+    ) {
         return divisor;
     }
 
@@ -505,10 +1007,10 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
         | (Ok(DataType::Interval(IntervalUnit::DayTime)), Ok(_)) => dividend / divisor,
         (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
             // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(dividend, DataType::Int64) / divisor,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
+            i64_micros_to_duration(cast(
+                duration_micros_to_i64(dividend) / divisor,
+                DataType::Int64,
+            ))
         }
         (Ok(_), Ok(_)) => cast(dividend, DataType::Float64) / cast(divisor, DataType::Float64),
         // TODO: In case getting the type fails, we don't want to fail the query.
@@ -839,7 +1341,10 @@ fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
 /// `NegateDuration`; everything else uses `Negative`, which honors the ANSI
 /// overflow semantics with `ansi_mode` baked at planning time.
 fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr {
-    match arg.get_type(schema) {
+    match arg
+        .get_type(schema)
+        .map(|dt| unwrap_dictionary_and_ree(&dt).clone())
+    {
         // DataFusion's `Negative` doesn't support Duration types, so route those
         // to the dedicated UDF.
         Ok(DataType::Duration(_)) => ScalarUDF::from(NegateDuration::new()).call(vec![arg]),

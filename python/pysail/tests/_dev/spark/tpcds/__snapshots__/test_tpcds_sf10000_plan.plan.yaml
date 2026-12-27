@@ -3844,7 +3844,7 @@ data:
                                     RepartitionExec: partitioning=Hash([i_item_sk@0], 256), input_partitions=1
                                       DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_item_desc], file_type=parquet
                                     RepartitionExec: partitioning=Hash([cs_item_sk@1], 256), input_partitions=256
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_ship_date_sk@2)], filter=R3.C1@0 > CAST(CAST(R6.C1@1 AS Int32) + 5 AS Date32), projection=[d_week_seq@3, cs_item_sk@5, cs_promo_sk@6, cs_order_number@7, cs_quantity@8]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_ship_date_sk@2)], filter=R3.C1@0 > spark_date_add_interval(R6.C1@1, 5), projection=[d_week_seq@3, cs_item_sk@5, cs_promo_sk@6, cs_order_number@7, cs_quantity@8]
                                         CoalescePartitionsExec
                                           DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_date], file_type=parquet
                                         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cd_demo_sk@0, cs_bill_cdemo_sk@3)], projection=[d_date@1, d_week_seq@2, cs_ship_date_sk@3, cs_item_sk@5, cs_promo_sk@6, cs_order_number@7, cs_quantity@8]
