@@ -283,6 +283,18 @@ Feature: to_json
         | result                                                                                         |
         | {"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}} |
 
+    @spark-4.2
+    Scenario: sortKeys orders supplementary characters before BMP private-use keys using Java UTF-16 code-unit order
+      When query
+        """
+        SELECT
+          to_json(map('\uE000', 1, '\U00010000', 2), map('sortKeys', 'true')) = '{"\U00010000":2,"\uE000":1}' AS matches_expected,
+          hex(to_json(map('\uE000', 1, '\U00010000', 2), map('sortKeys', 'true'))) AS bytes
+        """
+      Then query result
+        | matches_expected | bytes                                |
+        | true             | 7B22F0908080223A322C22EE8080223A317D |
+
   Rule: Decimal serialization
 
     Scenario: to_json preserves sign, trailing zeros, and full precision for DECIMAL values

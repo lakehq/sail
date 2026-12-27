@@ -15,18 +15,32 @@ fn from_csv(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
-    let tz = function_context.plan_config.session_timezone.clone();
+    let config = &function_context.plan_config;
     // Try to constant-fold the schema argument (index 1) if it's not already a literal.
     // This handles cases like `from_csv(col, schema_of_csv(value))` where the schema
     // is a constant expression that can be evaluated at planning time.
-    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
-        let evaluator = LiteralEvaluator::new();
-        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
-            arguments[1] = expr::Expr::Literal(scalar, None);
+    if let Some(schema_arg) = arguments.get_mut(1)
+        && !matches!(schema_arg, expr::Expr::Literal(_, _))
+    {
+        let evaluator = LiteralEvaluator::with_config_options(std::sync::Arc::clone(
+            function_context.session_context.copied_config().options(),
+        ));
+        if let Ok(scalar) = evaluator.evaluate(schema_arg) {
+            *schema_arg = expr::Expr::Literal(scalar, None);
         }
     }
-    let udf = ScalarUDF::from(FromCSV::new(tz));
+    let udf = ScalarUDF::from(
+        FromCSV::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),
+    );
     Ok(udf.call(arguments))
+}
+
+fn schema_of_csv(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let udf = ScalarUDF::from(
+        SchemaOfCsv::new()
+            .with_timestamp_ntz(input.function_context.plan_config.is_timestamp_ntz()),
+    );
+    Ok(udf.call(input.arguments))
 }
 
 fn to_csv(
@@ -46,7 +60,7 @@ fn to_csv(
 pub(super) fn list_built_in_csv_functions() -> Vec<(&'static str, ScalarFunction)> {
     vec![
         ("from_csv", F::custom(from_csv)),
-        ("schema_of_csv", F::udf(SchemaOfCsv::new())),
+        ("schema_of_csv", F::custom(schema_of_csv)),
         ("to_csv", F::custom(to_csv)),
     ]
 }
