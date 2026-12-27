@@ -298,6 +298,8 @@ impl_const_scalar_fallibility!(true => [
     TimestampDiff,
     DateTrunc,
     LastDay,
+    NextDay,
+    UnixTimestamp,
     TimeDiff,
     ConvertTz,
     WindowBuckets,
@@ -319,6 +321,7 @@ impl_const_scalar_fallibility!(true => [
     RewriteLikePatternFunc,
     FromBase32,
     Unbase64,
+    ToChar,
     ToBinary,
     FormatNumber,
     Encode,
@@ -649,31 +652,13 @@ impl SailScalarUdfFallibility for TimeTrunc {
 
 impl SailScalarUdfFallibility for MonthsBetween {
     fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
-    }
-}
-
-impl SailScalarUdfFallibility for UnixTimestamp {
-    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
-    }
-}
-
-impl SailScalarUdfFallibility for NextDay {
-    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
+        self.ansi_mode() || SparkTimeZone::parse(self.session_timezone()).is_err()
     }
 }
 
 impl SailScalarUdfFallibility for ToNumber {
     fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
         !self.safe()
-    }
-}
-
-impl SailScalarUdfFallibility for ToChar {
-    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
     }
 }
 
@@ -767,10 +752,10 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
     use datafusion_spark::function as spark_fn;
 
     let mut set = HashSet::new();
-    // `datafusion_functions::core` (excluding `OverlayFunc`, `ArrowCastFunc`, `CastToTypeFunc`)
+    // `datafusion_functions::core` (excluding `OverlayFunc`, `ArrowCastFunc`, `CastToTypeFunc`,
+    // and `GetFieldFunc` which is handled conditionally below)
     set.extend([
         TypeId::of::<core::coalesce::CoalesceFunc>(),
-        TypeId::of::<core::getfield::GetFieldFunc>(),
         TypeId::of::<core::greatest::GreatestFunc>(),
         TypeId::of::<core::input_file_name::InputFileNameFunc>(),
         TypeId::of::<core::least::LeastFunc>(),
@@ -780,9 +765,8 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
         TypeId::of::<core::nvl2::NVL2Func>(),
         TypeId::of::<core::r#struct::StructFunc>(),
     ]);
-    // `datafusion_functions::crypto`
+    // `datafusion_functions::crypto` (excluding `DigestFunc`)
     set.extend([
-        TypeId::of::<crypto::digest::DigestFunc>(),
         TypeId::of::<crypto::md5::Md5Func>(),
         TypeId::of::<crypto::sha::SHAFunc>(),
     ]);
@@ -837,16 +821,14 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
         TypeId::of::<string::upper::UpperFunc>(),
         TypeId::of::<string::uuid::UuidFunc>(),
     ]);
-    // `datafusion_functions::unicode` (excluding `SubstrFunc`, handled conditionally below)
+    // `datafusion_functions::unicode` (excluding `SubstrFunc`, `LPadFunc`, `RPadFunc`)
     set.extend([
         TypeId::of::<unicode::character_length::CharacterLengthFunc>(),
         TypeId::of::<unicode::find_in_set::FindInSetFunc>(),
         TypeId::of::<unicode::initcap::InitcapFunc>(),
         TypeId::of::<unicode::left::LeftFunc>(),
-        TypeId::of::<unicode::lpad::LPadFunc>(),
         TypeId::of::<unicode::reverse::ReverseFunc>(),
         TypeId::of::<unicode::right::RightFunc>(),
-        TypeId::of::<unicode::rpad::RPadFunc>(),
         TypeId::of::<unicode::strpos::StrposFunc>(),
         TypeId::of::<unicode::substrindex::SubstrIndexFunc>(),
         TypeId::of::<unicode::translate::TranslateFunc>(),
@@ -883,7 +865,8 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
         TypeId::of::<nested::string::StringToArray>(),
     ]);
     // `datafusion_spark::function` (excluding `SparkBitGet`, `SparkSpace`, `SparkElt`,
-    // `FormatStringFunc`, `UrlDecode`, `SparkMakeInterval`, `SparkMakeDtInterval`)
+    // `FormatStringFunc`, `UrlDecode`, `SparkMakeInterval`, `SparkMakeDtInterval`,
+    // `SparkWidthBucket`, `SparkTryToBinary`)
     set.extend([
         TypeId::of::<spark_fn::bitmap::bitmap_count::BitmapCount>(),
         TypeId::of::<spark_fn::bitwise::bit_count::SparkBitCount>(),
@@ -895,7 +878,6 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
         TypeId::of::<spark_fn::math::expm1::SparkExpm1>(),
         TypeId::of::<spark_fn::math::hex::SparkHex>(),
         TypeId::of::<spark_fn::math::rint::SparkRint>(),
-        TypeId::of::<spark_fn::math::width_bucket::SparkWidthBucket>(),
         TypeId::of::<spark_fn::string::ascii::SparkAscii>(),
         TypeId::of::<spark_fn::string::base64::SparkBase64>(),
         TypeId::of::<spark_fn::string::concat::SparkConcat>(),
@@ -906,7 +888,6 @@ static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(
         TypeId::of::<spark_fn::string::make_valid_utf8::SparkMakeValidUtf8>(),
         TypeId::of::<spark_fn::string::quote::SparkQuote>(),
         TypeId::of::<spark_fn::string::soundex::SparkSoundex>(),
-        TypeId::of::<spark_fn::string::to_binary::SparkTryToBinary>(),
         TypeId::of::<spark_fn::url::try_parse_url::TryParseUrl>(),
         TypeId::of::<spark_fn::url::try_url_decode::TryUrlDecode>(),
         TypeId::of::<spark_fn::url::url_encode::UrlEncode>(),
@@ -972,6 +953,49 @@ fn upstream_regexp_replace_can_fail(args: &ScalarUdfFallibilityArgs<'_>) -> bool
         }),
     };
     !flags_ok || !is_valid_or_null_scalar_str(pat_sv, |p| regex::Regex::new(p).is_ok())
+}
+
+fn upstream_get_field_can_fail(args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    if args.return_field.is_none() || args.scalar_args.len() < 2 {
+        return true;
+    }
+    let Some(mut cur_dt) = args.arg_types.first() else {
+        return true;
+    };
+    for (key_dt, key_sv) in args.arg_types.iter().zip(args.scalar_args.iter()).skip(1) {
+        let Some(sv) = *key_sv else {
+            return true;
+        };
+        match unwrap_dictionary_and_ree(cur_dt) {
+            DataType::Null => return false,
+            DataType::Struct(fields) => {
+                let Some(name) = sv.try_as_str().flatten().filter(|s| !s.is_empty()) else {
+                    return true;
+                };
+                let Some(child) = fields.iter().find(|f| f.name() == name) else {
+                    return true;
+                };
+                cur_dt = child.data_type();
+            }
+            DataType::Map(entry, _) => {
+                let DataType::Struct(kv) = entry.data_type() else {
+                    return true;
+                };
+                let (Some(k_field), Some(v_field), None) = (kv.first(), kv.get(1), kv.get(2))
+                else {
+                    return true;
+                };
+                let k_raw = unwrap_dictionary_and_ree(k_field.data_type());
+                let q_raw = unwrap_dictionary_and_ree(key_dt);
+                if k_raw.is_nested() || !k_raw.equals_datatype(q_raw) {
+                    return true;
+                }
+                cur_dt = v_field.data_type();
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Returns `true` when `udwf` is a Sail-owned ranking window UDF (such as `ntile`) whose
@@ -1184,6 +1208,9 @@ pub fn udf_can_fail_override(udf: &ScalarUDF, args: &ScalarUdfFallibilityArgs<'_
             VectorNormalize,
         ]
     );
+    if inner.is::<datafusion_functions::core::getfield::GetFieldFunc>() {
+        return Some(upstream_get_field_can_fail(args));
+    }
     if inner.is::<datafusion_functions::math::abs::AbsFunc>() {
         return Some(
             args.arg_types

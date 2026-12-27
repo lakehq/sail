@@ -691,11 +691,22 @@ impl OptimizerRule for PushDownFilterWithShortCircuit {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Filter(filter) => {
+                let ansi_mode = session_ansi_mode(&config.options());
+                let refreshed =
+                    insert_short_circuit_barriers_node(LogicalPlan::Filter(filter), ansi_mode)?;
+                let was_refreshed = refreshed.transformed;
+                let LogicalPlan::Filter(filter) = refreshed.data else {
+                    return Ok(refreshed);
+                };
                 if !filter_chain_has_barrier(&filter) {
-                    return self.0.rewrite(LogicalPlan::Filter(filter), config);
+                    let res = self.0.rewrite(LogicalPlan::Filter(filter), config)?;
+                    return Ok(Transformed::new_transformed(
+                        res.data,
+                        was_refreshed || res.transformed,
+                    ));
                 }
                 let merged_res = merge_consecutive_filters(filter)?;
-                let was_merged = merged_res.transformed;
+                let was_merged = was_refreshed || merged_res.transformed;
                 let filter = merged_res.data;
 
                 if !contains_sail_barrier_logical(&filter.predicate)
