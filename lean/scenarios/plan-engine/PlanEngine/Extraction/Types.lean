@@ -615,7 +615,7 @@ inductive schedule.pipeline.StepOutcome where
 | Complete : schedule.pipeline.PlanningOutput → schedule.pipeline.StepOutcome
 
 /-- [sail_plan_engine::schedule::pipeline::ViewSiteRange]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1121:0-1125:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1146:0-1150:1 -/
 structure schedule.pipeline.ViewSiteRange where
   start_site : Std.U32
   end_site : Std.U32

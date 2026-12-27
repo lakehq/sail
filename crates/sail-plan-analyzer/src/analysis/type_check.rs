@@ -3652,7 +3652,14 @@ fn coerce_map_extraction_key(
     if ext_dt == key_type {
         return Ok(extraction);
     }
-    let is_try = !graph.context().semantic.ansi_mode;
+    let ansi_mode = graph.context().semantic.ansi_mode;
+    let is_try = !ansi_mode;
+    let fallible = ext_props.fallible || ansi_mode;
+    let properties = ExpressionProperties {
+        volatile: ext_props.volatile,
+        fallible,
+        constant: ext_props.constant,
+    };
     graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: extraction,
@@ -3661,7 +3668,7 @@ fn coerce_map_extraction_key(
             is_try,
         }),
         field: Deferred::Ready(Field::new(ext_name, key_type, ext_nullable || is_try)),
-        properties: Deferred::Ready(ext_props),
+        properties: Deferred::Ready(properties),
         origin,
     })
 }

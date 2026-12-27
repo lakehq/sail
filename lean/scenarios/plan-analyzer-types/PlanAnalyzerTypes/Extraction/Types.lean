@@ -51,14 +51,14 @@ structure analysis.type_check.TypeCheckRelationRewriter where
     sail_plan_core.graph.data_type.Field)
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldTemplate]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4575:0-4579:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4582:0-4586:1 -/
 structure analysis.type_check.FieldTemplate where
   «name» : sail_plan_core.graph.id.SymbolId
   nullable : Bool
   metadata : sail_plan_core.graph.metadata.Metadata
 
 /-- [sail_plan_analyzer::analysis::type_check::WidenTask]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4581:0-4601:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4588:0-4608:1 -/
 @[discriminant isize]
 inductive analysis.type_check.WidenTask where
 | TypePair :
@@ -82,7 +82,7 @@ inductive analysis.type_check.WidenTask where
   analysis.type_check.WidenTask
 
 /-- [sail_plan_analyzer::analysis::type_check::StringBinaryKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4817:0-4825:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4824:0-4832:1 -/
 @[discriminant isize]
 inductive analysis.type_check.StringBinaryKind where
 | Utf8 : analysis.type_check.StringBinaryKind
@@ -94,7 +94,7 @@ inductive analysis.type_check.StringBinaryKind where
 | Other : analysis.type_check.StringBinaryKind
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldLookupResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3669:0-3673:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3676:0-3680:1 -/
 @[discriminant isize]
 inductive analysis.type_check.FieldLookupResult where
 | NotFound : analysis.type_check.FieldLookupResult
@@ -104,7 +104,7 @@ inductive analysis.type_check.FieldLookupResult where
   analysis.type_check.FieldLookupResult
 
 /-- [sail_plan_analyzer::analysis::type_check::ListStructFieldResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3675:0-3680:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3682:0-3687:1 -/
 @[discriminant isize]
 inductive analysis.type_check.ListStructFieldResult where
 | NotStructField : analysis.type_check.ListStructFieldResult

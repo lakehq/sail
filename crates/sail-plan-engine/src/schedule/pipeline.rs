@@ -447,6 +447,30 @@ fn step_collect_pivots(
     }
 }
 
+fn has_any_coercion(coercions: &[Option<sail_plan_core::graph::DataTypeId>]) -> bool {
+    let mut i = 0usize;
+    while i < coercions.len() {
+        if coercions[i].is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn bound_batch_may_compact(bound: &[BoundFunctionEntry]) -> bool {
+    let mut i = 0usize;
+    while i < bound.len() {
+        if bound[i].binding.expansion.is_some()
+            || has_any_coercion(bound[i].binding.coercions.as_slice())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn step_collect_ready_functions(
     mut head: StateHead,
     plan: Plan<ColumnsResolvedMarker>,
@@ -840,6 +864,7 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             waits,
         } => {
             let bound = decode_function_responses(waits, batch)?;
+            let may_compact = bound_batch_may_compact(bound.as_slice());
             let mut bound_ids = Vec::with_capacity(bound.len());
             let mut i = 0usize;
             while i < bound.len() {
@@ -847,7 +872,7 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
                 i += 1;
             }
             let plan = summarize_columns_resolved(plan.apply(&ImportBoundFunctions { bound })?);
-            if queue.wake_after_bound(plan.graph(), bound_ids.as_slice()) {
+            if !may_compact && queue.wake_after_bound(plan.graph(), bound_ids.as_slice()) {
                 state.stage = EngineStage::CollectReadyFunctions { plan, queue };
             } else {
                 state.stage = EngineStage::PropagateAndCollectFunctions { plan };

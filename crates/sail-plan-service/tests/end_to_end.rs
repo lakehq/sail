@@ -3190,9 +3190,11 @@ async fn reusable_temp_view_plan_graph_preserves_replacement_and_local_id_isolat
 #[tokio::test]
 async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_checked()
 -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_plan::collect;
     use sail_plan_backend::datafusion::build_execution_plan;
     use sail_plan_engine::schedule::PhysicalPlan;
     use sail_plan_service::compile::{analyze_spec, compile_spec};
+    use sail_plan_service::execute::build_physical_plan_with_placement;
 
     let session = create_test_context()?;
     let config = ServicePlanConfig::default();
@@ -3410,6 +3412,42 @@ async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_
         saw_fallible_cast,
         "coerced call argument cast in ANSI mode must be marked fallible"
     );
+
+    // 5. ANSI map extraction key coercion must propagate fallibility to Cast and ExtractValue.
+    let map_sql = parse_sql("SELECT m['1'] AS v FROM (SELECT map(1, 'a') AS m)")?;
+    let (analyzed_map, _) =
+        analyze_spec(&session, &ansi_config, Arc::clone(&kernels), &map_sql).await?;
+    let mut saw_fallible_extract = false;
+    for expr in analyzed_map.graph().expressions() {
+        if matches!(
+            expr.kind,
+            sail_plan_core::graph::ExpressionKind::ExtractValue { .. }
+        ) && matches!(
+            expr.properties,
+            sail_plan_core::graph::Deferred::Ready(p) if p.fallible
+        ) {
+            saw_fallible_extract = true;
+        }
+    }
+    assert!(
+        saw_fallible_extract,
+        "ANSI map key coercion must propagate fallibility to ExtractValue"
+    );
+
+    // 6. Wavefront combining folded literal and coerced call with dependent parent must wake cleanly.
+    let mixed_wavefront_sql = parse_sql(
+        "SELECT abs(-1) AS folded, abs(coalesce(a, b)) AS nested \
+         FROM VALUES (-2, 3.5) AS t(a, b)",
+    )?;
+    let built_mixed = build_physical_plan_with_placement(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &mixed_wavefront_sql,
+    )
+    .await?;
+    let mixed_batches = collect(built_mixed.plan, session.task_ctx()).await?;
+    assert_eq!(mixed_batches[0].num_rows(), 1);
 
     Ok(())
 }
