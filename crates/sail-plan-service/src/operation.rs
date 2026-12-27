@@ -11,7 +11,7 @@ use sail_common::udf::PySparkUdfType;
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
-use sail_plan_core::graph::{ExpressionFragment, PlanContext, PlanGraph};
+use sail_plan_core::graph::{ExpressionFragment, PlanContext, PlanGraph, SiteId};
 
 use crate::config::{ServicePlanConfig, current_timestamp_microseconds, next_operation_id};
 use crate::diagnostics::OriginMap;
@@ -40,6 +40,10 @@ pub struct FunctionRegistrationHandle(pub u32);
 /// Typed handle identifying a resolved row-level DML target pinned for one command site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmlTargetHandle(pub u32);
+
+/// Typed handle identifying a speculative planning scope for session catalog registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CatalogScopeHandle(pub u32);
 
 /// Minimal host-owned representation of an inline Arrow IPC or explicit-schema local relation.
 #[derive(Debug, Clone)]
@@ -320,6 +324,7 @@ impl CapturedViewResources {
 pub struct StoredUnifiedView {
     pub graph: Arc<PlanGraph>,
     pub resources: CapturedViewResources,
+    pub origins: OriginMap,
 }
 
 /// Captured raw temporary view definition gathered during source resolution before the view
@@ -338,7 +343,7 @@ pub struct CatalogLookupState {
     lookup_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
     table_only_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
     session_catalogs: HashMap<String, Arc<dyn CatalogProvider>>,
-    session_catalog_scopes: HashMap<u32, HashSet<String>>,
+    session_catalog_scopes: HashMap<CatalogScopeHandle, HashSet<String>>,
     inline_udfs: HashMap<InlineUdfHandle, HostInlineUdf>,
     next_inline_udf_id: u32,
     discovered_functions: HashMap<DiscoveredFunctionHandle, DiscoveredFunctionTarget>,
@@ -351,8 +356,8 @@ pub struct CatalogLookupState {
     next_function_registration_id: u32,
     dml_targets: HashMap<DmlTargetHandle, Arc<crate::services::dml::ResolvedRowLevelTarget>>,
     dml_evolved_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
-    pending_temp_views: HashMap<u32, PendingTempViewCapture>,
-    command_source_aliases: HashMap<u32, Option<String>>,
+    pending_temp_views: HashMap<SiteId, PendingTempViewCapture>,
+    command_source_aliases: HashMap<SiteId, Option<String>>,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -374,11 +379,11 @@ impl CatalogLookupState {
         Self::default()
     }
 
-    pub fn insert_command_source_alias(&mut self, site_id: u32, alias: Option<String>) {
+    pub fn insert_command_source_alias(&mut self, site_id: SiteId, alias: Option<String>) {
         self.command_source_aliases.insert(site_id, alias);
     }
 
-    pub fn command_source_alias(&self, site_id: u32) -> Option<String> {
+    pub fn command_source_alias(&self, site_id: SiteId) -> Option<String> {
         self.command_source_aliases.get(&site_id).cloned().flatten()
     }
 
@@ -409,7 +414,7 @@ impl CatalogLookupState {
 
     pub fn register_session_catalog(
         &mut self,
-        scope_id: u32,
+        scope_id: CatalogScopeHandle,
         catalog_name: String,
         provider: Arc<dyn CatalogProvider>,
     ) {
@@ -527,6 +532,23 @@ impl CatalogLookupState {
                     let handle = ExtensionHandle(ext.payload_id);
                     if let Some(payload) = self.extensions.get(&handle) {
                         captured.extensions.insert(handle, payload.clone());
+                        if let HostExtension::InlineUdtf(udtf) = payload {
+                            for (_, fragment) in &udtf.arguments {
+                                for expr in &fragment.expressions {
+                                    if let sail_plan_core::graph::ExpressionKind::FunctionCall(call) =
+                                        &expr.kind
+                                        && let sail_plan_core::graph::Deferred::Pending(syntax) =
+                                            &call.function
+                                        && let Some(inline_id) = syntax.inline_id
+                                    {
+                                        let udf_handle = InlineUdfHandle(inline_id);
+                                        if let Some(udf) = self.inline_udfs.get(&udf_handle) {
+                                            captured.inline_udfs.insert(udf_handle, udf.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -585,7 +607,25 @@ impl CatalogLookupState {
         }
         let mut ext_map: HashMap<u32, u32> = HashMap::with_capacity(resources.extensions.len());
         for (&old_handle, ext) in &resources.extensions {
-            let new_handle = self.register_extension(ext.clone());
+            let mut ext_cloned = ext.clone();
+            if let HostExtension::InlineUdtf(ref mut udtf) = ext_cloned
+                && !inline_udf_map.is_empty()
+            {
+                for (_, fragment) in &mut udtf.arguments {
+                    for expr in &mut fragment.expressions {
+                        if let sail_plan_core::graph::ExpressionKind::FunctionCall(ref mut call) =
+                            expr.kind
+                            && let sail_plan_core::graph::Deferred::Pending(ref mut syntax) =
+                                call.function
+                            && let Some(ref mut inline_id) = syntax.inline_id
+                            && let Some(&mapped) = inline_udf_map.get(inline_id)
+                        {
+                            *inline_id = mapped;
+                        }
+                    }
+                }
+            }
+            let new_handle = self.register_extension(ext_cloned);
             ext_map.insert(old_handle.0, new_handle.0);
         }
 
@@ -678,15 +718,15 @@ impl CatalogLookupState {
         None
     }
 
-    pub(crate) fn pin_pending_temp_view(&mut self, site: u32, capture: PendingTempViewCapture) {
+    pub(crate) fn pin_pending_temp_view(&mut self, site: SiteId, capture: PendingTempViewCapture) {
         self.pending_temp_views.insert(site, capture);
     }
 
-    pub(crate) fn pending_temp_view(&self, site: u32) -> Option<&PendingTempViewCapture> {
+    pub(crate) fn pending_temp_view(&self, site: SiteId) -> Option<&PendingTempViewCapture> {
         self.pending_temp_views.get(&site)
     }
 
-    pub fn retire_scope(&mut self, scope_id: u32) {
+    pub fn retire_scope(&mut self, scope_id: CatalogScopeHandle) {
         let Some(removed) = self.session_catalog_scopes.remove(&scope_id) else {
             return;
         };
@@ -815,6 +855,7 @@ impl PlanningOperation {
     /// Retires a speculative scope across both host resources and scoped session catalogs.
     pub fn retire_scope(&mut self, scope_id: u32) {
         self.registry.retire_scope(scope_id);
-        self.catalog_state.retire_scope(scope_id);
+        self.catalog_state
+            .retire_scope(CatalogScopeHandle(scope_id));
     }
 }

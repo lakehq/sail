@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use sail_common::spec;
 use sail_plan_core::graph::{
     AlterTableOpCmd, AlterViewOpCmd, BucketByCmd, CatalogCommand, ColumnChangeCmd,
@@ -210,11 +208,7 @@ impl SpecTranslator<'_> {
         nullable: bool,
         extra_metadata: &[(String, String)],
     ) -> PlanServiceResult<(DataTypeId, Metadata)> {
-        let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-            session_timezone: Arc::from("UTC"),
-            default_timestamp_ltz: true,
-            use_large_var_types: false,
-        };
+        let resolver = self.data_type_resolver();
         let spec_field = spec::Field {
             name: col_name.to_string(),
             data_type: data_type.clone(),
@@ -1856,7 +1850,7 @@ impl SpecTranslator<'_> {
                 let origin = self.origins.record("RegisterFunction", plan_id);
                 let site = self.alloc_site()?;
                 let name = self.intern(udf.function_name.as_ref())?;
-                let host_udf = convert_host_inline_udf(udf)?;
+                let host_udf = convert_host_inline_udf(udf, self.graph.context())?;
                 let output_type = match &host_udf.kind {
                     crate::operation::HostUdfKind::Python { output_type, .. } => {
                         Some(self.add_arrow_data_type(output_type)?)
@@ -1881,7 +1875,8 @@ impl SpecTranslator<'_> {
                 let origin = self.origins.record("RegisterTableFunction", plan_id);
                 let site = self.alloc_site()?;
                 let name = self.intern(udtf.function_name.as_ref())?;
-                let host_udtf = convert_host_table_udf(udtf, self.graph.context().clone())?;
+                let host_udtf =
+                    convert_host_table_udf(udtf, self.graph.context().clone(), self.catalog_state)?;
                 let output_type = host_udtf
                     .return_type
                     .as_ref()

@@ -3784,3 +3784,226 @@ async fn prepared_optimizer_calls_survive_user_shadowing_and_emit_no_pending_ste
 
     Ok(())
 }
+
+#[tokio::test]
+async fn native_command_matches_migration_adapter_for_schema_effects_placement_and_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_core::graph::{
+        CatalogCommand, Command, CommandKind, ExplainModeCmd, PlanGraph, PlanRoot, Range, Relation,
+        RelationKind, SessionCommand, TaskPlacement,
+    };
+
+    let session_native = create_test_context()?;
+    let session_adapter = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. CreateTemporaryView: direct native PlanGraph vs SQL spec adapter.
+    {
+        let op_native = crate::operation::PlanningOperation::new(
+            &session_native,
+            &config,
+            Arc::clone(&kernels),
+        );
+        let mut g_native = PlanGraph::from_empty(op_native.plan_context(), false, Origin::none());
+        let range = g_native
+            .add_relation_detached(Relation::new(
+                RelationKind::Range(Range {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                    num_partitions: None,
+                }),
+                Origin::none(),
+            ))
+            .map_err(|e| format!("{e:?}"))?;
+        let view_sym = g_native
+            .intern_symbol("parity_tmp_view")
+            .map_err(|e| format!("{e:?}"))?;
+        let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
+        let cmd = g_native
+            .add_command(Command::new(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
+                    site,
+                    view: view_sym,
+                    is_global: false,
+                    input: range,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                }),
+                Origin::none(),
+            ))
+            .map_err(|e| format!("{e:?}"))?;
+        g_native
+            .set_command_root(cmd)
+            .map_err(|e| format!("{e:?}"))?;
+        let compiled_native = crate::compile::compile(op_native, g_native).await?;
+
+        let sql_plan = parse_sql(
+            "CREATE OR REPLACE TEMPORARY VIEW parity_tmp_view AS SELECT * FROM range(0, 2, 1)",
+        )?;
+        let compiled_adapter = crate::migration::compile_spec(
+            &session_adapter,
+            &config,
+            Arc::clone(&kernels),
+            &sql_plan,
+        )
+        .await?;
+
+        assert_eq!(
+            compiled_native.output_schema(),
+            compiled_adapter.output_schema()
+        );
+        assert_eq!(
+            compiled_native.plan.root_placement(),
+            compiled_adapter.plan.root_placement()
+        );
+        assert_eq!(compiled_native.plan.root_placement(), TaskPlacement::Driver);
+
+        let PlanRoot::Command(nc) = compiled_native.graph().root() else {
+            return Err("expected native command root".into());
+        };
+        let PlanRoot::Command(ac) = compiled_adapter.graph().root() else {
+            return Err("expected adapter command root".into());
+        };
+        assert_eq!(
+            compiled_native.graph().command(nc).map(|c| c.effect),
+            compiled_adapter.graph().command(ac).map(|c| c.effect),
+        );
+
+        let built_n = crate::execute::build(&session_native, &compiled_native).await?;
+        let built_a = crate::execute::build(&session_adapter, &compiled_adapter).await?;
+        let _: Vec<RecordBatch> = crate::execute::execute_built_plan(&session_native, built_n)
+            .await?
+            .try_collect()
+            .await?;
+        let _: Vec<RecordBatch> = crate::execute::execute_built_plan(&session_adapter, built_a)
+            .await?
+            .try_collect()
+            .await?;
+        let mgr_n = session_native.extension::<CatalogManager>()?;
+        let mgr_a = session_adapter.extension::<CatalogManager>()?;
+        assert!(mgr_n.get_temporary_view("parity_tmp_view").await.is_ok());
+        assert!(mgr_a.get_temporary_view("parity_tmp_view").await.is_ok());
+    }
+
+    // 2. SessionCommand::SetVariable: native vs adapter.
+    {
+        let op_native = crate::operation::PlanningOperation::new(
+            &session_native,
+            &config,
+            Arc::clone(&kernels),
+        );
+        let mut g_native = PlanGraph::from_empty(op_native.plan_context(), false, Origin::none());
+        let var_sym = g_native
+            .intern_symbol("spark.test.parity")
+            .map_err(|e| format!("{e:?}"))?;
+        let val_sym = g_native
+            .intern_symbol("hello")
+            .map_err(|e| format!("{e:?}"))?;
+        let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
+        let cmd = g_native
+            .add_command(Command::new(
+                CommandKind::Session(SessionCommand::SetVariable {
+                    site,
+                    variable: var_sym,
+                    value: val_sym,
+                }),
+                Origin::none(),
+            ))
+            .map_err(|e| format!("{e:?}"))?;
+        g_native
+            .set_command_root(cmd)
+            .map_err(|e| format!("{e:?}"))?;
+        let compiled_native = crate::compile::compile(op_native, g_native).await?;
+
+        let sql_plan = parse_sql("SET spark.test.parity = hello")?;
+        let compiled_adapter = crate::migration::compile_spec(
+            &session_adapter,
+            &config,
+            Arc::clone(&kernels),
+            &sql_plan,
+        )
+        .await?;
+
+        assert_eq!(
+            compiled_native.output_schema(),
+            compiled_adapter.output_schema()
+        );
+        assert_eq!(
+            compiled_native.plan.root_placement(),
+            compiled_adapter.plan.root_placement()
+        );
+        assert_eq!(compiled_native.plan.root_placement(), TaskPlacement::Driver);
+        let built_n = crate::execute::build(&session_native, &compiled_native).await?;
+        let built_a = crate::execute::build(&session_adapter, &compiled_adapter).await?;
+        let batches_n: Vec<RecordBatch> =
+            crate::execute::execute_built_plan(&session_native, built_n)
+                .await?
+                .try_collect()
+                .await?;
+        let batches_a: Vec<RecordBatch> =
+            crate::execute::execute_built_plan(&session_adapter, built_a)
+                .await?
+                .try_collect()
+                .await?;
+        assert_eq!(batches_n.len(), batches_a.len());
+    }
+
+    // 3. CommandKind::Explain: native vs adapter.
+    {
+        let op_native = crate::operation::PlanningOperation::new(
+            &session_native,
+            &config,
+            Arc::clone(&kernels),
+        );
+        let mut g_native = PlanGraph::from_empty(op_native.plan_context(), false, Origin::none());
+        let range = g_native
+            .add_relation_detached(Relation::new(
+                RelationKind::Range(Range {
+                    start: 0,
+                    end: 3,
+                    step: 1,
+                    num_partitions: None,
+                }),
+                Origin::none(),
+            ))
+            .map_err(|e| format!("{e:?}"))?;
+        let cmd = g_native
+            .add_command(Command::new(
+                CommandKind::Explain {
+                    mode: ExplainModeCmd::Simple,
+                    target: PlanRoot::Relation(range),
+                },
+                Origin::none(),
+            ))
+            .map_err(|e| format!("{e:?}"))?;
+        g_native
+            .set_command_root(cmd)
+            .map_err(|e| format!("{e:?}"))?;
+        let compiled_native = crate::compile::compile(op_native, g_native).await?;
+
+        let sql_plan = parse_sql("EXPLAIN SELECT * FROM range(0, 3, 1)")?;
+        let compiled_adapter = crate::migration::compile_spec(
+            &session_adapter,
+            &config,
+            Arc::clone(&kernels),
+            &sql_plan,
+        )
+        .await?;
+
+        assert_eq!(
+            compiled_native.output_schema(),
+            compiled_adapter.output_schema()
+        );
+        assert_eq!(
+            compiled_native.plan.root_placement(),
+            compiled_adapter.plan.root_placement()
+        );
+    }
+
+    Ok(())
+}

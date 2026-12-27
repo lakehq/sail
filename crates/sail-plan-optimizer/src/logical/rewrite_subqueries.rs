@@ -4118,6 +4118,7 @@ fn lower_value_exists_with_offset(
         }],
         cnt_name,
         &DataType::Int64,
+        false,
         origin,
     )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
@@ -4309,6 +4310,7 @@ fn lower_exists_with_offset(
         }],
         cnt_name,
         &DataType::Int64,
+        false,
         origin,
     )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
@@ -6990,6 +6992,7 @@ fn build_present_count_and_gid_exprs(
         }],
         cnt_sym,
         &DataType::Int64,
+        false,
         origin,
     )?;
     let cnt_attr = Attribute {
@@ -7005,6 +7008,7 @@ fn build_present_count_and_gid_exprs(
         Vec::new(),
         gid_sym,
         &DataType::Int64,
+        false,
         origin,
     )?;
     let gid_attr = Attribute {
@@ -7021,6 +7025,7 @@ fn add_prepared_system_call(
     arguments: Vec<CallArgument>,
     field_name: SymbolId,
     expected_return_type: &DataType,
+    expected_nullable: bool,
     origin: Origin,
 ) -> PlanResult<(ExpressionId, DataTypeId, bool)> {
     let Some(entry) = prepared.find(kind) else {
@@ -7029,6 +7034,9 @@ fn add_prepared_system_call(
     let imported = graph.import_external_function_binding(&entry.binding, origin)?;
     let actual_return_type = graph.data_type(imported.return_field.data_type);
     if actual_return_type != Some(expected_return_type) {
+        return Err(PlanError::TypeMismatch { origin });
+    }
+    if !expected_nullable && imported.return_field.nullable {
         return Err(PlanError::TypeMismatch { origin });
     }
     let coerced_arguments =
@@ -8532,6 +8540,7 @@ fn build_row_number_window_relation(
         Vec::new(),
         rn_col_name,
         &DataType::Int32,
+        false,
         origin,
     )?;
     let win_expr = graph.add_expression(Expression {

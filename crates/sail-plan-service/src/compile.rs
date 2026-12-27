@@ -103,6 +103,23 @@ async fn prepare_graph_for_operation(
     Ok(graph)
 }
 
+/// Returns the effective command root, looking through a wrapping `CommandKind::Explain`
+/// whose target is another command.
+fn effective_command_root(graph: &PlanGraph) -> Option<CommandId> {
+    let PlanRoot::Command(command_id) = graph.root() else {
+        return None;
+    };
+    if let Some(command) = graph.command(command_id)
+        && let CommandKind::Explain {
+            target: PlanRoot::Command(inner_id),
+            ..
+        } = command.kind
+    {
+        return Some(inner_id);
+    }
+    Some(command_id)
+}
+
 /// Finalizes a `Compile` output into a `CompiledPlan` through one shared command-builder
 /// finalization, resource-collection, lease-transfer, and output-schema computation path.
 async fn finalize_compiled_plan(
@@ -118,7 +135,7 @@ async fn finalize_compiled_plan(
             ));
         }
     };
-    if let PlanRoot::Command(command_id) = plan.graph().root()
+    if let Some(command_id) = effective_command_root(plan.graph())
         && let Some(command) = plan.graph().command(command_id)
     {
         match &command.kind {
@@ -729,28 +746,27 @@ async fn fulfill_requests(
 
 pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<ReachableResources> {
     let mut reachable = ReachableResources::default();
-    let skip_body_relations = matches!(
-        graph.root(),
-        PlanRoot::Command(cmd_id)
-            if matches!(
-                graph.command(cmd_id).map(|c| &c.kind),
-                Some(CommandKind::Catalog(
-                    CatalogCommand::CreateView { .. }
-                        | CatalogCommand::CreateTemporaryView { .. }
-                        | CatalogCommand::DescribeQuery { .. },
-                ))
-            )
-    );
-    let scoped_dml_placeholders: (Option<RelationId>, Option<RelationId>) =
-        if let PlanRoot::Command(cmd_id) = graph.root()
-            && let Some(command) = graph.command(cmd_id)
-            && let CommandKind::Dml(DmlCommand::ScopedExpressions { target, source, .. }) =
-                &command.kind
-        {
-            (Some(*target), *source)
-        } else {
-            (None, None)
-        };
+    let effective_cmd = effective_command_root(graph);
+    let skip_body_relations = effective_cmd.is_some_and(|cmd_id| {
+        matches!(
+            graph.command(cmd_id).map(|c| &c.kind),
+            Some(CommandKind::Catalog(
+                CatalogCommand::CreateView { .. }
+                    | CatalogCommand::CreateTemporaryView { .. }
+                    | CatalogCommand::DescribeQuery { .. },
+            ))
+        )
+    });
+    let scoped_dml_placeholders: (Option<RelationId>, Option<RelationId>) = if let Some(cmd_id) =
+        effective_cmd
+        && let Some(command) = graph.command(cmd_id)
+        && let CommandKind::Dml(DmlCommand::ScopedExpressions { target, source, .. }) =
+            &command.kind
+    {
+        (Some(*target), *source)
+    } else {
+        (None, None)
+    };
     if !skip_body_relations {
         for (i, is_reachable) in graph.reachable_relations().into_iter().enumerate() {
             if !is_reachable {
@@ -795,20 +811,22 @@ pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<Reach
             reachable.site_builders.insert(site.0);
         }
     }
-    for (i, is_reachable) in graph.reachable_expressions().into_iter().enumerate() {
-        if !is_reachable {
-            continue;
-        }
-        let Some(expression) = graph.expression(ExpressionId(i as u32)) else {
-            continue;
-        };
-        if let ExpressionKind::FunctionCall(call) = &expression.kind
-            && let Deferred::Ready(function_id) = call.function
-            && let Some(definition) = graph.resources().function(function_id)
-        {
-            let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-            if let Some(bound_id) = parse_leased_function_id(&primitive_name) {
-                reachable.bound_functions.insert(bound_id);
+    if !skip_body_relations {
+        for (i, is_reachable) in graph.reachable_expressions().into_iter().enumerate() {
+            if !is_reachable {
+                continue;
+            }
+            let Some(expression) = graph.expression(ExpressionId(i as u32)) else {
+                continue;
+            };
+            if let ExpressionKind::FunctionCall(call) = &expression.kind
+                && let Deferred::Ready(function_id) = call.function
+                && let Some(definition) = graph.resources().function(function_id)
+            {
+                let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+                if let Some(bound_id) = parse_leased_function_id(&primitive_name) {
+                    reachable.bound_functions.insert(bound_id);
+                }
             }
         }
     }
@@ -822,7 +840,7 @@ async fn qualify_write_target_in_graph(
     op: &PlanningOperation,
     graph: &mut PlanGraph,
 ) -> PlanServiceResult<()> {
-    let PlanRoot::Command(cmd_id) = graph.root() else {
+    let Some(cmd_id) = effective_command_root(graph) else {
         return Ok(());
     };
     let table_parts = match graph.command(cmd_id).map(|c| &c.kind) {
@@ -899,7 +917,7 @@ async fn resolve_insert_defaults_in_graph(
     op: &mut PlanningOperation,
     mut graph: PlanGraph,
 ) -> PlanServiceResult<PlanGraph> {
-    let PlanRoot::Command(cmd_id) = graph.root() else {
+    let Some(cmd_id) = effective_command_root(&graph) else {
         return Ok(graph);
     };
     let (table_parts, mode_columns, static_partition_cols, start_rel) =

@@ -3,22 +3,29 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use datafusion::arrow::array::StringArray;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_plan::displayable;
+use datafusion::prelude::SessionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::{
-    build_execution_plan_for_optimization, finalize_execution_plan_output,
+    build_execution_plan_for_optimization, build_explain_target_execution_plan,
+    finalize_execution_plan_output,
 };
+use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
     CommandId, CommandKind, Deferred, DmlCommand, ExplainModeCmd, PlanGraph, PlanRoot, RelationId,
     RelationKind,
 };
 
-use crate::compile::{ExplainObservationOptions, PlanningMetrics, compile_observed_with_operation};
+use crate::compile::{
+    CompiledPlan, ExplainObservationOptions, PlanningMetrics, compile_observed_with_operation,
+};
 use crate::diagnostics::OriginMap;
 use crate::error::PlanServiceResult;
-use crate::execute::optimize_physical_plan;
+use crate::execute::{BuiltExecutionPlan, optimize_physical_plan};
 use crate::operation::PlanningOperation;
 
 /// Renders human-readable EXPLAIN output and returns external request metrics from a single
@@ -166,9 +173,90 @@ pub async fn explain_graph_with_operation(
     )
 }
 
+/// Builds a non-executing explain `BuiltExecutionPlan` directly from an already-compiled
+/// `CommandKind::Explain` plan without re-running analysis, optimization, or external side
+/// effects.
+pub(crate) async fn build_compiled_explain_execution_plan(
+    context: &SessionContext,
+    compiled: &CompiledPlan,
+    mode: ExplainModeCmd,
+    target: PlanRoot,
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    let state = context.state();
+    let (raw_execution_plan, exit_schema, target_output_schema) =
+        build_explain_target_execution_plan(
+            &compiled.plan,
+            compiled.lease(),
+            compiled.kernels(),
+            &state,
+        )
+        .await?;
+    let execution_plan = optimize_physical_plan(raw_execution_plan, &state)?;
+    let execution_plan = finalize_execution_plan_output(
+        &compiled.plan,
+        target_output_schema.as_ref(),
+        execution_plan,
+        exit_schema.as_deref(),
+    )?;
+    let physical_display = displayable(execution_plan.as_ref())
+        .indent(true)
+        .to_string();
+    let target_tree = format_root_tree(compiled.graph(), target);
+    let mut text = String::new();
+    match mode {
+        ExplainModeCmd::Unspecified | ExplainModeCmd::Simple => {
+            let _ = writeln!(text, "== Unified Physical Plan ==");
+            let _ = write!(text, "{target_tree}");
+            let _ = writeln!(text, "\n== Execution Plan ==");
+            let _ = write!(text, "{physical_display}");
+        }
+        ExplainModeCmd::Codegen => {
+            let _ = writeln!(text, "Whole-stage codegen is not supported.\n");
+            let _ = writeln!(text, "== Unified Physical Plan ==");
+            let _ = write!(text, "{target_tree}");
+            let _ = writeln!(text, "\n== Execution Plan ==");
+            let _ = write!(text, "{physical_display}");
+            if let Ok(service) = context.extension::<JobService>() {
+                let distributed = match service.runner().explain(Arc::clone(&execution_plan)) {
+                    Ok(plan) => plan,
+                    Err(err) => format!("Distributed plan error: {err}"),
+                };
+                let _ = writeln!(text, "\n== Distributed Plan ==");
+                let _ = write!(text, "{distributed}");
+            }
+        }
+        ExplainModeCmd::Extended
+        | ExplainModeCmd::Cost
+        | ExplainModeCmd::Formatted
+        | ExplainModeCmd::Analyze
+        | ExplainModeCmd::Verbose => {
+            let _ = writeln!(text, "== Optimized Physical Unified Plan ==");
+            let _ = write!(text, "{target_tree}");
+            let _ = writeln!(text, "\n== Execution Plan ==");
+            let _ = write!(text, "{physical_display}");
+        }
+    }
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "plan",
+        arrow_schema::DataType::Utf8,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
+        .map_err(PlanBackendError::from)?;
+    let exec = context.read_batch(batch)?.create_physical_plan().await?;
+    Ok(BuiltExecutionPlan {
+        plan: exec,
+        placement: compiled.plan.root_placement(),
+    })
+}
+
 pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
+    format_root_tree(graph, graph.root())
+}
+
+fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
     let mut output = String::new();
-    match graph.root() {
+    match root {
         PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
         PlanRoot::Command(command_id) => format_command(graph, command_id, 0, &mut output),
     }

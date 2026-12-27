@@ -17,7 +17,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::{
-    CommandKind, Deferred, DmlCommand, PlanRoot, RelationId, RelationKind,
+    CommandKind, Deferred, DmlCommand, PlanGraph, PlanRoot, RelationId, RelationKind,
 };
 use sail_plan_engine::schedule::PhysicalPlan;
 
@@ -39,7 +39,7 @@ use crate::kernel::{
 };
 use crate::registry::{ExecutionLease, FunctionKernels};
 
-/// Computes the user-facing Arrow output schema for `plan` and verifies command action site
+/// Computes the user-facing Arrow output schema for `plan` and verifies command site
 /// availability in `lease`.
 pub fn compute_plan_output_schema(
     plan: &PhysicalPlan,
@@ -47,7 +47,15 @@ pub fn compute_plan_output_schema(
 ) -> PlanBackendResult<Arc<arrow_schema::Schema>> {
     let graph = plan.graph();
     lease.validate_provenance(graph)?;
-    match graph.root() {
+    compute_root_output_schema(graph, graph.root(), lease)
+}
+
+fn compute_root_output_schema(
+    graph: &PlanGraph,
+    root: PlanRoot,
+    lease: &ExecutionLease,
+) -> PlanBackendResult<Arc<arrow_schema::Schema>> {
+    match root {
         PlanRoot::Relation(relation_id) => {
             let relation = graph.relation(relation_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid root relation {}", relation_id.0))
@@ -75,7 +83,10 @@ pub fn compute_plan_output_schema(
                 CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
                     arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
                 ]))),
-                CommandKind::Explain { .. } | CommandKind::Noop => match &command.schema {
+                CommandKind::Explain { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("plan", arrow_schema::DataType::Utf8, false),
+                ]))),
+                CommandKind::Noop => match &command.schema {
                     Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
                         graph.symbols(),
                         graph.data_types(),
@@ -149,9 +160,58 @@ pub async fn build_execution_plan_for_optimization(
         ));
     }
     check_dispatch_constraints(graph)?;
-    let output_schema = compute_plan_output_schema(physical, lease)?;
+    build_execution_plan_for_root(graph, graph.root(), lease, kernels, state).await
+}
+
+/// Assembles the non-executing DataFusion `ExecutionPlan` for the target of a compiled
+/// `CommandKind::Explain` without re-running analysis, optimization, or executing any effects.
+pub async fn build_explain_target_execution_plan(
+    physical: &PhysicalPlan,
+    lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
+    state: &SessionState,
+) -> PlanBackendResult<(
+    Arc<dyn ExecutionPlan>,
+    Option<Arc<arrow_schema::Schema>>,
+    Arc<arrow_schema::Schema>,
+)> {
+    let graph = physical.graph();
+    lease.validate_provenance(graph)?;
+    if !graph.is_valid_storage() {
+        return Err(PlanBackendError::Admission(
+            "graph storage invariants failed at backend construction".to_string(),
+        ));
+    }
+    check_dispatch_constraints(graph)?;
+    let PlanRoot::Command(command_id) = graph.root() else {
+        return Err(PlanBackendError::Admission(
+            "expected Explain command root".to_string(),
+        ));
+    };
+    let command = graph.command(command_id).ok_or_else(|| {
+        PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
+    })?;
+    let CommandKind::Explain { target, .. } = command.kind else {
+        return Err(PlanBackendError::Admission(
+            "expected Explain command root".to_string(),
+        ));
+    };
+    let target_output_schema = compute_root_output_schema(graph, target, lease)?;
+    let (plan, exit_schema) =
+        build_execution_plan_for_root(graph, target, lease, kernels, state).await?;
+    Ok((plan, exit_schema, target_output_schema))
+}
+
+async fn build_execution_plan_for_root(
+    graph: &PlanGraph,
+    root: PlanRoot,
+    lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
+    state: &SessionState,
+) -> PlanBackendResult<(Arc<dyn ExecutionPlan>, Option<Arc<arrow_schema::Schema>>)> {
+    let output_schema = compute_root_output_schema(graph, root, lease)?;
     let relation_count = graph.relations().len();
-    let reachable_relations = if let PlanRoot::Command(command_id) = graph.root()
+    let reachable_relations = if let PlanRoot::Command(command_id) = root
         && let Some(command) = graph.command(command_id)
     {
         match &command.kind {
@@ -415,7 +475,7 @@ pub async fn build_execution_plan_for_optimization(
         built[i] = Some(plan);
     }
 
-    let (root_plan, exit_schema) = match graph.root() {
+    let (root_plan, exit_schema) = match root {
         PlanRoot::Relation(root_id) => {
             let plan = built
                 .get(root_id.0 as usize)

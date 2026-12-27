@@ -109,8 +109,8 @@ pub trait PinnedScanProvider: Send + Sync {
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>>;
 }
 
-/// Pinned execution plan builder for opaque extensions (`RelationKind::Extension`) and command
-/// actions (`CommandKind::Action`).
+/// Pinned execution plan builder for opaque relation extensions (`RelationKind::Extension`) and
+/// native command sites.
 #[async_trait]
 pub trait PinnedPlanBuilder: Send + Sync {
     /// Returns true when the built plan holds a driver-local resource or non-serializable handle
@@ -350,7 +350,7 @@ impl ResourceRegistry {
             .insert(key);
     }
 
-    /// Registers an opaque site plan builder (`RelationKind::Extension` or `CommandKind::Action`)
+    /// Registers a pinned site plan builder (`RelationKind::Extension` or native command site)
     /// under `scope_id`.
     pub fn register_site_builder(
         &mut self,

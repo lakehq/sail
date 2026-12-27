@@ -634,4 +634,24 @@ impl PlanGraph {
             c += 1;
         }
     }
+
+    /// Replaces every `Origin` handle across relations, expressions, and commands with
+    /// `fallback`. Used when importing a stored fragment whose own origin table is empty.
+    pub fn reset_origins(&mut self, fallback: Origin) {
+        let mut r = 0usize;
+        while r < self.relations.len() {
+            self.relations[r].origin = fallback;
+            r += 1;
+        }
+        let mut e = 0usize;
+        while e < self.expressions.len() {
+            self.expressions[e].origin = fallback;
+            e += 1;
+        }
+        let mut c = 0usize;
+        while c < self.commands.len() {
+            self.commands[c].origin = fallback;
+            c += 1;
+        }
+    }
 }

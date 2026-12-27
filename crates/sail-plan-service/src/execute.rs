@@ -130,6 +130,15 @@ pub async fn build(
     context: &SessionContext,
     compiled: &CompiledPlan,
 ) -> PlanServiceResult<BuiltExecutionPlan> {
+    if let PlanRoot::Command(cmd_id) = compiled.graph().root()
+        && let Some(cmd) = compiled.graph().command(cmd_id)
+        && let CommandKind::Explain { mode, target } = cmd.kind
+    {
+        return crate::explain::build_compiled_explain_execution_plan(
+            context, compiled, mode, target,
+        )
+        .await;
+    }
     let placement = compiled.plan.root_placement();
     let state = context.state();
     let (execution_plan, exit_schema) = build_execution_plan_for_optimization(

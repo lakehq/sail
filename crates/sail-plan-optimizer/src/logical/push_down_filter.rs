@@ -469,7 +469,7 @@ impl PushDownFilterRelationRewriter {
                 kind,
                 condition: Deferred::Ready(cond),
                 join_data_type: join.join_data_type,
-                strategy: join.strategy,
+                strategy: Deferred::pending(),
             }),
             schema: join_schema.clone(),
             origin: join_origin,

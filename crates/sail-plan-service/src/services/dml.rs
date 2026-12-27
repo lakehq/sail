@@ -2326,9 +2326,8 @@ async fn resolve_row_level_target(
     })
 }
 
-/// Adds a ready-schema relation directly to `graph` (with optional qualifier alias and Spark
-/// Connect `plan_id` scope) for native DML expression resolution without fabricating synthetic
-/// `spec::QueryNode::LocalRelation`, `Project`, or `Cross Join` plans.
+/// Imports an Arrow `DataType` into `graph` for native DML expression resolution without
+/// constructing synthetic intermediate plans.
 pub(crate) fn import_arrow_data_type(
     graph: &mut PlanGraph,
     data_type: &arrow_schema::DataType,

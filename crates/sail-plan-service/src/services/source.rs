@@ -57,8 +57,9 @@ use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{
-    CatalogLookupState, EvaluationContext, ExtensionHandle, HostExtension, HostLocalRelation,
-    HostTableUdf, HostUdfKind, PlanningOperation, SqlFrontend, parse_multipart_identifier,
+    CatalogLookupState, CatalogScopeHandle, EvaluationContext, ExtensionHandle, HostExtension,
+    HostLocalRelation, HostTableUdf, HostUdfKind, PlanningOperation, SqlFrontend,
+    parse_multipart_identifier,
 };
 
 fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
@@ -105,8 +106,10 @@ pub async fn resolve_source_request(
                 | CommandKind::Catalog(_)
                 | CommandKind::Write(_)
                 | CommandKind::Maintenance(_) => {
-                    crate::services::command::resolve_native_command(op, graph, *command, scope_id)
-                        .await?
+                    crate::services::command::resolve_native_command(
+                        op, graph, origins, *command, scope_id,
+                    )
+                    .await?
                 }
                 CommandKind::Explain { .. }
                 | CommandKind::Noop
@@ -1794,7 +1797,7 @@ impl SourceResolutionContext<'_> {
                         && let Some(cat_name) = captured.table_name.as_ref().and_then(|n| n.first())
                     {
                         catalog_state.register_session_catalog(
-                            self.scope_id,
+                            CatalogScopeHandle(self.scope_id),
                             cat_name.clone(),
                             Arc::clone(provider),
                         );
@@ -1814,6 +1817,23 @@ impl SourceResolutionContext<'_> {
                     &stored_view.resources,
                     &mut fragment,
                 )?;
+                let mut scope_stack = origins
+                    .get(parent_origin)
+                    .map(|entry| entry.scope_stack.clone())
+                    .unwrap_or_default();
+                scope_stack.push(format!("view:{identifier}"));
+                let fallback = origins.record_detailed(
+                    format!("view {identifier}"),
+                    None,
+                    Some(identifier.clone()),
+                    scope_stack.clone(),
+                );
+                if stored_view.origins.is_empty() {
+                    fragment.reset_origins(fallback);
+                } else {
+                    let offset = origins.merge_with_scopes(&stored_view.origins, &scope_stack);
+                    fragment.remap_origins(offset, fallback);
+                }
                 let alias = Some(
                     fragment
                         .intern_symbol(&status.name)

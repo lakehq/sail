@@ -33039,6 +33039,150 @@ def graph.builder.PlanGraph.remap_origins
       next_site_id := i1
     }
 
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 642:8-645:9
+    Visibility: public -/
+@[rust_loop_body]
+def graph.builder.PlanGraph.reset_origins_loop0.body
+  (fallback : graph.origin.Origin) (self : graph.PlanGraph) (r : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × Std.Usize) (graph.PlanRoot ×
+    graph.context.PlanContext × graph.symbol.SymbolTable × (alloc.vec.Vec
+    graph.data_type.DataType) × graph.value.ValueStore × (alloc.vec.Vec
+    graph.expression.Expression) × (alloc.vec.Vec graph.relation.Relation) ×
+    (alloc.vec.Vec graph.command.Command) × graph.resources.PlanResources ×
+    Std.U32 × Std.U32))
+  := do
+  let i ← alloc.vec.Vec.len self.relations
+  if r < i
+  then
+    let (r1, index_mut_back) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.relation.Relation) self.relations r
+    let r2 ← r + 1#usize
+    let v := index_mut_back { r1 with origin := fallback }
+    ok (cont ({ self with relations := v }, r2))
+  else
+    ok (done (self.root, self.context, self.symbols, self.data_types,
+      self.values, self.expressions, self.relations, self.commands,
+      self.resources, self.next_attribute_id, self.next_site_id))
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 642:8-645:9
+    Visibility: public -/
+@[rust_loop]
+def graph.builder.PlanGraph.reset_origins_loop0
+  (self : graph.PlanGraph) (fallback : graph.origin.Origin) (r : Std.Usize) :
+  RustM (graph.PlanRoot × graph.context.PlanContext ×
+    graph.symbol.SymbolTable × (alloc.vec.Vec graph.data_type.DataType) ×
+    graph.value.ValueStore × (alloc.vec.Vec graph.expression.Expression) ×
+    (alloc.vec.Vec graph.relation.Relation) × (alloc.vec.Vec
+    graph.command.Command) × graph.resources.PlanResources × Std.U32 ×
+    Std.U32)
+  := do
+  loop
+    (fun (self1, r1) => graph.builder.PlanGraph.reset_origins_loop0.body
+      fallback self1 r1)
+    (self, r)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 1:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 647:8-650:9
+    Visibility: public -/
+@[rust_loop_body]
+def graph.builder.PlanGraph.reset_origins_loop1.body
+  (fallback : graph.origin.Origin)
+  (v : alloc.vec.Vec graph.expression.Expression) (e : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.expression.Expression) × Std.Usize)
+    (alloc.vec.Vec graph.expression.Expression))
+  := do
+  let i ← alloc.vec.Vec.len v
+  if e < i
+  then
+    let (e1, index_mut_back) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.expression.Expression) v e
+    let e2 ← e + 1#usize
+    let v1 := index_mut_back { e1 with origin := fallback }
+    ok (cont (v1, e2))
+  else ok (done v)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 1:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 647:8-650:9
+    Visibility: public -/
+@[rust_loop]
+def graph.builder.PlanGraph.reset_origins_loop1
+  (v : alloc.vec.Vec graph.expression.Expression)
+  (fallback : graph.origin.Origin) (e : Std.Usize) :
+  RustM (alloc.vec.Vec graph.expression.Expression)
+  := do
+  loop
+    (fun (v1, e1) => graph.builder.PlanGraph.reset_origins_loop1.body fallback
+      v1 e1)
+    (v, e)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 2:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 652:8-655:9
+    Visibility: public -/
+@[rust_loop_body]
+def graph.builder.PlanGraph.reset_origins_loop2.body
+  (fallback : graph.origin.Origin) (v : alloc.vec.Vec graph.command.Command)
+  (c : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.command.Command) × Std.Usize)
+    (alloc.vec.Vec graph.command.Command))
+  := do
+  let i ← alloc.vec.Vec.len v
+  if c < i
+  then
+    let (c1, index_mut_back) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.command.Command)
+        v c
+    let c2 ← c + 1#usize
+    let v1 := index_mut_back { c1 with origin := fallback }
+    ok (cont (v1, c2))
+  else ok (done v)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 2:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 652:8-655:9
+    Visibility: public -/
+@[rust_loop]
+def graph.builder.PlanGraph.reset_origins_loop2
+  (v : alloc.vec.Vec graph.command.Command) (fallback : graph.origin.Origin)
+  (c : Std.Usize) :
+  RustM (alloc.vec.Vec graph.command.Command)
+  := do
+  loop
+    (fun (v1, c1) => graph.builder.PlanGraph.reset_origins_loop2.body fallback
+      v1 c1)
+    (v, c)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 640:4-656:5
+    Visibility: public -/
+def graph.builder.PlanGraph.reset_origins
+  (self : graph.PlanGraph) (fallback : graph.origin.Origin) :
+  RustM graph.PlanGraph
+  := do
+  let (pr, pc, st, v, vs, v1, v2, v3, pr1, i, i1) ←
+    graph.builder.PlanGraph.reset_origins_loop0 self fallback 0#usize
+  let v4 ← graph.builder.PlanGraph.reset_origins_loop1 v1 fallback 0#usize
+  let v5 ← graph.builder.PlanGraph.reset_origins_loop2 v3 fallback 0#usize
+  ok
+    {
+      root := pr,
+      context := pc,
+      symbols := st,
+      data_types := v,
+      values := vs,
+      expressions := v4,
+      relations := v2,
+      commands := v5,
+      resources := pr1,
+      next_attribute_id := i,
+      next_site_id := i1
+    }
+
 /-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::DmlExprScope}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 35:9-35:14
     Visibility: public -/

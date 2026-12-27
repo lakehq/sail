@@ -5,12 +5,12 @@
 //! Every test in this file constructs portable `PlanGraph` structures directly without touching
 //! Sail spec, SQL analyzer ASTs, or the temporary `migration/` adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
@@ -18,8 +18,10 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{MemTable, TableProvider, provider_as_source};
 use datafusion::prelude::SessionContext;
 use datafusion_common::{ScalarValue, not_impl_err, plan_err};
+use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
-    ColumnarValue, LogicalPlan, ScalarUDF, ScalarUDFImpl, Signature, TableSource, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, LogicalPlan, ScalarUDF,
+    ScalarUDFImpl, Signature, TableSource, Volatility,
 };
 use futures::TryStreamExt;
 use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
@@ -42,14 +44,17 @@ use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     BinaryOperator, CallArgument, CaseExpression, CatalogCommand, ColumnReference, Command,
     CommandEffect, CommandKind, CreateTableModeCmd, DataType as GraphDataType, Deferred,
-    DmlCommand, ExplainModeCmd, Expression, ExpressionId, ExpressionKind, Filter, InsertModeCmd,
-    Join, JoinCriteriaSyntax, JoinKind, MaintenanceCommand, Metadata, Origin, PlanContext,
+    DmlAssignment, DmlCommand, ExplainModeCmd, Expression, ExpressionId, ExpressionKind, Filter,
+    InsertModeCmd, Join, JoinCriteriaSyntax, JoinKind, LakehouseTargetCmd, MaintenanceCommand,
+    MergeActionKind, MergeClause, MergeClauseKind, Metadata, Origin, PivotSyntax, PlanContext,
     PlanGraph, PlanRoot, ProcedureCommand, Project, Range, Relation, RelationId, RelationKind,
     SaveModeCmd, SaveTypeCmd, Scan, SelectItem, SessionCommand, SnapshotSelector, SourceSyntax,
-    SubqueryAlias, SymbolTable, TableColumnDefCmd, TableDefinitionCmd, TableFileFormatCmd,
-    TaskPlacement, TypedValue, UnresolvedColumn, Value, WriteCommand,
+    SubqueryAlias, SurfaceRelationOp, SymbolTable, TableColumnDefCmd, TableDefinitionCmd,
+    TableFileFormatCmd, TaskPlacement, TypedValue, UnresolvedColumn, Value, WriteCommand,
 };
-use sail_plan_engine::schedule::{PlanningProgress, ScheduleMode, advance, start_observable};
+use sail_plan_engine::schedule::{
+    PlanningProgress, ScheduleMode, advance, cancel, start, start_observable,
+};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 use sail_plan_service::compile::{
     ExplainObservationOptions, PlanningMetrics, analyze, analyze_with_origins_and_metrics,
@@ -63,7 +68,9 @@ use sail_plan_service::execute::{
     analyze_graph_schema, build, execute_built_plan, execute_graph_with_operation,
 };
 use sail_plan_service::explain::explain_graph_with_operation;
-use sail_plan_service::operation::{CatalogLookupState, EvaluationContext, PlanningOperation};
+use sail_plan_service::operation::{
+    CatalogLookupState, CatalogScopeHandle, EvaluationContext, PlanningOperation,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -410,41 +417,220 @@ async fn collect_batches(
 // 1. Repeatable spec boundary & strict crate dependency hierarchy check
 // ---------------------------------------------------------------------------
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            collect_files_with_ext(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
     }
 }
 
-fn strip_line_comments_and_strings(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
+/// Strips Rust line comments, nested block comments, normal/byte string literals, and raw string
+/// literals across an entire source file while keeping token boundaries separated by whitespace.
+fn strip_rust_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
     let mut i = 0;
-    let mut in_string = false;
-    while i < bytes.len() {
-        if !in_string && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_string = !in_string;
-            out.push(' ');
-            i += 1;
+    while i < len {
+        // Line comment
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push('\n');
             continue;
         }
-        if !in_string {
-            out.push(bytes[i] as char);
+        // Nested block comment
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
         }
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"..."
+        let is_raw_prefix = (bytes[i] == b'r'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')))
+            || (i + 1 < len
+                && (bytes[i] == b'b' || bytes[i] == b'c')
+                && bytes[i + 1] == b'r'
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')));
+        if is_raw_prefix {
+            let r_pos = if bytes[i] == b'r' { i } else { i + 1 };
+            let mut j = r_pos + 1;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        }
+        // Normal or byte/c string literal
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(bytes[i] as char);
         i += 1;
     }
     out
+}
+
+/// Strips Lean line comments (`-- ...`) and nested block comments (`/- ... -/`).
+fn strip_lean_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push('\n');
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = ident.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut pos = 0;
+    while pos + n.len() <= h.len() {
+        if let Some(rel) = haystack[pos..].find(ident) {
+            let start = pos + rel;
+            let end = start + n.len();
+            let before_ok =
+                start == 0 || !(h[start - 1].is_ascii_alphanumeric() || h[start - 1] == b'_');
+            let after_ok = end == h.len() || !(h[end].is_ascii_alphanumeric() || h[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            pos = start + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Parses `Cargo.lock` into a map from package name to its direct dependency names.
+fn parse_cargo_lock_graph(lock_text: &str) -> HashMap<String, Vec<String>> {
+    let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current_pkg: Option<String> = None;
+    let mut in_deps = false;
+    for raw_line in lock_text.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            current_pkg = None;
+            in_deps = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            current_pkg = Some(name.to_string());
+            graph.entry(name.to_string()).or_default();
+            in_deps = false;
+            continue;
+        }
+        if line == "dependencies = [" {
+            in_deps = true;
+            continue;
+        }
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+                continue;
+            }
+            let dep_entry = line.trim_end_matches(',').trim_matches('"');
+            let dep_name = dep_entry.split_whitespace().next().unwrap_or("");
+            if !dep_name.is_empty()
+                && let Some(pkg) = &current_pkg
+            {
+                graph
+                    .entry(pkg.clone())
+                    .or_default()
+                    .push(dep_name.to_string());
+            }
+        }
+    }
+    graph
 }
 
 #[test]
@@ -465,41 +651,141 @@ fn unified_planner_spec_and_crate_hierarchy_boundary_check() -> TestResult {
         "sail-plan-service",
     ];
     let migration_dir = workspace_root.join("crates/sail-plan-service/src/migration");
-    let self_test_file = workspace_root.join("crates/sail-plan-service/tests/end_to_end.rs");
+    let service_lib_rs = workspace_root.join("crates/sail-plan-service/src/lib.rs");
+
+    // Construct forbidden tokens with `concat!` so this file itself can be scanned cleanly.
+    let tok_sc_spec = concat!("sail_common", "::", "spec");
+    let tok_colon_spec = concat!("::", "spec", "::");
+    let tok_crate_mig = concat!("crate", "::", "migration");
+    let tok_self_mig = concat!("self", "::", "migration");
+    let tok_super_mig = concat!("super", "::", "migration");
+    let tok_svc_mig = concat!("sail_plan_service", "::", "migration");
+    let tok_sc = concat!("sail_", "common");
+    let tok_spec = concat!("sp", "ec");
+    let tok_mig = concat!("migr", "ation");
 
     let mut violations = Vec::new();
     for crate_name in unified_crates {
         let crate_dir = workspace_root.join("crates").join(crate_name);
         let mut files = Vec::new();
-        collect_rs_files(&crate_dir, &mut files);
+        collect_files_with_ext(&crate_dir, "rs", &mut files);
         for file in files {
-            if file.starts_with(&migration_dir) || file == self_test_file {
+            if file.starts_with(&migration_dir) {
                 continue;
             }
             let content = std::fs::read_to_string(&file)?;
+            let stripped = strip_rust_comments_and_strings(&content);
+            let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+            let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
             let rel = file.strip_prefix(&workspace_root)?.display();
-            for (idx, raw_line) in content.lines().enumerate() {
-                let code = strip_line_comments_and_strings(raw_line);
-                if code.contains("sail_common::spec")
-                    || code.contains("::spec::")
-                    || (code.contains("use ") && code.contains("spec"))
-                        && (code.contains("sail_common") || code.contains("spec::"))
-                    || code.contains("crate::migration")
-                    || code.contains("sail_plan_service::migration")
-                    || code.contains("super::migration")
+
+            // 1. Direct qualified paths and reverse calls into migration.
+            if compact.contains(tok_sc_spec)
+                || compact.contains(tok_colon_spec)
+                || compact.contains(tok_crate_mig)
+                || compact.contains(tok_self_mig)
+                || compact.contains(tok_super_mig)
+                || compact.contains(tok_svc_mig)
+            {
+                violations.push(format!("{rel}: forbidden spec or migration path reference"));
+            }
+
+            // 2. Multi-line statements: grouped imports, aliases, and re-exports.
+            let mut sc_aliases: Vec<String> = Vec::new();
+            for raw_stmt in normalized.split(';') {
+                let stmt = raw_stmt.trim();
+                let is_use_stmt = stmt.starts_with("use ")
+                    || stmt.starts_with("pub use ")
+                    || stmt.starts_with("pub(crate) use ")
+                    || stmt.starts_with("pub(super) use ");
+                if is_use_stmt {
+                    // Catch `use sail_common::{ ..., spec, ... }` across lines.
+                    if contains_ident(stmt, tok_sc) && contains_ident(stmt, tok_spec) {
+                        violations.push(format!("{rel}: grouped or aliased spec import: {stmt}"));
+                    }
+                    // Catch `use sail_common as <alias>`.
+                    let alias_prefix = format!("{tok_sc} as ");
+                    if let Some(idx) = stmt.find(&alias_prefix) {
+                        let after = &stmt[idx + alias_prefix.len()..];
+                        if let Some(alias) = after
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            && !alias.is_empty()
+                        {
+                            sc_aliases.push(alias.to_string());
+                        }
+                    }
+                    // Catch `use crate::{ ..., migration, ... }` and `pub use ... migration`.
+                    if contains_ident(stmt, tok_mig) {
+                        violations.push(format!(
+                            "{rel}: grouped or re-exported migration import: {stmt}"
+                        ));
+                    }
+                }
+                // Catch `extern crate sail_common as <alias>`.
+                if stmt.starts_with("extern crate ")
+                    && let Some(idx) = stmt.find(&format!("{tok_sc} as "))
                 {
-                    violations.push(format!("{rel}:{}: {}", idx + 1, raw_line.trim()));
+                    let after = &stmt[idx + tok_sc.len() + 4..];
+                    if let Some(alias) = after
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        && !alias.is_empty()
+                    {
+                        sc_aliases.push(alias.to_string());
+                    }
+                }
+                // Only `crates/sail-plan-service/src/lib.rs` may declare `pub mod migration;`.
+                if file != service_lib_rs
+                    && (stmt == format!("mod {tok_mig}")
+                        || stmt == format!("pub mod {tok_mig}")
+                        || stmt == format!("pub(crate) mod {tok_mig}"))
+                {
+                    violations.push(format!("{rel}: unexpected migration module declaration"));
+                }
+            }
+            for alias in &sc_aliases {
+                let alias_spec = format!("{alias}::{tok_spec}");
+                if compact.contains(&alias_spec) {
+                    violations.push(format!("{rel}: aliased spec access via {alias_spec}"));
                 }
             }
         }
     }
+
+    // 3. Generated Lean sources for unified planner scenarios must not reference Sail spec or
+    //    `migration`.
+    let lean_scenarios_dir = workspace_root.join("lean/scenarios");
+    if let Ok(entries) = std::fs::read_dir(&lean_scenarios_dir) {
+        for entry in entries.flatten() {
+            let dir_name = entry.file_name();
+            let dir_str = dir_name.to_string_lossy();
+            if !dir_str.starts_with("plan-") {
+                continue;
+            }
+            let mut lean_files = Vec::new();
+            collect_files_with_ext(&entry.path(), "lean", &mut lean_files);
+            for lean_file in lean_files {
+                let content = std::fs::read_to_string(&lean_file)?;
+                let stripped = strip_lean_comments(&content);
+                let rel = lean_file.strip_prefix(&workspace_root)?.display();
+                if stripped.contains(tok_sc) || contains_ident(&stripped, tok_mig) {
+                    violations.push(format!(
+                        "{rel}: generated Lean source references forbidden spec or migration symbol"
+                    ));
+                }
+            }
+        }
+    }
+
     assert!(
         violations.is_empty(),
         "Unified planner spec or reverse-migration boundary violations found:\n{}",
         violations.join("\n")
     );
 
-    // Verify strict crate dependency hierarchy for the four portable crates.
+    // 4. Verify strict crate dependency hierarchy (both direct manifests and full transitive
+    //    closure in Cargo.lock) for the four portable crates.
     let portable_crates = [
         "sail-plan-core",
         "sail-plan-analyzer",
@@ -524,25 +810,47 @@ fn unified_planner_spec_and_crate_hierarchy_boundary_check() -> TestResult {
                 .join(crate_name)
                 .join("Cargo.toml"),
         )?;
-        let deps_section = manifest
-            .split("[dependencies]")
-            .nth(1)
-            .unwrap_or("")
-            .split("[dev-dependencies]")
-            .next()
-            .unwrap_or("");
-        for forbidden in forbidden_deps {
-            for line in deps_section.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('#') {
-                    continue;
-                }
-                if let Some((dep_key, _)) = trimmed.split_once('=') {
+        let mut in_dep_section = false;
+        for line in manifest.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_dep_section = trimmed == "[dependencies]" || trimmed == "[dev-dependencies]";
+                continue;
+            }
+            if !in_dep_section || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((dep_key, _)) = trimmed.split_once('=') {
+                let dep = dep_key.trim();
+                for forbidden in forbidden_deps {
                     assert!(
-                        dep_key.trim() != forbidden
-                            && !dep_key.trim().starts_with(&format!("{forbidden}-")),
+                        dep != forbidden && !dep.starts_with(&format!("{forbidden}-")),
                         "Portable crate {crate_name} must not depend on {forbidden} (line: {trimmed})"
                     );
+                }
+            }
+        }
+    }
+
+    let lock_text = std::fs::read_to_string(workspace_root.join("Cargo.lock"))?;
+    let dep_graph = parse_cargo_lock_graph(&lock_text);
+    for crate_name in portable_crates {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(crate_name.to_string());
+        visited.insert(crate_name.to_string());
+        while let Some(pkg) = queue.pop_front() {
+            if let Some(deps) = dep_graph.get(&pkg) {
+                for dep in deps {
+                    for forbidden in forbidden_deps {
+                        assert!(
+                            dep != forbidden && !dep.starts_with(&format!("{forbidden}-")),
+                            "Portable crate {crate_name} has forbidden transitive dependency {dep} via {pkg}"
+                        );
+                    }
+                    if visited.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
                 }
             }
         }
@@ -756,7 +1064,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let graph = build_create_table_graph(op.plan_context(), "native_tbl", &table_loc)?;
         let compiled = compile(op, graph).await?;
-        assert_eq!(compiled.graph().root_placement(), TaskPlacement::Worker);
+        assert_eq!(compiled.graph().root_placement(), TaskPlacement::Driver);
         if let PlanRoot::Command(cmd_id) = compiled.graph().root() {
             let cmd = compiled
                 .graph()
@@ -1921,6 +2229,1098 @@ async fn native_deterministic_planning_across_registration_order() -> TestResult
     assert_eq!(placement_a, placement_b);
     assert_eq!(vals_a, vals_b);
     assert_eq!(vals_a, vec![2, 3]);
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 10. Callable boundaries on native CommandKind::Explain
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_callable_boundaries_handle_explain_consistently() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let build_explain_create_db = |plan_ctx: PlanContext, db_name: &str| -> TestResult<PlanGraph> {
+        let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+        let db_sym = pe(graph.intern_symbol(db_name))?;
+        let site = pe(graph.allocate_site_id())?;
+        let inner_cmd = pe(graph.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateDatabase {
+                site,
+                database: vec![db_sym],
+                if_not_exists: false,
+                comment: None,
+                location: None,
+                properties: Vec::new(),
+            }),
+            Origin::none(),
+        )))?;
+        let explain_cmd = pe(graph.add_command(Command::new(
+            CommandKind::Explain {
+                mode: ExplainModeCmd::Simple,
+                target: PlanRoot::Command(inner_cmd),
+            },
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(explain_cmd))?;
+        Ok(graph)
+    };
+
+    // Path A: explicit `analyze` -> `optimize` -> `build` -> execute.
+    let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+    let g_a = build_explain_create_db(op_a.plan_context(), "never_created_explain_db")?;
+    let analyzed_a = analyze(&mut op_a, g_a).await?;
+    let compiled_a = optimize(op_a, analyzed_a).await?;
+    assert_eq!(compiled_a.output_schema().fields().len(), 1);
+    assert_eq!(compiled_a.output_schema().field(0).name(), "plan");
+    assert!(!compiled_a.output_schema().field(0).is_nullable());
+    let built_a = build(&context, &compiled_a).await?;
+    assert_eq!(built_a.placement, TaskPlacement::Driver);
+    let rows_a = collect_batches(execute_built_plan(&context, built_a).await?).await?;
+    let text_a = rows_a[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0)
+        .to_string();
+    assert!(text_a.contains("Execution Plan"), "got: {text_a}");
+
+    // Path B: convenience `compile` -> `build` -> execute.
+    let op_b = new_native_op(&context, &config, Arc::clone(&kernels));
+    let g_b = build_explain_create_db(op_b.plan_context(), "never_created_explain_db")?;
+    let compiled_b = compile(op_b, g_b).await?;
+    assert_eq!(compiled_a.output_schema(), compiled_b.output_schema());
+    let built_b = build(&context, &compiled_b).await?;
+    assert_eq!(built_b.placement, TaskPlacement::Driver);
+    let rows_b = collect_batches(execute_built_plan(&context, built_b).await?).await?;
+    let text_b = rows_b[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0)
+        .to_string();
+    assert_eq!(text_a, text_b);
+
+    // Neither path created the database.
+    let manager = context.extension::<CatalogManager>()?;
+    assert!(
+        manager
+            .get_database(&["never_created_explain_db"])
+            .await
+            .is_err(),
+        "EXPLAIN through analyze/optimize/compile/build must leave catalog unchanged"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 11. Procedures with embedded expressions, mutating session commands & DML visibility
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_procedure_with_embedded_expressions_and_mutating_session_command() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. ProcedureCommand::CallProcedure with embedded scalar expressions.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let site = pe(graph.allocate_site_id())?;
+        let proc_sym = pe(graph.intern_symbol("unknown_native_proc"))?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let two = add_int32_lit(&mut graph, 2, Origin::none())?;
+        let sum_expr = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Add,
+                left: one,
+                right: two,
+            },
+            Origin::none(),
+        )))?;
+        let arg_name = pe(graph.intern_symbol("limit_rows"))?;
+        let named_val = add_int32_lit(&mut graph, 5, Origin::none())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Procedure(ProcedureCommand::CallProcedure {
+                site,
+                procedure: vec![proc_sym],
+                arguments: vec![sum_expr],
+                named_arguments: vec![(arg_name, named_val)],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        let err = compile(op, graph).await;
+        assert!(
+            err.is_err(),
+            "unregistered CallProcedure with embedded expressions must report explicit error"
+        );
+    }
+
+    // 2. ProcedureCommand::CallTableProcedure with embedded named expression argument.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let site = pe(graph.allocate_site_id())?;
+        let fmt = pe(graph.intern_symbol("delta"))?;
+        let proc_sym = pe(graph.intern_symbol("vacuum"))?;
+        let tbl = pe(graph.intern_symbol("missing_lake_tbl"))?;
+        let arg_k = pe(graph.intern_symbol("retention_hours"))?;
+        let arg_v = add_int32_lit(&mut graph, 168, Origin::none())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Procedure(ProcedureCommand::CallTableProcedure {
+                site,
+                format: fmt,
+                procedure: proc_sym,
+                target: LakehouseTargetCmd::Table(vec![tbl]),
+                arguments: vec![(arg_k, arg_v)],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        let err = compile(op, graph).await;
+        assert!(
+            err.is_err(),
+            "CallTableProcedure on missing target must fail cleanly without mutating state"
+        );
+    }
+
+    // 3. Mutating SessionCommand::SetCurrentDatabase: analyze, build, and EXPLAIN leave
+    //    session default database unchanged. Executing applies the mutation once.
+    {
+        // Create target database first.
+        let op_create = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut create_g = PlanGraph::from_empty(op_create.plan_context(), false, Origin::none());
+        let db_sym = pe(create_g.intern_symbol("analytics_db"))?;
+        let site = pe(create_g.allocate_site_id())?;
+        let cmd = pe(create_g.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateDatabase {
+                site,
+                database: vec![db_sym],
+                if_not_exists: true,
+                comment: None,
+                location: None,
+                properties: Vec::new(),
+            }),
+            Origin::none(),
+        )))?;
+        pe(create_g.set_command_root(cmd))?;
+        let _ = collect_batches(
+            execute_graph_with_operation(op_create, OriginMap::new(), create_g).await?,
+        )
+        .await?;
+
+        let build_set_db = |plan_ctx: PlanContext| -> TestResult<PlanGraph> {
+            let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+            let db_sym = pe(graph.intern_symbol("analytics_db"))?;
+            let site = pe(graph.allocate_site_id())?;
+            let cmd = pe(graph.add_command(Command::new(
+                CommandKind::Session(SessionCommand::SetCurrentDatabase {
+                    site,
+                    database: vec![db_sym],
+                }),
+                Origin::none(),
+            )))?;
+            pe(graph.set_command_root(cmd))?;
+            Ok(graph)
+        };
+
+        let manager = context.extension::<CatalogManager>()?;
+        let initial_db = manager.default_database()?;
+
+        // Analysis does not mutate current database.
+        let mut op_analyze = new_native_op(&context, &config, Arc::clone(&kernels));
+        let set_db_graph = build_set_db(op_analyze.plan_context())?;
+        let _ = analyze_graph_schema(&mut op_analyze, set_db_graph).await?;
+        assert_eq!(manager.default_database()?, initial_db);
+
+        // EXPLAIN does not mutate current database.
+        let op_explain = new_native_op(&context, &config, Arc::clone(&kernels));
+        let explain_graph = build_set_db(op_explain.plan_context())?;
+        let _ = explain_graph_with_operation(
+            op_explain,
+            OriginMap::new(),
+            explain_graph,
+            ExplainModeCmd::Extended,
+        )
+        .await?;
+        assert_eq!(manager.default_database()?, initial_db);
+
+        // Compile + build does not mutate current database before execution.
+        let op_exec = new_native_op(&context, &config, Arc::clone(&kernels));
+        let exec_graph = build_set_db(op_exec.plan_context())?;
+        let compiled = compile(op_exec, exec_graph).await?;
+        assert_eq!(compiled.plan.root_placement(), TaskPlacement::Driver);
+        let built = build(&context, &compiled).await?;
+        assert_eq!(manager.default_database()?, initial_db);
+
+        // Executing applies the session mutation.
+        let _ = collect_batches(execute_built_plan(&context, built).await?).await?;
+        assert_eq!(manager.default_database()?, &["analytics_db"][..]);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
+    let context = create_test_context()?;
+    let target_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("t_val", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![10, 20])),
+        ],
+    )?;
+    register_mem_table(&context, "dml_target", target_batch).await?;
+    let source_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s_val", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 3])),
+            Arc::new(Int32Array::from(vec![100, 300])),
+        ],
+    )?;
+    register_mem_table(&context, "dml_source", source_batch).await?;
+
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Native DmlCommand::Update referencing an unknown target column in SET must fail during
+    //    analysis before any storage execution.
+    {
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let target_scan = add_named_scan(&mut graph, &["dml_target"], Origin::none())?;
+        let tbl_sym = pe(graph.intern_symbol("dml_target"))?;
+        let bad_col_sym = pe(graph.intern_symbol("nonexistent_col"))?;
+        let rhs = add_int32_lit(&mut graph, 99, Origin::none())?;
+        let site = pe(graph.allocate_site_id())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Dml(DmlCommand::Update {
+                site,
+                table: vec![tbl_sym],
+                table_alias: None,
+                target: target_scan,
+                condition: None,
+                condition_source: None,
+                assignments: vec![DmlAssignment {
+                    target_column: vec![bad_col_sym],
+                    value: rhs,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        assert!(
+            analyze(&mut op, graph).await.is_err(),
+            "native UPDATE with invalid target column must fail during analysis"
+        );
+    }
+
+    // 2. Native DmlCommand::Merge where NOT MATCHED BY TARGET INSERT references a target-only
+    //    column (`t_val`) must be rejected by visibility scoping during analysis.
+    {
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let target_scan = add_named_scan(&mut graph, &["dml_target"], Origin::none())?;
+        let source_scan = add_named_scan(&mut graph, &["dml_source"], Origin::none())?;
+        let tbl_sym = pe(graph.intern_symbol("dml_target"))?;
+        let t_alias = pe(graph.intern_symbol("t"))?;
+        let s_alias = pe(graph.intern_symbol("s"))?;
+        let t_id = add_col(&mut graph, &["t"], "id", Origin::none())?;
+        let s_id = add_col(&mut graph, &["s"], "id", Origin::none())?;
+        let match_cond = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left: t_id,
+                right: s_id,
+            },
+            Origin::none(),
+        )))?;
+        let id_sym = pe(graph.intern_symbol("id"))?;
+        let t_val_sym = pe(graph.intern_symbol("t_val"))?;
+        let ins_id = add_col(&mut graph, &["s"], "id", Origin::none())?;
+        // Illegal in NOT MATCHED BY TARGET: target-only column `t.t_val`.
+        let illegal_t_val = add_col(&mut graph, &["t"], "t_val", Origin::none())?;
+        let site = pe(graph.allocate_site_id())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Dml(DmlCommand::Merge {
+                site,
+                target_table: vec![tbl_sym],
+                target_alias: Some(t_alias),
+                source_alias: Some(s_alias),
+                target: target_scan,
+                source: source_scan,
+                match_condition: match_cond,
+                match_condition_source: None,
+                clauses: vec![MergeClause {
+                    kind: MergeClauseKind::NotMatchedByTarget,
+                    condition: None,
+                    condition_source: None,
+                    action: MergeActionKind::InsertColumns {
+                        columns: vec![vec![id_sym], vec![t_val_sym]],
+                        values: vec![ins_id, illegal_t_val],
+                    },
+                }],
+                with_schema_evolution: false,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        assert!(
+            analyze(&mut op, graph).await.is_err(),
+            "native MERGE unmatched insert referencing target-only column must fail visibility check"
+        );
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 12. Plan-time evaluation: lazy AND/OR, volatile child & constant-arg safety
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safety() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig {
+        ansi_mode: true,
+        ..ServicePlanConfig::default()
+    };
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Lazy `false AND (1 / 0 = 0)` and `true OR (1 / 0 = 0)` under ANSI mode must not trap.
+    for (op_kind, lhs_bool, expected) in [
+        (BinaryOperator::And, false, false),
+        (BinaryOperator::Or, true, true),
+    ] {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let lhs = add_bool_lit(&mut graph, lhs_bool, Origin::none())?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let zero = add_int32_lit(&mut graph, 0, Origin::none())?;
+        let div_zero = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Divide,
+                left: one,
+                right: zero,
+            },
+            Origin::none(),
+        )))?;
+        let zero_rhs = add_int32_lit(&mut graph, 0, Origin::none())?;
+        let cmp = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left: div_zero,
+                right: zero_rhs,
+            },
+            Origin::none(),
+        )))?;
+        let expr = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: op_kind,
+                left: lhs,
+                right: cmp,
+            },
+            Origin::none(),
+        )))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: expr,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        let batches =
+            collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
+                .await?;
+        let val = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or("expected BooleanArray")?
+            .value(0);
+        assert_eq!(val, expected);
+    }
+
+    // 2. Volatile child blocks folding of an otherwise foldable parent builtin (`abs(rand())`).
+    {
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 2, 1)?;
+        let rand_sym = pe(graph.intern_symbol("rand"))?;
+        let rand_call = pe(graph.build_named_call(
+            vec![rand_sym],
+            Vec::new(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let abs_sym = pe(graph.intern_symbol("abs"))?;
+        let abs_call = pe(graph.build_named_call(
+            vec![abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: rand_call,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: abs_call,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        let analyzed = analyze(&mut op, graph).await?;
+        let PlanRoot::Relation(root_id) = analyzed.graph().root() else {
+            return Err("expected relation root".into());
+        };
+        let RelationKind::Project(p) = &analyzed
+            .graph()
+            .relation(root_id)
+            .ok_or("missing project")?
+            .kind
+        else {
+            return Err("expected Project".into());
+        };
+        let SelectItem::Expression { expression, .. } = &p.items[0] else {
+            return Err("expected expression item".into());
+        };
+        let expr_node = analyzed
+            .graph()
+            .expression(*expression)
+            .ok_or("missing expr")?;
+        let Deferred::Ready(props) = expr_node.properties else {
+            return Err("expected ready properties".into());
+        };
+        assert!(props.volatile, "abs(rand()) must remain volatile");
+        assert!(!props.constant, "abs(rand()) must not be marked constant");
+    }
+
+    // 3. Deterministic user UDF inside a constant-requiring argument position (`round(1.5, udf(1))`)
+    //    must NEVER be invoked during schema analysis or EXPLAIN.
+    {
+        let udf_calls = Arc::new(AtomicUsize::new(0));
+        context.register_udf(ScalarUDF::from(CountingUdf::new(
+            "counting_scale_udf",
+            Volatility::Immutable,
+            Arc::clone(&udf_calls),
+            1,
+        )));
+        let build_round_graph = |plan_ctx: PlanContext| -> TestResult<PlanGraph> {
+            let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+            let range = add_range(&mut graph, 0, 1, 1)?;
+            let f64_ty = pe(graph.add_data_type(GraphDataType::Float64))?;
+            let val_v = pe(graph.add_value(Value::Float64Bits(1.5_f64.to_bits())))?;
+            let val_lit = pe(graph.add_expression(Expression::new(
+                ExpressionKind::Literal(TypedValue {
+                    data_type: f64_ty,
+                    value: Some(val_v),
+                }),
+                Origin::none(),
+            )))?;
+            let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+            let udf_sym = pe(graph.intern_symbol("counting_scale_udf"))?;
+            let udf_call = pe(graph.build_named_call(
+                vec![udf_sym],
+                vec![CallArgument {
+                    name: None,
+                    expression: one,
+                }],
+                false,
+                true,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let round_sym = pe(graph.intern_symbol("round"))?;
+            let round_call = pe(graph.build_named_call(
+                vec![round_sym],
+                vec![
+                    CallArgument {
+                        name: None,
+                        expression: val_lit,
+                    },
+                    CallArgument {
+                        name: None,
+                        expression: udf_call,
+                    },
+                ],
+                false,
+                false,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let proj = pe(graph.add_relation_detached(Relation::new(
+                RelationKind::Project(Project {
+                    input: range,
+                    items: vec![SelectItem::Expression {
+                        expression: round_call,
+                        alias: None,
+                        metadata: None,
+                    }],
+                }),
+                Origin::none(),
+            )))?;
+            pe(graph.set_relation_root(proj))?;
+            Ok(graph)
+        };
+
+        let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+        let round_graph = build_round_graph(op_a.plan_context())?;
+        let _ = analyze_graph_schema(&mut op_a, round_graph).await;
+        assert_eq!(
+            udf_calls.load(Ordering::SeqCst),
+            0,
+            "deterministic user UDF in constant-requiring slot must not run during analysis"
+        );
+        let op_e = new_native_op(&context, &config, Arc::clone(&kernels));
+        let round_explain_graph = build_round_graph(op_e.plan_context())?;
+        let _ = explain_graph_with_operation(
+            op_e,
+            OriginMap::new(),
+            round_explain_graph,
+            ExplainModeCmd::Extended,
+        )
+        .await;
+        assert_eq!(
+            udf_calls.load(Ordering::SeqCst),
+            0,
+            "deterministic user UDF in constant-requiring slot must not run during EXPLAIN"
+        );
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 13. UDAF re-registration, captured view eval context & cancellation expiry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct CountingSumUdaf {
+    name: String,
+    signature: Signature,
+    multiplier: i64,
+    calls: Arc<AtomicUsize>,
+}
+
+impl PartialEq for CountingSumUdaf {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.multiplier == other.multiplier
+    }
+}
+
+impl Eq for CountingSumUdaf {}
+
+impl std::hash::Hash for CountingSumUdaf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.multiplier.hash(state);
+    }
+}
+
+#[derive(Debug)]
+struct CountingSumAcc {
+    total: i64,
+    multiplier: i64,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Accumulator for CountingSumAcc {
+    fn update_batch(&mut self, values: &[arrow::array::ArrayRef]) -> datafusion_common::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let arr = values[0]
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan("expected Int64".to_string())
+            })?;
+        for v in arr.iter().flatten() {
+            self.total += v;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> datafusion_common::Result<ScalarValue> {
+        Ok(ScalarValue::Int64(Some(self.total * self.multiplier)))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+
+    fn state(&mut self) -> datafusion_common::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(Some(self.total))])
+    }
+
+    fn merge_batch(&mut self, states: &[arrow::array::ArrayRef]) -> datafusion_common::Result<()> {
+        let arr = states[0]
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan("expected Int64".to_string())
+            })?;
+        for v in arr.iter().flatten() {
+            self.total += v;
+        }
+        Ok(())
+    }
+}
+
+impl AggregateUDFImpl for CountingSumUdaf {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn accumulator(
+        &self,
+        _acc_args: AccumulatorArgs<'_>,
+    ) -> datafusion_common::Result<Box<dyn Accumulator>> {
+        Ok(Box::new(CountingSumAcc {
+            total: 0,
+            multiplier: self.multiplier,
+            calls: Arc::clone(&self.calls),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Re-registering an aggregate function (UDAF) while an operation is suspended between
+    //    `analyze` and `optimize` must still execute the pinned v1 implementation.
+    {
+        let calls_v1 = Arc::new(AtomicUsize::new(0));
+        let calls_v2 = Arc::new(AtomicUsize::new(0));
+        context.register_udaf(AggregateUDF::from(CountingSumUdaf {
+            name: "pinned_udaf".to_string(),
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            multiplier: 3,
+            calls: Arc::clone(&calls_v1),
+        }));
+
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 1, 4, 1)?; // 1 + 2 + 3 = 6
+        let id_col = add_col(&mut graph, &[], "id", Origin::none())?;
+        let sym = pe(graph.intern_symbol("pinned_udaf"))?;
+        let agg_call = pe(graph.build_named_call(
+            vec![sym],
+            vec![CallArgument {
+                name: None,
+                expression: id_col,
+            }],
+            false,
+            true,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: agg_call,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+
+        let analyzed = analyze(&mut op, graph).await?;
+
+        // Re-register `pinned_udaf` with multiplier = 999 while `op` is suspended.
+        context.register_udaf(AggregateUDF::from(CountingSumUdaf {
+            name: "pinned_udaf".to_string(),
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            multiplier: 999,
+            calls: Arc::clone(&calls_v2),
+        }));
+
+        let compiled = optimize(op, analyzed).await?;
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        let result = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected Int64Array")?
+            .value(0);
+        assert_eq!(result, 18, "expected pinned v1 UDAF (6 * 3 = 18)");
+        assert!(calls_v1.load(Ordering::SeqCst) > 0);
+        assert_eq!(calls_v2.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Captured temporary view imported into a fresh operation with a different EvaluationContext
+    //    (different timestamp, timezone, user) reflects the new operation context.
+    {
+        let eval_ctx_create = EvaluationContext {
+            operation_id: 1001,
+            operation_timestamp_microseconds: 1_000_000,
+            session_timezone: "UTC".to_string(),
+            default_catalog: Some("sail".to_string()),
+            default_database: Some(vec!["default".to_string()]),
+            session_user_id: "creator_user".to_string(),
+        };
+        let op_create = PlanningOperation::with_snapshot(
+            &context,
+            &config,
+            Arc::clone(&kernels),
+            eval_ctx_create,
+            CatalogLookupState::new(),
+            None,
+        );
+        let mut graph = PlanGraph::from_empty(op_create.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let cur_user_sym = pe(graph.intern_symbol("current_user"))?;
+        let user_call = pe(graph.build_named_call(
+            vec![cur_user_sym],
+            Vec::new(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let cur_ts_sym = pe(graph.intern_symbol("current_timestamp"))?;
+        let ts_call = pe(graph.build_named_call(
+            vec![cur_ts_sym],
+            Vec::new(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let u_alias = pe(graph.intern_symbol("u"))?;
+        let t_alias = pe(graph.intern_symbol("ts"))?;
+        let view_body = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: user_call,
+                        alias: Some(u_alias),
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: ts_call,
+                        alias: Some(t_alias),
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        )))?;
+        let view_sym = pe(graph.intern_symbol("eval_ctx_view"))?;
+        let site = pe(graph.allocate_site_id())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
+                site,
+                view: view_sym,
+                is_global: false,
+                input: view_body,
+                columns: None,
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: Vec::new(),
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        let _ = collect_batches(
+            execute_graph_with_operation(op_create, OriginMap::new(), graph).await?,
+        )
+        .await?;
+
+        // Read the captured view in a new operation with a completely different EvaluationContext.
+        let new_ts_micros: i64 = 1_700_000_000_000_000;
+        let eval_ctx_read = EvaluationContext {
+            operation_id: 2002,
+            operation_timestamp_microseconds: new_ts_micros,
+            session_timezone: "America/New_York".to_string(),
+            default_catalog: Some("sail".to_string()),
+            default_database: Some(vec!["default".to_string()]),
+            session_user_id: "reader_user".to_string(),
+        };
+        let mut read_config = config.clone();
+        read_config.session_timezone = "America/New_York".to_string();
+        read_config.session_user_id = "reader_user".to_string();
+        let op_read = PlanningOperation::with_snapshot(
+            &context,
+            &read_config,
+            Arc::clone(&kernels),
+            eval_ctx_read,
+            CatalogLookupState::new(),
+            None,
+        );
+        let mut read_graph = PlanGraph::from_empty(op_read.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut read_graph, &["eval_ctx_view"], Origin::none())?;
+        pe(read_graph.set_relation_root(scan))?;
+        let batches = collect_batches(
+            execute_graph_with_operation(op_read, OriginMap::new(), read_graph).await?,
+        )
+        .await?;
+        let u_val = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("expected StringArray")?
+            .value(0);
+        assert_eq!(u_val, "reader_user");
+        let ts_val = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .ok_or("expected TimestampMicrosecondArray")?
+            .value(0);
+        assert_eq!(ts_val, new_ts_micros);
+    }
+
+    // 3. Cancellation mid-suspension via `cancel(state)` + `op.retire_scope(scope)` expires
+    //    provisional resources in both `op.registry` and `op.catalog_state`.
+    {
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["some_pending_table"], Origin::none())?;
+        pe(graph.set_relation_root(scan))?;
+        let mut progress = start(ScheduleMode::Compile, graph);
+        let (suspended_state, scope_id) = loop {
+            match progress {
+                PlanningProgress::Advanced { state, .. } => progress = advance(state),
+                PlanningProgress::Suspended {
+                    state, requests, ..
+                } => {
+                    let s = requests.first().map(|r| r.scope.0).unwrap_or(0);
+                    break (state, s);
+                }
+                PlanningProgress::Complete(_) => {
+                    return Err("expected suspension on pending scan".into());
+                }
+                PlanningProgress::Failed(e) => return Err(format!("{e:?}").into()),
+            }
+        };
+        let empty_exec = context
+            .read_batch(RecordBatch::new_empty(Arc::new(Schema::empty())))?
+            .create_physical_plan()
+            .await?;
+        op.registry
+            .register_local_relation(scope_id, "provisional_lr", empty_exec);
+        let provider: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new(
+            "temp_cat".to_string(),
+            vec![Arc::from("default")].try_into()?,
+            None,
+        ));
+        op.catalog_state.register_session_catalog(
+            CatalogScopeHandle(scope_id),
+            "temp_cat".to_string(),
+            provider,
+        );
+        assert_eq!(op.registry.local_relation_count(), 1);
+        assert!(op.catalog_state.session_catalog("temp_cat").is_some());
+
+        // Cancel the in-flight planning state and retire every reported speculative scope.
+        let retired_scopes = cancel(suspended_state);
+        assert!(
+            retired_scopes.iter().any(|s| s.0 == scope_id),
+            "cancel must report the suspended scope {scope_id}: {retired_scopes:?}"
+        );
+        for scope in retired_scopes {
+            op.retire_scope(scope.0);
+        }
+        assert_eq!(op.registry.local_relation_count(), 0);
+        assert!(op.catalog_state.session_catalog("temp_cat").is_none());
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 14. PIVOT: explicit analyze + optimize vs compile (zero repeated pivot scan)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_scan() -> TestResult
+{
+    let context = create_test_context()?;
+    let sales_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("qtr", DataType::Utf8, false),
+            Field::new("rev", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "a", "b"])),
+            Arc::new(StringArray::from(vec!["Q1", "Q2", "Q1"])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )?;
+    register_mem_table(&context, "pivot_sales", sales_batch).await?;
+
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let build_pivot_graph = |plan_ctx: PlanContext| -> TestResult<PlanGraph> {
+        let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["pivot_sales"], Origin::none())?;
+        let dept_col = add_col(&mut graph, &[], "dept", Origin::none())?;
+        let qtr_col = add_col(&mut graph, &[], "qtr", Origin::none())?;
+        let rev_col = add_col(&mut graph, &[], "rev", Origin::none())?;
+        let sum_sym = pe(graph.intern_symbol("sum"))?;
+        let sum_call = pe(graph.build_named_call(
+            vec![sum_sym],
+            vec![CallArgument {
+                name: None,
+                expression: rev_col,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let site = pe(graph.allocate_site_id())?;
+        let pivot_rel = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(PivotSyntax {
+                site,
+                input: scan,
+                grouping: Some(vec![dept_col]),
+                aggregate: vec![sum_call],
+                columns: vec![qtr_col],
+                values: Vec::new(),
+                resolved: Deferred::pending(),
+            })),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(pivot_rel))?;
+        Ok(graph)
+    };
+
+    // Path A: explicit `analyze` -> `optimize` -> `build` under one PlanningOperation.
+    let mut op_a = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut origins_a = OriginMap::new();
+    let mut analyze_metrics = PlanningMetrics::default();
+    let pivot_graph_a = build_pivot_graph(op_a.plan_context())?;
+    let analyzed = analyze_with_origins_and_metrics(
+        &mut op_a,
+        &mut origins_a,
+        pivot_graph_a,
+        &mut analyze_metrics,
+    )
+    .await?;
+    assert_eq!(
+        analyze_metrics.pivot_requests, 1,
+        "pivot scan must run once during analyze"
+    );
+    let mut optimize_metrics = PlanningMetrics::default();
+    let compiled_a =
+        optimize_with_origins_and_metrics(op_a, origins_a, analyzed, &mut optimize_metrics).await?;
+    assert_eq!(
+        optimize_metrics.pivot_requests, 0,
+        "optimize must NOT repeat the pivot scan"
+    );
+
+    // Path B: convenience `compile` -> `build`.
+    let op_b = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut compile_metrics = PlanningMetrics::default();
+    let pivot_graph_b = build_pivot_graph(op_b.plan_context())?;
+    let compiled_b = compile_graph_with_operation_metrics(
+        op_b,
+        OriginMap::new(),
+        pivot_graph_b,
+        &mut compile_metrics,
+    )
+    .await?;
+    assert_eq!(compile_metrics.pivot_requests, 1);
+    assert_eq!(compiled_a.output_schema(), compiled_b.output_schema());
+
+    // Bound function identities match across both paths.
+    let bound_fn_names = |g: &PlanGraph| -> Vec<String> {
+        let mut names: Vec<String> = g
+            .resources()
+            .functions
+            .iter()
+            .filter_map(|f| g.symbols().get(f.key.name).map(ToString::to_string))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        bound_fn_names(compiled_a.graph()),
+        bound_fn_names(compiled_b.graph())
+    );
+
+    let built_a = build(&context, &compiled_a).await?;
+    let built_b = build(&context, &compiled_b).await?;
+    let rows_a = collect_batches(execute_built_plan(&context, built_a).await?).await?;
+    let rows_b = collect_batches(execute_built_plan(&context, built_b).await?).await?;
+    let count_a: usize = rows_a.iter().map(RecordBatch::num_rows).sum();
+    let count_b: usize = rows_b.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(count_a, 2);
+    assert_eq!(count_a, count_b);
 
     Ok(())
 }

@@ -3296,6 +3296,9 @@ def
                 match cf6 with
                 | core.ops.control_flow.ControlFlow.Continue _ =>
                   let d ←
+                    sail_plan_core.graph.deferred.DeferredTTuple.pending
+                      sail_plan_core.graph.relation.join.JoinStrategy
+                  let d1 ←
                     sail_plan_core.graph.deferred.Deferred.Insts.CoreCloneClone.clone
                       sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone
                       (BuiltinClone Unit) join_schema
@@ -3313,9 +3316,10 @@ def
                                 kind := kind1,
                                 condition :=
                                   (sail_plan_core.graph.deferred.Deferred.Ready
-                                    cond2)
+                                    cond2),
+                                strategy := d
                             }),
-                        schema := d,
+                        schema := d1,
                         origin := join_origin
                       }
                   let cf7 ←

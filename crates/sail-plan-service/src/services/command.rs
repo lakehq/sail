@@ -79,16 +79,17 @@ use sail_plan_core::graph::{
     CommandTemporal, CreateTableModeCmd, Deferred, Expression, ExpressionFragment, ExpressionId,
     ExpressionKind, InsertModeCmd, MaintenanceCommand, Origin, PartitionColumnCmd,
     PartitionTransformCmd, PlanContext, PlanGraph, PlanRoot, Relation, RelationId, RelationKind,
-    SaveModeCmd, SaveTypeCmd, Scan, SelectItem, SessionCommand, SnapshotReferenceCreateModeCmd,
-    SnapshotReferenceOpCmd, SnapshotReferenceTypeCmd, SnapshotSelector, SourceSyntax, SymbolId,
-    SymbolTable, TableColumnDefCmd, TableDefinitionCmd, TableFileFormatCmd, TableSaveMethodCmd,
-    TemporalLiteralKind, TypedValue, UnaryOperator, UnresolvedColumn, Value, ViewColumnDefCmd,
-    WriteCommand, WriteStreamSinkCmd, WriteToModeCmd,
+    SaveModeCmd, SaveTypeCmd, Scan, SelectItem, SessionCommand, SiteId,
+    SnapshotReferenceCreateModeCmd, SnapshotReferenceOpCmd, SnapshotReferenceTypeCmd,
+    SnapshotSelector, SourceSyntax, SymbolId, SymbolTable, TableColumnDefCmd, TableDefinitionCmd,
+    TableFileFormatCmd, TableSaveMethodCmd, TemporalLiteralKind, TypedValue, UnaryOperator,
+    UnresolvedColumn, Value, ViewColumnDefCmd, WriteCommand, WriteStreamSinkCmd, WriteToModeCmd,
 };
 use sail_plan_engine::schedule::PhysicalPlan;
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
+use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{
     EvaluationContext, FunctionRegistrationHandle, HostFunctionRegistration, HostUdfKind,
@@ -297,6 +298,7 @@ fn make_schema_desc(
 pub(crate) async fn resolve_native_command(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    origins: &OriginMap,
     command_id: CommandId,
     scope_id: u32,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
@@ -1250,13 +1252,14 @@ pub(crate) async fn resolve_native_command(
                     op,
                     manager.as_ref(),
                     graph,
+                    origins,
                     *input,
                     *is_global,
                     &mut captured_sources,
                 )
                 .await?;
                 op.catalog_state.pin_pending_temp_view(
-                    site,
+                    SiteId(site),
                     PendingTempViewCapture {
                         stored_view,
                         captured_sources,
@@ -1564,7 +1567,7 @@ pub(crate) async fn resolve_native_command(
                 if matches!(mode, WriteToModeCmd::Overwrite { .. }) {
                     let source_alias = extract_source_qualifier_in_graph(graph, *input);
                     op.catalog_state
-                        .insert_command_source_alias(site, source_alias);
+                        .insert_command_source_alias(SiteId(site), source_alias);
                     let target_schema =
                         lookup_target_arrow_schema(context, config, &table_parts).await;
                     return make_schema_desc(
@@ -1613,7 +1616,7 @@ pub(crate) async fn resolve_native_command(
             } => {
                 let source_alias = extract_source_qualifier_in_graph(graph, *input);
                 op.catalog_state
-                    .insert_command_source_alias(site, source_alias);
+                    .insert_command_source_alias(SiteId(site), source_alias);
                 let table_parts = sym_vec(graph, table)?;
                 let target_schema = if matches!(mode, InsertModeCmd::Replace { .. }) {
                     lookup_target_arrow_schema(context, config, &table_parts).await
@@ -1810,7 +1813,7 @@ pub(crate) async fn finalize_native_command_builder(
             )?);
             let capture = op
                 .catalog_state
-                .pending_temp_view(site)
+                .pending_temp_view(SiteId(site))
                 .cloned()
                 .ok_or_else(|| {
                     PlanServiceError::InvalidInput(format!(
@@ -2079,7 +2082,7 @@ pub(crate) async fn finalize_native_command_builder(
                 table_properties: cmd_options(graph, table_properties)?,
                 source_alias: op
                     .catalog_state
-                    .command_source_alias(site)
+                    .command_source_alias(SiteId(site))
                     .or_else(|| extract_source_qualifier_in_graph(graph, *input)),
             };
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
@@ -2102,7 +2105,7 @@ pub(crate) async fn finalize_native_command_builder(
             let table_parts = sym_vec(graph, table)?;
             let source_alias = op
                 .catalog_state
-                .command_source_alias(site)
+                .command_source_alias(SiteId(site))
                 .or_else(|| extract_source_qualifier_in_graph(graph, *input));
             let native_mode = match mode {
                 InsertModeCmd::InsertByPosition { overwrite } => {
@@ -2330,6 +2333,10 @@ struct StaticCatalogCommandBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for StaticCatalogCommandBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -2793,6 +2800,7 @@ async fn prepare_temp_view_graph_native(
     op: &PlanningOperation,
     manager: &CatalogManager,
     source_graph: &PlanGraph,
+    origins: &OriginMap,
     input: RelationId,
     is_global: bool,
     captured: &mut Vec<UnifiedViewCapturedSource>,
@@ -2810,6 +2818,7 @@ async fn prepare_temp_view_graph_native(
         op,
         manager,
         source_graph,
+        origins,
         input,
         is_global,
         captured,
@@ -3123,6 +3132,7 @@ async fn prepare_temp_view_graph_native(
     Ok(crate::operation::StoredUnifiedView {
         graph: Arc::new(graph),
         resources,
+        origins: origins.clone(),
     })
 }
 
@@ -3130,6 +3140,7 @@ async fn try_prepare_wrapped_temp_view_graph_native(
     op: &PlanningOperation,
     manager: &CatalogManager,
     source_graph: &PlanGraph,
+    origins: &OriginMap,
     input: RelationId,
     is_global: bool,
     captured: &mut Vec<UnifiedViewCapturedSource>,
@@ -3339,6 +3350,7 @@ async fn try_prepare_wrapped_temp_view_graph_native(
     Ok(Some(crate::operation::StoredUnifiedView {
         graph: Arc::new(final_graph),
         resources,
+        origins: origins.clone(),
     }))
 }
 
@@ -3536,6 +3548,7 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
             crate::operation::StoredUnifiedView {
                 graph: Arc::new(graph),
                 resources: self.stored_view.resources.clone(),
+                origins: self.stored_view.origins.clone(),
             }
         } else {
             self.stored_view.clone()
@@ -3767,6 +3780,10 @@ struct RegisterPythonFunctionBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for RegisterPythonFunctionBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,

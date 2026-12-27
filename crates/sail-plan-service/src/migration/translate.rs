@@ -26,14 +26,32 @@ use crate::operation::{
     CatalogLookupState, HostExtension, HostInlineUdf, HostLocalRelation, HostTableUdf, HostUdfKind,
 };
 
+fn data_type_resolver_for_context(
+    plan_context: &PlanContext,
+    use_large_var_types: bool,
+) -> sail_common_datafusion::data_type::DataTypeResolver {
+    let semantic = &plan_context.semantic;
+    sail_common_datafusion::data_type::DataTypeResolver {
+        session_timezone: Arc::from(
+            sail_common_datafusion::utils::datetime::resolve_spark_timezone(
+                &semantic.session_timezone,
+            )
+            .as_ref(),
+        ),
+        default_timestamp_ltz: !semantic.default_timestamp_type_ntz,
+        use_large_var_types,
+    }
+}
+
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type
-/// translator.
+/// translator under `plan_context`.
 pub(super) fn spec_data_type_to_arrow(
     data_type: &spec::DataType,
+    plan_context: &PlanContext,
 ) -> PlanServiceResult<arrow_schema::DataType> {
     let mut catalog_state = CatalogLookupState::new();
     let mut translator = SpecTranslator {
-        graph: PlanGraph::from_empty(PlanContext::default(), true, Origin::none()),
+        graph: PlanGraph::from_empty(plan_context.clone(), true, Origin::none()),
         origins: OriginMap::new(),
         catalog_state: &mut catalog_state,
         next_lambda_id: 0,
@@ -48,6 +66,7 @@ pub(super) fn spec_data_type_to_arrow(
 
 pub(super) fn convert_host_inline_udf(
     udf: &spec::CommonInlineUserDefinedFunction,
+    plan_context: &PlanContext,
 ) -> PlanServiceResult<HostInlineUdf> {
     let kind = match &udf.function {
         spec::FunctionDefinition::PythonUdf {
@@ -57,7 +76,7 @@ pub(super) fn convert_host_inline_udf(
             python_version,
             ..
         } => HostUdfKind::Python {
-            output_type: spec_data_type_to_arrow(output_type)?,
+            output_type: spec_data_type_to_arrow(output_type, plan_context)?,
             eval_type: *eval_type,
             command: command.clone(),
             python_version: python_version.clone(),
@@ -77,6 +96,7 @@ pub(super) fn convert_host_inline_udf(
 pub(super) fn convert_host_table_udf(
     udtf: &spec::CommonInlineUserDefinedTableFunction,
     plan_context: PlanContext,
+    catalog_state: &mut CatalogLookupState,
 ) -> PlanServiceResult<HostTableUdf> {
     let spec::TableFunctionDefinition::PythonUdtf {
         return_type,
@@ -84,14 +104,10 @@ pub(super) fn convert_host_table_udf(
         command,
         python_version,
     } = &udtf.function;
+    let resolver = data_type_resolver_for_context(&plan_context, false);
     let arrow_return_type = return_type
         .as_ref()
         .map(|dt| {
-            let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-                session_timezone: Arc::from("UTC"),
-                default_timestamp_ltz: true,
-                use_large_var_types: false,
-            };
             resolver
                 .resolve_data_type(dt)
                 .map_err(PlanServiceError::from)
@@ -103,10 +119,9 @@ pub(super) fn convert_host_table_udf(
             spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
             other => (None, other),
         };
-        let mut tmp_catalog = CatalogLookupState::new();
         let base_graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
         let (graph, _origins, expr_id) =
-            translate_expr_into_graph(base_graph, OriginMap::new(), &mut tmp_catalog, expr, None)?;
+            translate_expr_into_graph(base_graph, OriginMap::new(), catalog_state, expr, None)?;
         let fragment = graph
             .extract_expression_fragment(&[expr_id], None, Vec::new())
             .map_err(|e| PlanServiceError::Backend(e.into()))?;
@@ -155,6 +170,7 @@ fn convert_host_extension(
     node: &spec::QueryNode,
     kind_label: &str,
     plan_context: PlanContext,
+    catalog_state: &mut CatalogLookupState,
 ) -> PlanServiceResult<HostExtension> {
     match node {
         spec::QueryNode::CachedRemoteRelation { relation_id } => {
@@ -163,7 +179,7 @@ fn convert_host_extension(
             })
         }
         spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => Ok(
-            HostExtension::InlineUdtf(convert_host_table_udf(udtf, plan_context)?),
+            HostExtension::InlineUdtf(convert_host_table_udf(udtf, plan_context, catalog_state)?),
         ),
         spec::QueryNode::MapPartitions { function, .. } => {
             let udf = match &function.function {
@@ -174,11 +190,7 @@ fn convert_host_extension(
                     python_version,
                     ..
                 } => {
-                    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-                        session_timezone: Arc::from("UTC"),
-                        default_timestamp_ltz: true,
-                        use_large_var_types: true,
-                    };
+                    let resolver = data_type_resolver_for_context(&plan_context, true);
                     HostInlineUdf {
                         function_name: function.function_name.as_ref().to_string(),
                         deterministic: function.deterministic,
@@ -1643,8 +1655,12 @@ impl SpecTranslator<'_> {
                 }
                 let site = self.alloc_site()?;
                 let kind_sym = self.intern(kind_label)?;
-                let host_ext =
-                    convert_host_extension(other, kind_label, self.graph.context().clone())?;
+                let host_ext = convert_host_extension(
+                    other,
+                    kind_label,
+                    self.graph.context().clone(),
+                    self.catalog_state,
+                )?;
                 let ext_handle = self.catalog_state.register_extension(host_ext);
                 self.add_relation(Relation::new(
                     RelationKind::Extension(RelationExtension {
@@ -2215,7 +2231,7 @@ impl SpecTranslator<'_> {
                         ..
                     }
                 );
-                let host_udf = convert_host_inline_udf(udf)?;
+                let host_udf = convert_host_inline_udf(udf, self.graph.context())?;
                 let inline_handle = self.catalog_state.register_inline_udf(host_udf);
                 let display_sym = self.intern(udf.function_name.as_ref())?;
                 let arguments = udf
@@ -3322,18 +3338,8 @@ impl SpecTranslator<'_> {
         })
     }
 
-    fn data_type_resolver(&self) -> sail_common_datafusion::data_type::DataTypeResolver {
-        let semantic = &self.graph.context().semantic;
-        sail_common_datafusion::data_type::DataTypeResolver {
-            session_timezone: std::sync::Arc::from(
-                sail_common_datafusion::utils::datetime::resolve_spark_timezone(
-                    &semantic.session_timezone,
-                )
-                .as_ref(),
-            ),
-            default_timestamp_ltz: !semantic.default_timestamp_type_ntz,
-            use_large_var_types: false,
-        }
+    pub(super) fn data_type_resolver(&self) -> sail_common_datafusion::data_type::DataTypeResolver {
+        data_type_resolver_for_context(self.graph.context(), false)
     }
 
     fn translate_field(&mut self, field: &spec::Field) -> PlanServiceResult<Field> {
