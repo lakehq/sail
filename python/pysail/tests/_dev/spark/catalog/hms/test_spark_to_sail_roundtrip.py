@@ -10,6 +10,7 @@ permission issues on CI.
 from __future__ import annotations
 
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.sql import SparkSession
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
@@ -139,6 +140,35 @@ def test_spark_creates_sail_reads_schema_matrix_parquet(
     _assert_schema_matrix_shape(spark, table_fqn)
     sail_rows = spark.sql(f"SELECT * FROM {table_fqn} ORDER BY id").collect()
     _assert_schema_matrix_rows(sail_rows)
+
+
+def test_show_partitions_normalizes_spark_catalog_keys(jvm_spark, spark, hms_s3_database):
+    table = f"{hms_s3_database}.show_partition_keys"
+    jvm_spark.sql(
+        f"CREATE TABLE {table} (id INT, ts TIMESTAMP, Code CHAR(3), v VARCHAR(3)) "
+        "USING parquet OPTIONS (timeZone 'Asia/Tokyo') PARTITIONED BY (ts, Code, v)"
+    )
+    jvm_spark.sql(f"INSERT INTO {table} VALUES (1, timestamp_micros(0), 'a', 'b')")
+    show = f"SHOW PARTITIONS {table}"
+    expected = [("ts=1970-01-01 09%3A00%3A00/Code=a  /v=b",)]
+    for engine in (jvm_spark, spark):
+        assert engine.sql(show).collect() == expected
+        assert engine.sql(f"{show} PARTITION (ts='1970-01-01 09:00:00')").collect() == expected
+        assert engine.sql(f"{show} PARTITION (ts='1970-01-01 00:00:00')").collect() == []
+        assert engine.sql(f"{show} PARTITION (Code='a', v='b')").collect() == expected
+        assert engine.sql(f"{show} PARTITION (Code='a   ')").collect() == expected
+        assert engine.sql(f"{show} PARTITION (v='b  ')").collect() == []
+        for column in ("Code", "v"):
+            with pytest.raises(PySparkException, match="EXCEED_LIMIT_LENGTH"):
+                engine.sql(f"{show} PARTITION ({column}='long')").collect()
+        previous = engine.conf.get("spark.sql.caseSensitive")
+        try:
+            engine.conf.set("spark.sql.caseSensitive", "true")
+            assert engine.sql(f"{show} PARTITION (Code='a')").collect() == expected
+            with pytest.raises(PySparkException, match="PARTITIONS_NOT_FOUND"):
+                engine.sql(f"{show} PARTITION (code='a')").collect()
+        finally:
+            engine.conf.set("spark.sql.caseSensitive", previous)
 
 
 def test_spark_creates_sail_reads_timestamp_types_parquet(

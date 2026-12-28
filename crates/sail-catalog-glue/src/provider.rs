@@ -445,6 +445,97 @@ impl GlueCatalogProvider {
         }
     }
 
+    async fn list_matching_partitions<T, F: Future<Output = CatalogResult<T>>>(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+        expression: Option<String>,
+        mut project: impl FnMut(Partition) -> F,
+    ) -> CatalogResult<Vec<T>> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+        if let Some(values) = partition_values.iter().cloned().collect::<Option<Vec<_>>>() {
+            let response = client
+                .get_partition()
+                .set_catalog_id(self.catalog_id())
+                .database_name(database_name)
+                .table_name(table)
+                .set_partition_values(Some(values))
+                .send()
+                .await;
+            return match response {
+                Ok(page) => {
+                    let partition = page.partition.ok_or_else(|| {
+                        CatalogError::External("Empty Glue partition response".into())
+                    })?;
+                    Ok(vec![project(partition).await?])
+                }
+                Err(error)
+                    if error
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                {
+                    Ok(vec![])
+                }
+                Err(error) => Err(CatalogError::External(format!(
+                    "Failed to get Glue partition: {error}"
+                ))),
+            };
+        }
+        let request = client
+            .get_partitions()
+            .set_catalog_id(self.catalog_id())
+            .database_name(database_name)
+            .table_name(table)
+            .exclude_column_schema(true);
+        let mut pages = request
+            .clone()
+            .set_expression(expression.clone())
+            .into_paginator()
+            .send();
+        let mut partitions = Vec::new();
+        let mut first_page = true;
+        while let Some(page) = pages.next().await {
+            let page = match page {
+                // Glue can reject a syntactically simple key, e.g. a reserved word.
+                // Only retry the first page so previously returned rows cannot repeat.
+                Err(e)
+                    if first_page
+                        && expression.is_some()
+                        && e.as_service_error()
+                            .is_some_and(|e| e.is_invalid_input_exception()) =>
+                {
+                    first_page = false;
+                    pages = request.clone().into_paginator().send();
+                    continue;
+                }
+                Err(e) => {
+                    return Err(CatalogError::External(format!(
+                        "Failed to list Glue partitions: {e}"
+                    )));
+                }
+                Ok(page) => page,
+            };
+            first_page = false;
+            for partition in page.partitions.unwrap_or_default() {
+                if partition.values().len() != partition_values.len() {
+                    return Err(CatalogError::InvalidArgument(
+                        "Glue partition value count does not match its columns".into(),
+                    ));
+                }
+                if partition_values
+                    .iter()
+                    .zip(partition.values())
+                    .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
+                {
+                    partitions.push(project(partition).await?);
+                }
+            }
+        }
+        Ok(partitions)
+    }
+
     pub(super) async fn fetch_table(
         &self,
         database: &Namespace,
@@ -576,7 +667,7 @@ impl GlueCatalogProvider {
             let type_str = pk.r#type().filter(|s| !s.is_empty()).unwrap_or("string");
             let data_type = glue_type_to_arrow(type_str)?;
             columns.push(TableColumnStatus {
-                metadata: Default::default(),
+                metadata: sail_catalog::data_type::hive::partition_column_metadata(type_str),
                 name: pk.name().to_string(),
                 data_type,
                 nullable: true,
@@ -1272,6 +1363,43 @@ fn spark_table_format(table: &Table) -> Option<SparkTableFormat> {
         provider: canonical_file_format(&table_provider_format(table.parameters())?),
         placeholder: lazy_simple_placeholder(table.storage_descriptor()),
     })
+}
+
+/// Glue compares typed keys using its own coercions. Push only simple string
+/// equalities and always recheck the original registered values locally.
+fn partition_filter_expression(
+    columns: &[arrow::datatypes::Field],
+    values: &[Option<String>],
+) -> Option<String> {
+    use sail_catalog::data_type::hive::CHAR_VARCHAR_TYPE_STRING;
+    use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
+
+    const MAX_EXPRESSION_LENGTH: usize = 2048;
+    let mut expression = String::new();
+    for (column, value) in columns.iter().zip(values) {
+        let Some(value) = value else { continue };
+        let name = column.name();
+        if !column.data_type().is_string()
+            || column.metadata().contains_key(CHAR_VARCHAR_TYPE_STRING)
+            || !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || value == DEFAULT_PARTITION_NAME
+            || value.is_empty()
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        {
+            continue;
+        }
+        let separator = if expression.is_empty() { "" } else { " AND " };
+        if expression.len() + separator.len() + name.len() + value.len() + 5
+            <= MAX_EXPRESSION_LENGTH
+        {
+            expression.push_str(separator);
+            expression.push_str(&format!("{name} = '{value}'"));
+        }
+    }
+    (!expression.is_empty()).then_some(expression)
 }
 
 fn registered_file_partition(
@@ -2499,6 +2627,24 @@ impl CatalogProvider for GlueCatalogProvider {
         true
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_columns: &[arrow::datatypes::Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        if partition_values.is_empty() {
+            return Ok(None);
+        }
+        let expression = partition_filter_expression(partition_columns, partition_values);
+        self.list_matching_partitions(database, table, partition_values, expression, |partition| {
+            std::future::ready(Ok(partition.values.unwrap_or_default()))
+        })
+        .await
+        .map(Some)
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -2508,86 +2654,30 @@ impl CatalogProvider for GlueCatalogProvider {
         if partition_values.is_empty() {
             return Ok(None);
         }
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-        if let Some(values) = partition_values.iter().cloned().collect::<Option<Vec<_>>>() {
-            let response = client
-                .get_partition()
-                .set_catalog_id(self.catalog_id())
-                .database_name(database_name)
-                .table_name(table)
-                .set_partition_values(Some(values))
-                .send()
-                .await;
-            return match response {
-                Ok(page) => {
-                    let partition = page.partition.ok_or_else(|| {
-                        CatalogError::External("Empty Glue partition response".into())
-                    })?;
-                    let spark_table =
-                        if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
-                            let glue_table = self.fetch_table(database, table).await?;
-                            spark_table_format(&glue_table)
-                        } else {
-                            None
-                        };
-                    let registered = registered_file_partition(partition, spark_table.as_ref());
-                    Ok(Some(vec![registered]))
-                }
-                Err(error)
-                    if error
-                        .as_service_error()
-                        .is_some_and(|e| e.is_entity_not_found_exception()) =>
-                {
-                    Ok(Some(vec![]))
-                }
-                Err(error) => Err(CatalogError::External(format!(
-                    "Failed to get Glue partition: {error}"
-                ))),
-            };
-        }
-        let mut pages = client
-            .get_partitions()
-            .set_catalog_id(self.catalog_id())
-            .database_name(database_name)
-            .table_name(table)
-            .exclude_column_schema(true)
-            .into_paginator()
-            .send();
-        let mut partitions = Vec::new();
-        let mut cached_spark_table = None;
-        while let Some(page) =
-            pages.next().await.transpose().map_err(|e| {
-                CatalogError::External(format!("Failed to list Glue partitions: {e}"))
-            })?
-        {
-            for partition in page.partitions.unwrap_or_default() {
-                if partition.values().len() != partition_values.len() {
-                    return Err(CatalogError::InvalidArgument(
-                        "Glue partition value count does not match its columns".into(),
-                    ));
-                }
-                if partition_values
-                    .iter()
-                    .zip(partition.values())
-                    .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
-                {
-                    let spark_table =
-                        if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
-                            if cached_spark_table.is_none() {
+        let cached_spark_table = &OnceCell::new();
+        self.list_matching_partitions(
+            database,
+            table,
+            partition_values,
+            None,
+            |partition| async move {
+                let spark_table =
+                    if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
+                        cached_spark_table
+                            .get_or_try_init(|| async {
                                 let glue_table = self.fetch_table(database, table).await?;
-                                cached_spark_table = Some(spark_table_format(&glue_table));
-                            }
-                            cached_spark_table.as_ref().and_then(Option::as_ref)
-                        } else {
-                            None
-                        };
-                    let registered = registered_file_partition(partition, spark_table);
-                    partitions.push(registered);
-                }
-            }
-        }
-        Ok(Some(partitions))
+                                Ok::<_, CatalogError>(spark_table_format(&glue_table))
+                            })
+                            .await?
+                            .as_ref()
+                    } else {
+                        None
+                    };
+                Ok(registered_file_partition(partition, spark_table))
+            },
+        )
+        .await
+        .map(Some)
     }
 
     async fn create_file_partitions(

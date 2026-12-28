@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
@@ -319,6 +319,18 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .list_file_partitions(&database, &table, partition_values)
+            .await
+    }
+
+    pub async fn list_file_partition_values<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .list_file_partition_values(&database, &table, partition_columns, partition_values)
             .await
     }
 
