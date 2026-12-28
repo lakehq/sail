@@ -2308,3 +2308,57 @@ def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
     # The filter must not keep the scan from decoding only the accessed leaf.
     assert "get_field(s@" in projection, plan
     assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), plan
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Inspects Sail EXPLAIN ANALYZE Parquet page-index metrics")
+def test_parquet_multi_row_group_page_index_cached_across_opens(spark, tmp_path):
+    """Multi-row-group predicated scans cache the page index once instead of re-reading it per row group."""
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "multi_rg_page_index.parquet"
+    num_rgs = 16
+    rows_per_rg = 4_000
+    k_vals = list(range(rows_per_rg))
+    cols = {"k": pa.array(k_vals, type=pa.int64())}
+    for idx in range(6):
+        cols[f"s{idx}"] = pa.array([f"val_{idx}_{i:05d}" for i in range(rows_per_rg)], type=pa.string())
+    schema = pa.schema([(name, arr.type) for name, arr in cols.items()])
+    batch = pa.RecordBatch.from_pydict(cols, schema=schema)
+    with pq.ParquetWriter(
+        str(path),
+        schema,
+        compression="snappy",
+        write_statistics=True,
+        write_page_index=True,
+        data_page_size=8 * 1024,
+        use_dictionary=False,
+    ) as writer:
+        for _ in range(num_rgs):
+            writer.write_batch(batch)
+
+    def parse_bytes(metric_str: str) -> float:
+        value, unit = metric_str.strip().split()
+        scale = {"B": 1.0, "KB": 1024.0, "MB": 1024.0**2, "GB": 1024.0**3}[unit]
+        return float(value) * scale
+
+    escaped = escape_sql_identifier(str(path))
+    # Unpredicated scan succeeds without loading page indexes.
+    assert spark.sql(f"SELECT count(*) FROM parquet.`{escaped}`").collect()[0][0] == num_rgs * rows_per_rg  # noqa: S608
+
+    # Predicated scans prune pages across all row groups and keep bytes_scanned bounded
+    # (far below num_rgs * page_index_span).
+    explain_sql = f"EXPLAIN ANALYZE SELECT count(k) FROM parquet.`{escaped}` WHERE k = 42"  # noqa: S608
+    scanned = []
+    for _ in range(2):
+        plan = "\n".join(row[0] for row in spark.sql(explain_sql).collect())
+        matches = re.findall(r"bytes_scanned=([^,\]]+)", plan)
+        assert matches, plan
+        scanned.append(sum(parse_bytes(m) for m in matches))
+        pruned = re.findall(r"page_index_rows_pruned=(\d+)", plan)
+        assert pruned, plan
+        assert any(int(p) > 0 for p in pruned), plan
+
+    assert scanned[0] < 256 * 1024, f"expected cached page index with bounded bytes_scanned, got {scanned}"
+    assert scanned[1] == scanned[0], f"expected stable warm bytes_scanned, got {scanned}"
+    assert spark.sql(f"SELECT count(k) FROM parquet.`{escaped}` WHERE k = 42").collect()[0][0] == num_rgs  # noqa: S608
+    assert spark.read.option("enable_page_index", "false").parquet(str(path)).where("k = 42").count() == num_rgs

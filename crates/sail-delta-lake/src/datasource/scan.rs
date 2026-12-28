@@ -26,7 +26,9 @@ use datafusion::datasource::table_schema::TableSchema;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use object_store::path::Path;
 use parquet::arrow::RowNumber;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
+use sail_cache::scope::{
+    PageIndexCacheMode, ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher,
+};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
@@ -542,6 +544,7 @@ pub async fn build_file_scan_config(
     let metadata_fetcher =
         ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
             .with_immutable_files(true);
+    let has_predicate = params.pushdown_filter.is_some() && config.enable_parquet_pushdown;
     let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
         ScopedParquetFileReaderFactory::new(
             Arc::clone(&store),
@@ -549,7 +552,11 @@ pub async fn build_file_scan_config(
             session,
             metadata_cache,
         )
-        .with_immutable_files(true),
+        .with_immutable_files(true)
+        .with_page_index_mode(PageIndexCacheMode::for_scan(
+            parquet_options.global.enable_page_index,
+            has_predicate,
+        )),
     );
     let reader_factory: Arc<dyn ParquetFileReaderFactory> =
         if sail_data_source::formats::parquet::schema_contains_float_or_variant(

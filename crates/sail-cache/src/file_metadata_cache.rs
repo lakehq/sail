@@ -34,7 +34,9 @@ impl MokaFileMetadataCache {
             );
             builder = builder
                 .weigher(|_key: &Path, entry: &CachedFileMetadataEntry| -> u32 {
-                    entry.file_metadata.memory_size() as u32
+                    u32::try_from(entry.file_metadata.memory_size())
+                        .unwrap_or(u32::MAX)
+                        .max(1)
                 })
                 .max_capacity(size_limit);
         } else {
@@ -55,6 +57,9 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
     }
 
     fn put(&self, key: &Path, value: CachedFileMetadataEntry) -> Option<CachedFileMetadataEntry> {
+        if self.size_limit == Some(0) {
+            return None;
+        }
         let previous = self.metadata.get(key);
         self.metadata.insert(key.clone(), value);
         previous
@@ -194,5 +199,52 @@ mod tests {
         cache.remove(&object_meta.location);
         assert!(cache.get(&object_meta.location).is_none());
         assert!(!cache.contains_key(&object_meta.location));
+    }
+
+    #[test]
+    fn test_file_metadata_cache_upgrade_eviction_and_zero_limit() {
+        let meta = |name: &str| ObjectMeta {
+            location: Path::from(name),
+            last_modified: DateTime::parse_from_rfc3339("2025-07-29T12:12:12+00:00")
+                .unwrap()
+                .into(),
+            size: 1024,
+            e_tag: None,
+            version: None,
+        };
+        let entry = |name: &str, bytes: usize| {
+            CachedFileMetadataEntry::new(
+                meta(name),
+                Arc::new(TestFileMetadata {
+                    metadata: "x".repeat(bytes),
+                }),
+            )
+        };
+
+        // Zero-capacity cache (CacheType::None) stores nothing.
+        let disabled = MokaFileMetadataCache::new(None, Some(0));
+        assert!(disabled.put(&Path::from("a"), entry("a", 16)).is_none());
+        disabled.metadata.run_pending_tasks();
+        assert!(disabled.get(&Path::from("a")).is_none());
+        assert_eq!(disabled.len(), 0);
+
+        // Upgrading an existing entry updates its Moka weight and evicts older entries
+        // when the upgraded entry pushes total weight above `size_limit`.
+        let cache = MokaFileMetadataCache::new(None, Some(100));
+        let path_a = Path::from("a");
+        let path_b = Path::from("b");
+        cache.put(&path_a, entry("a", 40));
+        cache.put(&path_b, entry("b", 40));
+        cache.metadata.run_pending_tasks();
+        assert!(cache.contains_key(&path_a));
+        assert!(cache.contains_key(&path_b));
+        assert_eq!(cache.metadata.weighted_size(), 80);
+
+        // Upgrade `b` from 40 bytes (footer-only) to 80 bytes (footer + page index).
+        cache.put(&path_b, entry("b", 80));
+        cache.metadata.run_pending_tasks();
+        assert!(cache.metadata.weighted_size() <= 100);
+        assert!(cache.get(&path_b).is_some());
+        assert!(cache.get(&path_a).is_none());
     }
 }

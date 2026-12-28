@@ -30,7 +30,9 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::schema::types::Type as ParquetType;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata};
+use sail_cache::scope::{
+    PageIndexCacheMode, ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata,
+};
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
@@ -727,14 +729,22 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         let mut parquet_options = TableParquetOptions::default();
         parquet_options.global.metadata_size_hint = metadata_size_hint;
         parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
-        let mut source =
-            with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
-                    Arc::clone(&store),
-                    &object_store_url,
-                    ctx.session(),
-                    metadata_cache,
-                )));
+        let mut source = with_parquet_options(
+            ParquetSource::new(table_schema.clone()),
+            parquet_options.clone(),
+        )
+        .with_parquet_file_reader_factory(Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                &object_store_url,
+                ctx.session(),
+                metadata_cache,
+            )
+            .with_page_index_mode(PageIndexCacheMode::for_scan(
+                parquet_options.global.enable_page_index,
+                options.parquet_predicate.is_some(),
+            )),
+        ));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }

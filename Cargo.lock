@@ -6999,6 +6999,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-object-store",
  "thiserror",
+ "tokio",
  "url",
 ]
 
@@ -7742,6 +7743,7 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-proto",
  "log",
+ "sail-cache",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
