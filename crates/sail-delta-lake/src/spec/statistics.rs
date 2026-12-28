@@ -597,7 +597,11 @@ impl<'s> BaseStatsSelector<'_, 's> {
     }
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L514-L623
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L514-L623
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L909
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
 pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
     let Some(value) = metadata
         .configuration()
@@ -625,7 +629,6 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 "Empty column in delta.dataSkippingStatsColumns",
             ));
         }
-        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L909
         // Only struct fields use the case-insensitive resolver. Collection
         // accessors are literal path components, even when backtick quoted.
         let mut after_collection = 0;
@@ -676,7 +679,6 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 }
             };
         }
-        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
         // After case-insensitive resolution, Delta's transformSchema visits
         // only exact struct field paths for both type and duplicate checks.
         if !exact || after_collection == column.len() {
@@ -706,6 +708,7 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn base_stats_schema(
     schema: &StructType,
@@ -774,7 +777,9 @@ fn physical_path_eq_ref(left: &[&str], right: &[String]) -> bool {
             .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L719-L761
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L719-L761
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
     let Some(selected) = column_names
         .iter()
@@ -789,6 +794,7 @@ fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> b
         name.len() > selected.len() && column_path_starts_with(name.path(), selected.path(), true)
     })
 }
+// SPDX-SnippetEnd
 
 pub fn column_path_starts_with<A: AsRef<str>>(
     column_path: &[A],

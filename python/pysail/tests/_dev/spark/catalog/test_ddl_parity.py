@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/CreateTableLikeExec.scala
-# [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/ShowCreateTableExec.scala
-# [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/DropTableExec.scala
-# [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/test/scala/org/apache/spark/sql/execution/command/ShowCreateTableSuiteBase.scala
-# [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/test/scala/org/apache/spark/sql/execution/command/TruncateTableSuiteBase.scala
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCreateTableLikeSuite.scala
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/TruncateTableSuite.scala
-# [CREDIT]: https://github.com/apache/iceberg/blob/2234c549de60ae6bb9cf6f319dff0f6f94df76e3/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/TestRestDropPurgeTable.java
+# SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/CreateTableLikeExec.scala
+# SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/ShowCreateTableExec.scala
+# SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/v2/DropTableExec.scala
+# SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/test/scala/org/apache/spark/sql/execution/command/ShowCreateTableSuiteBase.scala
+# SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/core/src/test/scala/org/apache/spark/sql/execution/command/TruncateTableSuiteBase.scala
+# SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCreateTableLikeSuite.scala
+# SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/TruncateTableSuite.scala
+# SPDX-FileComment: Credit: https://github.com/apache/iceberg/blob/2234c549de60ae6bb9cf6f319dff0f6f94df76e3/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/TestRestDropPurgeTable.java
 
 # ruff: noqa: S608
 """SQL DDL parity tests for CREATE TABLE LIKE, SHOW CREATE TABLE, TRUNCATE PARTITION, and DROP PURGE."""

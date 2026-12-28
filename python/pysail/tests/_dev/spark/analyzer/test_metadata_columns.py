@@ -236,7 +236,9 @@ def test_metadata_in_refreshed_view(spark, lake_table):
         spark.sql("DROP VIEW IF EXISTS metadata_view").collect()
 
 
-# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/source/TestSparkMetadataColumns.java#L277-L294
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/source/TestSparkMetadataColumns.java#L277-L294
 def test_iceberg_reserved_metadata_name(spark, tmp_path):
     path = escape_sql_string_literal(str(tmp_path / "data"))
     spark.sql(
@@ -248,6 +250,9 @@ def test_iceberg_reserved_metadata_name(spark, tmp_path):
             spark.sql("SELECT * FROM iceberg_collision").collect()
     finally:
         spark.sql("DROP TABLE IF EXISTS iceberg_collision").collect()
+
+
+# SPDX-SnippetEnd
 
 
 def test_metadata_and_lateral_aliases(spark, lake_table):
