@@ -5,11 +5,13 @@ import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 
 
+@pytest.mark.spark(version=">=4", reason="SparkSession.stop() releases the server session in PySpark 4+")
 def test_parquet_metadata_cache_metrics(tmp_path):
     # Keep the small footer cached. A single oversized footer should be rejected.
     small = tmp_path / "small.parquet"

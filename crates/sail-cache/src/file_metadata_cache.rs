@@ -9,6 +9,7 @@ use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
 use moka::notification::RemovalCause;
+use moka::ops::compute::{CompResult, Op};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::path::Path;
@@ -159,20 +160,57 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
         } else {
             0
         };
-        let previous = self.get(key);
-        self.metadata
-            .insert(key.clone(), MetadataEntry { value, bytes });
-        if self
-            .size_limit
-            .is_some_and(|limit| self.usage.bytes.load(Ordering::Relaxed) as u64 > limit)
-        {
-            self.metadata.run_pending_tasks();
+        let mut previous = None;
+        let mut replaced = false;
+        self.metadata.entry_by_ref(key).and_upsert_with(|current| {
+            if self.size_limit.is_some() {
+                // Never change an admitted entry's weight in place. A removal
+                // can otherwise subtract its new weight before Moka applies the
+                // update. A miss can still hide an expired or invalidated entry.
+                replaced = match current.as_ref() {
+                    Some(entry) if entry.value().bytes == bytes => true,
+                    _ => self.metadata.remove(key).is_some(),
+                };
+            }
+            previous = current.map(|entry| entry.into_value().value);
+            MetadataEntry { value, bytes }
+        });
+        if let Some(limit) = self.size_limit {
+            // Pending read and write records can still hold the old value.
+            if replaced {
+                self.metadata.run_pending_tasks();
+            }
+            // With a listener, Moka can time out mid-eviction. Keep draining
+            // while making progress, without waiting on concurrent writers.
+            let mut bytes = self.usage.bytes.load(Ordering::Relaxed) as u64;
+            while bytes > limit {
+                self.metadata.run_pending_tasks();
+                let remaining = self.usage.bytes.load(Ordering::Relaxed) as u64;
+                if remaining >= bytes {
+                    break;
+                }
+                bytes = remaining;
+            }
         }
         previous
     }
 
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        self.metadata.remove(key).map(|entry| entry.value)
+        // Serialize removals with upserts for this key.
+        let result = self
+            .metadata
+            .entry_by_ref(key)
+            .and_compute_with(|_| Op::Remove);
+        match result {
+            CompResult::Removed(entry) => {
+                // The pending removal itself retains the removed value.
+                if self.size_limit.is_some() {
+                    self.metadata.run_pending_tasks();
+                }
+                Some(entry.into_value().value)
+            }
+            _ => None,
+        }
     }
 
     fn contains_key(&self, key: &Path) -> bool {
@@ -295,6 +333,8 @@ mod tests {
         cache.put(&a, entry("a", "123"));
         cache.put(&a, entry("a", "1234"));
         assert_eq!(usage(), (4, 1));
+        // Pending records retain old values even after the listener runs.
+        assert_eq!(cache.metadata.weighted_size(), 4);
         cache.put(&b, entry("b", "56"));
         assert_eq!(usage(), (2, 1));
         assert!(!cache.contains_key(&a));
@@ -302,9 +342,65 @@ mod tests {
         cache.put(&b, entry("b", "oversized"));
         assert!(!cache.contains_key(&b));
         assert_eq!(usage(), (0, 0));
+        assert_eq!(cache.metadata.weighted_size(), 0);
         cache.put(&a, entry("a", "123"));
         cache.clear();
         assert_eq!(usage(), (0, 0));
+    }
+
+    #[test]
+    fn one_large_entry_evicts_many_small_entries() {
+        const LIMIT: usize = 100_000;
+        let cache = MokaFileMetadataCache::new(Some(1800), Some(LIMIT as u64));
+        let small = entry("small", "x");
+        for i in 0..LIMIT {
+            cache.put(&Path::from(i.to_string()), small.clone());
+        }
+
+        let key = Path::from("large");
+        cache.put(&key, entry("large", &"x".repeat(LIMIT)));
+        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), LIMIT as i64);
+        assert_eq!(cache.usage.entries.load(Ordering::Relaxed), 1);
+        assert!(cache.contains_key(&key));
+    }
+
+    #[test]
+    fn rejecting_an_entry_after_a_weight_change_preserves_capacity() {
+        let cache = MokaFileMetadataCache::new(None, Some(5));
+        let a = Path::from("a");
+        let b = Path::from("b");
+        let c = Path::from("c");
+        cache.put(&a, entry("a", "1"));
+        cache.put(&b, entry("b", "123"));
+        cache.metadata.run_pending_tasks();
+
+        cache.put(&a, entry("a", "12"));
+        cache.put(&a, entry("a", "oversized"));
+        cache.put(&c, entry("c", "123"));
+        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), 3);
+        assert!(!cache.contains_key(&b));
+        assert!(cache.contains_key(&c));
+    }
+
+    #[test]
+    fn refreshing_an_expired_entry_preserves_capacity() {
+        let cache = MokaFileMetadataCache::new(Some(1800), Some(10));
+        let a = Path::from("a");
+        let b = Path::from("b");
+        let c = Path::from("c");
+        cache.put(&a, entry("a", "1"));
+        cache.metadata.run_pending_tasks();
+
+        // As with TTL expiry, the old value is hidden but still admitted.
+        cache.metadata.invalidate_all();
+        cache.put(&b, entry("b", "1234"));
+        assert!(cache.put(&a, entry("a", "12345")).is_none());
+        cache.put(&a, entry("a", "123456"));
+        cache.put(&c, entry("c", "1234"));
+        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), 10);
+        assert!(!cache.contains_key(&b));
+        assert!(cache.contains_key(&a));
+        assert!(cache.contains_key(&c));
     }
 
     #[test]
