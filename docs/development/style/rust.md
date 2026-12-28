@@ -59,7 +59,6 @@ This page documents implicit Rust coding conventions followed across the reposit
 ## Error Handling
 
 - Give each crate that owns a domain boundary its own `#[derive(Debug, thiserror::Error)]` enum named <code><SyntaxText raw="<Domain>'Error'" /></code> and result alias <code><SyntaxText raw="<Domain>'Result<T>'" /></code> in `src/error.rs` so errors from different layers can be imported together without colliding.
-  See `crates/sail-common/src/error.rs` and `crates/sail-spark-connect/src/error.rs` for examples.
 - Use lowercase prefixes for internal error messages, such as `"missing argument: {0}"`, `"invalid argument: {0}"`, `"not supported: {0}"`, and `"internal error: {0}"`.
   Provide `impl Into<String>` helper constructors such as `missing`, `invalid`, `unsupported`, `internal`, and `todo`.
 - Use `#[from]` to wrap external error types such as `DataFusionError`, `ArrowError`, `std::io::Error`, and `tonic::Status`.
@@ -77,7 +76,7 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Use `educe::Educe` when only selected fields need custom derive behavior rather than writing full manual trait implementations.
 - Annotate public <code><SyntaxText raw="<Name>'Options'" /></code> structs with `#[readonly::make]` so callers can read fields directly while mutations stay encapsulated in builder methods inside the defining module.
 - Use `#[async_trait::async_trait]` only for object-safe (`dyn`) async traits such as `CatalogProvider`, `TableProvider`, and `DataSource`.
-  Use native <code><SyntaxText raw="'impl Future<Output = '<type>'> + Send'" /></code> return types for non-`dyn` generic traits such as `Actor` and `Mailbox` in `crates/sail-common/src/actor.rs`.
+  Use native <code><SyntaxText raw="'impl Future<Output = '<type>'> + Send'" /></code> return types for non-`dyn` generic traits such as `Actor` and `Mailbox`.
 - Seal public traits that should not be implemented outside the defining crate with a private `Sealed` supertrait.
 - Replace repetitive unit structs, uniform newtype wrappers, or Arrow primitive-type dispatch with a parameterized struct or a small module-local `macro_rules!` macro when doing so removes boilerplate cleanly.
 - Define string identifiers or constants shared across multiple crates in a common crate instead of duplicating literals.
@@ -90,7 +89,7 @@ This page documents implicit Rust coding conventions followed across the reposit
   Construct errors with `plan_err!`, `exec_err!`, `internal_err!`, `not_impl_err!`, and their `*_datafusion_err!` counterparts.
 - Wrap structured custom errors that must cross a DataFusion or RPC boundary in `DataFusionError::External(Box::new(...))`.
 - Attach and look up Sail services through `SessionExtension` and `SessionExtensionAccessor::extension` in `crates/sail-common-datafusion/src/extension.rs`.
-- Use `educe::Educe` to skip `DFSchemaRef` fields when deriving `PartialOrd` on custom logical plan nodes, as in `crates/sail-logical-plan/src/merge.rs`.
+- Use `educe::Educe` to skip `DFSchemaRef` fields when deriving `PartialOrd` on custom logical plan nodes.
 
 ### Distributed Execution
 
