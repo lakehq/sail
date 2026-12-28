@@ -1148,13 +1148,13 @@ impl WriteCommit {
             let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 probe_error,
                 error,
                 "the files of the write could not be published",
@@ -1169,16 +1169,16 @@ impl WriteCommit {
             }
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 None,
                 error,
-                "the table replacement failed",
+                "the table registration failed",
                 "the newly published files could not be removed",
             )
             .await);
@@ -1430,23 +1430,31 @@ enum CatalogPublishOutcome {
 #[expect(clippy::too_many_arguments)]
 async fn rollback_catalog_publish(
     table_store: &Arc<dyn ObjectStore>,
-    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    prepared: &PreparedCatalogCommit,
     context: &TaskContext,
-    destinations: &[(ObjectStoreUrl, Path)],
     published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
     moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
     success_file: &Path,
-    had_success_file: bool,
     probe_error: Option<DataFusionError>,
     error: DataFusionError,
     failure_context: &str,
     rollback_context: &str,
 ) -> DataFusionError {
-    let deleted = delete_objects_by_store(stores, context, published).await;
-    let restored_aside =
-        restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
+    let deleted = delete_objects_by_store(&prepared.stores, context, published).await;
+    prepared
+        .cleanup_rolled_back_partitions(table_store_url, table_path)
+        .await;
+    let restored_aside = restore_moved_aside_by_store(
+        &prepared.stores,
+        context,
+        &prepared.destinations,
+        moved_aside,
+    )
+    .await;
     let combined = combine_rollback_errors(deleted, restored_aside, probe_error);
-    let restored = match (combined, had_success_file) {
+    let restored = match (combined, prepared.has_success_file) {
         (Ok(()), true) => table_store
             .put(success_file, PutPayload::default())
             .await

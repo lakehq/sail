@@ -16,10 +16,10 @@ use sail_common_datafusion::catalog::TableStatus;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::data_type::arrow_to_glue_type;
-use crate::{GlueCatalogProvider, no_retry_config};
+use crate::{GlueCatalogProvider, classify_definitive_mutation_error, no_retry_config};
 
 enum HiveCreateOutcome {
-    Created { is_replace: bool },
+    Created,
     Replaced,
     AlreadyExists,
 }
@@ -54,6 +54,17 @@ pub(crate) async fn create_hive_table(
 ) -> CatalogResult<TableStatus> {
     let database_name = GlueCatalogProvider::database_name(database)?;
 
+    // Deferred IF NOT EXISTS is resolved to a strict create before publication.
+    // A remaining CreateIfNotExists is an eager write precondition (e.g. append).
+    let deferred = options.is_write_precondition
+        && !options.mode.ignore_if_exists()
+        && is_deferred_hive_format(&options.format)
+        && (options.mode.is_replace()
+            || !provider.vended_credentials_enabled()
+            || !options
+                .location
+                .as_deref()
+                .is_some_and(crate::lake_formation::is_s3_location));
     let ValidatedHiveOptions {
         columns,
         comment,
@@ -87,6 +98,8 @@ pub(crate) async fn create_hive_table(
         is_external,
     )?;
 
+    let expected_partitioned_table =
+        (deferred && !partition_by.is_empty()).then(|| table_input.clone());
     let catalog_id = provider.catalog_id();
     let client = client.clone();
     let db_name = database_name.clone();
@@ -136,12 +149,12 @@ pub(crate) async fn create_hive_table(
 
         let create_request = client
             .create_table()
-            .set_catalog_id(catalog_id.clone())
+            .set_catalog_id(catalog_id)
             .database_name(&db_name)
             .table_input(table_input);
-        let result = if mode.is_replace() {
-            // Disable SDK retries during replace so a lost response after server-side creation
-            // enters readback confirmation instead of retrying into AlreadyExistsException.
+        let result = if deferred {
+            // An SDK retry after a lost response can turn a successful create into
+            // AlreadyExists and cause the file commit to roll back published data.
             create_request
                 .customize()
                 .config_override(no_retry_config())
@@ -152,57 +165,45 @@ pub(crate) async fn create_hive_table(
         };
 
         match result {
-            Ok(_) => Ok(HiveCreateOutcome::Created {
-                is_replace: mode.is_replace(),
-            }),
-            Err(sdk_err) => {
-                let err_detail = DisplayErrorContext(&sdk_err).to_string();
-                let service_err = sdk_err.as_service_error();
-                if service_err.is_some_and(|e| e.is_already_exists_exception()) {
-                    if if_not_exists {
-                        Ok(HiveCreateOutcome::AlreadyExists)
-                    } else {
-                        Err(CatalogError::AlreadyExists(
-                            CatalogObject::Table,
-                            table_name,
-                        ))
-                    }
-                } else if mode.is_replace()
-                    && !service_err.is_some_and(|e| {
-                        e.is_invalid_input_exception()
-                            || e.is_entity_not_found_exception()
-                            || e.code() == Some("AccessDeniedException")
-                    })
-                {
-                    let readback = client
-                        .get_table()
-                        .set_catalog_id(catalog_id)
-                        .database_name(&db_name)
-                        .name(&table_name)
-                        .send()
-                        .await;
-                    if let Err(readback_err) = readback
-                        && readback_err
-                            .as_service_error()
-                            .is_some_and(|e| e.is_entity_not_found_exception())
-                    {
-                        Err(CatalogError::External(format!(
-                            "Failed to create table: {err_detail}"
-                        )))
-                    } else {
-                        Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm Glue table creation during replace for '{db_name}.{table_name}': {err_detail}"
-                            )
-                            .into(),
-                        ))
-                    }
+            Ok(_) => Ok(HiveCreateOutcome::Created),
+            Err(err) if deferred => {
+                // A create can still complete after a connection loss, even if a
+                // subsequent GetTable returns EntityNotFound. Keep published files.
+                Err(classify_definitive_mutation_error(
+                    &err,
+                    CatalogObject::Database,
+                    &db_name,
+                    &table_name,
+                    "Failed to create table",
+                )
+                .unwrap_or_else(|| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Could not confirm Glue table creation for '{db_name}.{table_name}': {}",
+                            DisplayErrorContext(&err)
+                        )
+                        .into(),
+                    )
+                }))
+            }
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_already_exists_exception()) =>
+            {
+                if if_not_exists {
+                    Ok(HiveCreateOutcome::AlreadyExists)
                 } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to create table: {err_detail}"
-                    )))
+                    Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        table_name,
+                    ))
                 }
             }
+            Err(err) => Err(CatalogError::External(format!(
+                "Failed to create table: {}",
+                DisplayErrorContext(&err)
+            ))),
         }
     })
     .await
@@ -218,38 +219,79 @@ pub(crate) async fn create_hive_table(
                 .into(),
             )
         }),
-        HiveCreateOutcome::Created { is_replace: true } => {
-            provider.get_table(database, table).await.map_err(|e| {
+        HiveCreateOutcome::Created if deferred => {
+            let lookup = if let Some(expected) = expected_partitioned_table {
+                lookup_partitioned_create(provider, database, table, &expected, format_info).await
+            } else {
+                provider.get_table(database, table).await
+            };
+            lookup.map_err(|e| {
                 CatalogError::CommitStateUnknown(
                     format!(
-                        "Glue table '{database_name}.{table}' was created during replace, \
+                        "Glue table '{database_name}.{table}' was created, \
                         but post-creation lookup failed: {e}"
                     )
                     .into(),
                 )
             })
         }
-        HiveCreateOutcome::Created { is_replace: false } | HiveCreateOutcome::AlreadyExists => {
+        HiveCreateOutcome::Created | HiveCreateOutcome::AlreadyExists => {
             provider.get_table(database, table).await
         }
     }
 }
 
-fn partition_keys_changed(
+async fn lookup_partitioned_create(
+    provider: &GlueCatalogProvider,
+    database: &Namespace,
+    table: &str,
+    expected: &TableInput,
+    format: HiveCatalogFormat,
+) -> CatalogResult<TableStatus> {
+    // Retry the read once without replaying CreateTable. A failed lookup would
+    // skip partition registration and leave the published files invisible.
+    let resolution = crate::lake_formation::next_resolution();
+    let actual = match provider.fetch_table(database, table).await {
+        Ok(actual) => actual,
+        Err(_) => provider.fetch_table(database, table).await?,
+    };
+    // Another writer may have replaced the table before either read.
+    let matches = expected
+        .storage_descriptor()
+        .zip(actual.storage_descriptor())
+        .is_some_and(|(planned, stored)| {
+            expected.table_type() == actual.table_type()
+                && planned.location() == crate::provider::raw_table_location(&actual)
+                && HiveCatalogFormat::from_format(&crate::provider::table_format(&actual)).ok()
+                    == Some(format)
+                && !columns_changed(planned.columns(), stored.columns())
+                && !columns_changed(expected.partition_keys(), actual.partition_keys())
+        });
+    if !matches {
+        return Err(CatalogError::Conflict(format!(
+            "Glue table '{table}' changed before partition registration"
+        )));
+    }
+    provider
+        .resolved_table_status(database, &actual, resolution)
+        .await
+}
+
+fn columns_changed(
     existing: &[aws_sdk_glue::types::Column],
     new: &[aws_sdk_glue::types::Column],
 ) -> bool {
     existing.len() != new.len()
-        || existing.iter().zip(new.iter()).any(|(old_pk, new_pk)| {
-            let old_type = old_pk
+        || existing.iter().zip(new.iter()).any(|(old_col, new_col)| {
+            let old_type = old_col
                 .r#type()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("string");
-            let new_type = new_pk
+            let new_type = new_col
                 .r#type()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("string");
-            !old_pk.name().eq_ignore_ascii_case(new_pk.name())
+            !old_col.name().eq_ignore_ascii_case(new_col.name())
                 || !old_type.eq_ignore_ascii_case(new_type)
         })
 }
@@ -302,7 +344,7 @@ async fn replace_existing_hive_table(
         ));
     }
     let existing_format = crate::provider::table_format(existing_table);
-    if !is_deferred_hive_replace_format(&existing_format) {
+    if !is_deferred_hive_format(&existing_format) {
         return Err(CatalogError::NotSupported(format!(
             "replacing existing '{existing_format}' table in AWS Glue catalog"
         )));
@@ -320,7 +362,7 @@ async fn replace_existing_hive_table(
     // replace API, so a concurrent table replace racing with pre-drop cannot be rolled
     // back safely and is reported as CommitStateUnknown.
     let mut pre_dropped_partitions: Vec<Partition> = Vec::new();
-    if partition_keys_changed(
+    if columns_changed(
         existing_table.partition_keys(),
         table_input.partition_keys(),
     ) {
@@ -622,7 +664,7 @@ async fn restore_glue_partitions(
     Ok(())
 }
 
-fn is_deferred_hive_replace_format(format: &str) -> bool {
+fn is_deferred_hive_format(format: &str) -> bool {
     let normalized = format.trim().to_ascii_lowercase();
     !matches!(normalized.as_str(), "delta" | "iceberg")
         && HiveCatalogFormat::from_format(&normalized).is_ok()
@@ -633,7 +675,7 @@ pub(crate) fn validate_hive_create_table_options(
     options: &CreateTableOptions,
 ) -> CatalogResult<()> {
     if options.mode.is_replace()
-        && !(options.is_write_precondition && is_deferred_hive_replace_format(&options.format))
+        && !(options.is_write_precondition && is_deferred_hive_format(&options.format))
     {
         return Err(CatalogError::NotSupported(
             "AWS Glue catalog does not support REPLACE".to_string(),

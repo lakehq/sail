@@ -371,7 +371,7 @@ pub struct CatalogFileCommit {
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).
     pub static_partition: Vec<Option<String>>,
-    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    /// JSON-serialized `CreateTableOptions` when creating or replacing a Hive-style table on commit.
     pub replace_table_json: Option<String>,
     /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
     pub path_glob_filter: Option<String>,

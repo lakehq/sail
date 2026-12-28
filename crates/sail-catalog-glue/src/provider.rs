@@ -453,7 +453,7 @@ impl GlueCatalogProvider {
         fetch_glue_table(client, self.catalog_id(), &database_name, table).await
     }
 
-    async fn resolved_table_status(
+    pub(super) async fn resolved_table_status(
         &self,
         database: &Namespace,
         table: &Table,

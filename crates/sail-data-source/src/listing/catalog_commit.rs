@@ -63,13 +63,37 @@ pub(crate) struct PreparedCatalogCommit {
     pub old_files: BTreeMap<ObjectStoreUrl, Vec<Path>>,
     /// Whether `table_path/_SUCCESS` existed prior to a full overwrite.
     pub has_success_file: bool,
-    /// Deferred Hive-style table replacement to run after publishing and before deleting old files.
+    /// Hive-style table creation or replacement after publishing and before deleting old files.
     pub replace_table: Option<(Vec<String>, CreateTableOptions)>,
     /// New partitions to register in the catalog.
     pub to_create: Vec<CreateFilePartitionOptions>,
     /// Existing partitions to drop from the catalog.
     pub to_drop: Vec<Vec<String>>,
     pub catalog_table: Vec<String>,
+}
+
+impl PreparedCatalogCommit {
+    /// Empty partition directories left by a failed create block managed-location reuse.
+    pub(crate) async fn cleanup_rolled_back_partitions(
+        &self,
+        table_store_url: &ObjectStoreUrl,
+        table_path: &Path,
+    ) {
+        if table_store_url.as_str() == "file:///"
+            && let Some((_, options)) = &self.replace_table
+            && !options.mode.is_replace()
+            && !options.is_external
+            && !options.partition_by.is_empty()
+        {
+            remove_empty_local_dirs_for_paths(
+                &self.destinations,
+                table_store_url,
+                table_path,
+                false,
+            )
+            .await;
+        }
+    }
 }
 
 pub(crate) fn catalog_commit_cache_invalidation(
@@ -354,7 +378,7 @@ pub(crate) async fn prepare_catalog_commit(
             )?;
         }
         let create_options: CreateTableOptions = serde_json::from_str(replace_json)
-            .map_err(|e| exec_datafusion_err!("invalid table replacement options: {e}"))?;
+            .map_err(|e| exec_datafusion_err!("invalid table creation options: {e}"))?;
         let mut destinations = Vec::with_capacity(rel_files.len());
         let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
         let mut written_partitions: BTreeMap<Vec<String>, String> = BTreeMap::new();
@@ -1314,11 +1338,15 @@ async fn remove_empty_local_dirs_for_paths(
     destinations: &[(ObjectStoreUrl, Path)],
     store_url: &ObjectStoreUrl,
     root: &Path,
+    include_root: bool,
 ) {
     let local = object_store::local::LocalFileSystem::new();
     let store_id = canonical_store_identity(store_url);
     let prefix = format!("{}/", root.as_ref());
-    let mut dirs: Vec<&str> = vec![root.as_ref()];
+    let mut dirs = Vec::new();
+    if include_root {
+        dirs.push(root.as_ref());
+    }
     for (dest_store_url, dest_path) in destinations {
         if canonical_store_identity(dest_store_url) != store_id {
             continue;
@@ -1384,7 +1412,7 @@ pub(crate) async fn restore_moved_aside_by_store(
                 && is_local
                 && has_io_error_kind(err, std::io::ErrorKind::IsADirectory)
             {
-                remove_empty_local_dirs_for_paths(destinations, &store_url, &original).await;
+                remove_empty_local_dirs_for_paths(destinations, &store_url, &original, true).await;
                 outcome = store.rename(&aside, &original).await;
             }
             if let Err(err) = outcome {

@@ -12,6 +12,7 @@ import boto3
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.errors import PySparkException
 
 _PARTITION_OVERWRITE_MODE = "spark.sql.sources.partitionOverwriteMode"
 _GLUE_FORMAT_DEFAULTS: dict[str, tuple[str, str, str]] = {
@@ -237,6 +238,71 @@ def test_multi_column_partition_order_differs_from_schema_order(spark, moto_endp
         spark.sql(f"INSERT OVERWRITE {table} PARTITION (p2='a', p1) VALUES ('v3', 3)")
         assert _partition_values(glue, name) == {("a", "3"), ("b", "2")}
         assert sorted(spark.table(table).collect()) == [("v2", "b", 2), ("v3", "a", 3)]
+
+
+@pytest.mark.parametrize(
+    ("clause", "partitioning"), [("", ""), ("IF NOT EXISTS", "PARTITIONED BY (sensor)")], ids=["plain", "if_not_exists"]
+)
+def test_ctas_registers_only_after_success(spark, moto_endpoint, tmp_path, clause, partitioning):
+    glue = _glue_client(moto_endpoint)
+    name = "ctas_readings"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+    source = tmp_path / "readings.parquet"
+    pq.write_table(pa.table({"sensor": ["a", "b", "a"], "raw": ["12", "missing", "7"]}), source)
+    create = f"CREATE TABLE {clause} {table} USING parquet {partitioning} LOCATION '{root.as_uri()}' AS"
+    with _drop_table_after(spark, table), _spark_conf(spark, "spark.sql.ansi.enabled", "true"):
+        with pytest.raises(PySparkException, match="Cannot cast string 'missing'"):
+            spark.sql(f"{create} SELECT CAST(raw AS INT) AS reading, sensor FROM parquet.`{source.as_uri()}`")
+        with pytest.raises(glue.exceptions.EntityNotFoundException):
+            glue.get_table(DatabaseName="test_db", Name=name)
+        assert not list(root.rglob("*.parquet"))
+
+        root.mkdir(exist_ok=True)
+        spark.sql(f"{create} SELECT TRY_CAST(raw AS INT) AS reading, sensor FROM parquet.`{source.as_uri()}`")
+        stored = glue.get_table(DatabaseName="test_db", Name=name)["Table"]
+        assert stored["StorageDescriptor"]["Location"].rstrip("/") == root.as_uri()
+        if partitioning:
+            assert _partition_values(glue, name) == {("a",), ("b",)}
+        assert spark.table(table).orderBy("sensor", "reading").collect() == [(7, "a"), (12, "a"), (None, "b")]
+
+
+@pytest.mark.parametrize("kind", ["TABLE", "VIEW"])
+def test_ctas_checks_existing_name_before_writing(spark, tmp_path, kind):
+    table = "test_db.ctas_existing"
+    root = tmp_path / "unused"
+    if kind == "VIEW":
+        spark.sql(f"CREATE VIEW {table} AS SELECT 1 AS id")
+    else:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING parquet LOCATION '{(tmp_path / 'existing').as_uri()}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+    try:
+        target = f"{table} USING parquet LOCATION '{root.as_uri()}' AS SELECT id FROM range(3)"
+        with pytest.raises(PySparkException, match="already exists"):
+            spark.sql(f"CREATE TABLE {target}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target}")
+        assert not root.exists()
+        assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP {kind} {table}")
+
+
+def test_ctas_view_conflict_precedes_managed_location_check(spark, tmp_path):
+    spark.sql(f"CREATE DATABASE view_db LOCATION '{tmp_path.as_uri()}'")
+    try:
+        spark.sql("CREATE VIEW view_db.v AS SELECT 1 AS id")
+        sentinel = tmp_path / "v" / "sentinel"
+        sentinel.parent.mkdir(exist_ok=True)
+        sentinel.write_text("keep")
+        target = "view_db.v USING parquet AS SELECT id FROM range(3)"
+        with pytest.raises(PySparkException, match="View already exists"):
+            spark.sql(f"CREATE TABLE {target}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target}")
+        assert spark.table("view_db.v").collect() == [(1,)]
+        assert list(sentinel.parent.iterdir()) == [sentinel]
+        assert sentinel.read_text() == "keep"
+    finally:
+        spark.sql("DROP DATABASE view_db CASCADE")
 
 
 def test_ctas_and_save_as_table_modes(spark, moto_endpoint, tmp_path):
@@ -888,9 +954,10 @@ def test_spark_datasource_placeholder_location_uses_serde_path(spark, moto_endpo
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
-def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failure(moto_endpoint, tmp_path):
+def test_glue_proxy_concurrent_partition_conflict_and_post_commit_lookup_failure(moto_endpoint, tmp_path):
     import http.client
     import http.server
+    import json
     import threading
     from urllib.parse import urlsplit
 
@@ -904,11 +971,26 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
         "conflict_location": None,
         "conflict_serde": None,
         "conflict_params": None,
-        "fail_next_get_table_after_update": False,
-        "saw_update_table": False,
-        "fail_next_update_table_invalid": False,
+        "fail_lookup_after": None,
+        "fail_lookup": False,
+        "fail_lookup_once": False,
+        "reject_next": None,
+        "delayed_creates": None,
+        "replace_after_create": None,
         "recorded_ops": [],
     }
+
+    @contextmanager
+    def fail_lookup_after(operation, *, once=False):
+        with state_lock:
+            state["fail_lookup_after"] = operation
+            state["fail_lookup_once"] = once
+        try:
+            yield
+        finally:
+            with state_lock:
+                state["fail_lookup_after"] = None
+                state["fail_lookup"] = False
 
     class GlueFaultProxy(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -916,7 +998,7 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
             body = self.rfile.read(length)
             target = self.headers.get("X-Amz-Target", "")
             conflict_spec = None
-            inject_invalid_update = False
+            rejection = None
             inject_get_table_failure = False
             with state_lock:
                 recorded = state["recorded_ops"]
@@ -934,16 +1016,24 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                     state["conflict_serde"] = None
                     state["conflict_params"] = None
 
-                if target == "AWSGlue.UpdateTable" and state["fail_next_update_table_invalid"]:
-                    state["fail_next_update_table_invalid"] = False
-                    inject_invalid_update = True
+                delayed = state["delayed_creates"]
+                if target == "AWSGlue.CreateTable" and isinstance(delayed, list):
+                    delayed.append(json.loads(body))
+                    self.close_connection = True
+                    return
 
-                if (
-                    target == "AWSGlue.GetTable"
-                    and state["fail_next_get_table_after_update"]
-                    and state["saw_update_table"]
-                ):
-                    inject_get_table_failure = True
+                reject_next = state["reject_next"]
+                if isinstance(reject_next, tuple) and target == reject_next[0]:
+                    _, rejection = reject_next
+                    state["reject_next"] = None
+
+                if target == "AWSGlue.GetTable" and state["fail_lookup"]:
+                    if state["fail_lookup_once"]:
+                        # A 400 bypasses the SDK's automatic retries.
+                        state["fail_lookup"] = False
+                        rejection = "InvalidInputException"
+                    else:
+                        inject_get_table_failure = True
 
             if conflict_spec is not None:
                 table_name, conflict_loc, conflict_serde, conflict_params = conflict_spec
@@ -959,9 +1049,9 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                     PartitionInput=partition_input,
                 )
 
-            if inject_invalid_update:
-                payload = b'{"__type":"InvalidInputException","message":"injected invalid update"}'
-                self.send_response(400)
+            if rejection:
+                payload = json.dumps({"__type": rejection, "message": "injected invalid request"}).encode()
+                self.send_response(403 if rejection == "AccessDenied" else 400)
                 self.send_header("Content-Type", "application/x-amz-json-1.1")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -992,9 +1082,21 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
             finally:
                 conn.close()
 
-            if target == "AWSGlue.UpdateTable" and status == 200:
-                with state_lock:
-                    state["saw_update_table"] = True
+            with state_lock:
+                if target == state["fail_lookup_after"] and status == 200:
+                    state["fail_lookup"] = True
+                change = state["replace_after_create"]
+                if target == "AWSGlue.CreateTable" and status == 200 and change:
+                    state["replace_after_create"] = None
+                    request = json.loads(body)
+                    table_input = request["TableInput"]
+                    descriptor = table_input["StorageDescriptor"]
+                    if change == "schema":
+                        descriptor["Columns"][0]["Name"] = "other"
+                    else:
+                        descriptor["Location"] = (tmp_path / "replacement").as_uri()
+                    glue.delete_table(DatabaseName=request["DatabaseName"], Name=table_input["Name"])
+                    glue.create_table(**request)
 
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -1042,6 +1144,94 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                 with pytest.raises(Exception, match="registered at"):
                     proxy_spark.sql(f"INSERT INTO {conflict_table} VALUES (10, 1)")
 
+            # The service can finish a create after the client loses the connection.
+            table = "test_db.late_create"
+            create = (
+                f"CREATE TABLE IF NOT EXISTS {table} USING parquet "
+                f"LOCATION '{(tmp_path / 'late_create').as_uri()}' AS SELECT id FROM range(4)"
+            )
+            with _drop_table_after(proxy_spark, table):
+                delayed = []
+                with state_lock:
+                    state["delayed_creates"] = delayed
+                with pytest.raises(PySparkException, match="Could not confirm Glue table creation"):
+                    proxy_spark.sql(create)
+                with state_lock:
+                    state["delayed_creates"] = None
+                assert len(delayed) == 1
+                glue.create_table(**delayed[0])
+                proxy_spark.sql(create)
+                assert sorted(proxy_spark.table(table).collect()) == [(i,) for i in range(4)]
+
+            # A lookup failure after CreateTable must not empty the newly registered table.
+            create_table = "test_db.create_lookup_failure"
+            create_root = tmp_path / "create_lookup_failure"
+            with _drop_table_after(proxy_spark, create_table):
+                with (
+                    fail_lookup_after("AWSGlue.CreateTable"),
+                    pytest.raises(PySparkException, match="post-creation lookup failed"),
+                ):
+                    proxy_spark.sql(
+                        f"CREATE TABLE {create_table} USING parquet LOCATION '{create_root.as_uri()}' AS SELECT 1 AS id"
+                    )
+                assert proxy_spark.table(create_table).collect() == [(1,)]
+
+            # A transient lookup failure must not prevent partition registration.
+            name = "create_partitioned_lookup_failure"
+            table = f"test_db.{name}"
+            create = (
+                f"CREATE TABLE IF NOT EXISTS {table} USING parquet PARTITIONED BY (p) "
+                f"LOCATION '{(tmp_path / name).as_uri()}' AS SELECT id, id % 2 AS p FROM range(4)"
+            )
+            with _drop_table_after(proxy_spark, table):
+                with fail_lookup_after("AWSGlue.CreateTable", once=True):
+                    proxy_spark.sql(create)
+                assert _partition_values(glue, name) == {("0",), ("1",)}
+                proxy_spark.sql(create)
+                assert sorted(proxy_spark.table(table).collect()) == [(i, i % 2) for i in range(4)]
+
+            # Neither the first lookup nor a retry may attach partitions to a changed table.
+            for change in ("location", "schema"):
+                name = f"concurrent_replace_{change}"
+                table = f"test_db.{name}"
+                root = tmp_path / name
+                with _drop_table_after(proxy_spark, table):
+                    with state_lock:
+                        state["replace_after_create"] = change
+                    with (
+                        fail_lookup_after("AWSGlue.CreateTable" if change == "schema" else None, once=True),
+                        pytest.raises(PySparkException, match="changed before partition registration"),
+                    ):
+                        proxy_spark.sql(
+                            f"CREATE TABLE {table} USING parquet PARTITIONED BY (p) LOCATION '{root.as_uri()}' "
+                            "AS SELECT id, id % 2 AS p FROM range(4)"
+                        )
+                    assert not _partition_values(glue, name)
+                    assert sorted(pq.read_table(root).column("id").to_pylist()) == list(range(4))
+
+            # A rejected managed create must leave the location reusable for both writers.
+            warehouse = tmp_path / "managed"
+            proxy_spark.sql(f"CREATE DATABASE retry_db LOCATION '{warehouse.as_uri()}'")
+            try:
+                for fmt, rejection in (("parquet", "ValidationException"), ("csv", "AccessDenied")):
+                    name = f"retry_{fmt}"
+                    create = (
+                        f"CREATE TABLE retry_db.{name} USING {fmt} PARTITIONED BY (p, q) "
+                        "AS SELECT id, id % 2 AS p, id % 3 AS q FROM range(10)"
+                    )
+                    with state_lock:
+                        state["reject_next"] = ("AWSGlue.CreateTable", rejection)
+                    with pytest.raises(PySparkException, match="injected invalid request"):
+                        proxy_spark.sql(create)
+                    with pytest.raises(glue.exceptions.EntityNotFoundException):
+                        glue.get_table(DatabaseName="retry_db", Name=name)
+                    assert not list((warehouse / name).glob("*"))
+                    proxy_spark.sql(create)
+                    rows = proxy_spark.table(f"retry_db.{name}").collect()
+                    assert sorted(rows) == [(i, i % 2, i % 3) for i in range(10)]
+            finally:
+                proxy_spark.sql("DROP DATABASE retry_db CASCADE")
+
             # 2. A post-UpdateTable GetTable failure must not roll back newly published files.
             replace_name = "replace_lookup_failure"
             replace_table = f"test_db.{replace_name}"
@@ -1051,18 +1241,14 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                 "path", replace_root.as_uri()
             ).saveAsTable(replace_table)
             with _drop_table_after(proxy_spark, replace_table):
-                with state_lock:
-                    state["saw_update_table"] = False
-                    state["fail_next_get_table_after_update"] = True
                 df2 = proxy_spark.createDataFrame([(2, "b")], "k INT, p STRING")
-                try:
-                    with pytest.raises(Exception, match="post-replacement lookup failed"):
-                        df2.write.format("parquet").mode("overwrite").partitionBy("p").option(
-                            "path", replace_root.as_uri()
-                        ).saveAsTable(replace_table)
-                finally:
-                    with state_lock:
-                        state["fail_next_get_table_after_update"] = False
+                with (
+                    fail_lookup_after("AWSGlue.UpdateTable"),
+                    pytest.raises(PySparkException, match="post-replacement lookup failed"),
+                ):
+                    df2.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                        "path", replace_root.as_uri()
+                    ).saveAsTable(replace_table)
                 # Newly published files for partition 'b' must remain intact on disk.
                 assert list((replace_root / "p=b").glob("*.parquet")) != []
 
@@ -1096,9 +1282,9 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
             with _drop_table_after(proxy_spark, arity_table):
                 with state_lock:
                     state["recorded_ops"] = []
-                    state["fail_next_update_table_invalid"] = True
+                    state["reject_next"] = ("AWSGlue.UpdateTable", "InvalidInputException")
                 df_new = proxy_spark.createDataFrame([(10, 2025, 1)], "k INT, yr INT, mo INT")
-                with pytest.raises(Exception, match="injected invalid update"):
+                with pytest.raises(Exception, match="injected invalid request"):
                     df_new.write.format("parquet").mode("overwrite").partitionBy("yr", "mo").option(
                         "path", arity_root.as_uri()
                     ).saveAsTable(arity_table)
@@ -1132,6 +1318,21 @@ def test_partition_values_with_hash_and_question_mark_roundtrip(spark, moto_endp
         # A second append into the same partitions must resolve their registered locations cleanly.
         spark.sql(f"INSERT INTO {table} VALUES (3, 'a#b'), (4, 'a?b')")
         assert sorted(spark.table(table).collect()) == [(1, "a#b"), (2, "a?b"), (3, "a#b"), (4, "a?b")]
+
+
+def test_save_as_table_append_checks_existing_partition_before_publishing(spark, tmp_path):
+    table = "test_db.append_existing_files"
+    root = tmp_path / "append"
+    existing = root / "p=1" / "old.csv.gz"
+    existing.parent.mkdir(parents=True)
+    original = gzip.compress(b"42\n")
+    existing.write_bytes(original)
+    df = spark.sql("SELECT 13L AS id, 1L AS p")
+    with _drop_table_after(spark, table):
+        with pytest.raises(PySparkException, match="incompatible option 'compression'"):
+            df.write.format("csv").mode("append").partitionBy("p").option("path", root.as_uri()).saveAsTable(table)
+        assert list(existing.parent.iterdir()) == [existing]
+        assert existing.read_bytes() == original
 
 
 @pytest.mark.parametrize("file_format", ["csv", "json"])

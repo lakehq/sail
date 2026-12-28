@@ -1303,9 +1303,24 @@ async fn publish_staged_commit(
         }
     }
 
+    // A definite catalog rejection rolls back the same files as a publish failure.
+    if publish_error.is_none()
+        && let Some(prep) = &catalog
+        && let Err(err) = execute_catalog_table_replace(context, prep).await
+    {
+        if is_commit_state_unknown(&err) {
+            return Err(err);
+        }
+        publish_error = Some(err);
+    }
+
     if let Some(err) = publish_error {
         let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
         let deleted = delete_objects_by_store(&stores, context, &published).await;
+        if let Some(prep) = &catalog {
+            prep.cleanup_rolled_back_partitions(table_store_url, table_path)
+                .await;
+        }
         let restored_aside =
             restore_moved_aside_by_store(&stores, context, &destinations, moved_aside).await;
         let had_probe_error = probe_error.is_some();
@@ -1328,24 +1343,6 @@ async fn publish_staged_commit(
                 }
             },
         );
-    }
-
-    // Execute any deferred catalog table replacement before synchronizing partitions or deleting old files.
-    if let Some(prep) = &catalog
-        && let Err(err) = execute_catalog_table_replace(context, prep).await
-    {
-        if is_commit_state_unknown(&err) {
-            return Err(err);
-        }
-        return Err(rollback_staged_publish(
-            &stores,
-            context,
-            &destinations,
-            &published,
-            moved_aside,
-            err,
-        )
-        .await);
     }
 
     // Register new partitions and drop removed partitions before deleting old data files.
@@ -1372,28 +1369,6 @@ async fn publish_staged_commit(
         })?;
 
     Ok(())
-}
-
-async fn rollback_staged_publish(
-    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
-    context: &TaskContext,
-    destinations: &[(ObjectStoreUrl, Path)],
-    published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
-    moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
-    error: datafusion_common::DataFusionError,
-) -> datafusion_common::DataFusionError {
-    let deleted = delete_objects_by_store(stores, context, published).await;
-    let restored = restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
-    match combine_rollback_errors(deleted, restored, None) {
-        Ok(()) => error,
-        Err(restore_err) => commit_state_unknown(
-            format!(
-                "the files of the write could not be published ({error}), \
-                and the partial publication could not be undone"
-            ),
-            restore_err,
-        ),
-    }
 }
 
 async fn list_plain_old_files(
