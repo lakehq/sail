@@ -53,6 +53,9 @@ runs:
         echo "rust_release=${rust_release}" >> "$GITHUB_OUTPUT"
       shell: bash
 
+    - uses: $/.github/actions/commit-baseline
+      id: baseline
+
     - name: Configure cache
       id: config
       # In the script below, the outer heredoc is interpreted by the shell,
@@ -77,21 +80,27 @@ runs:
 
     - uses: actions/cache@v6
       id: cache
-      if: ${{ github.event_name == 'push' }}
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       with:
         path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
-
-    # We save the cache only for push events, so that more cache space can be reserved
-    # for the default branch and cache eviction is less likely to happen.
-    # Pull request and scheduled runs restore caches saved on the default branch. The cache is still useful
-    # if the dependencies do not differ too much between the default branch and the feature branch.
-    - uses: actions/cache/restore@v6
-      if: ${{ github.event_name != 'push' }}
-      with:
-        path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}
+        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ github.sha }}
         restore-keys: |
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.baseline.outputs.sha }}
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-
+
+    # We save the cache only for push events on `main`, so that more cache space can be reserved
+    # for the default branch and cache eviction is less likely to happen.
+    # Pull request, tag push, scheduled, and manual runs restore caches saved on the default branch.
+    # The cache is still useful if the dependencies do not differ too much between the default
+    # branch and the feature branch.
+    - uses: actions/cache/restore@v6
+      if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.baseline.outputs.sha }}
+          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-
           ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-
 
     # Fetch unpacks registry crates so their original timestamps can be saved or
@@ -99,13 +108,6 @@ runs:
     - name: Fetch Rust dependencies
       run: |
         cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
-      shell: bash
-
-    - name: Save mtime
-      if: ${{ github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-      run: |
-        mkdir -p tmp
-        .github/workflows/mtime/save_mtime.py > tmp/mtime.jsonl
       shell: bash
 
     - name: Restore mtime
@@ -118,11 +120,21 @@ runs:
         fi
       shell: bash
 
+    # Save mtime after restoring timestamps from any prefix-matched cache so
+    # unchanged files keep their cached timestamps while modified files record
+    # their new checkout timestamps for the upcoming build.
+    - name: Save mtime
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+      run: |
+        mkdir -p tmp
+        .github/workflows/mtime/save_mtime.py > tmp/mtime.jsonl
+      shell: bash
+
     # Incremental compilation is not beneficial for CI builds.
     # So we turn it off to speed up the build and reduce the cache size.
     # Leave incremental compilation unchanged for other event types.
     - name: Turn off incremental compilation
-      if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+      if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       run: |
         echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       shell: bash

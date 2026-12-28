@@ -260,9 +260,50 @@ function findUnmatchedPatterns(suites, rules) {
   return unmatched;
 }
 
-function resolveSuiteChoices(suites, event, overrides = {}) {
-  if (!["pull_request", "push", "schedule"].includes(event)) {
+function parseDispatchRules(input) {
+  if (input == null) {
+    return [];
+  }
+  if (typeof input !== "string") {
+    throw new Error("Expected a string for python_test_suites");
+  }
+  const tokens = input.trim().split(/\s+/).filter(Boolean);
+  const rules = [];
+  for (const token of tokens) {
+    const excluded = token.startsWith("!");
+    const pattern = excluded ? token.slice(1) : token;
+    if (!SUITE_PATTERN.test(pattern)) {
+      throw new Error(
+        `Invalid Python test suite pattern "${token}". Use whitespace-separated suite patterns with optional "*" and "?" wildcards, and prefix with "!" to exclude.`,
+      );
+    }
+    rules.push({ pattern, enabled: !excluded });
+  }
+  return rules;
+}
+
+function resolveSuiteChoices(
+  suites,
+  event,
+  overrides = {},
+  { rules = [] } = {},
+) {
+  if (
+    !["pull_request", "push", "schedule", "workflow_dispatch"].includes(event)
+  ) {
     throw new Error(`Unsupported Python test event: ${event}`);
+  }
+  if (event === "workflow_dispatch") {
+    const unmatched = findUnmatchedPatterns(suites, rules);
+    if (unmatched.length > 0) {
+      throw new Error(
+        `Python test suite ${unmatched.length === 1 ? "pattern" : "patterns"} did not match any discovered suites: ${unmatched.join(", ")}.`,
+      );
+    }
+    const selected = resolvePullRequestOverrides(suites, rules);
+    return suites
+      .filter(({ name }) => selected[name] === true)
+      .map(({ name }) => name);
   }
   return suites
     .filter(({ name }) => {
@@ -452,6 +493,7 @@ function renderSuiteChecklist(
 async function preparePythonTestSuites({
   github,
   context,
+  suiteInput = "",
   inventoryPath,
   reportPath,
 }) {
@@ -470,10 +512,25 @@ async function preparePythonTestSuites({
     context.eventName === "pull_request"
       ? findUnmatchedPatterns(suites, rules)
       : [];
-  const choices = resolveSuiteChoices(suites, context.eventName, {
-    ...commentOverrides,
-    ...pullRequestOverrides,
-  });
+  const dispatchRules =
+    context.eventName === "workflow_dispatch"
+      ? parseDispatchRules(suiteInput)
+      : [];
+  const choices = resolveSuiteChoices(
+    suites,
+    context.eventName,
+    {
+      ...commentOverrides,
+      ...pullRequestOverrides,
+    },
+    { rules: dispatchRules },
+  );
+  const partial =
+    context.eventName !== "schedule" &&
+    !(
+      context.eventName === "workflow_dispatch" &&
+      choices.length === suites.length
+    );
   writeSuiteReport({
     context,
     suites,
@@ -484,12 +541,13 @@ async function preparePythonTestSuites({
     error,
     reportPath,
   });
-  return choices;
+  return { choices, partial };
 }
 
 module.exports = {
   matchSuitePattern,
   parsePullRequestRules,
+  parseDispatchRules,
   resolvePullRequestOverrides,
   findUnmatchedPatterns,
   resolveSuiteChoices,
