@@ -159,7 +159,7 @@ jobs:
     if: ${{ needs.setup.outputs.build_package == 'true' }}
     uses: ./.github/workflows/rust-tests.yml
     with:
-      run_ignored: ${{ github.event_name == 'schedule' }}
+      run_ignored_tests: ${{ github.event_name == 'schedule' }}
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     needs:

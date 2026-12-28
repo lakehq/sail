@@ -200,7 +200,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if len(names) > 1:
             msg = f"{item.nodeid}: conflicting suite markers: {', '.join(sorted(names))}"
             raise pytest.UsageError(msg)
-        if not names:
+        if names:
+            name = next(iter(names))
+            if item.get_closest_marker("integration") is not None and (
+                not name.startswith("integration-") or len(name) == len("integration-")
+            ):
+                msg = f"{item.nodeid}: integration test must use an 'integration-' suite, got {name!r}"
+                raise pytest.UsageError(msg)
+        else:
             name = infer_suite(item, path)
             validate_suite_name(name)
             item.add_marker(pytest.mark.suite(name=name))

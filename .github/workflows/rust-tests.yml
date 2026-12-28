@@ -3,7 +3,7 @@ name: Rust Tests
 on:
   workflow_call:
     inputs:
-      run_ignored:
+      run_ignored_tests:
         description: Whether to also run ignored Rust tests
         type: boolean
         required: false
@@ -41,17 +41,16 @@ jobs:
       - name: Build Cargo Test
         run: cargo nextest run --no-run
 
-      - parallel:
-          - name: Run Cargo Test
-            env:
-              LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit/sail-%p-%m.profraw
-            run: cargo nextest run --no-fail-fast
+      - name: Run Cargo Test
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit/sail-%p-%m.profraw
+        run: cargo nextest run --no-fail-fast
 
-          - name: Run Ignored Cargo Test
-            if: ${{ inputs.run_ignored }}
-            env:
-              LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit-ignored/sail-%p-%m.profraw
-            run: cargo nextest run --no-fail-fast --run-ignored only
+      - name: Run Cargo Test (ignored tests)
+        if: ${{ inputs.run_ignored_tests }}
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit-ignored/sail-%p-%m.profraw
+        run: cargo nextest run --no-fail-fast --run-ignored only
 
       # Generate coverage report after unit tests (runs in PRs, pushes, and scheduled builds)
       - name: Generate Rust unit coverage report
@@ -62,8 +61,8 @@ jobs:
             -t lcov --branch --ignore-not-existing \
             -o coverage-rust-unit.info
 
-      - name: Generate ignored Rust unit coverage report
-        if: ${{ inputs.run_ignored }}
+      - name: Generate Rust unit coverage report (ignored tests)
+        if: ${{ inputs.run_ignored_tests }}
         run: |
           LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
           grcov target/llvm-profiles/rust-unit-ignored --binary-path target/debug/ -s . \
@@ -87,8 +86,8 @@ jobs:
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS
 
-      - name: Upload ignored Rust unit coverage to Codecov
-        if: ${{ inputs.run_ignored && github.actor != 'dependabot[bot]' }}
+      - name: Upload Rust unit coverage to Codecov (ignored tests)
+        if: ${{ inputs.run_ignored_tests && github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

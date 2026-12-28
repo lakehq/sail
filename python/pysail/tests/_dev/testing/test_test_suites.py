@@ -3,6 +3,7 @@
 """Exercise suite inference and standard pytest marker selection."""
 
 import json
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -152,23 +153,67 @@ def test_explicit_suite_is_preserved(suite_tests):
     result.assert_outcomes(passed=1, deselected=4)
 
 
-def test_explicit_suite_preserves_inferred_integration_marker(suite_tests):
+def test_explicit_integration_suite_preserves_inferred_integration_marker(suite_tests):
     catalog = suite_tests.path / "catalog" / "glue"
     catalog.mkdir(parents=True)
     (catalog / "test_catalog.py").write_text(
         """
 import pytest
 
-@pytest.mark.suite(name="slow")
-def test_slow_catalog(): pass
+@pytest.mark.suite(name="integration-custom")
+def test_custom_catalog(): pass
 """
     )
-    non_integration = suite_tests.runpytest("-m", "suite(name='slow') and not integration")
+    non_integration = suite_tests.runpytest("-m", "suite(name='integration-custom') and not integration")
     non_integration.assert_outcomes(deselected=5)
     assert non_integration.ret == pytest.ExitCode.NO_TESTS_COLLECTED
 
-    integration = suite_tests.runpytest("-m", "suite(name='slow') and integration")
+    integration = suite_tests.runpytest("-m", "suite(name='integration-custom') and integration")
     integration.assert_outcomes(passed=1, deselected=4)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "source"),
+    [
+        (
+            "catalog/glue/test_catalog.py",
+            """
+            import pytest
+
+            @pytest.mark.suite(name="slow")
+            def test_slow_catalog(): pass
+            """,
+        ),
+        (
+            "test_marked.py",
+            """
+            import pytest
+
+            @pytest.mark.integration
+            @pytest.mark.suite(name="slow")
+            def test_slow_integration(): pass
+            """,
+        ),
+        (
+            "test_empty_prefix.py",
+            """
+            import pytest
+
+            @pytest.mark.integration
+            @pytest.mark.suite(name="integration-")
+            def test_empty_integration_suite(): pass
+            """,
+        ),
+    ],
+    ids=["inferred-path", "explicit-marker", "empty-group"],
+)
+def test_integration_test_rejects_non_integration_explicit_suite(suite_tests, rel_path, source):
+    target = suite_tests.path / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(textwrap.dedent(source))
+    result = suite_tests.runpytest("--collect-only")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*integration test must use an 'integration-' suite*"])
 
 
 def test_bdd_slow_tag_overrides_inferred_suite(suite_tests):
