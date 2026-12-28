@@ -30,11 +30,33 @@ function formatInlineCode(text) {
 }
 
 function matchSuitePattern(pattern, name) {
-  const source = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replaceAll("*", ".*")
-    .replaceAll("?", ".");
-  return new RegExp(`^${source}$`).test(name);
+  let pi = 0;
+  let ni = 0;
+  let starIndex = -1;
+  let matchIndex = 0;
+  while (ni < name.length) {
+    if (
+      pi < pattern.length &&
+      (pattern[pi] === "?" || pattern[pi] === name[ni])
+    ) {
+      pi += 1;
+      ni += 1;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      starIndex = pi;
+      matchIndex = ni;
+      pi += 1;
+    } else if (starIndex !== -1) {
+      pi = starIndex + 1;
+      matchIndex += 1;
+      ni = matchIndex;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") {
+    pi += 1;
+  }
+  return pi === pattern.length;
 }
 
 function stripHtmlComments(line, inComment) {
