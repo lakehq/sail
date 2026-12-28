@@ -8,7 +8,7 @@ use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
 use datafusion::functions::regex::expr_fn::regexp_replace;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, Extension, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder,
@@ -26,7 +26,7 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options, find_write_option,
 };
-use sail_common_datafusion::error::WriteValidationError;
+use sail_common_datafusion::error::{ReadPathError, WriteValidationError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
@@ -84,6 +84,21 @@ struct DeltaCheckConstraint {
     violation: DeltaConstraintViolation,
 }
 
+// A missing file inside an existing transaction log is a read failure, so only
+// fall back on errors that identify the path or the table itself as absent.
+fn is_missing_delta_target(error: &PlanError) -> bool {
+    let PlanError::DataFusionError(error) = error else {
+        return false;
+    };
+    let DataFusionError::External(cause) = error.find_root() else {
+        return false;
+    };
+    matches!(
+        cause.downcast_ref::<ReadPathError>(),
+        Some(ReadPathError::PathNotFound(_) | ReadPathError::DeltaTableNotFound(_))
+    )
+}
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_delta_show_partitions(
         &self,
@@ -97,7 +112,10 @@ impl PlanResolver<'_> {
         let target = self
             .resolve_lakehouse_target(&table, LakehouseOperation::Read, state)
             .await
-            .map_err(|err| catalog_error.map_or(err, Into::into))?;
+            .map_err(|err| match catalog_error {
+                Some(error) if is_missing_delta_target(&err) => error.into(),
+                _ => err,
+            })?;
         if !is_delta_format(&target.format) {
             return Err(PlanError::unsupported(
                 "SHOW PARTITIONS requires a Delta table",

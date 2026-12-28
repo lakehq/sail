@@ -319,10 +319,18 @@ def test_show_partitions_bare_delta_path_on_catalog_error(spark, tmp_path, monke
             self.wfile.write(b'{"__type":"InvalidInputException","Message":"catalog unavailable"}')
 
     spark.createDataFrame([(1, 2)], ["id", "p"]).write.format("delta").partitionBy("p").save(str(tmp_path / "events"))
+    (tmp_path / "empty").mkdir()
+    log = tmp_path / "broken" / "_delta_log"
+    log.mkdir(parents=True)
+    (log / "00000000000000000000.json").write_text('{"metaData":', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     with _glue_session(Unavailable) as session:
-        with pytest.raises(PySparkException, match="catalog unavailable"):
-            session.sql("SHOW PARTITIONS delta.missing").collect()
+        for name in ("missing", "empty"):
+            with pytest.raises(PySparkException, match="catalog unavailable"):
+                session.sql(f"SHOW PARTITIONS delta.`{name}`").collect()
+        for path in ("broken", "./broken"):
+            with pytest.raises(PySparkException, match="Invalid JSON in log record"):
+                session.sql(f"SHOW PARTITIONS delta.`{path}`").collect()
         assert session.sql("SHOW PARTITIONS delta.`events`").collect() == [(2,)]
         with pytest.raises(PySparkException, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN"):
             session.sql("SHOW PARTITIONS delta.`events` PARTITION (id=1)").collect()

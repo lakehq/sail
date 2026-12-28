@@ -138,7 +138,7 @@ impl PlanResolver<'_> {
                     .is_some_and(|(format, _)| is_delta_format(format)) =>
             {
                 // A bare Delta path can also name a catalog table. Keep the catalog
-                // error if the path cannot be opened, but not after it resolves.
+                // error only if there is no Delta table at that path.
                 self.resolve_delta_show_partitions(table, partition, state, Some(error))
                     .await
             }
