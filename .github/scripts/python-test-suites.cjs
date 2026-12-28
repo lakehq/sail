@@ -496,9 +496,12 @@ async function preparePythonTestSuites({
     context.eventName === "pull_request"
       ? findUnmatchedPatterns(suites, rules)
       : [];
+  const dispatchRules =
+    context.eventName === "workflow_dispatch"
+      ? parseDispatchRules(suiteInput)
+      : [];
   let dispatchOverrides = {};
   if (context.eventName === "workflow_dispatch") {
-    const dispatchRules = parseDispatchRules(suiteInput);
     const unmatchedDispatchPatterns = findUnmatchedPatterns(
       suites,
       dispatchRules,
@@ -520,6 +523,15 @@ async function preparePythonTestSuites({
           ...pullRequestOverrides,
         },
   );
+  if (
+    context.eventName === "workflow_dispatch" &&
+    dispatchRules.length > 0 &&
+    choices.length === 0
+  ) {
+    throw new Error(
+      'Python test suite patterns did not select any suites. Patterns are evaluated in order starting from an empty selection (for example, "* !integration-*"). Leave the input empty to skip Python tests.',
+    );
+  }
   const isFullRun =
     context.eventName === "schedule" ||
     (context.eventName === "workflow_dispatch" &&

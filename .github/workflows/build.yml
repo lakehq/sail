@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       python_test_suites:
-        description: "Whitespace-separated Python test suite patterns (* and ?, prefix ! to exclude, or empty to skip)"
+        description: "Python test suite patterns (ordered, whitespace-separated, * and ? wildcards, ! prefix to exclude, or empty to skip)"
         type: string
         default: "*"
       run_spark_tests:

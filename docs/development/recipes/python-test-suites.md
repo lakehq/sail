@@ -60,12 +60,12 @@ Removed suites disappear from the checklist.
 
 ### Manual Builds
 
-When triggering the Build workflow manually via `workflow_dispatch`, the `python_test_suites` input accepts whitespace-separated suite names or wildcard patterns (`*` and `?`).
+When triggering the Build workflow manually via `workflow_dispatch`, the `python_test_suites` input accepts ordered, whitespace-separated suite names or wildcard patterns (`*` and `?`).
 Prefix a pattern with `!` to exclude matching suites.
 Patterns are evaluated in order starting from an empty selection, so later patterns override earlier ones.
-For example, `udf integration-* !integration-hms` runs `udf` and all `integration-*` suites except `integration-hms`.
+For example, `udf integration-* !integration-hms` runs `udf` and all `integration-*` suites except `integration-hms`, and `* !integration-*` runs every suite except integration suites.
 Leave the input empty to skip Python tests.
-Invalid or unmatched patterns fail the test setup job.
+Invalid or unmatched patterns, as well as non-empty input that selects no suites, fail the test setup job.
 
 ## Testing Across PySpark Versions
 
