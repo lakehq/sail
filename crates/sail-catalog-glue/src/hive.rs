@@ -247,8 +247,11 @@ pub(super) fn validate_partition_target(
                     == Some(format)
                 && !columns_changed(planned.columns(), stored.columns())
                 && !columns_changed(expected.partition_keys(), actual.partition_keys())
-                && (format.logical_format != "csv"
-                    || crate::provider::csv_table_options_match(expected, actual))
+                && crate::provider::table_read_options_match(
+                    format.logical_format,
+                    expected,
+                    actual,
+                )
         });
     if !matches {
         return Err(CatalogError::Conflict(format!(
@@ -664,7 +667,23 @@ pub(crate) fn validate_hive_create_table_options(
             "AWS Glue catalog does not support REPLACE".to_string(),
         ));
     }
-    HiveCatalogFormat::from_format(&options.format)?;
+    let format = HiveCatalogFormat::from_format(&options.format)?;
+    // Reject ambiguous input during planning, before publishing any files or table.
+    if options.is_write_precondition
+        && !options.partition_by.is_empty()
+        && is_deferred_hive_format(&options.format)
+        && crate::provider::table_read_options(
+            format.logical_format,
+            options.properties.iter().map(|(key, value)| (key, value)),
+            None,
+        )
+        .is_none()
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "invalid or conflicting read options for partitioned {} table",
+            format.logical_format
+        )));
+    }
     if !options.constraints.is_empty() {
         return Err(CatalogError::NotSupported(
             "AWS Glue catalog does not support CONSTRAINT".to_string(),

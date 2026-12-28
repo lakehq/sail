@@ -1776,6 +1776,7 @@ impl PlanResolver<'_> {
                                                 .is_ok_and(|url| canonical_storage_scheme(url.scheme()) != "s3")
                                         }));
                                 if defer_file_table {
+                                    is_existing_catalog_table = resolved_info.is_some();
                                     // IF NOT EXISTS applies to the catalog name, not the directory.
                                     // A concurrent creator must not inherit this write's partitions.
                                     if matches!(mode, WriteMode::IgnoreIfExists) {

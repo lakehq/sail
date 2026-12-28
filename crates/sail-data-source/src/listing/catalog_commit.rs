@@ -52,6 +52,12 @@ pub(crate) enum PublishMoveOutcome {
     Copied,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredTable {
+    options: CreateTableOptions,
+    existed: bool,
+}
+
 /// The resolved file destinations, pre-resolved object stores, cleanup targets,
 /// and catalog metadata mutations computed before publishing or deleting any objects.
 #[derive(Debug, Clone)]
@@ -65,7 +71,7 @@ pub(crate) struct PreparedCatalogCommit {
     /// Whether `table_path/_SUCCESS` existed prior to a full overwrite.
     pub has_success_file: bool,
     /// Hive-style table creation or replacement after publishing and before deleting old files.
-    pub replace_table: Option<(Vec<String>, CreateTableOptions)>,
+    pub replace_table: Option<DeferredTable>,
     /// New partitions to register in the catalog.
     pub to_create: Vec<CreateFilePartitionOptions>,
     /// Existing partitions to drop from the catalog.
@@ -81,10 +87,10 @@ impl PreparedCatalogCommit {
         table_path: &Path,
     ) {
         if table_store_url.as_str() == "file:///"
-            && let Some((_, options)) = &self.replace_table
-            && !options.mode.is_replace()
-            && !options.is_external
-            && !options.partition_by.is_empty()
+            && let Some(table) = &self.replace_table
+            && !table.existed
+            && !table.options.is_external
+            && !table.options.partition_by.is_empty()
         {
             remove_empty_local_dirs_for_paths(
                 &self.destinations,
@@ -420,7 +426,10 @@ pub(crate) async fn prepare_catalog_commit(
             stores,
             old_files,
             has_success_file,
-            replace_table: Some((config.catalog_table.clone(), create_options)),
+            replace_table: Some(DeferredTable {
+                options: create_options,
+                existed: config.is_existing_table,
+            }),
             to_create,
             to_drop: vec![],
             catalog_table: config.catalog_table.clone(),
@@ -1130,10 +1139,10 @@ pub(crate) async fn execute_catalog_table_replace(
     context: &TaskContext,
     prepared: &mut PreparedCatalogCommit,
 ) -> Result<()> {
-    if let Some((table, options)) = &mut prepared.replace_table {
+    if let Some(DeferredTable { options, .. }) = &mut prepared.replace_table {
         let manager = context.extension::<CatalogManager>()?;
         let status = manager
-            .create_table(table, options.clone())
+            .create_table(&prepared.catalog_table, options.clone())
             .await
             .map_err(|e| match e {
                 CatalogError::CommitStateUnknown(err) => DataFusionError::External(Box::new(err)),
@@ -1167,7 +1176,7 @@ pub(crate) async fn finalize_catalog_partitions(
                 prepared
                     .replace_table
                     .as_ref()
-                    .map(|(_, options)| options.clone()),
+                    .map(|table| table.options.clone()),
             )
             .await
             .map_err(|e| exec_datafusion_err!("{e}"))?;

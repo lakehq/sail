@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import time
 from contextlib import contextmanager
 from decimal import Decimal
 
@@ -954,19 +955,52 @@ def test_spark_datasource_placeholder_location_uses_serde_path(spark, moto_endpo
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
+def test_ctas_rejects_conflicting_read_options_before_publish(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "conflicting_read_options"
+    table = f"test_db.{name}"
+    root = tmp_path / name
+
+    def create(options):
+        spark.sql(
+            f"CREATE TABLE {table} USING json OPTIONS ({options}) PARTITIONED BY (p) "
+            f"LOCATION '{root.as_uri()}' AS SELECT 42 AS id, 1 AS p"
+        )
+
+    with _drop_table_after(spark, table):
+        with pytest.raises(PySparkException, match="invalid or conflicting read options"):
+            create("pathGlobFilter '*', path_glob_filter '*.json'")
+        with pytest.raises(glue.exceptions.EntityNotFoundException):
+            glue.get_table(DatabaseName="test_db", Name=name)
+        assert not list(root.rglob("*"))
+
+        create("compression 'gzip', codec 'GZ'")
+        assert spark.table(table).collect() == [(42, 1)]
+
+
 @pytest.mark.parametrize(
-    ("lookup", "change"),
+    ("file_format", "lookup", "change"),
     [
-        (1, "delimiter"),
-        (1, "serde"),
-        (2, "location"),
-        (2, "schema"),
-        (2, "delimiter"),
-        (2, "ownership"),
-        (2, "equivalent"),
+        ("csv", 1, "delimiter"),
+        ("csv", 1, "serde"),
+        ("csv", 2, "location"),
+        ("csv", 2, "schema"),
+        ("csv", 2, "delimiter"),
+        ("csv", 2, "ownership"),
+        ("csv", 2, "equivalent"),
+        ("json", 1, "compression"),
+        ("json", 2, "codec"),
+        ("json", 2, "equivalent"),
+        ("json", 2, "invalid_codec"),
+        ("text", 2, "lineSep"),
+        ("text", 2, "wholeText"),
+        ("json", 2, "glob"),
+        ("json", 2, "ambiguous_glob"),
+        ("json", 2, "invalid_records"),
+        ("parquet", 2, "invalid_int96"),
     ],
 )
-def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path, lookup, change):
+def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path, file_format, lookup, change):
     import json
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import urlsplit
@@ -976,7 +1010,7 @@ def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path
 
     glue = _glue_client(moto_endpoint)
     upstream = urlsplit(moto_endpoint)
-    name = f"partition_guard_{lookup}_{change}"
+    name = f"partition_guard_{file_format}_{lookup}_{change}"
     root = tmp_path / name
     create_request = None
     # GetTable runs once after CreateTable and again under the partition registration lock.
@@ -1008,6 +1042,26 @@ def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path
                         params["option.delimiter"] = "|"
                     elif change == "serde":
                         storage["SerdeInfo"].setdefault("Parameters", {})["separatorChar"] = "|"
+                    elif change in ("compression", "codec"):
+                        params[f"option.{change}"] = "gzip"
+                    elif change == "invalid_codec":
+                        params["option.compression"] = " gzip "
+                    elif change == "lineSep":
+                        params["option.line_sep"] = "|"
+                    elif change == "wholeText":
+                        params["option.wholeText"] = "true"
+                    elif change == "invalid_int96":
+                        params["option.coerceInt96"] = "invalid"
+                    elif change == "invalid_records":
+                        params["option.schemaInferMaxRecords"] = "invalid"
+                    elif change in ("glob", "ambiguous_glob"):
+                        serde = storage["SerdeInfo"].setdefault("Parameters", {})
+                        serde["pathGlobFilter"] = "*.missing"
+                        if change == "ambiguous_glob":
+                            serde["path_glob_filter"] = ""
+                    elif file_format == "json":
+                        params.pop("option.compression")
+                        params["option.codec"] = "GZ"
                     else:
                         # An explicit table option overrides the SerDe's separator.
                         params["option.sep"] = params.pop("option.delimiter")
@@ -1029,11 +1083,15 @@ def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path
             spark = sessions.create()
             table = f"guard_db.{name}"
             command = "CREATE OR REPLACE" if change == "ownership" else "CREATE"
-            options = "" if change == "serde" else "OPTIONS (delimiter ';')"
-            create = (
-                f"{command} TABLE {table} USING csv {options} PARTITIONED BY (p) "
-                "AS SELECT 'left' AS a, 'right' AS b, 1 AS p"
-            )
+            options = ""
+            query = "SELECT 'left' AS a, 'right' AS b, 1 AS p"
+            if file_format == "csv" and change != "serde":
+                options = "OPTIONS (delimiter ';')"
+            elif file_format == "json" and change in ("equivalent", "invalid_codec"):
+                options = "OPTIONS (compression 'gzip')"
+            elif file_format == "text":
+                query = "SELECT 'left' AS value, 1 AS p"
+            create = f"{command} TABLE {table} USING {file_format} {options} PARTITIONED BY (p) AS {query}"
             spark.sql(f"CREATE DATABASE guard_db LOCATION '{tmp_path.as_uri()}'")
             try:
                 if change == "equivalent":
@@ -1047,8 +1105,18 @@ def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path
                     assert lookups == lookup
                     assert not registered
                     assert not glue.get_partitions(DatabaseName="guard_db", TableName=name)["Partitions"]
-                lines = [line for path in root.rglob("*.csv") for line in path.read_text().splitlines()]
-                assert lines == ["left,right" if change == "serde" else "left;right"]
+                [data] = _data_files(root / "p=1")
+                if file_format == "json":
+                    content = data.read_bytes()
+                    if change in ("equivalent", "invalid_codec"):
+                        content = gzip.decompress(content)
+                    assert json.loads(content) == {"a": "left", "b": "right"}
+                elif file_format == "parquet":
+                    assert pq.ParquetFile(data).read().to_pylist() == [{"a": "left", "b": "right"}]
+                elif file_format == "text":
+                    assert data.read_text().splitlines() == ["left"]
+                else:
+                    assert data.read_text().splitlines() == ["left,right" if change == "serde" else "left;right"]
             finally:
                 spark.sql("DROP DATABASE guard_db CASCADE")
 
@@ -1312,22 +1380,48 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_commit_lookup_failure
             warehouse = tmp_path / "managed"
             proxy_spark.sql(f"CREATE DATABASE retry_db LOCATION '{warehouse.as_uri()}'")
             try:
-                for fmt, rejection in (("parquet", "ValidationException"), ("csv", "AccessDenied")):
-                    name = f"retry_{fmt}"
-                    create = (
-                        f"CREATE TABLE retry_db.{name} USING {fmt} PARTITIONED BY (p, q) "
-                        "AS SELECT id, id % 2 AS p, id % 3 AS q FROM range(10)"
-                    )
+                query = "SELECT id, id % 2 AS p, id % 3 AS q FROM range(10)"
+
+                def create_managed(table, fmt, command):
+                    if command == "overwrite":
+                        writer = proxy_spark.sql(query).write.format(fmt).mode("overwrite")
+                        writer.partitionBy("p", "q").saveAsTable(table)
+                    else:
+                        proxy_spark.sql(f"{command} TABLE {table} USING {fmt} PARTITIONED BY (p, q) AS {query}")
+
+                for fmt, command, rejection in (
+                    ("parquet", "CREATE", "ValidationException"),
+                    ("csv", "CREATE", "AccessDenied"),
+                    ("parquet", "CREATE OR REPLACE", "ValidationException"),
+                    ("csv", "overwrite", "ValidationException"),
+                ):
+                    name = f"retry_{fmt}_{command.lower().replace(' ', '_')}"
+                    table = f"retry_db.{name}"
                     with state_lock:
                         state["reject_next"] = ("AWSGlue.CreateTable", rejection)
                     with pytest.raises(PySparkException, match="injected invalid request"):
-                        proxy_spark.sql(create)
+                        create_managed(table, fmt, command)
                     with pytest.raises(glue.exceptions.EntityNotFoundException):
                         glue.get_table(DatabaseName="retry_db", Name=name)
                     assert not list((warehouse / name).glob("*"))
-                    proxy_spark.sql(create)
-                    rows = proxy_spark.table(f"retry_db.{name}").collect()
+                    create_managed(table, fmt, command)
+                    rows = proxy_spark.table(table).collect()
                     assert sorted(rows) == [(i, i % 2, i % 3) for i in range(10)]
+
+                # Replacing an existing managed table must preserve pre-existing empty directories.
+                table = "retry_db.retry_parquet_create"
+                empty = warehouse / "retry_parquet_create" / "p=7" / "q=8"
+                empty.mkdir(parents=True)
+                with state_lock:
+                    state["reject_next"] = ("AWSGlue.UpdateTable", "ValidationException")
+                with pytest.raises(PySparkException, match="injected invalid request"):
+                    proxy_spark.sql(
+                        f"CREATE OR REPLACE TABLE {table} USING parquet PARTITIONED BY (p, q) "
+                        "AS SELECT 42L AS id, 7L AS p, 8L AS q"
+                    )
+                assert empty.is_dir()
+                assert not list(empty.iterdir())
+                assert sorted(proxy_spark.table(table).collect()) == [(i, i % 2, i % 3) for i in range(10)]
             finally:
                 proxy_spark.sql("DROP DATABASE retry_db CASCADE")
 
@@ -1620,7 +1714,14 @@ def test_csv_table_and_partition_line_sep_incompatibility_rejected(spark, moto_e
         before_entries = sorted(p.name for p in unpart_dir.iterdir())
         with pytest.raises(Exception, match="incompatible option 'lineSep'"):
             spark.sql(f"INSERT INTO {unpart_table} VALUES (3, 'gamma')")
-        assert sorted(p.name for p in unpart_dir.iterdir()) == before_entries
+        # Cluster jobs remove shared staging directories asynchronously after workers close.
+        entries = sorted(p.name for p in unpart_dir.iterdir())
+        assert [name for name in entries if not name.startswith("._sail_staging_")] == before_entries
+        deadline = time.monotonic() + 10
+        while entries != before_entries and time.monotonic() < deadline:
+            time.sleep(0.05)
+            entries = sorted(p.name for p in unpart_dir.iterdir())
+        assert entries == before_entries
         assert sorted(spark.table(unpart_table).collect()) == [(1, "alpha"), (2, "beta")]
 
 

@@ -365,7 +365,7 @@ pub struct CatalogFileCommit {
     pub write_options: Vec<(String, String)>,
     /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
     pub table_options: Vec<(String, String)>,
-    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    /// Whether the catalog table existed at planning time, including before a replacement.
     pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,

@@ -11,6 +11,8 @@ use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
+use datafusion_common::parquet_config::DFTimeUnit;
+use datafusion_common::parsers::CompressionTypeVariant;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::lakehouse::{
@@ -1007,7 +1009,93 @@ fn effective_csv_read_options(
     options
 }
 
-pub(super) fn csv_table_options_match(expected: &TableInput, actual: &Table) -> bool {
+pub(super) fn table_read_options_match(
+    format: &str,
+    expected: &TableInput,
+    actual: &Table,
+) -> bool {
+    let planned = table_read_options(
+        format,
+        expected.parameters().into_iter().flatten(),
+        expected.storage_descriptor(),
+    );
+    let stored = table_read_options(
+        format,
+        actual.parameters().into_iter().flatten(),
+        actual.storage_descriptor(),
+    );
+    planned.is_some()
+        && planned == stored
+        && (format != "csv" || csv_table_options_match(expected, actual))
+}
+
+// Compare file selection and decoding, ignoring write-only properties. Reject
+// conflicting aliases instead of letting HashMap iteration order select one.
+pub(super) fn table_read_options<'a>(
+    format: &str,
+    parameters: impl IntoIterator<Item = (&'a String, &'a String)>,
+    storage: Option<&StorageDescriptor>,
+) -> Option<HashMap<&'static str, String>> {
+    let mut options = HashMap::new();
+    for (key, value) in parameters {
+        let Some(key) = strip_ascii_prefix_ignore_case(key, "option.") else {
+            continue;
+        };
+        let (key, value) = match (format, key.to_ascii_lowercase().as_str()) {
+            (_, "pathglobfilter" | "path_glob_filter") => ("pathGlobFilter", value.clone()),
+            ("parquet", "coerceint96" | "coerce_int96") if !value.is_empty() => {
+                ("coerceInt96", value.parse::<DFTimeUnit>().ok()?.to_string())
+            }
+            ("json", "compression" | "codec") => (
+                "compression",
+                value.parse::<CompressionTypeVariant>().ok()?.to_string(),
+            ),
+            ("json", "schemainfermaxrecords" | "schema_infer_max_records") => (
+                "schemaInferMaxRecords",
+                value.parse::<usize>().ok()?.to_string(),
+            ),
+            ("json", "dropfieldifallnull" | "drop_field_if_all_null") => {
+                ("dropFieldIfAllNull", value.to_ascii_lowercase())
+            }
+            ("text" | "textfile", "linesep" | "line_sep" | "terminator") => {
+                ("lineSep", value.clone())
+            }
+            ("text" | "textfile", "wholetext" | "whole_text") => {
+                ("wholeText", value.to_ascii_lowercase())
+            }
+            _ => continue,
+        };
+        if options.get(key).is_some_and(|prev| prev != &value) {
+            return None;
+        }
+        options.insert(key, value);
+    }
+    // Spark datasource tables can also supply the glob through SerDe parameters.
+    if !options.contains_key("pathGlobFilter")
+        && let Some(params) = storage
+            .and_then(|sd| sd.serde_info())
+            .and_then(|serde| serde.parameters())
+    {
+        for (key, pattern) in params {
+            if (key.eq_ignore_ascii_case("pathGlobFilter")
+                || key.eq_ignore_ascii_case("path_glob_filter"))
+                && options
+                    .insert("pathGlobFilter", pattern.clone())
+                    .is_some_and(|prev| prev != *pattern)
+            {
+                return None;
+            }
+        }
+    }
+    options.retain(|key, value| match *key {
+        "wholeText" | "dropFieldIfAllNull" => value != "false",
+        "pathGlobFilter" | "lineSep" | "compression" => !value.is_empty(),
+        _ => true,
+    });
+    Some(options)
+}
+
+fn csv_table_options_match(expected: &TableInput, actual: &Table) -> bool {
     let options = |storage: Option<&StorageDescriptor>,
                    parameters: Option<&HashMap<String, String>>| {
         effective_csv_read_options(storage, parameters, &csv_table_option_overrides(parameters))
