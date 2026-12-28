@@ -90,12 +90,14 @@ impl PlanResolver<'_> {
         table: spec::ObjectName,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         state: &mut PlanResolverState,
+        catalog_error: Option<CatalogError>,
     ) -> PlanResult<LogicalPlan> {
         // Read the partition spec and the visible rows from the same Delta snapshot.
         state.lake_snapshot_pins();
         let target = self
             .resolve_lakehouse_target(&table, LakehouseOperation::Read, state)
-            .await?;
+            .await
+            .map_err(|err| catalog_error.map_or(err, Into::into))?;
         if !is_delta_format(&target.format) {
             return Err(PlanError::unsupported(
                 "SHOW PARTITIONS requires a Delta table",

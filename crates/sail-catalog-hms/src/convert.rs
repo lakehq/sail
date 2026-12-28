@@ -498,6 +498,15 @@ pub(crate) fn alter_spark_column_type(
         }
         return Err(err);
     }
+    // An explicit replacement no longer has the original CHAR/VARCHAR width,
+    // even when both types have the same Arrow string representation.
+    if nested_path.is_empty()
+        && let Some(metadata) = field
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        metadata.remove(CHAR_VARCHAR_TYPE_STRING);
+    }
     let schema_json = serde_json::to_string(&schema_value).map_err(|e| {
         CatalogError::External(format!("Failed to serialize Spark schema JSON: {e}"))
     })?;
@@ -938,11 +947,11 @@ fn reorder_spark_columns(
 
     let mut lookup = build_partition_lookup(partition_columns);
     let mut regular = Vec::new();
-    let mut partition = Vec::new();
+    let mut partition = HashMap::with_capacity(partition_columns.len());
     for mut col in columns {
-        if lookup.remove(&col.name.to_ascii_lowercase()).is_some() {
+        if let Some(name) = lookup.remove(&col.name.to_ascii_lowercase()) {
             col.is_partition = true;
-            partition.push(col);
+            partition.insert(name, col);
         } else {
             regular.push(col);
         }
@@ -952,7 +961,14 @@ fn reorder_spark_columns(
             "Partition columns missing in Spark schema metadata: {missing}"
         ))
     })?;
-    Ok(regular.into_iter().chain(partition).collect())
+    // Positional writes must follow the same key order as partition reads,
+    // even when Spark schema fields appear in a different order.
+    regular.extend(
+        partition_columns
+            .iter()
+            .filter_map(|name| partition.remove(name)),
+    );
+    Ok(regular)
 }
 
 /// Resolve a non-Iceberg table's logical format from its HMS metadata.
@@ -1037,12 +1053,12 @@ pub(crate) fn build_columns(
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {
     let mut lookup = build_partition_lookup(partition_columns);
     let mut regular = Vec::new();
-    let mut partition = Vec::new();
+    let mut partition = HashMap::with_capacity(partition_columns.len());
     for column in columns {
         let schema = column_to_field_schema(column)?;
         let name = schema.name.as_deref().unwrap_or_default();
-        if lookup.remove(&name.to_ascii_lowercase()).is_some() {
-            partition.push(schema);
+        if let Some(key) = lookup.remove(&name.to_ascii_lowercase()) {
+            partition.insert(key, schema);
         } else {
             regular.push(schema);
         }
@@ -1052,6 +1068,10 @@ pub(crate) fn build_columns(
             "Partition columns not found in table schema: {missing}"
         ))
     })?;
+    let partition = partition_columns
+        .iter()
+        .filter_map(|name| partition.remove(name))
+        .collect();
     Ok((regular, partition))
 }
 
@@ -1193,7 +1213,7 @@ pub(crate) fn alter_columns(
             }
         }
     }
-    replace_columns_with_partitions(table, &updated, partition_names)
+    replace_columns_with_partitions(table, &updated, partition_names, true)
 }
 
 pub(crate) fn replace_columns(
@@ -1206,16 +1226,17 @@ pub(crate) fn replace_columns(
         .flatten()
         .map(|c| c.name.as_ref().map(ToString::to_string).unwrap_or_default())
         .collect();
-    replace_columns_with_partitions(table, schema, partition_names)
+    replace_columns_with_partitions(table, schema, partition_names, false)
 }
 
 fn replace_columns_with_partitions(
     table: &mut Table,
     updated: &arrow::datatypes::Schema,
     mut partition_names: Vec<String>,
+    preserve_partition_types: bool,
 ) -> CatalogResult<()> {
     let mut columns = Vec::new();
-    let mut partitions = Vec::new();
+    let mut partitions = vec![None; partition_names.len()];
     for field in updated.fields() {
         let mut column = create_field_schema(
             field.name().clone(),
@@ -1230,15 +1251,31 @@ fn replace_columns_with_partitions(
         {
             column.r#type = Some(raw.clone());
         }
-        if let Some(name) = partition_names
+        if let Some((index, name)) = partition_names
             .iter_mut()
-            .find(|name| name.eq_ignore_ascii_case(field.name()))
+            .enumerate()
+            .find(|(_, name)| name.eq_ignore_ascii_case(field.name()))
         {
+            if partitions[index].is_some() {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Duplicate partition column: {}",
+                    field.name()
+                )));
+            }
             // HMS compares stored key names exactly. Spark resolves partCol.*
             // against the original case-sensitive JSON field names.
             column.name = Some(name.clone());
             name.clone_from(field.name());
-            partitions.push(column);
+            // Spark's logical schema and the HMS key can have different widths.
+            if preserve_partition_types
+                && let Some(key) = table
+                    .partition_keys
+                    .as_ref()
+                    .and_then(|keys| keys.get(index))
+            {
+                column.r#type.clone_from(&key.r#type);
+            }
+            partitions[index] = Some(column);
         } else {
             columns.push(column);
         }
@@ -1248,7 +1285,7 @@ fn replace_columns_with_partitions(
         .as_mut()
         .ok_or_else(|| CatalogError::InvalidArgument("Missing HMS storage descriptor".into()))?;
     storage.cols = Some(columns);
-    table.partition_keys = Some(partitions);
+    table.partition_keys = Some(partitions.into_iter().flatten().collect());
     if is_iceberg_table_parameters(table.parameters.as_ref()) {
         // Native Iceberg clients maintain sd.cols, not Spark's datasource schema cache.
         if let Some(parameters) = table.parameters.as_mut() {

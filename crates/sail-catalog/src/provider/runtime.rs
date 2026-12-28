@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
@@ -526,14 +526,21 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         &self,
         database: &Namespace,
         table: &str,
+        partition_columns: &[Field],
         partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<Vec<String>>>> {
         let database = database.clone();
         let table = table.to_string();
+        let partition_columns = partition_columns.to_vec();
         let partition_values = partition_values.to_vec();
         self.run_read("list_file_partition_values", move |inner| async move {
             inner
-                .list_file_partition_values(&database, &table, &partition_values)
+                .list_file_partition_values(
+                    &database,
+                    &table,
+                    &partition_columns,
+                    &partition_values,
+                )
                 .await
         })
         .await

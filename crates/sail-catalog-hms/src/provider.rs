@@ -1844,6 +1844,7 @@ impl CatalogProvider for HmsCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
+        _partition_columns: &[arrow::datatypes::Field],
         partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<Vec<String>>>> {
         let database = validate_namespace(database)?;

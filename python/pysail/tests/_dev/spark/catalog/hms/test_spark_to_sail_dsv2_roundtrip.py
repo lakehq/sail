@@ -14,6 +14,7 @@ because their HMS metadata contracts are intentionally different.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
@@ -120,6 +121,14 @@ def _reference_table_properties(jvm_spark: SparkSession, database: str, table: s
     return properties
 
 
+def _hms_client(reference_spark: SparkSession):
+    jvm = reference_spark._jvm  # noqa: SLF001
+    hadoop_conf = reference_spark._jsc.hadoopConfiguration()  # noqa: SLF001
+    hive_conf = jvm.org.apache.hadoop.hive.conf.HiveConf()
+    hive_conf.set("hive.metastore.uris", hadoop_conf.get("hive.metastore.uris"))
+    return jvm.org.apache.hadoop.hive.metastore.HiveMetaStoreClient(hive_conf)
+
+
 def _set_hms_table_parameter(
     reference_spark: SparkSession,
     database: str,
@@ -128,19 +137,81 @@ def _set_hms_table_parameter(
     value: str,
 ) -> None:
     """Update one table parameter directly so storage metadata stays unchanged."""
-    jvm = reference_spark._jvm  # noqa: SLF001
-    hadoop_conf = reference_spark._jsc.hadoopConfiguration()  # noqa: SLF001
-    hive_conf = jvm.org.apache.hadoop.hive.conf.HiveConf()
-    hive_conf.set("hive.metastore.uris", hadoop_conf.get("hive.metastore.uris"))
-    client = jvm.org.apache.hadoop.hive.metastore.HiveMetaStoreClient(hive_conf)
-    try:
+    with closing(_hms_client(reference_spark)) as client:
         hms_table = client.getTable(database, table)
         hms_table.getParameters().put(key, value)
         client.alter_table(database, table, hms_table)
         actual = client.getTable(database, table).getParameters().get(key)
         assert actual == value, f"expected raw HMS parameter {key}={value!r}, got {actual!r}"
+
+
+@pytest.mark.parametrize(("physical_type", "width"), [("char(3)", None), ("string", "char(3)")])
+def test_show_partitions_preserves_physical_key_type(jvm_spark, spark, hms_s3_database, physical_type, width):
+    name = "physical_keys"
+    table = f"{hms_s3_database}.{name}"
+    jvm_spark.sql(f"CREATE TABLE {table} (id INT, k {physical_type}) USING parquet PARTITIONED BY (k)")
+    jvm_spark.sql(f"INSERT INTO {table} VALUES (1, 'x  ')")
+    metadata = {"__CHAR_VARCHAR_TYPE_STRING": width} if width else {}
+    fields = [{"name": "id", "type": "integer"}, {"name": "k", "type": "string", "metadata": metadata}]
+    _set_hms_table_parameter(
+        jvm_spark, hms_s3_database, name, "spark.sql.sources.schema", json.dumps({"type": "struct", "fields": fields})
+    )
+    show = f"SHOW PARTITIONS {table} PARTITION (k='x')"
+    expected = [("k=x  ",)] if width else []
+    assert spark.sql(show).collect() == expected
+    spark.sql(f"COMMENT ON COLUMN {table}.id IS 'identifier'")
+    assert spark.sql(show).collect() == expected
+    with closing(_hms_client(jvm_spark)) as client:
+        assert client.getTable(hms_s3_database, name).getPartitionKeys().get(0).getType() == physical_type
+
+
+def test_show_partitions_respects_declared_key_order(jvm_spark, spark, hms_s3_database):
+    table = f"{hms_s3_database}.declared_order"
+    spark.sql(f"CREATE TABLE {table} (id INT, q STRING, p BIGINT) USING parquet PARTITIONED BY (p, q)")
+    assert spark.table(table).columns == jvm_spark.table(table).columns == ["id", "p", "q"]
+    jvm_spark.sql(f"INSERT INTO {table} VALUES (1, 2L, 'x')")
+    # Sail-created file tables use directory discovery until the partitions are registered.
+    jvm_spark.sql(f"MSCK REPAIR TABLE {table}")
+    assert jvm_spark.sql(f"SHOW PARTITIONS {table}").collect() == [("p=2/q=x",)]
+    assert spark.sql(f"SHOW PARTITIONS {table}").collect() == [("p=2/q=x",)]
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        with pytest.raises(PySparkException, match="Duplicate partition column"):
+            spark.sql(f"ALTER TABLE {table} ADD COLUMNS (P STRING)")
     finally:
-        client.close()
+        spark.conf.set("spark.sql.caseSensitive", previous)
+    assert spark.sql(f"SHOW PARTITIONS {table}").collect() == [("p=2/q=x",)]
+
+
+def test_replace_columns_updates_partition_type(jvm_spark, spark, hms_s3_database):
+    name = "replace_keys"
+    table = f"{hms_s3_database}.{name}"
+    jvm_spark.sql(f"CREATE TABLE {table} (id INT, p INT, q STRING) USING parquet PARTITIONED BY (p, q)")
+    spark.sql(f"ALTER TABLE {table} REPLACE COLUMNS (id INT, q STRING, p BIGINT)")
+    with closing(_hms_client(jvm_spark)) as client:
+        keys = client.getTable(hms_s3_database, name).getPartitionKeys()
+        assert [(key.getName(), key.getType()) for key in keys] == [("p", "bigint"), ("q", "string")]
+    jvm_spark.catalog.refreshTable(table)
+    assert jvm_spark.table(table).columns == ["id", "p", "q"]
+    assert spark.table(table).columns == jvm_spark.table(table).columns
+    spark.sql(f"INSERT INTO {table} VALUES (1, 2L, 'x')")
+    jvm_spark.sql(f"MSCK REPAIR TABLE {table}")
+    assert spark.sql(f"SHOW PARTITIONS {table}").collect() == [("p=2/q=x",)]
+    assert jvm_spark.table(table).collect() == [(1, 2, "x")]
+
+
+def test_show_partitions_clears_width_after_type_change(jvm_spark, spark, hms_s3_database):
+    table = f"{hms_s3_database}.change_key_type"
+    jvm_spark.sql(f"CREATE TABLE {table} (id INT, k CHAR(3)) USING parquet PARTITIONED BY (k)")
+    jvm_spark.sql(f"INSERT INTO {table} VALUES (1, 'x')")
+    show = f"SHOW PARTITIONS {table} PARTITION (k='x')"
+    assert spark.sql(show).collect() == [("k=x  ",)]
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN k TYPE STRING")
+    jvm_spark.catalog.refreshTable(table)
+    for engine in (spark, jvm_spark):
+        assert engine.sql(show).collect() == []
+        assert engine.sql(f"SHOW PARTITIONS {table} PARTITION (k='x  ')").collect() == [("k=x  ",)]
 
 
 @pytest.mark.parametrize("native", [True, False])

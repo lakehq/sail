@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 use moka::future::Cache;
 use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
@@ -730,10 +730,11 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         &self,
         database: &Namespace,
         table: &str,
+        partition_columns: &[Field],
         partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<Vec<String>>>> {
         self.inner
-            .list_file_partition_values(database, table, partition_values)
+            .list_file_partition_values(database, table, partition_columns, partition_values)
             .await
     }
 

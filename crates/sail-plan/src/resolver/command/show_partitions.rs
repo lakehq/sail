@@ -53,7 +53,7 @@ impl PlanResolver<'_> {
         };
         if let Some((ref format, true)) = path_format {
             return if is_delta_format(format) {
-                self.resolve_delta_show_partitions(table, partition, state)
+                self.resolve_delta_show_partitions(table, partition, state, None)
                     .await
             } else {
                 Err(PlanError::unsupported(format!(
@@ -95,6 +95,7 @@ impl PlanResolver<'_> {
                                     catalog_table.to_vec().into(),
                                     partition,
                                     state,
+                                    None,
                                 )
                                 .await;
                         }
@@ -123,7 +124,7 @@ impl PlanResolver<'_> {
             | Err(error @ CatalogError::InvalidNamespace(_))
             | Err(error @ CatalogError::NotSupported(_)) => match path_format {
                 Some((ref format, _)) if is_delta_format(format) => {
-                    self.resolve_delta_show_partitions(table, partition, state)
+                    self.resolve_delta_show_partitions(table, partition, state, None)
                         .await
                 }
                 Some((format, _)) => Err(PlanError::unsupported(format!(
@@ -131,6 +132,16 @@ impl PlanResolver<'_> {
                 ))),
                 None => Err(error.into()),
             },
+            Err(error)
+                if path_format
+                    .as_ref()
+                    .is_some_and(|(format, _)| is_delta_format(format)) =>
+            {
+                // A bare Delta path can also name a catalog table. Keep the catalog
+                // error if the path cannot be opened, but not after it resolves.
+                self.resolve_delta_show_partitions(table, partition, state, Some(error))
+                    .await
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -161,7 +172,7 @@ impl PlanResolver<'_> {
                     &key.column,
                     false,
                 )
-                .map(|index| &columns[index])
+                .map(|index| columns[index].field())
                 .ok_or_else(|| {
                     PlanError::internal(format!(
                         "partition column `{}` missing from table schema",
@@ -175,7 +186,7 @@ impl PlanResolver<'_> {
         for (name, value) in partition {
             let requested = name.as_ref();
             let Some(index) = resolve_column_index(
-                partition_columns.iter().map(|c| c.name.as_str()),
+                partition_columns.iter().map(|c| c.name().as_str()),
                 requested,
                 case_sensitive,
             )?
@@ -184,7 +195,8 @@ impl PlanResolver<'_> {
                     "[PARTITIONS_NOT_FOUND] Non-partitioning column `{requested}` is specified for SHOW PARTITIONS on table `{display_name}`"
                 )));
             };
-            let canonical_col = &partition_columns[index].name;
+            let field = &partition_columns[index];
+            let canonical_col = field.name();
             if filter_values[index].is_some() {
                 return Err(PlanError::analysis(format!(
                     "[DUPLICATE_KEY] Duplicate partition column `{canonical_col}`"
@@ -195,19 +207,18 @@ impl PlanResolver<'_> {
                     "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{canonical_col}`"
                 )));
             };
-            let field = partition_columns[index].field();
             let literal = match value_expr {
                 // Binary literals use the same replacement characters as Hive directory names.
                 spec::Expr::Literal(spec::Literal::Binary { value: Some(bytes) }) => {
                     ScalarValue::Utf8(Some(binary_partition_string(&bytes).into_owned()))
                 }
-                expr => self.resolve_partition_literal(expr, &field, state).await?,
+                expr => self.resolve_partition_literal(expr, field, state).await?,
             };
-            filter_values[index] = Some(self.normalize_show_partition_value(&field, literal)?);
+            filter_values[index] = Some(self.normalize_show_partition_value(field, literal)?);
         }
 
         let Some(partitions) = manager
-            .list_file_partition_values(catalog_table, &filter_values)
+            .list_file_partition_values(catalog_table, &partition_columns, &filter_values)
             .await?
         else {
             return Err(PlanError::unsupported(
@@ -235,7 +246,7 @@ impl PlanResolver<'_> {
                 .map(|(col, val)| {
                     format!(
                         "{}={}",
-                        escape_path_name(&col.name),
+                        escape_path_name(col.name()),
                         get_partition_value_string(Some(val.as_str()))
                     )
                 })

@@ -204,6 +204,29 @@ def test_show_partitions_unicode_order(spark: SparkSession, tmp_path: Path) -> N
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_replace_columns_updates_partition_type(spark, moto_endpoint, tmp_path):
+    table = _table_name("replace_keys")
+    glue = _glue_client(moto_endpoint)
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        spark.sql(f"ALTER TABLE {table} REPLACE COLUMNS (id INT, p BIGINT)")
+        keys = glue.get_table(DatabaseName="test_db", Name=table.split(".")[1])["Table"]["PartitionKeys"]
+        assert [key["Type"] for key in keys] == ["bigint"]
+        previous = spark.conf.get("spark.sql.caseSensitive")
+        try:
+            spark.conf.set("spark.sql.caseSensitive", "true")
+            with pytest.raises(PySparkException, match="Duplicate partition column"):
+                spark.sql(f"ALTER TABLE {table} ADD COLUMNS (P STRING)")
+        finally:
+            spark.conf.set("spark.sql.caseSensitive", previous)
+        assert spark.table(table).columns == ["id", "p"]
+    finally:
+        spark.sql(f"DROP TABLE {table}")
+
+
 def test_show_partitions_hive_character_keys(spark: SparkSession, moto_endpoint: str, tmp_path: Path) -> None:
     glue = _glue_client(moto_endpoint)
     name = f"show_char_{uuid.uuid4().hex[:8]}"
@@ -244,6 +267,12 @@ def test_show_partitions_hive_character_keys(spark: SparkSession, moto_endpoint:
             finally:
                 spark.conf.set(key, previous)
         assert spark.sql(f"{show} PARTITION (n='001')").collect() == expected
+        spark.sql(f"COMMENT ON COLUMN test_db.{name}.id IS 'identifier'")
+        keys = glue.get_table(DatabaseName="test_db", Name=name)["Table"]["PartitionKeys"]
+        assert [key["Type"] for key in keys] == ["char(3)", "varchar(3)", "int"]
+        assert spark.sql(f"{show} PARTITION (c='春')").collect() == expected
+        with pytest.raises(PySparkException, match="EXCEED_LIMIT_LENGTH"):
+            spark.sql(f"{show} PARTITION (v='long')").collect()
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
 
@@ -269,14 +298,47 @@ def test_show_partitions_invalid_character_width(spark, moto_endpoint, tmp_path,
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
+@contextlib.contextmanager
+def _glue_session(handler):
+    with serve_local_http(handler) as endpoint:
+        envs = {
+            "SAIL_CATALOG__LIST": f'[{{name="sail", type="glue", region="us-east-1", endpoint_url="{endpoint}"}}]',
+            "AWS_ACCESS_KEY_ID": "testing",
+            "AWS_SECRET_ACCESS_KEY": "testing",
+        }
+        with isolated_spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
+            yield sessions.create()
+
+
+def test_show_partitions_bare_delta_path_on_catalog_error(spark, tmp_path, monkeypatch):
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"__type":"InvalidInputException","Message":"catalog unavailable"}')
+
+    spark.createDataFrame([(1, 2)], ["id", "p"]).write.format("delta").partitionBy("p").save(str(tmp_path / "events"))
+    monkeypatch.chdir(tmp_path)
+    with _glue_session(Unavailable) as session:
+        with pytest.raises(PySparkException, match="catalog unavailable"):
+            session.sql("SHOW PARTITIONS delta.missing").collect()
+        assert session.sql("SHOW PARTITIONS delta.`events`").collect() == [(2,)]
+        with pytest.raises(PySparkException, match="DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN"):
+            session.sql("SHOW PARTITIONS delta.`events` PARTITION (id=1)").collect()
+
+
 def test_show_partitions_uses_resource_link_name(tmp_path):
     lookups = []
+    expressions = []
+    tables = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(read_request_body(self))
             target = self.headers.get("X-Amz-Target")
             if target == "AWSGlue.GetTable":
+                tables.append(body["Name"])
                 # A resource link can return the target's name and database.
                 response = {
                     "Table": {
@@ -284,13 +346,28 @@ def test_show_partitions_uses_resource_link_name(tmp_path):
                         "DatabaseName": "producer",
                         "Parameters": {"classification": "parquet"},
                         "StorageDescriptor": {"Location": str(tmp_path), "Columns": [{"Name": "id", "Type": "int"}]},
-                        "PartitionKeys": [{"Name": "p", "Type": "string"}],
+                        "PartitionKeys": [{"Name": "p", "Type": "string"}, {"Name": "n", "Type": "int"}],
                     }
                 }
             elif target in ("AWSGlue.GetPartitions", "AWSGlue.GetPartition"):
                 lookups.append((body["DatabaseName"], body["TableName"]))
-                partition = {"Values": ["x"]}
-                response = {"Partition": partition} if target == "AWSGlue.GetPartition" else {"Partitions": [partition]}
+                if target == "AWSGlue.GetPartitions":
+                    expressions.append(body.get("Expression"))
+                    if body.get("Expression") == "p = 'rejected'":
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"__type":"InvalidInputException","Message":"invalid expression"}')
+                        return
+                # A Spark placeholder normally requires a second lookup for scan metadata.
+                serde = {"SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"}
+                partition = {"Values": ["x", "1"], "StorageDescriptor": {"SerdeInfo": serde}}
+                if target == "AWSGlue.GetPartition":
+                    response = {"Partition": partition}
+                elif body.get("Expression") and "NextToken" not in body:
+                    response = {"Partitions": [{"Values": ["other", "1"]}], "NextToken": "second"}
+                else:
+                    response = {"Partitions": [partition]}
             else:
                 self.send_error(400)
                 return
@@ -299,17 +376,17 @@ def test_show_partitions_uses_resource_link_name(tmp_path):
             self.end_headers()
             self.wfile.write(json.dumps(response).encode())
 
-    with serve_local_http(Handler) as endpoint:
-        envs = {
-            "SAIL_CATALOG__LIST": f'[{{name="sail", type="glue", region="us-east-1", endpoint_url="{endpoint}"}}]',
-            "AWS_ACCESS_KEY_ID": "testing",
-            "AWS_SECRET_ACCESS_KEY": "testing",
-        }
-        with isolated_spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
-            spark = sessions.create()
-            for spec in ("", " PARTITION (p='x')"):
-                assert spark.sql(f"SHOW PARTITIONS consumer.linked_events{spec}").collect() == [("p=x",)]
-    assert lookups == [("consumer", "linked_events")] * 2
+    with _glue_session(Handler) as spark:
+        show = "SHOW PARTITIONS consumer.linked_events"
+        for spec in ("", " PARTITION (p='x')"):
+            assert spark.sql(show + spec).collect() == [("p=x/n=1",)]
+        assert spark.sql(f"{show} PARTITION (p='x', n=1)").collect() == [("p=x/n=1",)]
+        assert spark.sql(f"{show} PARTITION (n=2)").collect() == []
+        assert spark.sql(f"{show} PARTITION (p='rejected')").collect() == []
+        assert spark.sql(f"{show} PARTITION (p='a/b')").collect() == []
+    assert expressions == [None, "p = 'x'", "p = 'x'", None, "p = 'rejected'", None, None]
+    assert lookups == [("consumer", "linked_events")] * (len(expressions) + 1)
+    assert tables == ["linked_events"] * 6
 
 
 def test_show_partitions_database_named_delta(spark: SparkSession, tmp_path: Path) -> None:

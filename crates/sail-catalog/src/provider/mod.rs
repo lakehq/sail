@@ -6,7 +6,7 @@ mod options;
 mod runtime;
 
 pub use cache::*;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
@@ -456,6 +456,7 @@ pub trait CatalogProvider: Send + Sync {
         &self,
         database: &Namespace,
         table: &str,
+        _partition_columns: &[Field],
         partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<Vec<String>>>> {
         Ok(self
