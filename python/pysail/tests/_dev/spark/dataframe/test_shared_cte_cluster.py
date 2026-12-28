@@ -233,6 +233,30 @@ def test_server_memory_pool_preserves_shared_ctes(tmp_path, pool):
         assert "SharedCteExec" in spark.sql(f"EXPLAIN {volatile}").collect()[0][0]
 
 
+@pytest.mark.parametrize("temporary_bytes", [0, 1])
+def test_explain_analyze_collects_cte_metrics_on_bounded_driver(temporary_bytes):
+    # Several batches must wait for the second reader. The driver cannot spill them.
+    envs = {
+        "SAIL_MODE": "local-cluster",
+        "SAIL_EXECUTION__DEFAULT_PARALLELISM": "1",
+        "SAIL_EXECUTION__BATCH_SIZE": "64",
+        "SAIL_RUNTIME__MEMORY_POOL__TYPE": "greedy",
+        "SAIL_RUNTIME__MEMORY_POOL__GREEDY__MAX_SIZE": str(128 << 20),
+        "SAIL_RUNTIME__TEMPORARY_FILES__MAX_SIZE": str(temporary_bytes),
+    }
+    query = """
+        WITH c AS (SELECT id, sum(id) AS n FROM range(1000) GROUP BY id)
+        SELECT count(*), sum(a.n + b.n) FROM c a JOIN c b ON a.id = b.id
+    """
+    with spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        analyzed = spark.sql(f"EXPLAIN ANALYZE {query}").collect()[0][0]
+        assert "SharedCteExec" not in analyzed, analyzed
+        # Collecting metrics must leave the distributed plan and the session unchanged.
+        assert "SharedCteExec" in spark.sql(f"EXPLAIN {query}").collect()[0][0]
+        assert spark.sql(query).collect() == [(1000, 999000)]
+
+
 @pytest.fixture(scope="module")
 def small_cluster_spark(request):
     envs = {

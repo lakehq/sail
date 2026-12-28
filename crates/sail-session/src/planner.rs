@@ -44,7 +44,7 @@ use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::session::job::{AccessCleanupExec, AccessCleanupNode};
-use sail_common_datafusion::session::shared_cte::SharedCteConfig;
+use sail_common_datafusion::session::shared_cte::{SharedCteConfig, SharedCteExecution};
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
 };
@@ -163,14 +163,16 @@ fn decline_shared_ctes(
     bodies: &[(Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
 ) -> bool {
     let runtime = session.runtime_env();
-    // In cluster mode the workers retain and reread the rows, so the driver's
-    // memory limit governs neither CTE buffering nor nested loop join spilling.
-    let cluster = session
+    let execution = session
         .extension::<SharedCteConfig>()
-        .is_ok_and(|config| config.cluster_mode());
-    let limited = !cluster && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
-    let spills = runtime.disk_manager.tmp_files_enabled();
-    // Without temporary files, a local shared CTE keeps its rows outside the pool.
+        .map(|config| config.execution())
+        .unwrap_or_default();
+    // Workers retain the rows independently of the driver's memory and spill limits.
+    // When collecting metrics on a bounded driver, avoid buffering optional CTEs there.
+    let limited = !matches!(execution, SharedCteExecution::Workers)
+        && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
+    let spills =
+        matches!(execution, SharedCteExecution::Local) && runtime.disk_manager.tmp_files_enabled();
     let retains_within_limit = !limited || spills;
     // With a memory limit and temporary files, a nested loop join executes its build
     // side again to spill it, and a shared CTE that it reads keeps all its rows and
