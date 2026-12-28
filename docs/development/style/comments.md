@@ -6,7 +6,7 @@ rank: 30
 # Comments
 
 This page documents code comment conventions followed across the repository.
-Follow the general prose guidelines in [Writing Style](./writing) when writing comments.
+Follow the general prose guidelines in [Writing](./writing) when writing comments.
 
 ## General Conventions
 

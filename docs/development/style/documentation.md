@@ -6,7 +6,7 @@ rank: 40
 # Documentation
 
 This page documents authoring conventions for the VitePress documentation site and the Sphinx Python API reference.
-Follow the general prose guidelines in [Writing Style](./writing).
+Follow the general prose guidelines in [Writing](./writing).
 For environment setup, formatting, and build commands, see the [Documentation](../documentation/) guide.
 
 ## Page Structure

@@ -1,9 +1,9 @@
 ---
-title: Writing Style
+title: Writing
 rank: 10
 ---
 
-# Writing Style
+# Writing
 
 This page documents general writing conventions followed in comments, documentation, and contributor-facing text across the repository.
 
