@@ -5,7 +5,7 @@ import pytest
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail streaming query behavior")
 
 
-def test_streaming_query(spark):
+def test_streaming_query(spark, capsys):
     df = spark.readStream.format("rate").load()
     query = df.writeStream.format("console").queryName("streaming-1").start()
 
@@ -20,6 +20,13 @@ def test_streaming_query(spark):
         assert query.recentProgress == []
         assert query.exception() is None
         query.explain()
+        physical = capsys.readouterr().out.strip()
+        assert physical.startswith("== Final Physical Plan ==\n")
+        query.explain(extended=True)
+        initial, optimized, final = capsys.readouterr().out.strip().split("\n\n")
+        assert initial.startswith("== Initial Logical Plan ==\n")
+        assert optimized.startswith("== Final Logical Plan ==\n")
+        assert final == physical
         query.processAllAvailable()
         query.awaitTermination(0.001)
     finally:
