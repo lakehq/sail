@@ -144,30 +144,32 @@ impl TaskAssigner {
             match assignment.assignment {
                 TaskAssignment::Driver => {
                     self.driver.add_task_set(assignment.set.clone());
-                    for key in assignment.set.tasks() {
-                        self.task_assignments
-                            .insert(key.clone(), TaskAssignment::Driver);
-                    }
                 }
                 TaskAssignment::Worker { worker_id, slot } => {
-                    if let Some(worker) = self.workers.get_mut(&worker_id) {
-                        worker.add_task_set(slot, assignment.set.clone());
-                        for key in assignment.set.tasks() {
-                            self.task_assignments
-                                .insert(key.clone(), TaskAssignment::Worker { worker_id, slot });
-                        }
-                    } else {
+                    let Some(worker) = self.workers.get_mut(&worker_id) else {
                         error!("worker {worker_id} not found");
-                    }
+                        continue;
+                    };
+                    worker.add_task_set(slot, assignment.set.clone());
                 }
+            }
+            for key in assignment.set.tasks() {
+                self.task_assignments
+                    .entry(key.job_id)
+                    .or_default()
+                    .insert(key.clone(), assignment.assignment.clone());
             }
         }
 
         assignments
     }
 
+    pub fn forget_job_assignments(&mut self, job_id: JobId) {
+        self.task_assignments.remove(&job_id);
+    }
+
     pub fn unassign_task(&mut self, key: &TaskKey) -> Option<TaskAssignment> {
-        let assignment = self.task_assignments.get(key)?;
+        let assignment = self.task_assignments.get(&key.job_id)?.get(key)?;
         match assignment {
             TaskAssignment::Driver => {
                 self.driver.remove_task(key);
@@ -313,7 +315,7 @@ impl TaskAssigner {
 
 impl TaskAssignmentGetter for TaskAssigner {
     fn get(&self, key: &TaskKey) -> Option<&TaskAssignment> {
-        self.task_assignments.get(key)
+        self.task_assignments.get(&key.job_id)?.get(key)
     }
 }
 
@@ -378,7 +380,7 @@ mod tests {
     use crate::id::{JobId, TaskKey, WorkerId};
     use crate::job_graph::TaskPlacement;
     use crate::task::scheduling::{
-        TaskAssignment, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
+        TaskAssignment, TaskAssignmentGetter, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
     };
 
     fn task_assigner(worker_task_slots: usize, worker_max_count: usize) -> TaskAssigner {
@@ -409,6 +411,26 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn task_locations_survive_unassignment_until_job_closure() {
+        let mut assigner = task_assigner(2, 1);
+        assigner.activate_worker(WorkerId::from(1));
+        let first = worker_region(1);
+        let mut second = worker_region(1);
+        second.tasks[0].1.entries[0].key.job_id = JobId::from(2);
+        let a = &first.tasks[0].1.entries[0].key;
+        let b = &second.tasks[0].1.entries[0].key;
+        assert!(assigner.enqueue_tasks(&first).is_ok());
+        assert!(assigner.enqueue_tasks(&second).is_ok());
+        assert_eq!(assigner.assign_tasks().len(), 2);
+        assert!(assigner.unassign_task(a).is_some());
+        assert!(assigner.get(a).is_some());
+
+        assigner.forget_job_assignments(a.job_id);
+        assert!(assigner.get(a).is_none());
+        assert!(assigner.unassign_task(b).is_some());
     }
 
     #[test]

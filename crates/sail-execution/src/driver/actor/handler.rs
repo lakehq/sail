@@ -284,17 +284,26 @@ impl DriverActor {
             cause,
             sequence,
         } = update;
+        let Some(attempt) = self.job_scheduler.task_attempt_mut(&key) else {
+            // CloseJob can race a final status update. Only aborted writes
+            // still need work, and only when a writer has stopped.
+            if !matches!(status, TaskStatus::Running) {
+                for cleanup in self
+                    .job_scheduler
+                    .late_abort_cleanups(key.job_id, key.stage)
+                {
+                    cleanup.schedule();
+                }
+            }
+            return ActorAction::Continue;
+        };
         if let Some(sequence) = sequence {
-            if self
-                .task_sequences
-                .get(&key)
-                .is_some_and(|s| sequence <= *s)
-            {
+            if attempt.sequence.is_some_and(|s| sequence <= s) {
                 // The task status update is outdated, so we skip the remaining logic.
                 warn!("{} sequence {sequence} is stale", TaskKeyDisplay(&key));
                 return ActorAction::Continue;
             }
-            self.task_sequences.insert(key.clone(), sequence);
+            attempt.sequence = Some(sequence);
         }
         match status {
             TaskStatus::Running => {
@@ -327,14 +336,6 @@ impl DriverActor {
                     .update_task(&key, TaskState::Canceled, message, cause);
                 // Task cancellation must have been initiated by the driver itself,
                 // so it is a no-op to handle canceled tasks here.
-            }
-        }
-        if !matches!(status, TaskStatus::Running) {
-            for cleanup in self
-                .job_scheduler
-                .late_abort_cleanups(key.job_id, key.stage)
-            {
-                cleanup.schedule();
             }
         }
         ActorAction::Continue
@@ -388,7 +389,11 @@ impl DriverActor {
                     .options
                     .worker_launch_timeout
                     .min(self.options.task_launch_timeout);
-                ctx.send_with_delay(DriverMessage::ProbePendingTask { key }, delay);
+                if let Some(attempt) = self.job_scheduler.task_attempt_mut(&key) {
+                    attempt
+                        .launch_timer
+                        .reset(ctx, DriverMessage::ProbePendingTask { key }, delay);
+                }
             } else {
                 let message = "task scheduling timeout".to_string();
                 let cause = CommonErrorCause::Execution(message.clone());
@@ -492,12 +497,15 @@ impl DriverActor {
                 }
                 for (_, set) in &region.tasks {
                     for entry in &set.entries {
-                        ctx.send_with_delay(
-                            DriverMessage::ProbePendingTask {
-                                key: entry.key.clone(),
-                            },
-                            self.options.task_launch_timeout,
-                        );
+                        if let Some(attempt) = self.job_scheduler.task_attempt_mut(&entry.key) {
+                            attempt.launch_timer.reset(
+                                ctx,
+                                DriverMessage::ProbePendingTask {
+                                    key: entry.key.clone(),
+                                },
+                                self.options.task_launch_timeout,
+                            );
+                        }
                     }
                 }
             }
@@ -639,6 +647,7 @@ impl DriverActor {
                 // Job closure is a lifecycle operation, independent of shuffle ownership.
                 // Keep a closed-job record even on workers whose streams were cleaned earlier.
                 if stage.is_none() {
+                    self.task_assigner.forget_job_assignments(job_id);
                     let driver_closed = self.task_runner.clone().map(|task_runner| {
                         let (tx, rx) = oneshot::channel();
                         ctx.spawn(async move {

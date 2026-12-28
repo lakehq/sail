@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
+use sail_common::actor::ActorTimer;
 use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
@@ -38,7 +39,6 @@ pub struct JobDescriptor {
     pub state: JobState,
     pub abort_cleanups: Vec<JobAbortCleanup>,
     pub access_cleanups: Vec<TableAccessCleanup>,
-    pub aborted: bool,
 }
 
 /// How far the driver is in finding the partitions of a range shuffle.
@@ -117,7 +117,6 @@ impl JobDescriptor {
             state,
             abort_cleanups: vec![],
             access_cleanups: vec![],
-            aborted: false,
         })
     }
 
@@ -231,6 +230,9 @@ impl TaskDescriptor {
 #[derive(Debug)]
 pub struct TaskAttemptDescriptor {
     pub state: TaskState,
+    pub launch_timer: ActorTimer,
+    /// Last status sequence reported by the worker for this attempt.
+    pub sequence: Option<u64>,
     pub messages: Vec<String>,
     pub cause: Option<CommonErrorCause>,
     /// Whether the task streams are fetched for the job output.

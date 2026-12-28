@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use log::{error, info};
@@ -62,7 +61,6 @@ impl Actor for DriverActor {
             extensions: Default::default(),
             vended_object_stores,
             activated: false,
-            task_sequences: HashMap::new(),
             shutdown_notifier: None,
         }
     }

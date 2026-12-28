@@ -217,6 +217,17 @@ impl JobScheduler {
         Ok((context, abort_cleanups))
     }
 
+    pub fn task_attempt_mut(&mut self, key: &TaskKey) -> Option<&mut TaskAttemptDescriptor> {
+        self.jobs
+            .get_mut(&key.job_id)?
+            .stages
+            .get_mut(key.stage)?
+            .tasks
+            .get_mut(key.partition)?
+            .attempts
+            .get_mut(key.attempt)
+    }
+
     pub fn update_task(
         &mut self,
         key: &TaskKey,
@@ -226,17 +237,14 @@ impl JobScheduler {
     ) {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
-        let Some(attempt) = self
-            .jobs
-            .get_mut(&key.job_id)
-            .and_then(|job| job.stages.get_mut(key.stage))
-            .and_then(|stage| stage.tasks.get_mut(key.partition))
-            .and_then(|task| task.attempts.get_mut(key.attempt))
-        else {
+        let Some(attempt) = self.task_attempt_mut(key) else {
             warn!("{} not found", TaskKeyDisplay(key));
             return;
         };
         attempt.state = attempt.state.consolidate(state);
+        if attempt.state != TaskState::Created {
+            attempt.launch_timer.cancel();
+        }
         attempt.messages.extend(message);
         if let Some(cause) = cause {
             attempt.cause = Some(cause);
@@ -259,9 +267,6 @@ impl JobScheduler {
             .and_then(|job| job.stages.get(key.stage))
             .and_then(|stage| stage.tasks.get(key.partition))
             .and_then(|task| task.attempts.get(key.attempt));
-        if attempt.is_none() {
-            warn!("{} not found", TaskKeyDisplay(key));
-        };
         attempt.map(|x| x.state)
     }
 
@@ -285,7 +290,6 @@ impl JobScheduler {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         let Some(job) = self.jobs.get_mut(&job_id) else {
-            warn!("job {job_id} not found");
             return vec![];
         };
         if !matches!(job.state, JobState::Running { .. }) {
@@ -406,7 +410,7 @@ impl JobScheduler {
         partitions: ExecutionResult<usize>,
     ) -> Vec<JobAction> {
         let Some(job) = self.jobs.get_mut(&job_id) else {
-            warn!("job {job_id} not found");
+            // Range split points can arrive after the output was closed.
             return vec![];
         };
         if !matches!(job.state, JobState::Running { .. })
@@ -521,6 +525,7 @@ impl JobScheduler {
                     let task = &mut job.stages[t.stage].tasks[t.partition];
                     for (a, attempt) in task.attempts.iter_mut().enumerate() {
                         if !attempt.state.is_terminal() {
+                            attempt.launch_timer.cancel();
                             attempt.state = TaskState::Canceled;
                             event_reporter.report(SystemEvent::TaskUpdated {
                                 session_id: session_id.to_string(),
@@ -649,6 +654,8 @@ impl JobScheduler {
                     messages: vec![],
                     cause: None,
                     job_output_fetched: false,
+                    sequence: None,
+                    launch_timer: Default::default(),
                 });
                 event_reporter.report(SystemEvent::TaskCreated {
                     session_id: session_id.to_string(),
@@ -899,27 +906,35 @@ impl JobScheduler {
     pub fn clean_up_job(&mut self, job_id: JobId, outcome: JobOutputOutcome) -> Vec<JobAction> {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
-        let Some(job) = self.jobs.get_mut(&job_id) else {
-            warn!("job {job_id} not found");
+        // Output closure is the final owner of the job graph, even when an
+        // error or cancellation precedes the last worker status update.
+        let Some(mut job) = self.jobs.swap_remove(&job_id) else {
             return vec![];
         };
         job.run_access_cleanups();
-        let abort_cleanups = if outcome != JobOutputOutcome::Completed {
-            job.aborted = true;
+        let mut abort_cleanups = Vec::new();
+        if outcome != JobOutputOutcome::Completed {
             job.abort_cleanups
-                .iter()
-                .filter(|entry| entry.cleanup.mark_aborted())
-                .map(|entry| entry.cleanup.clone())
-                .collect()
-        } else {
-            job.abort_cleanups.clear();
-            vec![]
-        };
+                .retain(|entry| entry.cleanup.mark_aborted());
+            if !job.abort_cleanups.is_empty() {
+                abort_cleanups.extend(job.abort_cleanups.iter().map(|entry| entry.cleanup.clone()));
+                self.aborted_writes.insert(job_id, job.abort_cleanups);
+            }
+        }
         let mut actions = vec![];
         for (s, stage) in job.stages.iter().enumerate() {
             for (t, task) in stage.tasks.iter().enumerate() {
                 for (a, attempt) in task.attempts.iter().enumerate() {
                     if !attempt.state.is_terminal() {
+                        event_reporter.report(SystemEvent::TaskUpdated {
+                            session_id: session_id.clone(),
+                            job_id: u64::from(job_id),
+                            stage: s as u64,
+                            partition: t as u64,
+                            attempt: a as u64,
+                            status: TaskState::Canceled.status().to_string(),
+                            updated_at: Utc::now(),
+                        });
                         actions.push(JobAction::CancelTask {
                             key: TaskKey {
                                 job_id,
@@ -967,14 +982,10 @@ impl JobScheduler {
     /// started and whose writer stages include `stage` (or have no known writer stages),
     /// so a late terminal worker task update can sweep any newly staged objects.
     pub fn late_abort_cleanups(&self, job_id: JobId, stage: usize) -> Vec<AbortedWriteCleanup> {
-        let Some(job) = self.jobs.get(&job_id) else {
-            return vec![];
-        };
-        if !job.aborted {
-            return vec![];
-        }
-        job.abort_cleanups
-            .iter()
+        self.aborted_writes
+            .get(&job_id)
+            .into_iter()
+            .flatten()
             .filter(|entry| {
                 (entry.writer_stages.is_empty() || entry.writer_stages.contains(&stage))
                     && entry.cleanup.needs_late_sweep()
@@ -1049,12 +1060,9 @@ impl JobScheduler {
         for (job_id, job) in self.jobs.iter_mut() {
             let job_id = u64::from(*job_id);
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
-                if !job.aborted {
-                    job.aborted = true;
-                    for entry in &job.abort_cleanups {
-                        if entry.cleanup.mark_aborted() {
-                            entry.cleanup.schedule();
-                        }
+                for entry in &job.abort_cleanups {
+                    if entry.cleanup.mark_aborted() {
+                        entry.cleanup.schedule();
                     }
                 }
                 job.state = JobState::Canceled;
@@ -1079,6 +1087,7 @@ impl JobScheduler {
                 for (partition, task) in stage.tasks.iter_mut().enumerate() {
                     for (a, attempt) in task.attempts.iter_mut().enumerate() {
                         if !attempt.state.is_terminal() {
+                            attempt.launch_timer.cancel();
                             attempt.state = TaskState::Canceled;
                             event_reporter.report(SystemEvent::TaskUpdated {
                                 session_id: session_id.to_string(),
@@ -1556,6 +1565,61 @@ pub(super) mod tests {
             components,
             std::sync::Arc::new(std::sync::OnceLock::new()),
         ))
+    }
+
+    #[tokio::test]
+    async fn output_cleanup_releases_job_state_once() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use sail_common::actor::{ActorContext, ActorSystem};
+
+        use super::JobScheduler;
+        use crate::driver::DriverActor;
+        use crate::driver::job_scheduler::JobSchedulerOptions;
+        use crate::driver::output::JobOutputOutcome;
+
+        let args = test_driver_args("job-release")?;
+        let mut scheduler = JobScheduler::new(
+            JobSchedulerOptions::from(&args.0),
+            args.1.event_reporter.clone(),
+        );
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&system.spawn::<DriverActor>(args));
+        for outcome in [
+            JobOutputOutcome::Completed,
+            JobOutputOutcome::Canceled,
+            JobOutputOutcome::Failed,
+        ] {
+            let plan =
+                MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+            let (id, _output) =
+                scheduler.accept_job(&mut ctx, plan, Arc::new(TaskContext::default()), vec![])?;
+            let job = &scheduler.jobs[&id];
+            let plan = Arc::downgrade(&job.graph.stages()[0].plan);
+            let context = Arc::downgrade(&job.context);
+            scheduler.refresh_job(id);
+            drop(scheduler.clean_up_job(id, outcome));
+            assert!(scheduler.jobs.is_empty());
+            assert!(scheduler.aborted_writes.is_empty());
+            assert!(plan.upgrade().is_none());
+            assert!(context.upgrade().is_none());
+            assert!(scheduler.clean_up_job(id, outcome).is_empty());
+            assert!(scheduler.refresh_job(id).is_empty());
+            assert!(
+                scheduler
+                    .get_task_state(&TaskKey {
+                        job_id: id,
+                        stage: 0,
+                        partition: 0,
+                        attempt: 0
+                    })
+                    .is_none()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2038,6 +2102,8 @@ pub(super) mod tests {
             messages: vec![],
             cause,
             job_output_fetched: false,
+            sequence: None,
+            launch_timer: Default::default(),
         };
         for _ in 0..2 {
             job.stages[0].tasks[0].attempts.push(attempt(
@@ -2185,6 +2251,8 @@ pub(super) mod tests {
             messages: vec![],
             cause: None,
             job_output_fetched: false,
+            sequence: None,
+            launch_timer: Default::default(),
         };
         for stage in &mut job.stages {
             for task in &mut stage.tasks {
@@ -2468,6 +2536,8 @@ pub(super) mod tests {
             messages: vec![],
             cause,
             job_output_fetched: false,
+            sequence: None,
+            launch_timer: Default::default(),
         };
 
         // Stage 0 partitions (0, 0) and (0, 1) each fail twice while consumer Stage 1 (1, 0)
