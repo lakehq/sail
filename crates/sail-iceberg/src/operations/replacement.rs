@@ -742,7 +742,9 @@ fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
     )
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/2234c549de60/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/2234c549de60ae6bb9cf6f319dff0f6f94df76e3/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
 fn rest_replacement_changes(
     replacement: &IcebergTableReplacement,
     base: &TableMetadata,
@@ -880,6 +882,7 @@ pub(crate) fn rest_table_changes(
     }
     Ok((requirements, updates))
 }
+// SPDX-SnippetEnd
 
 fn replacement_sort_order(metadata: &TableMetadata) -> Result<&SortOrder> {
     metadata

@@ -1659,7 +1659,9 @@ def test_managed_layout_permission_after_commit_conflict(
     assert _rows(spark, f"SELECT * FROM {table} ORDER BY id") == rows
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/035a78fc860be37e7e42b793a54cf096665603ee/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L664-L681
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/035a78fc860be37e7e42b793a54cf096665603ee/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L664-L681
 @pytest.mark.parametrize(
     ("properties", "clause"),
     [("", " ZORDER BY (id)"), (" TBLPROPERTIES ('delta.enableRowTracking'='true')", "")],
@@ -1710,6 +1712,9 @@ def test_managed_optimize_requires_data_reorganization(
         assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
     finally:
         unity_fault_proxy.reset()
+
+
+# SPDX-SnippetEnd
 
 
 # SPDX-SnippetBegin
