@@ -101,10 +101,9 @@ impl Actor for SessionManagerActor {
                 activation,
             } => self
                 .handle_complete_session_creation(ctx, session_id, context, driver_id, activation),
-            SessionManagerMessage::ProbeIdleSession {
-                session_id,
-                instant,
-            } => self.handle_probe_idle_session(ctx, session_id, instant),
+            SessionManagerMessage::ProbeIdleSession { session_id } => {
+                self.handle_probe_idle_session(ctx, session_id)
+            }
             SessionManagerMessage::DeleteSession {
                 client_session_id,
                 user_id,

@@ -102,6 +102,37 @@ pub enum ActorAction {
     Stop,
 }
 
+/// A delayed message scoped to its owner. Resetting or dropping the timer
+/// cancels the wait. A message already in the mailbox may still be delivered.
+#[derive(Debug, Default)]
+pub struct ActorTimer {
+    task: Option<AbortHandle>,
+}
+
+impl ActorTimer {
+    pub fn reset<T: Actor>(
+        &mut self,
+        ctx: &mut ActorContext<T>,
+        message: T::Message,
+        delay: std::time::Duration,
+    ) {
+        self.cancel();
+        self.task = Some(ctx.send_with_delay(message, delay));
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ActorTimer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 pub struct ActorContext<T, Q = BoundedMailbox>
 where
     T: Actor<Q>,
@@ -151,6 +182,7 @@ where
         while let Some(result) = self.tasks.try_join_next() {
             match result {
                 Ok(()) => {}
+                Err(e) if e.is_cancelled() => {}
                 Err(e) => error!("failed to join task spawned by actor: {e}"),
             }
         }
@@ -174,12 +206,16 @@ where
     }
 
     /// Spawn a task to send a message to the actor itself after a delay.
-    pub fn send_with_delay(&mut self, message: T::Message, delay: std::time::Duration) {
+    pub fn send_with_delay(
+        &mut self,
+        message: T::Message,
+        delay: std::time::Duration,
+    ) -> AbortHandle {
         let handle = self.handle.clone();
         self.spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = handle.send(message).await;
-        });
+        })
     }
 }
 
@@ -596,6 +632,37 @@ mod tests {
         async fn receive(&mut self, _: &mut ActorContext<Self>, _: Self::Message) -> ActorAction {
             ActorAction::Stop
         }
+    }
+
+    #[tokio::test]
+    async fn timer_reset_and_drop_release_pending_messages() {
+        let mut system = ActorSystem::new();
+        let handle = system.spawn::<TestActor>(None);
+        let mut ctx = ActorContext::new(&handle);
+        let mut timer = ActorTimer::default();
+        let (first, rx1) = oneshot::channel();
+        let (second, rx2) = oneshot::channel();
+        for reply in [first, second] {
+            timer.reset(
+                &mut ctx,
+                TestMessage::Echo {
+                    value: String::new(),
+                    reply,
+                },
+                std::time::Duration::from_secs(3600),
+            );
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx1)
+                .await
+                .is_ok_and(|x| x.is_err())
+        );
+        drop(timer);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx2)
+                .await
+                .is_ok_and(|x| x.is_err())
+        );
     }
 
     #[tokio::test]
