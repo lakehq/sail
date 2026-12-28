@@ -117,11 +117,24 @@ impl TaskAssigner {
         self.task_queue.retain(|x| !x.contains(key));
     }
 
-    pub fn assign_tasks(&mut self) -> Vec<TaskSetAssignment> {
+    #[cfg(test)]
+    pub(crate) fn assign_tasks(&mut self) -> Vec<TaskSetAssignment> {
+        self.assign_pending_tasks(|_| true)
+    }
+
+    /// Drop obsolete regions as they reach the front of the queue, stopping at
+    /// the first pending region that cannot fit in the available slots.
+    pub fn assign_pending_tasks(
+        &mut self,
+        mut is_pending: impl FnMut(&TaskRegion) -> bool,
+    ) -> Vec<TaskSetAssignment> {
         let mut assignments = vec![];
         let mut assigner = self.build_worker_task_slot_assigner();
 
         while let Some(region) = self.task_queue.pop_front() {
+            if !is_pending(&region) {
+                continue;
+            }
             match assigner.try_assign_task_region(region) {
                 Ok(x) => assignments.extend(x),
                 Err(region) => {
@@ -164,8 +177,20 @@ impl TaskAssigner {
         assignments
     }
 
-    pub fn forget_job_assignments(&mut self, job_id: JobId) {
+    /// Drops queued regions, stored task locations, and any remaining slot reservations
+    /// for a closed job. Returns active workers whose task slots were freed.
+    pub fn forget_job_assignments(&mut self, job_id: JobId) -> Vec<WorkerId> {
+        self.task_queue
+            .retain(|region| !region.contains_job(job_id));
         self.task_assignments.remove(&job_id);
+        self.driver.remove_job_tasks(job_id);
+        let mut affected_workers = Vec::new();
+        for (worker_id, worker) in self.workers.iter_mut() {
+            if worker.remove_job_tasks(job_id) {
+                affected_workers.push(*worker_id);
+            }
+        }
+        affected_workers
     }
 
     pub fn unassign_task(&mut self, key: &TaskKey) -> Option<TaskAssignment> {
@@ -576,5 +601,96 @@ mod tests {
                 .enqueue_tasks(&worker_region(10))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn forget_job_assignments_purges_queued_regions_and_slot_reservations() {
+        let mut assigner = task_assigner(1, 1);
+        let worker_id = WorkerId::from(1);
+        assigner.activate_worker(worker_id);
+
+        let running = worker_region(1);
+        let running_key = running.tasks[0].1.entries[0].key.clone();
+        assert!(assigner.enqueue_tasks(&running).is_ok());
+        assert_eq!(assigner.assign_tasks().len(), 1);
+
+        let mut queued = worker_region(1);
+        queued.tasks[0].1.entries[0].key.job_id = JobId::from(2);
+        assert!(assigner.enqueue_tasks(&queued).is_ok());
+        assert_eq!(assigner.task_queue.len(), 1);
+
+        // Forgetting a closed job drops its queued region without touching other jobs.
+        assert!(assigner.forget_job_assignments(JobId::from(2)).is_empty());
+        assert!(assigner.task_queue.is_empty());
+        assert_eq!(assigner.count_worker_demands(), 0);
+        assert_eq!(
+            assigner.find_worker_tasks(worker_id),
+            vec![running_key.clone()]
+        );
+
+        // Forgetting a job that still holds a slot frees the slot and reports the worker.
+        assert_eq!(
+            assigner.forget_job_assignments(running_key.job_id),
+            vec![worker_id]
+        );
+        assert!(assigner.find_worker_tasks(worker_id).is_empty());
+        assert!(assigner.get(&running_key).is_none());
+        assert!(assigner.is_worker_idle(worker_id));
+
+        // A new job can immediately take the freed slot.
+        let mut next = worker_region(1);
+        next.tasks[0].1.entries[0].key.job_id = JobId::from(3);
+        assert!(assigner.enqueue_tasks(&next).is_ok());
+        let assigned = assigner.assign_tasks();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].set.entries[0].key.job_id, JobId::from(3));
+    }
+
+    #[test]
+    fn exclude_task_removes_queued_single_task_region() {
+        let mut assigner = task_assigner(1, 2);
+        assigner.activate_worker(WorkerId::from(1));
+        assert!(assigner.enqueue_tasks(&worker_region(1)).is_ok());
+        assert_eq!(assigner.assign_tasks().len(), 1);
+
+        let mut queued = worker_region(1);
+        queued.tasks[0].1.entries[0].key.job_id = JobId::from(2);
+        let queued_key = queued.tasks[0].1.entries[0].key.clone();
+        assert!(assigner.enqueue_tasks(&queued).is_ok());
+        assert_eq!(assigner.count_worker_demands(), 1);
+
+        assigner.exclude_task(&queued_key);
+        assert!(assigner.task_queue.is_empty());
+        assert_eq!(assigner.count_worker_demands(), 0);
+    }
+
+    #[test]
+    fn assignment_skips_stale_regions_and_stops_at_capacity() {
+        let mut assigner = task_assigner(1, 1);
+        assigner.activate_worker(WorkerId::from(1));
+
+        let mut stale = worker_region(1);
+        stale.tasks[0].1.entries[0].key.job_id = JobId::from(2);
+        let mut valid = worker_region(1);
+        valid.tasks[0].1.entries[0].key.job_id = JobId::from(3);
+        assert!(assigner.enqueue_tasks(&stale).is_ok());
+        assert!(assigner.enqueue_tasks(&valid).is_ok());
+
+        for id in 4..1028 {
+            let mut queued = worker_region(1);
+            queued.tasks[0].1.entries[0].key.job_id = JobId::from(id);
+            assert!(assigner.enqueue_tasks(&queued).is_ok());
+        }
+
+        let mut visits = 0;
+        let assigned = assigner.assign_pending_tasks(|region| {
+            visits += 1;
+            !region.contains_job(JobId::from(2))
+        });
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].set.entries[0].key.job_id, JobId::from(3));
+        // Stop validation at the first region blocked on capacity.
+        assert_eq!(visits, 3);
+        assert_eq!(assigner.task_queue.len(), 1024);
     }
 }

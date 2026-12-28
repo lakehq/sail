@@ -260,10 +260,12 @@ impl JobScheduler {
         });
     }
 
-    pub fn get_task_state(&self, key: &TaskKey) -> Option<TaskState> {
+    // A failed job can still own queued attempts until its output closes.
+    pub fn running_job_task_state(&self, key: &TaskKey) -> Option<TaskState> {
         let attempt = self
             .jobs
             .get(&key.job_id)
+            .filter(|job| matches!(job.state, JobState::Running { .. }))
             .and_then(|job| job.stages.get(key.stage))
             .and_then(|stage| stage.tasks.get(key.partition))
             .and_then(|task| task.attempts.get(key.attempt));
@@ -1536,6 +1538,13 @@ pub(super) mod tests {
     pub(crate) fn test_driver_args(
         session_id: &str,
     ) -> Result<TestDriverArgs, Box<dyn std::error::Error>> {
+        test_driver_args_with_config(session_id, |_| {})
+    }
+
+    pub(crate) fn test_driver_args_with_config(
+        session_id: &str,
+        configure: impl FnOnce(&mut sail_common::config::AppConfig),
+    ) -> Result<TestDriverArgs, Box<dyn std::error::Error>> {
         use datafusion::prelude::SessionContext;
         use sail_common::config::{AppConfig, SystemCatalogStore};
         use sail_common::runtime::RuntimeHandle;
@@ -1547,6 +1556,7 @@ pub(super) mod tests {
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
         config.telemetry.disable();
+        configure(&mut config);
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1610,7 +1620,7 @@ pub(super) mod tests {
             assert!(scheduler.refresh_job(id).is_empty());
             assert!(
                 scheduler
-                    .get_task_state(&TaskKey {
+                    .running_job_task_state(&TaskKey {
                         job_id: id,
                         stage: 0,
                         partition: 0,
@@ -1738,7 +1748,7 @@ pub(super) mod tests {
             }
         }
         assert!(matches!(
-            scheduler.get_task_state(&original),
+            scheduler.running_job_task_state(&original),
             Some(TaskState::Canceled)
         ));
         assert!(assigner.assign_tasks().is_empty());
@@ -1747,7 +1757,7 @@ pub(super) mod tests {
             ..original.clone()
         };
         assert!(matches!(
-            scheduler.get_task_state(&replacement),
+            scheduler.running_job_task_state(&replacement),
             Some(TaskState::Created)
         ));
 

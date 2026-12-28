@@ -6,7 +6,7 @@ mod state;
 mod topology;
 
 #[cfg(test)]
-pub(crate) use core::tests::{event_reporter, test_driver_args};
+pub(crate) use core::tests::{event_reporter, test_driver_args, test_driver_args_with_config};
 use std::collections::HashMap;
 use std::sync::Arc;
 
