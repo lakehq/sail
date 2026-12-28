@@ -5,7 +5,7 @@ rank: 10
 
 # Writing Style
 
-This page documents general prose and writing conventions followed in comments, documentation, and contributor-facing text across the repository.
+This page documents general writing conventions followed in comments, documentation, and contributor-facing text across the repository.
 
 ## Prose
 

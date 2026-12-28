@@ -5,8 +5,8 @@ rank: 4
 
 # Style Guide
 
-This section documents implicit style conventions practiced across the Sail repository.
-It focuses on patterns that are not enforced automatically by formatters, linters, or project configuration.
+This section documents implicit style conventions followed across the Sail repository.
+It focuses on patterns that are not automatically enforced by formatters, linters, or project configuration.
 
 <PageList :data="data" :prefix="['development', 'style']" />
 
