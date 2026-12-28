@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use sail_common::spec;
 use sail_plan_core::graph::{
-    Aggregate, AggregateMode, AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument,
-    CaseExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, DmlAssignment,
-    Empty, Expression, ExpressionId, ExpressionKind, Field, Filter, GroupingSetExpr, Hint,
-    InListExpression, IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType, JoinKind,
+    Aggregate, AggregateMode, AliasSyntax, Assignment, BetweenSyntax, BinaryOperator, CallArgument,
+    CaseExpression, CastNaming, ColumnPath, ColumnReference, CommandEffects, DataType, DataTypeId,
+    Deferred, Empty, Expression, ExpressionId, ExpressionKind, Field, Filter, GroupingSetExpr,
+    Hint, InListExpression, IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType, JoinKind,
     LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression, Limit, LocalRelation,
     Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax, PivotValueSyntax,
     PlanContext, PlanGraph, PlanIdScope, Project, Range, Relation, RelationExtension, RelationId,
@@ -342,7 +342,7 @@ impl SpecTranslator<'_> {
         self.translate_command_exhaustive(command)
     }
 
-    pub(super) fn translate_dml_named_table(
+    pub(super) fn translate_write_named_table(
         &mut self,
         table: &spec::ObjectName,
         alias: Option<&spec::Identifier>,
@@ -374,20 +374,20 @@ impl SpecTranslator<'_> {
         }
     }
 
-    pub(super) fn translate_dml_assignments(
+    pub(super) fn translate_assignments(
         &mut self,
         assignments: &[(spec::ObjectName, spec::Expr)],
         plan_id: Option<i64>,
-    ) -> PlanServiceResult<Vec<DmlAssignment>> {
+    ) -> PlanServiceResult<Vec<Assignment>> {
         let mut out = Vec::with_capacity(assignments.len());
         for (col, expr) in assignments {
-            let mut target_column = Vec::with_capacity(col.parts().len());
+            let mut column = Vec::with_capacity(col.parts().len());
             for part in col.parts() {
-                target_column.push(self.intern(part.as_ref())?);
+                column.push(self.intern(part.as_ref())?);
             }
             let value = self.translate_expression(expr, plan_id)?;
-            out.push(DmlAssignment {
-                target_column,
+            out.push(Assignment {
+                column: ColumnPath::new(column),
                 value,
             });
         }
@@ -1680,7 +1680,7 @@ impl SpecTranslator<'_> {
                         kind: kind_sym,
                         payload_id: ext_handle.0,
                         inputs,
-                        effect: sail_plan_core::graph::CommandEffect::ReadOnly,
+                        effect: CommandEffects::read_only(),
                     }),
                     origin,
                 ))

@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::command::CommandEffect;
+use crate::graph::command::CommandEffects;
 use crate::graph::id::{ExpressionId, RelationId, SiteId, SymbolId};
 
 /// Inline table of row expressions (`VALUES (...), (...)`).
@@ -114,5 +114,5 @@ pub struct RelationExtension {
     pub kind: SymbolId,
     pub payload_id: u32,
     pub inputs: Vec<RelationId>,
-    pub effect: CommandEffect,
+    pub effect: CommandEffects,
 }

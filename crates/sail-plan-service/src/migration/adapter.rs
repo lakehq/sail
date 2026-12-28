@@ -23,7 +23,7 @@ use crate::execute::{
     execute_graph_with_operation,
 };
 use crate::explain::{explain_graph_with_operation_and_metrics, format_graph_tree};
-use crate::migration::command::convert_explain_mode;
+use crate::migration::command::translate_explain_mode;
 use crate::migration::translate::{translate_expr_into_graph, translate_plan_for_operation};
 use crate::operation::{CatalogLookupState, PlanningOperation, SqlFrontend};
 
@@ -65,7 +65,7 @@ impl SqlFrontend for SpecSqlFrontend {
             &spec_expr,
             None,
         )?;
-        if crate::services::dml::expr_has_subquery_in_graph(&graph, expr_id) {
+        if crate::services::command::write::expr_has_subquery(&graph, expr_id) {
             return Err(PlanServiceError::InvalidInput(
                 "Subquery expression is not supported in this context".to_string(),
             ));
@@ -93,7 +93,7 @@ impl SqlFrontend for SpecSqlFrontend {
             &spec_expr,
             None,
         )?;
-        if crate::services::dml::expr_has_subquery_in_graph(&graph, expr_id) {
+        if crate::services::command::write::expr_has_subquery(&graph, expr_id) {
             return Err(PlanServiceError::InvalidInput(
                 "Subqueries are not supported in REPLACE ON condition".to_string(),
             ));
@@ -235,7 +235,8 @@ pub async fn explain_plan_with_operation_and_metrics(
     ensure_sql_frontend(&mut op);
     let (graph, origins) =
         translate_plan_for_operation(plan, op.plan_context(), &mut op.catalog_state)?;
-    explain_graph_with_operation_and_metrics(op, origins, graph, convert_explain_mode(&mode)).await
+    explain_graph_with_operation_and_metrics(op, origins, graph, translate_explain_mode(&mode))
+        .await
 }
 
 /// Explains a `spec::Plan` within `op`.

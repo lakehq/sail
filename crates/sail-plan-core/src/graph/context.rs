@@ -2,12 +2,23 @@
 
 use alloc::string::String;
 
+/// Store assignment policy controlling type coercion strictness on table writes.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum StoreAssignmentPolicy {
+    #[default]
+    Ansi,
+    Strict,
+    Legacy,
+}
+
 /// Frozen semantic behavior options captured for one planning operation.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SemanticOptions {
     pub case_sensitive: bool,
     pub ansi_mode: bool,
+    pub store_assignment_policy: StoreAssignmentPolicy,
     pub operation_timestamp_microseconds: i64,
     pub session_timezone: String,
     pub default_timestamp_type_ntz: bool,
@@ -24,6 +35,7 @@ impl Default for SemanticOptions {
         Self {
             case_sensitive: false,
             ansi_mode: false,
+            store_assignment_policy: StoreAssignmentPolicy::Ansi,
             operation_timestamp_microseconds: 0,
             session_timezone: String::from("UTC"),
             default_timestamp_type_ntz: false,

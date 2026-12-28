@@ -430,6 +430,54 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn write_capabilities(&self) -> sail_common_datafusion::lakesource::LakeWriteCapabilities {
+        sail_common_datafusion::lakesource::LakeWriteCapabilities {
+            append: true,
+            overwrite: true,
+            conditional_overwrite: true,
+            replace_on: false,
+            replace_using: false,
+            delete: true,
+            update: true,
+            merge: true,
+            schema_evolution: true,
+            atomic_publication: true,
+            partition_writes: false,
+            check_constraints: false,
+            generated_columns: false,
+            identity_columns: false,
+            in_place_table_replace: false,
+            staged_table_replace: true,
+            liquid_clustering: false,
+        }
+    }
+
+    fn pre_evolves_merge_target_schema(&self, options: &[OptionLayer]) -> bool {
+        let mut value: Option<&str> = None;
+        for layer in options {
+            if let OptionLayer::TablePropertyList { items } | OptionLayer::OptionList { items } =
+                layer
+            {
+                for (k, v) in items {
+                    if k.eq_ignore_ascii_case("write.spark.auto-schema-evolution.enabled") {
+                        value = Some(v.as_str());
+                    }
+                }
+            }
+        }
+        value
+            .and_then(|v| {
+                if v.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if v.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(true)
+    }
+
     fn with_metadata_columns(
         &self,
         source: &dyn TableSource,

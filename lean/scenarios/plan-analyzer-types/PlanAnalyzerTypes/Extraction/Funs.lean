@@ -70,7 +70,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::select_lambda_param_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 953:0-965:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 854:0-866:1 -/
 def analysis.type_check.select_lambda_param_field
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
   (index : Std.Usize) (null_type : sail_plan_core.graph.id.DataTypeId) :
@@ -93,7 +93,7 @@ def analysis.type_check.select_lambda_param_field
       ok (core.option.Option.Some f1)
 
 /-- [sail_plan_analyzer::analysis::type_check::lambda_field_changed]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 936:0-951:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 837:0-852:1 -/
 def analysis.type_check.lambda_field_changed
   (current : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.data_type.Field Unit)
@@ -109,7 +109,7 @@ def analysis.type_check.lambda_field_changed
     else ok (prev.nullable != new_nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 798:4-804:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 699:4-705:5 -/
 @[rust_loop_body]
 def analysis.type_check.upsert_known_lambda_param_loop.body
   (id : sail_plan_core.graph.id.LambdaId)
@@ -155,7 +155,7 @@ def analysis.type_check.upsert_known_lambda_param_loop.body
   else ok (done (known, found))
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 798:4-804:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 699:4-705:5 -/
 @[rust_loop]
 def analysis.type_check.upsert_known_lambda_param_loop
   (known : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -173,7 +173,7 @@ def analysis.type_check.upsert_known_lambda_param_loop
     (known, i, found)
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 795:0-808:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 696:0-709:1 -/
 def analysis.type_check.upsert_known_lambda_param
   (known : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
   sail_plan_core.graph.data_type.Field))
@@ -190,7 +190,7 @@ def analysis.type_check.upsert_known_lambda_param
   else alloc.vec.Vec.push known1 (id, field)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 979:8-993:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 880:8-894:9 -/
 @[rust_loop_body]
 def analysis.type_check.apply_lambda_param_update_loop.body
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -258,7 +258,7 @@ def analysis.type_check.apply_lambda_param_update_loop.body
   else ok (done (known, changed, lambda.parameters, lambda.body))
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 979:8-993:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 880:8-894:9 -/
 @[rust_loop]
 def analysis.type_check.apply_lambda_param_update_loop
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -278,7 +278,7 @@ def analysis.type_check.apply_lambda_param_update_loop
     (known, changed, lambda, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 967:0-996:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 868:0-897:1 -/
 def analysis.type_check.apply_lambda_param_update
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lambda_expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -410,7 +410,7 @@ def analysis.type_check.apply_lambda_param_update
       ok (false, graph2, known)
 
 /-- [sail_plan_analyzer::analysis::type_check::call_higher_order_signature]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 854:0-862:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 755:0-763:1 -/
 def analysis.type_check.call_higher_order_signature
   (call : sail_plan_core.graph.expression.FunctionCall) :
   RustM sail_plan_core.graph.expression.HigherOrderSignature
@@ -426,7 +426,7 @@ def analysis.type_check.call_higher_order_signature
     ok sail_plan_core.graph.expression.HigherOrderSignature.None
 
 /-- [sail_plan_analyzer::analysis::type_check::clone_opt_expr_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 847:0-852:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 748:0-753:1 -/
 def analysis.type_check.clone_opt_expr_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -442,7 +442,7 @@ def analysis.type_check.clone_opt_expr_field
     ok (core.option.Option.Some f1)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_map_kv_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 837:0-844:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 738:0-745:1 -/
 def analysis.type_check.extract_map_kv_fields
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -546,7 +546,7 @@ def analysis.type_check.extract_map_kv_fields
       sail_plan_core.graph.data_type.Field) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_list_element_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 826:0-835:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 727:0-736:1 -/
 def analysis.type_check.extract_list_element_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -649,7 +649,7 @@ def analysis.type_check.extract_list_element_field
       sail_plan_core.graph.data_type.Field residual
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_hof_updates_for_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 864:0-934:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 765:0-835:1 -/
 def analysis.type_check.collect_hof_updates_for_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -864,7 +864,7 @@ def analysis.type_check.collect_hof_updates_for_call
     else ok updates
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1007:4-1012:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 908:4-913:5 -/
 @[rust_loop_body]
 def analysis.type_check.infer_lambda_parameter_fields_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -943,7 +943,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop0.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1007:4-1012:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 908:4-913:5 -/
 @[rust_loop]
 def analysis.type_check.infer_lambda_parameter_fields_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -961,7 +961,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop0
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1015:4-1027:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 916:4-928:5 -/
 @[rust_loop_body]
 def analysis.type_check.infer_lambda_parameter_fields_loop1.body
   (null_type : sail_plan_core.graph.id.DataTypeId)
@@ -996,7 +996,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop1.body
   else ok (done (changed, graph1, known))
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1015:4-1027:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 916:4-928:5 -/
 @[rust_loop]
 def analysis.type_check.infer_lambda_parameter_fields_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1017,7 +1017,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop1
     (graph1, known, changed, u)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 998:0-1029:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 899:0-930:1 -/
 def analysis.type_check.infer_lambda_parameter_fields
   (graph1 : sail_plan_core.graph.PlanGraph)
   (int32_type : sail_plan_core.graph.id.DataTypeId)
@@ -1039,7 +1039,7 @@ def analysis.type_check.infer_lambda_parameter_fields
     known updates1 false 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 769:4-779:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 670:4-680:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_lambda_expr_params_loop.body
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -1073,7 +1073,7 @@ def analysis.type_check.collect_lambda_expr_params_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 769:4-779:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 670:4-680:5 -/
 @[rust_loop]
 def analysis.type_check.collect_lambda_expr_params_loop
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -1088,7 +1088,7 @@ def analysis.type_check.collect_lambda_expr_params_loop
     (out, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 767:0-780:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 668:0-681:1 -/
 @[reducible]
 def analysis.type_check.collect_lambda_expr_params
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -1100,7 +1100,7 @@ def analysis.type_check.collect_lambda_expr_params
   analysis.type_check.collect_lambda_expr_params_loop params out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 786:4-791:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 687:4-692:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_known_lambda_params_loop.body
   (exprs : Slice sail_plan_core.graph.expression.Expression)
@@ -1171,7 +1171,7 @@ def analysis.type_check.collect_known_lambda_params_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 786:4-791:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 687:4-692:5 -/
 @[rust_loop]
 def analysis.type_check.collect_known_lambda_params_loop
   (out : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -1186,7 +1186,7 @@ def analysis.type_check.collect_known_lambda_params_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 782:0-793:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 683:0-694:1 -/
 def analysis.type_check.collect_known_lambda_params
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -1199,7 +1199,7 @@ def analysis.type_check.collect_known_lambda_params
   analysis.type_check.collect_known_lambda_params_loop out exprs 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::is_null_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 456:0-458:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 357:0-359:1 -/
 def analysis.type_check.is_null_data_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt : sail_plan_core.graph.id.DataTypeId) :
@@ -1248,7 +1248,7 @@ def analysis.type_check.is_null_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 703:4-710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 604:4-611:1 -/
 @[rust_loop_body]
 def analysis.type_check.relation_schema_has_null_attr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1270,7 +1270,7 @@ def analysis.type_check.relation_schema_has_null_attr_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 703:4-710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 604:4-611:1 -/
 @[rust_loop]
 def analysis.type_check.relation_schema_has_null_attr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1283,7 +1283,7 @@ def analysis.type_check.relation_schema_has_null_attr_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 698:0-710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 599:0-611:1 -/
 def analysis.type_check.relation_schema_has_null_attr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -1296,7 +1296,7 @@ def analysis.type_check.relation_schema_has_null_attr
       0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 681:0-696:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 582:0-597:1 -/
 def analysis.type_check.relation_needs_full_propagate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -1352,7 +1352,7 @@ def analysis.type_check.relation_needs_full_propagate
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:4-624:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 515:4-525:1 -/
 @[rust_loop_body]
 def analysis.type_check.any_reachable_rel_needs_full_propagate_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1385,7 +1385,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:4-624:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 515:4-525:1 -/
 @[rust_loop]
 def analysis.type_check.any_reachable_rel_needs_full_propagate_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1400,7 +1400,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate_loop
     r
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 610:0-624:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 511:0-525:1 -/
 def analysis.type_check.any_reachable_rel_needs_full_propagate
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_rels ←
@@ -1410,7 +1410,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate
     reachable_rels relations 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 668:4-679:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 569:4-580:1 -/
 @[rust_loop_body]
 def analysis.type_check.all_expr_children_have_ready_field_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1437,7 +1437,7 @@ def analysis.type_check.all_expr_children_have_ready_field_loop.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 668:4-679:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 569:4-580:1 -/
 @[rust_loop]
 def analysis.type_check.all_expr_children_have_ready_field_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1451,7 +1451,7 @@ def analysis.type_check.all_expr_children_have_ready_field_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 664:0-679:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 565:0-580:1 -/
 def analysis.type_check.all_expr_children_have_ready_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -1464,7 +1464,7 @@ def analysis.type_check.all_expr_children_have_ready_field
     0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::is_lambda_param_pending_or_null]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 626:0-631:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 527:0-532:1 -/
 def analysis.type_check.is_lambda_param_pending_or_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (param : sail_plan_core.graph.expression.LambdaParam) :
@@ -1476,7 +1476,7 @@ def analysis.type_check.is_lambda_param_pending_or_null
     analysis.type_check.is_null_data_type graph1 field.data_type
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 636:4-641:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 537:4-542:5 -/
 @[rust_loop_body]
 def analysis.type_check.has_pending_lambda_param_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1500,7 +1500,7 @@ def analysis.type_check.has_pending_lambda_param_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 636:4-641:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 537:4-542:5 -/
 @[rust_loop]
 def analysis.type_check.has_pending_lambda_param_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1514,7 +1514,7 @@ def analysis.type_check.has_pending_lambda_param_loop
     (p, found)
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 633:0-643:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 534:0-544:1 -/
 @[reducible]
 def analysis.type_check.has_pending_lambda_param
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1524,7 +1524,7 @@ def analysis.type_check.has_pending_lambda_param
   analysis.type_check.has_pending_lambda_param_loop graph1 params 0#usize false
 
 /-- [sail_plan_analyzer::analysis::type_check::expr_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 645:0-662:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 546:0-563:1 -/
 def analysis.type_check.expr_needs_full_propagate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -1685,7 +1685,7 @@ def analysis.type_check.expr_needs_full_propagate
     else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 598:4-608:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 499:4-509:1 -/
 @[rust_loop_body]
 def analysis.type_check.any_reachable_expr_needs_full_propagate_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1719,7 +1719,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 598:4-608:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 499:4-509:1 -/
 @[rust_loop]
 def analysis.type_check.any_reachable_expr_needs_full_propagate_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1735,7 +1735,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 594:0-608:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 495:0-509:1 -/
 def analysis.type_check.any_reachable_expr_needs_full_propagate
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_exprs ←
@@ -1746,7 +1746,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate
     reachable_exprs expressions 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::needs_full_propagate_pass]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 590:0-592:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 491:0-493:1 -/
 def analysis.type_check.needs_full_propagate_pass
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ← analysis.type_check.any_reachable_expr_needs_full_propagate graph1
@@ -1755,7 +1755,7 @@ def analysis.type_check.needs_full_propagate_pass
   else analysis.type_check.any_reachable_rel_needs_full_propagate graph1
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1071:4-1073:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 972:4-974:5 -/
 @[rust_loop_body]
 def analysis.type_check.upsert_known_attribute_loop.body
   (idx : Std.Usize)
@@ -1773,7 +1773,7 @@ def analysis.type_check.upsert_known_attribute_loop.body
   else ok (done known)
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1071:4-1073:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 972:4-974:5 -/
 @[rust_loop]
 def analysis.type_check.upsert_known_attribute_loop
   (known : alloc.vec.Vec (core.option.Option
@@ -1787,7 +1787,7 @@ def analysis.type_check.upsert_known_attribute_loop
     known
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1069:0-1075:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 970:0-976:1 -/
 def analysis.type_check.upsert_known_attribute
   (known : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.data_type.Field))
@@ -1805,7 +1805,7 @@ def analysis.type_check.upsert_known_attribute
   ok (index_mut_back (core.option.Option.Some field))
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1037:4-1045:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 938:4-946:5 -/
 @[rust_loop_body]
 def analysis.type_check.record_schema_attributes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1847,7 +1847,7 @@ def analysis.type_check.record_schema_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1037:4-1045:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 938:4-946:5 -/
 @[rust_loop]
 def analysis.type_check.record_schema_attributes_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1863,7 +1863,7 @@ def analysis.type_check.record_schema_attributes_loop
     (out, a)
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1031:0-1046:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 932:0-947:1 -/
 @[reducible]
 def analysis.type_check.record_schema_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1876,7 +1876,7 @@ def analysis.type_check.record_schema_attributes
   analysis.type_check.record_schema_attributes_loop graph1 schema out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1052:4-1057:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 953:4-958:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_known_attributes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1901,7 +1901,7 @@ def analysis.type_check.collect_known_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1052:4-1057:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 953:4-958:5 -/
 @[rust_loop]
 def analysis.type_check.collect_known_attributes_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1917,7 +1917,7 @@ def analysis.type_check.collect_known_attributes_loop
     (out, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1048:0-1059:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 949:0-960:1 -/
 def analysis.type_check.collect_known_attributes
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (core.option.Option
@@ -1930,7 +1930,7 @@ def analysis.type_check.collect_known_attributes
     0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1077:0-1084:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 978:0-985:1 -/
 def analysis.type_check.lookup_known_attribute
   (known : Slice (core.option.Option sail_plan_core.graph.data_type.Field))
   (id : sail_plan_core.graph.id.AttributeId) :
@@ -1946,7 +1946,7 @@ def analysis.type_check.lookup_known_attribute
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 450:4-453:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 351:4-354:5 -/
 @[rust_loop_body]
 def analysis.type_check.push_expr_slice_loop.body
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -1965,7 +1965,7 @@ def analysis.type_check.push_expr_slice_loop.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 450:4-453:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 351:4-354:5 -/
 @[rust_loop]
 def analysis.type_check.push_expr_slice_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1978,7 +1978,7 @@ def analysis.type_check.push_expr_slice_loop
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 448:0-454:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 349:0-355:1 -/
 @[reducible]
 def analysis.type_check.push_expr_slice
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1988,7 +1988,7 @@ def analysis.type_check.push_expr_slice
   analysis.type_check.push_expr_slice_loop stack roots 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::is_expr_field_unset_or_null]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 460:0-465:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 361:0-366:1 -/
 def analysis.type_check.is_expr_field_unset_or_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -2000,7 +2000,7 @@ def analysis.type_check.is_expr_field_unset_or_null
     analysis.type_check.is_null_data_type graph1 f.data_type
 
 /-- [sail_plan_analyzer::analysis::type_check::inspect_expr_for_propagation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 403:0-418:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 304:0-319:1 -/
 def analysis.type_check.inspect_expr_for_propagation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -2100,7 +2100,7 @@ def analysis.type_check.inspect_expr_for_propagation
     ok (o1, stack)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 428:4-445:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 329:4-346:5 -/
 @[rust_loop_body]
 def analysis.type_check.propagate_exprs_in_place_loop.body
   (known_attributes : Slice (core.option.Option
@@ -2166,7 +2166,7 @@ def analysis.type_check.propagate_exprs_in_place_loop.body
               ok (cont (stack2, graph2, s))
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 428:4-445:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 329:4-346:5 -/
 @[rust_loop]
 def analysis.type_check.propagate_exprs_in_place_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -2182,7 +2182,7 @@ def analysis.type_check.propagate_exprs_in_place_loop
     (stack, graph1, visited)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 420:0-446:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 321:0-347:1 -/
 def analysis.type_check.propagate_exprs_in_place
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -2198,7 +2198,7 @@ def analysis.type_check.propagate_exprs_in_place
     known_attributes visited
 
 /-- [sail_plan_analyzer::analysis::type_check::record_relation_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1061:0-1067:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 962:0-968:1 -/
 def analysis.type_check.record_relation_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -2217,7 +2217,7 @@ def analysis.type_check.record_relation_attributes
       analysis.type_check.record_schema_attributes graph1 schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::passthrough_attr_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 551:0-566:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 452:0-467:1 -/
 def analysis.type_check.passthrough_attr_update
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child_attr : sail_plan_core.graph.data_type.Attribute)
@@ -2245,7 +2245,7 @@ def analysis.type_check.passthrough_attr_update
       else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 579:4-586:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 480:4-487:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_passthrough_schema_updates_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2277,7 +2277,7 @@ def analysis.type_check.collect_passthrough_schema_updates_loop.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 579:4-586:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 480:4-487:5 -/
 @[rust_loop]
 def analysis.type_check.collect_passthrough_schema_updates_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2295,7 +2295,7 @@ def analysis.type_check.collect_passthrough_schema_updates_loop
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 568:0-588:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 469:0-489:1 -/
 def analysis.type_check.collect_passthrough_schema_updates
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -2325,7 +2325,7 @@ def analysis.type_check.collect_passthrough_schema_updates
       residual
 
 /-- [sail_plan_analyzer::analysis::type_check::project_item_schema_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 513:0-530:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 414:0-431:1 -/
 def analysis.type_check.project_item_schema_update
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -2362,7 +2362,7 @@ def analysis.type_check.project_item_schema_update
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 542:4-547:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 443:4-448:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_project_schema_updates_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2391,7 +2391,7 @@ def analysis.type_check.collect_project_schema_updates_loop.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 542:4-547:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 443:4-448:5 -/
 @[rust_loop]
 def analysis.type_check.collect_project_schema_updates_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2409,7 +2409,7 @@ def analysis.type_check.collect_project_schema_updates_loop
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 532:0-549:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 433:0-450:1 -/
 def analysis.type_check.collect_project_schema_updates
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -2431,7 +2431,7 @@ def analysis.type_check.collect_project_schema_updates
     ok (core.option.Option.Some updates1)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 503:4-510:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 404:4-411:5 -/
 @[rust_loop_body]
 def analysis.type_check.apply_schema_attr_updates_loop.body
   (updates : Slice (Std.Usize × sail_plan_core.graph.id.DataTypeId × Bool))
@@ -2463,7 +2463,7 @@ def analysis.type_check.apply_schema_attr_updates_loop.body
   else ok (done attributes)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 503:4-510:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 404:4-411:5 -/
 @[rust_loop]
 def analysis.type_check.apply_schema_attr_updates_loop
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -2478,7 +2478,7 @@ def analysis.type_check.apply_schema_attr_updates_loop
     (attributes, u)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 501:0-511:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 402:0-412:1 -/
 @[reducible]
 def analysis.type_check.apply_schema_attr_updates
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -2488,7 +2488,7 @@ def analysis.type_check.apply_schema_attr_updates
   analysis.type_check.apply_schema_attr_updates_loop attributes updates 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::update_simple_relation_schema_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 467:0-499:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 368:0-400:1 -/
 def analysis.type_check.update_simple_relation_schema_in_place
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -2670,7 +2670,7 @@ def analysis.type_check.update_simple_relation_schema_in_place
               }))
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_relation_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 382:0-401:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 283:0-302:1 -/
 def analysis.type_check.propagate_relation_in_place
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -2699,7 +2699,7 @@ def analysis.type_check.propagate_relation_in_place
     ok (graph3, known_attributes1, visited1)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 356:4-364:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 257:4-265:5 -/
 @[rust_loop_body]
 def analysis.type_check.propagate_ready_in_place_loop0.body
   (rel_count : Std.Usize) (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2725,7 +2725,7 @@ def analysis.type_check.propagate_ready_in_place_loop0.body
   else ok (done (graph1, known_attributes, visited))
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 356:4-364:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 257:4-265:5 -/
 @[rust_loop]
 def analysis.type_check.propagate_ready_in_place_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2742,7 +2742,7 @@ def analysis.type_check.propagate_ready_in_place_loop0
     (graph1, known_attributes, visited, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 367:4-371:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 268:4-272:5 -/
 @[rust_loop_body]
 def analysis.type_check.propagate_ready_in_place_loop1.body
   (reachable_commands : alloc.vec.Vec Bool)
@@ -2772,14 +2772,14 @@ def analysis.type_check.propagate_ready_in_place_loop1.body
       if b
       then
         let cmd_exprs1 ←
-          sail_plan_analyzer.analysis.dml.push_analyzed_command_expressions cmd
-            cmd_exprs
+          sail_plan_analyzer.analysis.command.push_analyzed_command_expressions
+            cmd cmd_exprs
         ok (cont (iter1, cmd_exprs1))
       else ok (cont (iter1, cmd_exprs))
     else ok (cont (iter1, cmd_exprs))
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 367:4-371:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 268:4-272:5 -/
 @[rust_loop]
 def analysis.type_check.propagate_ready_in_place_loop1
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -2795,7 +2795,7 @@ def analysis.type_check.propagate_ready_in_place_loop1
     (iter, cmd_exprs)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 351:0-380:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 252:0-281:1 -/
 def analysis.type_check.propagate_ready_in_place
   (graph1 : sail_plan_core.graph.PlanGraph) :
   RustM sail_plan_core.graph.PlanGraph
@@ -2833,7 +2833,7 @@ def analysis.type_check.propagate_ready_in_place
     ok graph3
 
 /-- [sail_plan_analyzer::analysis::type_check::cast_may_produce_null]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4494:0-4513:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4395:0-4414:1 -/
 def analysis.type_check.cast_may_produce_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   («from» : sail_plan_core.graph.id.DataTypeId)
@@ -2932,7 +2932,7 @@ def analysis.type_check.cast_may_produce_null
       else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4515:0-4551:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4416:0-4452:1 -/
 def analysis.type_check.wrap_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -3000,7 +3000,7 @@ def analysis.type_check.wrap_cast
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4443:4-4477:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4344:4-4378:1 -/
 @[rust_loop_body]
 def analysis.type_check.wrap_cast_projection_loop.body
   (input : sail_plan_core.graph.id.RelationId)
@@ -3137,7 +3137,7 @@ def analysis.type_check.wrap_cast_projection_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4443:4-4477:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4344:4-4378:1 -/
 @[rust_loop]
 def analysis.type_check.wrap_cast_projection_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3158,7 +3158,7 @@ def analysis.type_check.wrap_cast_projection_loop
     (iter, graph1, items, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4434:0-4477:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4335:0-4378:1 -/
 def analysis.type_check.wrap_cast_projection
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -3184,7 +3184,7 @@ def analysis.type_check.wrap_cast_projection
     origin items attrs
 
 /-- [sail_plan_analyzer::analysis::type_check::push_container_widen_tasks]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5022:8-5029:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4923:8-4930:9 -/
 @[rust_loop_body]
 def analysis.type_check.push_container_widen_tasks_loop0.body
   (l_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -3222,7 +3222,7 @@ def analysis.type_check.push_container_widen_tasks_loop0.body
   else ok (done templates)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_container_widen_tasks]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5022:8-5029:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4923:8-4930:9 -/
 @[rust_loop]
 def analysis.type_check.push_container_widen_tasks_loop0
   (l_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -3238,7 +3238,7 @@ def analysis.type_check.push_container_widen_tasks_loop0
     (templates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_container_widen_tasks]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5032:8-5038:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4933:8-4939:9 -/
 @[rust_loop_body]
 def analysis.type_check.push_container_widen_tasks_loop1.body
   (l_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -3259,7 +3259,7 @@ def analysis.type_check.push_container_widen_tasks_loop1.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_container_widen_tasks]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5032:8-5038:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4933:8-4939:9 -/
 @[rust_loop]
 def analysis.type_check.push_container_widen_tasks_loop1
   (work : alloc.vec.Vec analysis.type_check.WidenTask)
@@ -3274,7 +3274,7 @@ def analysis.type_check.push_container_widen_tasks_loop1
     (work, j)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_container_widen_tasks]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4973:0-5070:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4874:0-4971:1 -/
 def analysis.type_check.push_container_widen_tasks
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType)
@@ -3595,7 +3595,7 @@ def analysis.type_check.push_container_widen_tasks
         ok (true, work2)
 
 /-- [sail_plan_analyzer::analysis::type_check::normalize_timestamp_zone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5315:0-5321:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5216:0-5222:1 -/
 def analysis.type_check.normalize_timestamp_zone
   (zone : sail_plan_core.graph.data_type.TimestampZone) :
   RustM sail_plan_core.graph.data_type.TimestampZone
@@ -3608,7 +3608,7 @@ def analysis.type_check.normalize_timestamp_zone
   else ok sail_plan_core.graph.data_type.TimestampZone.Local
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_timestamp_parts]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5308:0-5313:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5209:0-5214:1 -/
 def analysis.type_check.extract_timestamp_parts
   (data_type : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option (sail_plan_core.graph.data_type.TimeUnit ×
@@ -3682,7 +3682,7 @@ def analysis.type_check.extract_timestamp_parts
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::is_date_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5304:0-5306:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5205:0-5207:1 -/
 def analysis.type_check.is_date_data_type
   (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match data_type with
@@ -3724,7 +3724,7 @@ def analysis.type_check.is_date_data_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::is_integer_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5258:0-5270:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5159:0-5171:1 -/
 def analysis.type_check.is_integer_data_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match dt with
@@ -3766,7 +3766,7 @@ def analysis.type_check.is_integer_data_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::is_numeric_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5272:0-5282:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5173:0-5183:1 -/
 def analysis.type_check.is_numeric_data_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   let b ← analysis.type_check.is_integer_data_type dt
@@ -3812,7 +3812,7 @@ def analysis.type_check.is_numeric_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_utf8_with_other]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5323:0-5346:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5224:0-5247:1 -/
 def analysis.type_check.widen_utf8_with_other
   (other : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
   RustM sail_plan_core.graph.data_type.DataType
@@ -3886,7 +3886,7 @@ def analysis.type_check.widen_utf8_with_other
   else ok sail_plan_core.graph.data_type.DataType.Utf8
 
 /-- [sail_plan_analyzer::analysis::type_check::is_utf8_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5297:0-5302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5198:0-5203:1 -/
 def analysis.type_check.is_utf8_data_type
   (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match data_type with
@@ -3928,7 +3928,7 @@ def analysis.type_check.is_utf8_data_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::time_unit_rank]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5241:0-5248:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5142:0-5149:1 -/
 def analysis.type_check.time_unit_rank
   (unit : sail_plan_core.graph.data_type.TimeUnit) : RustM Std.U8 := do
   match unit with
@@ -3938,7 +3938,7 @@ def analysis.type_check.time_unit_rank
   | sail_plan_core.graph.data_type.TimeUnit.Nanosecond => ok 4#u8
 
 /-- [sail_plan_analyzer::analysis::type_check::max_time_unit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5250:0-5256:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5151:0-5157:1 -/
 def analysis.type_check.max_time_unit
   (left : sail_plan_core.graph.data_type.TimeUnit)
   (right : sail_plan_core.graph.data_type.TimeUnit) :
@@ -3951,7 +3951,7 @@ def analysis.type_check.max_time_unit
   else ok right
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_spark_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5348:0-5380:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5249:0-5281:1 -/
 def analysis.type_check.widen_spark_compatible
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -4507,7 +4507,7 @@ def analysis.type_check.widen_spark_compatible
           sail_plan_core.graph.data_type.TimestampZone.Local))
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_comparison_spark_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5284:0-5295:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5185:0-5196:1 -/
 def analysis.type_check.widen_comparison_spark_compatible
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -4545,7 +4545,7 @@ def analysis.type_check.widen_comparison_spark_compatible
     else analysis.type_check.widen_spark_compatible left right ansi_mode
 
 /-- [sail_plan_analyzer::analysis::type_check::is_float_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5192:0-5194:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5093:0-5095:1 -/
 def analysis.type_check.is_float_type
   (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match data_type with
@@ -4587,7 +4587,7 @@ def analysis.type_check.is_float_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_decimal_pair]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5165:0-5190:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5066:0-5091:1 -/
 def analysis.type_check.widen_decimal_pair
   (p1 : Std.U8) (s1 : Std.I8) (p2 : Std.U8) (s2 : Std.I8) (is_256 : Bool) :
   RustM sail_plan_core.graph.data_type.DataType
@@ -4627,7 +4627,7 @@ def analysis.type_check.widen_decimal_pair
     ok (sail_plan_core.graph.data_type.DataType.Decimal128 precision scale)
 
 /-- [sail_plan_analyzer::analysis::type_check::integer_decimal_precision]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5154:0-5162:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5055:0-5063:1 -/
 def analysis.type_check.integer_decimal_precision
   (data_type : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option Std.U8)
@@ -4705,7 +4705,7 @@ def analysis.type_check.integer_decimal_precision
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::decimal_precision_scale]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5146:0-5152:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5047:0-5053:1 -/
 def analysis.type_check.decimal_precision_scale
   (data_type : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option (Std.U8 × Std.I8 × Bool))
@@ -4778,7 +4778,7 @@ def analysis.type_check.decimal_precision_scale
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::numeric_rank]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5111:0-5125:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5012:0-5026:1 -/
 def analysis.type_check.numeric_rank
   (data_type : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option Std.U8)
@@ -4856,7 +4856,7 @@ def analysis.type_check.numeric_rank
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_numeric]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5196:0-5239:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5097:0-5140:1 -/
 def analysis.type_check.widen_numeric
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -5527,7 +5527,7 @@ def analysis.type_check.widen_numeric
       ok (core.option.Option.Some dt)
 
 /-- [sail_plan_analyzer::analysis::type_check::classify_string_binary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5083:0-5093:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4984:0-4994:1 -/
 def analysis.type_check.classify_string_binary
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM analysis.type_check.StringBinaryKind
@@ -5607,7 +5607,7 @@ def analysis.type_check.classify_string_binary
     ok analysis.type_check.StringBinaryKind.Other
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_string]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5095:0-5109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4996:0-5010:1 -/
 def analysis.type_check.widen_string
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) :
@@ -5711,7 +5711,7 @@ def analysis.type_check.widen_string
   | analysis.type_check.StringBinaryKind.Other => ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_scalar_type_with_mode]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4774:0-4813:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4675:0-4714:1 -/
 def analysis.type_check.find_common_scalar_type_with_mode
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -5797,7 +5797,7 @@ def analysis.type_check.find_common_scalar_type_with_mode
                 ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4954:16-4962:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4855:16-4863:17 -/
 @[rust_loop_body]
 def analysis.type_check.find_common_type_with_mode_loop0_loop0.body
   (results : alloc.vec.Vec sail_plan_core.graph.id.DataTypeId)
@@ -5832,7 +5832,7 @@ def analysis.type_check.find_common_type_with_mode_loop0_loop0.body
     ok (cont (iter1, merged1, i2))
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4954:16-4962:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4855:16-4863:17 -/
 @[rust_loop]
 def analysis.type_check.find_common_type_with_mode_loop0_loop0
   (iter : alloc.vec.into_iter.IntoIter analysis.type_check.FieldTemplate)
@@ -5849,7 +5849,7 @@ def analysis.type_check.find_common_type_with_mode_loop0_loop0
     (iter, merged, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4868:4-4971:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4769:4-4872:1 -/
 @[rust_loop_body]
 def analysis.type_check.find_common_type_with_mode_loop0.body
   (comparison : Bool) (work : alloc.vec.Vec analysis.type_check.WidenTask)
@@ -6038,7 +6038,7 @@ def analysis.type_check.find_common_type_with_mode_loop0.body
           ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4868:4-4971:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4769:4-4872:1 -/
 @[rust_loop]
 def analysis.type_check.find_common_type_with_mode_loop0
   (work : alloc.vec.Vec analysis.type_check.WidenTask)
@@ -6055,7 +6055,7 @@ def analysis.type_check.find_common_type_with_mode_loop0
     (work, graph1, results)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4859:0-4971:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4760:0-4872:1 -/
 def analysis.type_check.find_common_type_with_mode
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -6074,7 +6074,7 @@ def analysis.type_check.find_common_type_with_mode
     results
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4815:0-4821:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4716:0-4722:1 -/
 def analysis.type_check.find_common_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -6086,7 +6086,7 @@ def analysis.type_check.find_common_type
   analysis.type_check.find_common_type_with_mode graph1 left right false
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_set_op_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3428:0-3458:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3329:0-3359:1 -/
 def analysis.type_check.compute_single_set_op_column
   (graph1 : sail_plan_core.graph.PlanGraph)
   (l_attr : sail_plan_core.graph.data_type.Attribute)
@@ -6184,7 +6184,7 @@ def analysis.type_check.compute_single_set_op_column
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3408:4-3426:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3309:4-3327:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_set_op_columns_loop.body
   (left_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -6242,7 +6242,7 @@ def analysis.type_check.compute_set_op_columns_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3408:4-3426:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3309:4-3327:1 -/
 @[rust_loop]
 def analysis.type_check.compute_set_op_columns_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -6267,7 +6267,7 @@ def analysis.type_check.compute_set_op_columns_loop
     (iter, graph1, common_types, out_attrs, need_left_cast, need_right_cast)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3397:0-3426:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3298:0-3327:1 -/
 def analysis.type_check.compute_set_op_columns
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -6289,7 +6289,7 @@ def analysis.type_check.compute_set_op_columns
     existing_attrs origin common_types out_attrs false false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_set_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1858:4-1919:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1759:4-1820:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_set_op
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6509,7 +6509,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_set_op
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4395:4-4405:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4296:4-4306:5 -/
 @[rust_loop_body]
 def analysis.type_check.make_nullable_attrs_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6533,7 +6533,7 @@ def analysis.type_check.make_nullable_attrs_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4395:4-4405:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4296:4-4306:5 -/
 @[rust_loop]
 def analysis.type_check.make_nullable_attrs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6546,7 +6546,7 @@ def analysis.type_check.make_nullable_attrs_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4393:0-4407:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4294:0-4308:1 -/
 def analysis.type_check.make_nullable_attrs
   (attrs : Slice sail_plan_core.graph.data_type.Attribute) :
   RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -6560,7 +6560,7 @@ def analysis.type_check.make_nullable_attrs
   analysis.type_check.make_nullable_attrs_loop iter out
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4384:4-4386:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4285:4-4287:5 -/
 @[rust_loop_body]
 def analysis.type_check.concat_schemas_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6581,7 +6581,7 @@ def analysis.type_check.concat_schemas_loop0.body
     ok (cont (iter1, attrs1))
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4384:4-4386:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4285:4-4287:5 -/
 @[rust_loop]
 def analysis.type_check.concat_schemas_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6594,7 +6594,7 @@ def analysis.type_check.concat_schemas_loop0
     (iter, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4387:4-4389:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4288:4-4290:5 -/
 @[rust_loop_body]
 def analysis.type_check.concat_schemas_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6615,7 +6615,7 @@ def analysis.type_check.concat_schemas_loop1.body
     ok (cont (iter1, attrs1))
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4387:4-4389:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4288:4-4290:5 -/
 @[rust_loop]
 def analysis.type_check.concat_schemas_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -6628,7 +6628,7 @@ def analysis.type_check.concat_schemas_loop1
     (iter, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4382:0-4391:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4283:0-4292:1 -/
 def analysis.type_check.concat_schemas
   (left : sail_plan_core.graph.data_type.RelationSchema)
   (right : sail_plan_core.graph.data_type.RelationSchema) :
@@ -6650,7 +6650,7 @@ def analysis.type_check.concat_schemas
   sail_plan_core.graph.data_type.RelationSchema.new attrs2
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_join_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4409:0-4432:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4310:0-4333:1 -/
 def analysis.type_check.compute_join_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -6700,7 +6700,7 @@ def analysis.type_check.compute_join_schema
       right
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_typecheck_subquery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5415:0-5420:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5316:0-5321:1 -/
 def analysis.type_check.remap_typecheck_subquery
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -6718,7 +6718,7 @@ def analysis.type_check.remap_typecheck_subquery
     | core.option.Option.Some remapped => ok remapped
 
 /-- [sail_plan_analyzer::analysis::type_check::clone_expression_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5383:0-5388:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5284:0-5289:1 -/
 def analysis.type_check.clone_expression_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -6733,7 +6733,7 @@ def analysis.type_check.clone_expression_field
     ok (core.option.Option.Some f)
 
 /-- [sail_plan_analyzer::analysis::type_check::is_type_metadata_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5127:0-5132:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5028:0-5033:1 -/
 def analysis.type_check.is_type_metadata_key (key : Str) : RustM Bool := do
   let b ←
     core.Str.Insts.CoreCmpPartialEqStr.eq key (toStr "SAIL::spark::interval")
@@ -6755,7 +6755,7 @@ def analysis.type_check.is_type_metadata_key (key : Str) : RustM Bool := do
           "ARROW:extension:metadata")
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5136:4-5142:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5037:4-5043:5 -/
 @[rust_loop_body]
 def analysis.type_check.strip_column_metadata_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6784,7 +6784,7 @@ def analysis.type_check.strip_column_metadata_loop.body
       else ok (cont (iter1, entries))
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5136:4-5142:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5037:4-5043:5 -/
 @[rust_loop]
 def analysis.type_check.strip_column_metadata_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
@@ -6799,7 +6799,7 @@ def analysis.type_check.strip_column_metadata_loop
     (iter, entries)
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5134:0-5144:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5035:0-5045:1 -/
 def analysis.type_check.strip_column_metadata
   (graph1 : sail_plan_core.graph.PlanGraph)
   (metadata : sail_plan_core.graph.metadata.Metadata) :
@@ -6814,7 +6814,7 @@ def analysis.type_check.strip_column_metadata
   ok { entries := entries1 }
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_optional_expr_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4664:0-4676:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4565:0-4577:1 -/
 def analysis.type_check.combine_optional_expr_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (props : sail_plan_core.graph.expression.ExpressionProperties)
@@ -6831,7 +6831,7 @@ def analysis.type_check.combine_optional_expr_properties
       sail_plan_core.graph.expression.ExpressionProperties.combine props p
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3766:4-3773:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3667:4-3674:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_call_args_preserve_names_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -6865,7 +6865,7 @@ def analysis.type_check.remap_call_args_preserve_names_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3766:4-3773:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3667:4-3674:1 -/
 @[rust_loop]
 def analysis.type_check.remap_call_args_preserve_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -6883,7 +6883,7 @@ def analysis.type_check.remap_call_args_preserve_names_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3760:0-3773:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3661:0-3674:1 -/
 def analysis.type_check.remap_call_args_preserve_names
   (args : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -6902,7 +6902,7 @@ def analysis.type_check.remap_call_args_preserve_names
     out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3326:12-3334:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3227:12-3235:13 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_function_call_loop0.body
@@ -6941,7 +6941,7 @@ def
         else ok (cont (iter1, volatile1, fallible1, false))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3326:12-3334:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3227:12-3235:13 -/
 @[rust_loop]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_function_call_loop0
@@ -6957,7 +6957,7 @@ def
     (iter, volatile, fallible, constant)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3335:12-3343:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3236:12-3244:13 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_function_call_loop1.body
@@ -6996,7 +6996,7 @@ def
         else ok (cont (iter1, volatile1, fallible1, false))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3335:12-3343:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3236:12-3244:13 -/
 @[rust_loop]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_function_call_loop1
@@ -7012,7 +7012,7 @@ def
     (iter, volatile, fallible, constant)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3264:4-3378:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3165:4-3279:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7242,7 +7242,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3250:16-3262:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3151:16-3163:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop.body
@@ -7296,7 +7296,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3250:16-3262:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3151:16-3163:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop
   (iter : alloc.vec.into_iter.IntoIter (alloc.vec.Vec
@@ -7316,7 +7316,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3234:4-3262:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3135:4-3163:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7395,7 +7395,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set
       iter self graph1 mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_boundary_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4678:0-4691:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4579:0-4592:1 -/
 def analysis.type_check.combine_window_boundary_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (props : sail_plan_core.graph.expression.ExpressionProperties)
@@ -7416,7 +7416,7 @@ def analysis.type_check.combine_window_boundary_properties
     analysis.type_check.combine_optional_expr_properties graph1 props id
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4708:8-4711:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4609:8-4612:9 -/
 @[rust_loop_body]
 def analysis.type_check.combine_window_properties_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7440,7 +7440,7 @@ def analysis.type_check.combine_window_properties_loop0.body
   else ok (done props)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4708:8-4711:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4609:8-4612:9 -/
 @[rust_loop]
 def analysis.type_check.combine_window_properties_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7456,7 +7456,7 @@ def analysis.type_check.combine_window_properties_loop0
     (props, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4713:8-4716:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4614:8-4617:9 -/
 @[rust_loop_body]
 def analysis.type_check.combine_window_properties_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7480,7 +7480,7 @@ def analysis.type_check.combine_window_properties_loop1.body
   else ok (done props)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4713:8-4716:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4614:8-4617:9 -/
 @[rust_loop]
 def analysis.type_check.combine_window_properties_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7496,7 +7496,7 @@ def analysis.type_check.combine_window_properties_loop1
     (props, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4718:8-4721:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4619:8-4622:9 -/
 @[rust_loop_body]
 def analysis.type_check.combine_window_properties_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7521,7 +7521,7 @@ def analysis.type_check.combine_window_properties_loop2.body
   else ok (done props)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4718:8-4721:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4619:8-4622:9 -/
 @[rust_loop]
 def analysis.type_check.combine_window_properties_loop2
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7537,7 +7537,7 @@ def analysis.type_check.combine_window_properties_loop2
     (props, o)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_window_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4693:0-4729:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4594:0-4630:1 -/
 def analysis.type_check.combine_window_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (function : sail_plan_core.graph.id.ExpressionId)
@@ -7573,7 +7573,7 @@ def analysis.type_check.combine_window_properties
       ok { props5 with constant := false }
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3198:4-3232:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3099:4-3133:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_expr
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7755,7 +7755,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_expr
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::require_expression_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5390:0-5397:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5291:0-5298:1 -/
 def analysis.type_check.require_expression_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -7778,7 +7778,7 @@ def analysis.type_check.require_expression_properties
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4103:4-4107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4004:4-4008:5 -/
 @[rust_loop_body]
 def analysis.type_check.drop_struct_field_loop.body
   (target_name : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -7804,7 +7804,7 @@ def analysis.type_check.drop_struct_field_loop.body
          ok (cont (iter1, kept1))
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4103:4-4107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4004:4-4008:5 -/
 @[rust_loop]
 def analysis.type_check.drop_struct_field_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -7819,7 +7819,7 @@ def analysis.type_check.drop_struct_field_loop
     (iter, kept)
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4095:0-4109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3996:0-4010:1 -/
 def analysis.type_check.drop_struct_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7837,7 +7837,7 @@ def analysis.type_check.drop_struct_field
     symbols kept
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4081:4-4088:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3982:4-3989:5 -/
 @[rust_loop_body]
 def analysis.type_check.replace_or_append_struct_field_loop.body
   (new_field : sail_plan_core.graph.data_type.Field)
@@ -7876,7 +7876,7 @@ def analysis.type_check.replace_or_append_struct_field_loop.body
         ok (cont (iter1, out1, replaced))
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4081:4-4088:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3982:4-3989:5 -/
 @[rust_loop]
 def analysis.type_check.replace_or_append_struct_field_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -7894,7 +7894,7 @@ def analysis.type_check.replace_or_append_struct_field_loop
     (iter, out, replaced)
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4071:0-4093:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3972:0-3994:1 -/
 def analysis.type_check.replace_or_append_struct_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7918,7 +7918,7 @@ def analysis.type_check.replace_or_append_struct_field
   else alloc.vec.Vec.push out1 new_field
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_updated_struct_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4029:0-4069:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3930:0-3970:1 -/
 def analysis.type_check.compute_updated_struct_fields
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7961,7 +7961,7 @@ def analysis.type_check.compute_updated_struct_fields
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_update_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3104:4-3196:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3005:4-3097:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_update_fields
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8263,7 +8263,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_update_fields
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4012:4-4019:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3913:4-3920:5 -/
 @[rust_loop_body]
 def analysis.type_check.find_unique_field_by_symbol_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -8296,7 +8296,7 @@ def analysis.type_check.find_unique_field_by_symbol_loop.body
     else ok (cont (iter1, matched, count))
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4012:4-4019:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3913:4-3920:5 -/
 @[rust_loop]
 def analysis.type_check.find_unique_field_by_symbol_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -8314,7 +8314,7 @@ def analysis.type_check.find_unique_field_by_symbol_loop
     (iter, matched, count)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4004:0-4027:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3905:0-3928:1 -/
 def analysis.type_check.find_unique_field_by_symbol
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -8337,7 +8337,7 @@ def analysis.type_check.find_unique_field_by_symbol
       ok (analysis.type_check.FieldLookupResult.Found field)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_utf8_literal_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3991:0-4002:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3892:0-3903:1 -/
 def analysis.type_check.extract_utf8_literal_symbol
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -8488,7 +8488,7 @@ def analysis.type_check.extract_utf8_literal_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::type_check::find_struct_member_by_extraction]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3979:0-3989:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3880:0-3890:1 -/
 def analysis.type_check.find_struct_member_by_extraction
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -8505,7 +8505,7 @@ def analysis.type_check.find_struct_member_by_extraction
       case_sensitive
 
 /-- [sail_plan_analyzer::analysis::type_check::try_resolve_list_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3841:0-3869:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3742:0-3770:1 -/
 def analysis.type_check.try_resolve_list_struct_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.data_type.Field)
@@ -8669,7 +8669,7 @@ def analysis.type_check.try_resolve_list_struct_field
           analysis.type_check.ListStructFieldResult.NotStructField, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::resolve_extract_value_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3871:0-3957:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3772:0-3858:1 -/
 def analysis.type_check.resolve_extract_value_field
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child_dt : sail_plan_core.graph.data_type.DataType) (child_nullable : Bool)
@@ -8929,7 +8929,7 @@ def analysis.type_check.resolve_extract_value_field
       origin), graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::read_ready_expression_meta]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3775:0-3787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3676:0-3688:1 -/
 def analysis.type_check.read_ready_expression_meta
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -8956,7 +8956,7 @@ def analysis.type_check.read_ready_expression_meta
       × Bool × sail_plan_core.graph.expression.ExpressionProperties) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_map_extraction_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3789:0-3826:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3690:0-3727:1 -/
 def analysis.type_check.coerce_map_extraction_key
   (graph1 : sail_plan_core.graph.PlanGraph)
   (child_dt : sail_plan_core.graph.data_type.DataType)
@@ -9096,7 +9096,7 @@ def analysis.type_check.coerce_map_extraction_key
     ok (core.result.Result.Ok extraction, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_extract_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3048:4-3102:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2949:4-3003:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_extract_value
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9337,7 +9337,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_extract_value
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_struct_member]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5399:0-5413:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5300:0-5314:1 -/
 def analysis.type_check.lookup_struct_member
   (graph1 : sail_plan_core.graph.PlanGraph)
   (struct_type : sail_plan_core.graph.id.DataTypeId) (field_index : Std.U32)
@@ -9474,7 +9474,7 @@ def analysis.type_check.lookup_struct_member
         origin))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_get_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3007:4-3046:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2908:4-2947:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_get_struct_field
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9550,7 +9550,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_get_struct_field
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::is_infallible_widening_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4553:0-4581:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4454:0-4482:1 -/
 def analysis.type_check.is_infallible_widening_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   («from» : sail_plan_core.graph.id.DataTypeId)
@@ -9883,7 +9883,7 @@ def analysis.type_check.is_infallible_widening_cast
         | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2959:4-3005:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2860:4-2906:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_cast
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -9966,7 +9966,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_cast
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_like]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2913:4-2957:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2814:4-2858:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_like
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10081,7 +10081,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_like
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4739:4-4743:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4640:4-4644:1 -/
 @[rust_loop_body]
 def analysis.type_check.coerce_expr_list_loop.body
   (target_type : sail_plan_core.graph.id.DataTypeId)
@@ -10116,7 +10116,7 @@ def analysis.type_check.coerce_expr_list_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4739:4-4743:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4640:4-4644:1 -/
 @[rust_loop]
 def analysis.type_check.coerce_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10136,7 +10136,7 @@ def analysis.type_check.coerce_expr_list_loop
     (iter, graph1, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4731:0-4743:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4632:0-4644:1 -/
 def analysis.type_check.coerce_expr_list
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10157,7 +10157,7 @@ def analysis.type_check.coerce_expr_list
     default_name origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_expr_list_properties]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4656:4-4662:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4557:4-4563:1 -/
 @[rust_loop_body]
 def analysis.type_check.combine_expr_list_properties_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10192,7 +10192,7 @@ def analysis.type_check.combine_expr_list_properties_loop.body
   else ok (done (core.result.Result.Ok props))
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_expr_list_properties]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4656:4-4662:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4557:4-4563:1 -/
 @[rust_loop]
 def analysis.type_check.combine_expr_list_properties_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10211,7 +10211,7 @@ def analysis.type_check.combine_expr_list_properties_loop
     (props, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_expr_list_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4648:0-4662:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4549:0-4563:1 -/
 @[reducible]
 def analysis.type_check.combine_expr_list_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10226,7 +10226,7 @@ def analysis.type_check.combine_expr_list_properties
     initial 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3752:4-3758:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3653:4-3659:1 -/
 @[rust_loop_body]
 def analysis.type_check.all_fields_ready_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10246,7 +10246,7 @@ def analysis.type_check.all_fields_ready_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3752:4-3758:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3653:4-3659:1 -/
 @[rust_loop]
 def analysis.type_check.all_fields_ready_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10258,7 +10258,7 @@ def analysis.type_check.all_fields_ready_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3751:0-3758:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3652:0-3659:1 -/
 def analysis.type_check.all_fields_ready
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -10270,7 +10270,7 @@ def analysis.type_check.all_fields_ready
   analysis.type_check.all_fields_ready_loop iter graph1
 
 /-- [sail_plan_analyzer::analysis::type_check::find_comparison_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4823:0-4829:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4724:0-4730:1 -/
 def analysis.type_check.find_comparison_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -10282,7 +10282,7 @@ def analysis.type_check.find_comparison_type
   analysis.type_check.find_common_type_with_mode graph1 left right true
 
 /-- [sail_plan_analyzer::analysis::type_check::step_in_list_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3684:0-3698:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3585:0-3599:1 -/
 def analysis.type_check.step_in_list_common_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (common : sail_plan_core.graph.id.DataTypeId) (nullable : Bool)
@@ -10326,7 +10326,7 @@ def analysis.type_check.step_in_list_common_type
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3675:4-3682:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3576:4-3583:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_in_list_common_type_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -10361,7 +10361,7 @@ def analysis.type_check.compute_in_list_common_type_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3675:4-3682:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3576:4-3583:1 -/
 @[rust_loop]
 def analysis.type_check.compute_in_list_common_type_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10378,7 +10378,7 @@ def analysis.type_check.compute_in_list_common_type_loop
     (iter, graph1, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3668:0-3682:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3569:0-3583:1 -/
 def analysis.type_check.compute_in_list_common_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (common : sail_plan_core.graph.id.DataTypeId) (nullable : Bool)
@@ -10394,7 +10394,7 @@ def analysis.type_check.compute_in_list_common_type
     nullable origin
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_in_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2868:4-2911:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2769:4-2812:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_in_list
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10560,7 +10560,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_in_list
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::literal_bool_state]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4583:0-4593:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4484:0-4494:1 -/
 def analysis.type_check.literal_bool_state
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -10648,7 +10648,7 @@ def analysis.type_check.literal_bool_state
       (core.option.Option Bool) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_case_properties]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4623:4-4646:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4524:4-4547:1 -/
 @[rust_loop_body]
 def analysis.type_check.combine_case_properties_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10784,7 +10784,7 @@ def analysis.type_check.combine_case_properties_loop0.body
           ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_case_properties]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4623:4-4646:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4524:4-4547:1 -/
 @[rust_loop]
 def analysis.type_check.combine_case_properties_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10805,7 +10805,7 @@ def analysis.type_check.combine_case_properties_loop0
     (props, always_matched, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_case_properties]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4607:8-4619:24 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4508:8-4520:24 -/
 @[rust_loop_body]
 def analysis.type_check.combine_case_properties_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10877,7 +10877,7 @@ def analysis.type_check.combine_case_properties_loop1.body
         ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_case_properties]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4607:8-4619:24 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4508:8-4520:24 -/
 @[rust_loop]
 def analysis.type_check.combine_case_properties_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10897,7 +10897,7 @@ def analysis.type_check.combine_case_properties_loop1
     (props, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::combine_case_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4595:0-4646:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4496:0-4547:1 -/
 def analysis.type_check.combine_case_properties
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operand : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -10931,7 +10931,7 @@ def analysis.type_check.combine_case_properties
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10960,7 +10960,7 @@ def analysis.type_check.are_case_children_ready_loop0.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop0
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -10974,7 +10974,7 @@ def analysis.type_check.are_case_children_ready_loop0
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11003,7 +11003,7 @@ def analysis.type_check.are_case_children_ready_loop1.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop1
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11017,7 +11017,7 @@ def analysis.type_check.are_case_children_ready_loop1
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11046,7 +11046,7 @@ def analysis.type_check.are_case_children_ready_loop2.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop2
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11060,7 +11060,7 @@ def analysis.type_check.are_case_children_ready_loop2
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11089,7 +11089,7 @@ def analysis.type_check.are_case_children_ready_loop3.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:4-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3644:4-3650:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop3
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11103,7 +11103,7 @@ def analysis.type_check.are_case_children_ready_loop3
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3727:0-3749:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3628:0-3650:1 -/
 def analysis.type_check.are_case_children_ready
   (graph1 : sail_plan_core.graph.PlanGraph)
   (operand : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -11156,7 +11156,7 @@ def analysis.type_check.are_case_children_ready
           analysis.type_check.are_case_children_ready_loop3 iter graph1
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3718:4-3725:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3619:4-3626:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_case_pairs_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -11209,7 +11209,7 @@ def analysis.type_check.remap_case_pairs_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3718:4-3725:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3619:4-3626:1 -/
 @[rust_loop]
 def analysis.type_check.remap_case_pairs_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11228,7 +11228,7 @@ def analysis.type_check.remap_case_pairs_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3712:0-3725:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3613:0-3626:1 -/
 def analysis.type_check.remap_case_pairs
   (pairs : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -11248,7 +11248,7 @@ def analysis.type_check.remap_case_pairs
   analysis.type_check.remap_case_pairs_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::step_common_expr_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3651:0-3666:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3552:0-3567:1 -/
 def analysis.type_check.step_common_expr_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (common : core.option.Option sail_plan_core.graph.id.DataTypeId)
@@ -11293,7 +11293,7 @@ def analysis.type_check.step_common_expr_type
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3642:4-3649:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3543:4-3550:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_case_then_common_type_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -11333,7 +11333,7 @@ def analysis.type_check.compute_case_then_common_type_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3642:4-3649:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3543:4-3550:1 -/
 @[rust_loop]
 def analysis.type_check.compute_case_then_common_type_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11353,7 +11353,7 @@ def analysis.type_check.compute_case_then_common_type_loop
     (iter, graph1, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3634:0-3649:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3535:0-3550:1 -/
 def analysis.type_check.compute_case_then_common_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -11370,7 +11370,7 @@ def analysis.type_check.compute_case_then_common_type
     core.option.Option.None initial_nullable
 
 /-- [sail_plan_analyzer::analysis::type_check::expression_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4479:0-4492:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4380:0-4393:1 -/
 def analysis.type_check.expression_data_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -11406,7 +11406,7 @@ def analysis.type_check.expression_data_type
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_to_boolean]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3380:4-3394:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3281:4-3295:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_to_boolean
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11434,7 +11434,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_to_boolean
         origin), graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_case_branch]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2835:4-2866:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2736:4-2767:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_case_branch
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11578,7 +11578,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_case_branch
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2821:8-2833:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2722:8-2734:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop.body
@@ -11624,7 +11624,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2821:8-2833:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2722:8-2734:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -11648,7 +11648,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop
     (iter, graph1, coerced)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2812:4-2833:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2713:4-2734:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11673,7 +11673,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches
     self graph1 operand result_type origin coerced
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_case]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2737:4-2810:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2638:4-2711:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_case
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11978,7 +11978,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_case
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary_bitwise]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2718:4-2735:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2619:4-2636:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_bitwise
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12048,7 +12048,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_bitwise
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::is_temporal_or_interval]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4761:0-4772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4662:0-4673:1 -/
 def analysis.type_check.is_temporal_or_interval
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match dt with
@@ -12090,7 +12090,7 @@ def analysis.type_check.is_temporal_or_interval
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::is_integer_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4745:0-4759:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4646:0-4660:1 -/
 def analysis.type_check.is_integer_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.DataTypeId) :
@@ -12139,7 +12139,7 @@ def analysis.type_check.is_integer_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary_arithmetic]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2660:4-2715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2561:4-2616:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_arithmetic
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12600,7 +12600,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_arithmetic
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary_comparison]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2641:4-2657:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2542:4-2558:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_comparison
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12665,7 +12665,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_comparison
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary_logical]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2619:4-2639:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2520:4-2540:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_logical
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12739,7 +12739,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary_logical
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2494:4-2617:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2395:4-2518:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14580,7 +14580,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_unary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2428:4-2492:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2329:4-2393:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_unary
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15080,7 +15080,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_unary
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 813:4-818:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 714:4-719:5 -/
 @[rust_loop_body]
 def analysis.type_check.lookup_known_lambda_param_loop.body
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
@@ -15102,7 +15102,7 @@ def analysis.type_check.lookup_known_lambda_param_loop.body
   else ok (done found_idx)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 813:4-818:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 714:4-719:5 -/
 @[rust_loop]
 def analysis.type_check.lookup_known_lambda_param_loop
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
@@ -15118,7 +15118,7 @@ def analysis.type_check.lookup_known_lambda_param_loop
     (id, i, found_idx)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 810:0-824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 711:0-725:1 -/
 def analysis.type_check.lookup_known_lambda_param
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
   sail_plan_core.graph.data_type.Field))
@@ -15139,7 +15139,7 @@ def analysis.type_check.lookup_known_lambda_param
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2278:16-2298:17
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2179:16-2199:17
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -15188,7 +15188,7 @@ def
   else ok (done parameters)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2278:16-2298:17
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2179:16-2199:17
     Visibility: public -/
 @[rust_loop]
 def
@@ -15206,7 +15206,7 @@ def
     (types, parameters, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2169:4-2424:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2070:4-2325:5
     Visibility: public -/
 def
   analysis.type_check.TypeCheckExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -15639,7 +15639,7 @@ def
       self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2168:0-2425:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2069:0-2326:1 -/
 @[reducible]
 def
   analysis.type_check.TypeCheckExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -15650,7 +15650,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2149:4-2160:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2050:4-2061:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expression
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15666,7 +15666,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expression
   ok (r, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_join_key_pair]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1832:4-1856:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1733:4-1757:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_join_key_pair
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15743,7 +15743,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_join_key_pair
           ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_single_join_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1814:4-1830:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1715:4-1731:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_single_join_key
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15794,7 +15794,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_single_join_key
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1806:8-1812:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1707:8-1713:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop.body
@@ -15834,7 +15834,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1806:8-1812:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1707:8-1713:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -15855,7 +15855,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop
     (iter, graph1, equi_keys)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1797:4-1812:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1698:4-1713:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15878,7 +15878,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys
     self graph1 left_schema right_schema origin equi_keys
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::ensure_boolean_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1719:4-1747:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1620:4-1648:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.ensure_boolean_predicate
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15922,7 +15922,7 @@ def analysis.type_check.TypeCheckRelationRewriter.ensure_boolean_predicate
             (sail_plan_core.error.PlanError.InvalidPredicate origin), graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1749:4-1795:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1650:4-1696:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16089,7 +16089,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3706:4-3710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3607:4-3611:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_relation_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -16121,7 +16121,7 @@ def analysis.type_check.remap_relation_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3706:4-3710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3607:4-3611:1 -/
 @[rust_loop]
 def analysis.type_check.remap_relation_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -16137,7 +16137,7 @@ def analysis.type_check.remap_relation_list_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3700:0-3710:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3601:0-3611:1 -/
 def analysis.type_check.remap_relation_list
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (ids : Slice sail_plan_core.graph.id.RelationId)
@@ -16153,7 +16153,7 @@ def analysis.type_check.remap_relation_list
   analysis.type_check.remap_relation_list_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_extension]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1695:4-1715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1596:4-1616:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_extension
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16190,7 +16190,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_extension
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_schema_pivot]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1672:4-1693:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1573:4-1594:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_schema_pivot
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16233,7 +16233,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_schema_pivot
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::refresh_appended_column_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5422:0-5432:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5323:0-5333:1 -/
 def analysis.type_check.refresh_appended_column_schema
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
   (existing : sail_plan_core.graph.data_type.RelationSchema)
@@ -16256,7 +16256,7 @@ def analysis.type_check.refresh_appended_column_schema
     ok (core.result.Result.Ok { child_schema with attributes := v })
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_seeded_random]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1647:4-1670:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1548:4-1571:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_seeded_random
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16326,7 +16326,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_seeded_random
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_spark_partition_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1623:4-1645:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1524:4-1546:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_spark_partition_id
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16396,7 +16396,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_spark_partition_id
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_monotonic_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1599:4-1621:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1500:4-1522:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_monotonic_id
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16466,7 +16466,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_monotonic_id
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_tail]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1578:4-1597:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1479:4-1498:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_tail
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16530,7 +16530,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_tail
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sample]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1555:4-1576:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1456:4-1477:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sample
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16582,7 +16582,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sample
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2071:8-2075:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1972:8-1976:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop.body
@@ -16618,7 +16618,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2071:8-2075:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1972:8-1976:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -16637,7 +16637,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop
     (iter, graph1, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2064:4-2075:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1965:4-1976:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16657,7 +16657,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list
     self graph1 child_schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_repartition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1526:4-1553:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1427:4-1454:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_repartition
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16755,7 +16755,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_repartition
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::generator_arg_list_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4320:0-4331:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4221:0-4232:1 -/
 def analysis.type_check.generator_arg_list_item
   (arg_dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option sail_plan_core.graph.data_type.Field)
@@ -16786,7 +16786,7 @@ def analysis.type_check.generator_arg_list_item
     ok (core.option.Option.Some f)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4313:4-4316:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4214:4-4217:5 -/
 @[rust_loop_body]
 def analysis.type_check.extract_struct_generator_fields_loop.body
   (force_nullable : Bool)
@@ -16812,7 +16812,7 @@ def analysis.type_check.extract_struct_generator_fields_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4313:4-4316:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4214:4-4217:5 -/
 @[rust_loop]
 def analysis.type_check.extract_struct_generator_fields_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -16829,7 +16829,7 @@ def analysis.type_check.extract_struct_generator_fields_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4304:0-4318:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4205:0-4219:1 -/
 def analysis.type_check.extract_struct_generator_fields
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) (force_nullable : Bool) :
@@ -16928,7 +16928,7 @@ def analysis.type_check.extract_struct_generator_fields
       ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::generator_call_shape]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4262:0-4276:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4163:0-4177:1 -/
 def analysis.type_check.generator_call_shape
   (graph1 : sail_plan_core.graph.PlanGraph)
   (function : sail_plan_core.graph.deferred.Deferred
@@ -16952,7 +16952,7 @@ def analysis.type_check.generator_call_shape
     | core.option.Option.Some «def» => ok «def».options.generator_shape
 
 /-- [sail_plan_analyzer::analysis::type_check::generator_call_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4279:0-4302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4180:0-4203:1 -/
 def analysis.type_check.generator_call_kind
   (graph1 : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) :
@@ -17083,7 +17083,7 @@ def analysis.type_check.generator_call_kind
         core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_generator_output_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4333:0-4380:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4234:0-4281:1 -/
 def analysis.type_check.compute_generator_output_types
   (graph1 : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) (outer : Bool) :
@@ -17494,7 +17494,7 @@ def analysis.type_check.compute_generator_output_types
           ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_attr_from_expr_opt]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4196:0-4226:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4097:0-4127:1 -/
 def analysis.type_check.update_attr_from_expr_opt
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attr : sail_plan_core.graph.data_type.Attribute)
@@ -17543,7 +17543,7 @@ def analysis.type_check.update_attr_from_expr_opt
           }
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4240:4-4258:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4141:4-4159:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_generate_schema_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17593,7 +17593,7 @@ def analysis.type_check.update_generate_schema_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4240:4-4258:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4141:4-4159:5 -/
 @[rust_loop]
 def analysis.type_check.update_generate_schema_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17611,7 +17611,7 @@ def analysis.type_check.update_generate_schema_loop
     (attrs, j, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4228:0-4260:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4129:0-4161:1 -/
 def analysis.type_check.update_generate_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) (outer : Bool)
@@ -17643,7 +17643,7 @@ def analysis.type_check.update_generate_schema
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_generate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1489:4-1524:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1390:4-1425:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_generate
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17729,7 +17729,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_generate
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_distinct]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1464:4-1487:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1365:4-1388:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_distinct
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17809,7 +17809,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_distinct
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_limit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1442:4-1462:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1343:4-1363:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_limit
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17861,7 +17861,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_limit
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2052:8-2062:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1953:8-1963:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop.body
@@ -17898,7 +17898,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2052:8-2062:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1953:8-1963:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -17917,7 +17917,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop
     (iter, graph1, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2045:4-2062:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1946:4-1963:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17937,7 +17937,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders
     iter self graph1 child_schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1420:4-1440:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1321:4-1341:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sort
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18002,7 +18002,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sort
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::window_item_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3959:0-3977:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3860:0-3878:1 -/
 def analysis.type_check.window_item_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -18029,7 +18029,7 @@ def analysis.type_check.window_item_type
     ok (f.data_type, f.nullable, «meta»)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_single_window_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2020:4-2043:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1921:4-1944:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_single_window_item
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18086,7 +18086,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_single_window_item
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2007:8-2018:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1908:8-1919:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop.body
@@ -18141,7 +18141,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2007:8-2018:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1908:8-1919:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -18166,7 +18166,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop
     (iter, graph1, typed, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1997:4-2018:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1898:4-1919:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18197,7 +18197,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items
     existing_attributes typed attrs offset
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1388:4-1418:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1289:4-1319:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_relation
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18272,7 +18272,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_relation
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::has_prior_grouping_output_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4187:4-4194:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4088:4-4095:1 -/
 @[rust_loop_body]
 def analysis.type_check.has_prior_grouping_output_alias_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18294,7 +18294,7 @@ def analysis.type_check.has_prior_grouping_output_alias_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::has_prior_grouping_output_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4187:4-4194:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4088:4-4095:1 -/
 @[rust_loop]
 def analysis.type_check.has_prior_grouping_output_alias_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18308,7 +18308,7 @@ def analysis.type_check.has_prior_grouping_output_alias_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::has_prior_grouping_output_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4181:0-4194:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4082:0-4095:1 -/
 @[reducible]
 def analysis.type_check.has_prior_grouping_output_alias
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18320,7 +18320,7 @@ def analysis.type_check.has_prior_grouping_output_alias
     needle 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::flatten_typed_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4111:0-4120:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4012:0-4021:1 -/
 def analysis.type_check.flatten_typed_grouping
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -18330,7 +18330,7 @@ def analysis.type_check.flatten_typed_grouping
     grouping sail_plan_core.graph.compare.ExprComparePolicy.BoundStructure
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4143:4-4151:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4044:4-4052:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph) (existing_group_len : Std.Usize)
@@ -18369,7 +18369,7 @@ def analysis.type_check.update_aggregate_schema_loop0.body
   else ok (done selected_groups)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4143:4-4151:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4044:4-4052:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop0
   (graph1 : sail_plan_core.graph.PlanGraph) (existing_group_len : Std.Usize)
@@ -18385,7 +18385,7 @@ def analysis.type_check.update_aggregate_schema_loop0
     (selected_groups, f)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4155:4-4168:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4056:4-4069:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18425,7 +18425,7 @@ def analysis.type_check.update_aggregate_schema_loop1.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4155:4-4168:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4056:4-4069:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18442,7 +18442,7 @@ def analysis.type_check.update_aggregate_schema_loop1
     (attrs, g)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4170:4-4177:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4071:4-4078:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18474,7 +18474,7 @@ def analysis.type_check.update_aggregate_schema_loop2.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4170:4-4177:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4071:4-4078:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop2
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18491,7 +18491,7 @@ def analysis.type_check.update_aggregate_schema_loop2
     (attrs, a)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4122:0-4179:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4023:0-4080:1 -/
 def analysis.type_check.update_aggregate_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -18531,7 +18531,7 @@ def analysis.type_check.update_aggregate_schema
     agg_len existing_group_len attrs1 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1346:4-1386:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1247:4-1287:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_aggregate
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18632,7 +18632,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_aggregate
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_lateral_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1314:4-1344:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1215:4-1245:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_lateral_join
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18768,7 +18768,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_lateral_join
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2104:4-2147:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2005:4-2048:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_item
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18858,7 +18858,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_item
       (sail_plan_core.error.PlanError.InvalidProjection origin), graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2090:8-2102:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1991:8-2003:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop.body
@@ -18910,7 +18910,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2090:8-2102:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1991:8-2003:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -18935,7 +18935,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop
     (iter, graph1, typed_items, typed_attributes)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2077:4-2102:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1978:4-2003:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18969,7 +18969,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items
       typed_attributes
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1281:4-1312:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1182:4-1213:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19044,7 +19044,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_filter]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1260:4-1279:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1161:4-1180:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_filter
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19120,7 +19120,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_filter
     ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1991:8-1995:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1892:8-1896:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop.body
@@ -19159,7 +19159,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1991:8-1995:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1892:8-1896:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -19179,7 +19179,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop
     (iter, graph1, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1984:4-1995:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1885:4-1896:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19200,7 +19200,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows
     self graph1 schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3567:4-3574:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3468:4-3475:1 -/
 @[rust_loop_body]
 def analysis.type_check.metadata_entries_equal_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
@@ -19237,7 +19237,7 @@ def analysis.type_check.metadata_entries_equal_loop.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3567:4-3574:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3468:4-3475:1 -/
 @[rust_loop]
 def analysis.type_check.metadata_entries_equal_loop
   (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
@@ -19250,7 +19250,7 @@ def analysis.type_check.metadata_entries_equal_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3562:0-3574:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3463:0-3475:1 -/
 def analysis.type_check.metadata_entries_equal
   (a : sail_plan_core.graph.metadata.Metadata)
   (b : sail_plan_core.graph.metadata.Metadata) :
@@ -19264,7 +19264,7 @@ def analysis.type_check.metadata_entries_equal
     analysis.type_check.metadata_entries_equal_loop a.entries b.entries 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::step_value_column_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3591:0-3606:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3492:0-3507:1 -/
 def analysis.type_check.step_value_column_type_metadata
   (candidate : core.option.Option sail_plan_core.graph.metadata.Metadata)
   (conflict : Bool)
@@ -19284,7 +19284,7 @@ def analysis.type_check.step_value_column_type_metadata
         ok (candidate, ¬ b)
 
 /-- [sail_plan_analyzer::analysis::type_check::value_cell_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3576:0-3589:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3477:0-3490:1 -/
 def analysis.type_check.value_cell_type_metadata
   (graph1 : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId) (col_idx : Std.Usize) :
@@ -19326,7 +19326,7 @@ def analysis.type_check.value_cell_type_metadata
       sail_plan_core.graph.metadata.Metadata residual
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3616:4-3623:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3517:4-3524:5 -/
 @[rust_loop_body]
 def analysis.type_check.common_value_column_type_metadata_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19356,7 +19356,7 @@ def analysis.type_check.common_value_column_type_metadata_loop.body
   else ok (done (candidate, conflict))
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3616:4-3623:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3517:4-3524:5 -/
 @[rust_loop]
 def analysis.type_check.common_value_column_type_metadata_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19373,7 +19373,7 @@ def analysis.type_check.common_value_column_type_metadata_loop
     (candidate, conflict, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3608:0-3632:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3509:0-3533:1 -/
 def analysis.type_check.common_value_column_type_metadata
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19391,7 +19391,7 @@ def analysis.type_check.common_value_column_type_metadata
     | core.option.Option.Some «meta» => ok «meta»
 
 /-- [sail_plan_analyzer::analysis::type_check::build_single_value_row_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3515:0-3537:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3416:0-3438:1 -/
 def analysis.type_check.build_single_value_row_attribute
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19422,7 +19422,7 @@ def analysis.type_check.build_single_value_row_attribute
       }
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3558:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3449:4-3459:5 -/
 @[rust_loop_body]
 def analysis.type_check.build_value_row_attributes_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19450,7 +19450,7 @@ def analysis.type_check.build_value_row_attributes_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3558:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3449:4-3459:5 -/
 @[rust_loop]
 def analysis.type_check.build_value_row_attributes_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19469,7 +19469,7 @@ def analysis.type_check.build_value_row_attributes_loop
     (attrs, c)
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3539:0-3560:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3440:0-3461:1 -/
 def analysis.type_check.build_value_row_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19485,7 +19485,7 @@ def analysis.type_check.build_value_row_attributes
     existing_attrs col_types col_nullable attrs 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::step_value_column_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3493:0-3513:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3394:0-3414:1 -/
 def analysis.type_check.step_value_column_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId) (col_idx : Std.Usize)
@@ -19531,7 +19531,7 @@ def analysis.type_check.step_value_column_type
           ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3484:4-3491:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3385:4-3392:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_single_value_column_type_loop.body
   (col_idx : Std.Usize) (default_type : sail_plan_core.graph.id.DataTypeId)
@@ -19570,7 +19570,7 @@ def analysis.type_check.compute_single_value_column_type_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3484:4-3491:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3385:4-3392:1 -/
 @[rust_loop]
 def analysis.type_check.compute_single_value_column_type_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -19589,7 +19589,7 @@ def analysis.type_check.compute_single_value_column_type_loop
     (iter, graph1, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3476:0-3491:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3377:0-3392:1 -/
 def analysis.type_check.compute_single_value_column_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19604,7 +19604,7 @@ def analysis.type_check.compute_single_value_column_type
     default_type core.option.Option.None false
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3467:4-3474:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3368:4-3375:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_value_row_column_types_loop.body
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19649,7 +19649,7 @@ def analysis.type_check.compute_value_row_column_types_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3467:4-3474:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3368:4-3375:1 -/
 @[rust_loop]
 def analysis.type_check.compute_value_row_column_types_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -19669,7 +19669,7 @@ def analysis.type_check.compute_value_row_column_types_loop
     (iter, graph1, col_types, col_nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3460:0-3474:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3361:0-3375:1 -/
 def analysis.type_check.compute_value_row_column_types
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -19691,7 +19691,7 @@ def analysis.type_check.compute_value_row_column_types
     col_types col_nullable
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1968:8-1982:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1869:8-1883:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop.body
@@ -19749,7 +19749,7 @@ def
       ok (cont (iter1, graph1, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1968:8-1982:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1869:8-1883:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -19770,7 +19770,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop
     (iter, graph1, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1960:4-1982:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1861:4-1883:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19793,7 +19793,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row
     iter self graph1 col_types origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1949:8-1958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1850:8-1859:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop.body
@@ -19835,7 +19835,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1949:8-1958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1850:8-1859:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop
   (iter : alloc.vec.into_iter.IntoIter (alloc.vec.Vec
@@ -19857,7 +19857,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop
     (iter, graph1, coerced_rows)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1941:4-1958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1842:4-1859:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19879,7 +19879,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows
     self graph1 col_types origin coerced_rows
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1921:4-1939:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1822:4-1840:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19927,7 +19927,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_value_rows
     ok (r1, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1231:4-1258:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1132:4-1159:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_values
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19988,7 +19988,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_values
     ok (r1, self, graph2)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1165:4-1229:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1066:4-1130:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.rewrite_relation
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20117,7 +20117,7 @@ def analysis.type_check.TypeCheckRelationRewriter.rewrite_relation
       self, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_direct_has_pending_function]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1112:4-1131:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1013:4-1032:5 -/
 @[rust_loop_body]
 def analysis.type_check.relation_direct_has_pending_function_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20375,7 +20375,7 @@ def analysis.type_check.relation_direct_has_pending_function_loop.body
       else ok (cont (expr_stack1, visited, found))
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_direct_has_pending_function]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1112:4-1131:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1013:4-1032:5 -/
 @[rust_loop]
 def analysis.type_check.relation_direct_has_pending_function_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20390,7 +20390,7 @@ def analysis.type_check.relation_direct_has_pending_function_loop
     (expr_stack, visited, found)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_direct_has_pending_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1101:0-1133:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1002:0-1034:1 -/
 def analysis.type_check.relation_direct_has_pending_function
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -20416,7 +20416,7 @@ def analysis.type_check.relation_direct_has_pending_function
         expr_stack1 visited false
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_inputs_have_pending]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1091:4-1097:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 992:4-998:5 -/
 @[rust_loop_body]
 def analysis.type_check.relation_inputs_have_pending_loop.body
   (rel_has_pending : Slice Bool)
@@ -20450,7 +20450,7 @@ def analysis.type_check.relation_inputs_have_pending_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_inputs_have_pending]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1091:4-1097:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 992:4-998:5 -/
 @[rust_loop]
 def analysis.type_check.relation_inputs_have_pending_loop
   (rel_has_pending : Slice Bool)
@@ -20465,7 +20465,7 @@ def analysis.type_check.relation_inputs_have_pending_loop
     (i, found)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_inputs_have_pending]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1086:0-1099:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 987:0-1000:1 -/
 def analysis.type_check.relation_inputs_have_pending
   (kind : sail_plan_core.graph.relation.RelationKind)
   (rel_has_pending : Slice Bool) :
@@ -20478,7 +20478,7 @@ def analysis.type_check.relation_inputs_have_pending
     0#usize false
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1136:4-1161:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1037:4-1062:5
     Visibility: public -/
 def
   analysis.type_check.TypeCheckRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -20572,7 +20572,7 @@ def
     ok (r1, self1, graph2)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1135:0-1162:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1036:0-1063:1 -/
 @[reducible]
 def
   analysis.type_check.TypeCheckRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -20582,68 +20582,42 @@ def
     analysis.type_check.TypeCheckRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
 }
 
-/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckCommandExprRewriter<'_0>}::rewrite_for_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 249:4-285:5 -/
-def analysis.type_check.TypeCheckCommandExprRewriter.rewrite_for_scope
-  (self : analysis.type_check.TypeCheckCommandExprRewriter)
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (expr : sail_plan_core.graph.id.ExpressionId)
-  (scope : sail_plan_core.graph.command.CommandExprScope) :
-  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  match scope with
-  | sail_plan_core.graph.command.CommandExprScope.Scalar =>
-    let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
-    let empty_schema ← sail_plan_core.graph.data_type.RelationSchema.new v
-    analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-      self.rel_rewriter graph1 expr empty_schema
-  | sail_plan_core.graph.command.CommandExprScope.Dml dml_scope =>
-    match dml_scope with
-    | sail_plan_core.graph.command.DmlExprScope.Target =>
-      analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-        self.rel_rewriter graph1 expr self.target_schema
-    | sail_plan_core.graph.command.DmlExprScope.Source =>
-      match self.source_schema with
-      | core.option.Option.None =>
-        analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-          self.rel_rewriter graph1 expr self.target_schema
-      | core.option.Option.Some src =>
-        analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-          self.rel_rewriter graph1 expr src
-    | sail_plan_core.graph.command.DmlExprScope.TargetAndSource =>
-      analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-        self.rel_rewriter graph1 expr self.combined_schema
-  | sail_plan_core.graph.command.CommandExprScope.TargetTable =>
-    analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-      self.rel_rewriter graph1 expr self.target_schema
-  | sail_plan_core.graph.command.CommandExprScope.TargetAndInput _ =>
-    analysis.type_check.TypeCheckRelationRewriter.type_check_expression
-      self.rel_rewriter graph1 expr self.combined_schema
-
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::CommandExprRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckCommandExprRewriter<'_0>}::rewrite_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 289:4-298:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 182:4-199:5
     Visibility: public -/
 def
   analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter.rewrite_expr
   (self : analysis.type_check.TypeCheckCommandExprRewriter)
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (_command_id : sail_plan_core.graph.id.CommandId)
+  (command_id : sail_plan_core.graph.id.CommandId)
   (expr : sail_plan_core.graph.id.ExpressionId)
-  (scope : sail_plan_core.graph.command.CommandExprScope)
-  (_allow_default : Bool) :
+  (scope : sail_plan_core.graph.command.scope.ExpressionScope)
+  (_context : sail_plan_core.graph.command.scope.ExpressionUseContext) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
     analysis.type_check.TypeCheckCommandExprRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
-  let (r, graph2) ←
-    analysis.type_check.TypeCheckCommandExprRewriter.rewrite_for_scope self
-      graph1 expr scope
-  ok (r, self, graph2)
+  let o ← sail_plan_core.graph.origin.Origin.none
+  let r ←
+    sail_plan_analyzer.analysis.command.scope.resolve_expression_scope_schema
+      graph1 command_id (core.option.Option.Some self.mapped) scope o
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, graph2) ←
+      analysis.type_check.TypeCheckRelationRewriter.type_check_expression
+        self.rel_rewriter graph1 expr val
+    ok (r1, self, graph2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::CommandExprRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckCommandExprRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 288:0-299:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 181:0-200:1 -/
 @[reducible]
 def
   analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
@@ -20652,167 +20626,6 @@ def
   rewrite_expr :=
     analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter.rewrite_expr
 }
-
-/-- [sail_plan_analyzer::analysis::type_check::resolve_command_target_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 179:0-190:1 -/
-def analysis.type_check.resolve_command_target_schema
-  (target : core.option.Option sail_plan_core.graph.data_type.RelationSchema)
-  (input : core.option.Option sail_plan_core.graph.data_type.RelationSchema) :
-  RustM sail_plan_core.graph.data_type.RelationSchema
-  := do
-  match target with
-  | core.option.Option.None =>
-    match input with
-    | core.option.Option.None =>
-      let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
-      sail_plan_core.graph.data_type.RelationSchema.new v
-    | core.option.Option.Some s =>
-      sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-        s
-  | core.option.Option.Some s => ok s
-
-/-- [sail_plan_analyzer::analysis::type_check::build_command_type_check_schemas]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 192:0-239:1 -/
-def analysis.type_check.build_command_type_check_schemas
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
-  (cmd_id : sail_plan_core.graph.id.CommandId) :
-  RustM (core.result.Result (sail_plan_core.graph.data_type.RelationSchema ×
-    (core.option.Option sail_plan_core.graph.data_type.RelationSchema) ×
-    sail_plan_core.graph.data_type.RelationSchema)
-    sail_plan_core.error.PlanError)
-  := do
-  let o ← sail_plan_analyzer.analysis.dml.command_dml_relations graph1 cmd_id
-  match o with
-  | core.option.Option.None =>
-    let o1 ←
-      sail_plan_analyzer.analysis.dml.command_primary_input graph1 cmd_id
-    match o1 with
-    | core.option.Option.None =>
-      let o2 ←
-        sail_plan_core.graph.access.PlanGraph.command_expression_target_schema
-          graph1 cmd_id
-      let target_schema ←
-        analysis.type_check.resolve_command_target_schema o2
-          core.option.Option.None
-      let combined_schema ←
-        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-          target_schema
-      ok (core.result.Result.Ok (target_schema, core.option.Option.None,
-        combined_schema))
-    | core.option.Option.Some inp =>
-      let o2 ← sail_plan_core.graph.origin.Origin.none
-      let r ←
-        sail_plan_core.rewrite.relation.require_mapped_relation mapped inp o2
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let r1 ←
-          sail_plan_core.graph.access.PlanGraph.require_relation_schema graph1
-            val o2
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let src ←
-            sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-              val1
-          let o3 ←
-            sail_plan_core.graph.access.PlanGraph.command_expression_target_schema
-              graph1 cmd_id
-          let target_schema ←
-            analysis.type_check.resolve_command_target_schema o3
-              (core.option.Option.Some src)
-          let combined_schema ←
-            sail_plan_analyzer.analysis.dml.combine_relation_schemas
-              target_schema src
-          ok (core.result.Result.Ok (target_schema, core.option.Option.Some
-            src, combined_schema))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (sail_plan_core.graph.data_type.RelationSchema ×
-            (core.option.Option sail_plan_core.graph.data_type.RelationSchema)
-            × sail_plan_core.graph.data_type.RelationSchema)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (sail_plan_core.graph.data_type.RelationSchema × (core.option.Option
-          sail_plan_core.graph.data_type.RelationSchema) ×
-          sail_plan_core.graph.data_type.RelationSchema)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-  | core.option.Option.Some p =>
-    let (orig_target, orig_source) := p
-    let o1 ← sail_plan_core.graph.origin.Origin.none
-    let r ←
-      sail_plan_core.rewrite.relation.require_mapped_relation mapped
-        orig_target o1
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ←
-        sail_plan_core.graph.access.PlanGraph.require_relation_schema graph1
-          val o1
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let target_schema ←
-          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-            val1
-        match orig_source with
-        | core.option.Option.None =>
-          let combined_schema ←
-            sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-              target_schema
-          ok (core.result.Result.Ok (target_schema, core.option.Option.None,
-            combined_schema))
-        | core.option.Option.Some src =>
-          let r2 ←
-            sail_plan_core.rewrite.relation.require_mapped_relation mapped src
-              o1
-          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let r3 ←
-              sail_plan_core.graph.access.PlanGraph.require_relation_schema
-                graph1 val2 o1
-            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let src1 ←
-                sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
-                  val3
-              let combined_schema ←
-                sail_plan_analyzer.analysis.dml.combine_relation_schemas
-                  target_schema src1
-              ok (core.result.Result.Ok (target_schema, core.option.Option.Some
-                src1, combined_schema))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (sail_plan_core.graph.data_type.RelationSchema ×
-                (core.option.Option
-                sail_plan_core.graph.data_type.RelationSchema) ×
-                sail_plan_core.graph.data_type.RelationSchema)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (sail_plan_core.graph.data_type.RelationSchema ×
-              (core.option.Option
-              sail_plan_core.graph.data_type.RelationSchema) ×
-              sail_plan_core.graph.data_type.RelationSchema)
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (sail_plan_core.graph.data_type.RelationSchema × (core.option.Option
-          sail_plan_core.graph.data_type.RelationSchema) ×
-          sail_plan_core.graph.data_type.RelationSchema)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (sail_plan_core.graph.data_type.RelationSchema × (core.option.Option
-        sail_plan_core.graph.data_type.RelationSchema) ×
-        sail_plan_core.graph.data_type.RelationSchema)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_subtree_has_pending_function]: loop body 0:
     Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 79:4-88:5 -/
@@ -21247,7 +21060,7 @@ def analysis.type_check.command_inputs_have_pending_fn
     0#usize false
 
 /-- [sail_plan_analyzer::analysis::type_check::type_check_commands]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 137:4-162:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 137:4-159:1 -/
 @[rust_loop_body]
 def analysis.type_check.type_check_commands_loop.body
   (rewriter : analysis.type_check.TypeCheckRelationRewriter)
@@ -21264,40 +21077,24 @@ def analysis.type_check.type_check_commands_loop.body
     let cmd_id ← Slice.index_usize cmd_ids i
     if rewriter.strict
     then
-      let r ←
-        analysis.type_check.build_command_type_check_schemas graph1 mapped
-          cmd_id
+      let (r, graph2, _) ←
+        sail_plan_analyzer.analysis.command.rewrite_command_expressions
+          analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
+          graph1 cmd_id { rel_rewriter := rewriter, mapped }
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let (target_schema, source_schema, combined_schema) := val
-        let (r1, graph2, _) ←
-          sail_plan_analyzer.analysis.dml.rewrite_command_expressions
-            analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
-            graph1 cmd_id
-            {
-              rel_rewriter := rewriter,
-              target_schema,
-              source_schema,
-              combined_schema
-            }
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue _ =>
-          let i2 ← i + 1#usize
-          ok (cont (graph2, i2))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (done (r2, graph2))
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let graph3 ←
+          sail_plan_analyzer.analysis.command.mark_resolved_dynamic_expressions
+            graph2 cmd_id
+        let i2 ← i + 1#usize
+        ok (cont (graph3, i2))
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
             residual
-        ok (done (r1, graph1))
+        ok (done (r1, graph2))
     else
       let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
       let o ← sail_plan_core.graph.access.PlanGraph.command graph1 cmd_id
@@ -21305,8 +21102,7 @@ def analysis.type_check.type_check_commands_loop.body
         match o with
         | core.option.Option.None => ok inputs
         | core.option.Option.Some cmd =>
-          sail_plan_core.graph.command.ops.Command.push_input_relations cmd
-            inputs
+          sail_plan_core.graph.command.Command.push_input_relations cmd inputs
       let s ← alloc.vec.Vec.as_slice inputs1
       let r ←
         analysis.type_check.command_inputs_have_pending_fn graph1 mapped s
@@ -21317,40 +21113,24 @@ def analysis.type_check.type_check_commands_loop.body
         then let i2 ← i + 1#usize
              ok (cont (graph1, i2))
         else
-          let r1 ←
-            analysis.type_check.build_command_type_check_schemas graph1 mapped
-              cmd_id
+          let (r1, graph2, _) ←
+            sail_plan_analyzer.analysis.command.rewrite_command_expressions
+              analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
+              graph1 cmd_id { rel_rewriter := rewriter, mapped }
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let (target_schema, source_schema, combined_schema) := val1
-            let (r2, graph2, _) ←
-              sail_plan_analyzer.analysis.dml.rewrite_command_expressions
-                analysis.type_check.TypeCheckCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
-                graph1 cmd_id
-                {
-                  rel_rewriter := rewriter,
-                  target_schema,
-                  source_schema,
-                  combined_schema
-                }
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue _ =>
-              let i2 ← i + 1#usize
-              ok (cont (graph2, i2))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  Unit (core.convert.From.Blanket
-                  sail_plan_core.error.PlanError) residual
-              ok (done (r3, graph2))
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let graph3 ←
+              sail_plan_analyzer.analysis.command.mark_resolved_dynamic_expressions
+                graph2 cmd_id
+            let i2 ← i + 1#usize
+            ok (cont (graph3, i2))
           | core.ops.control_flow.ControlFlow.Break residual =>
             let r2 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                 Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
                 residual
-            ok (done (r2, graph1))
+            ok (done (r2, graph2))
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -21360,7 +21140,7 @@ def analysis.type_check.type_check_commands_loop.body
   else ok (done (core.result.Result.Ok (), graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::type_check_commands]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 137:4-162:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 137:4-159:1 -/
 @[rust_loop]
 def analysis.type_check.type_check_commands_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21376,7 +21156,7 @@ def analysis.type_check.type_check_commands_loop
     (graph1, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::type_check_commands]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 130:0-162:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 130:0-159:1 -/
 @[reducible]
 def analysis.type_check.type_check_commands
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21390,7 +21170,7 @@ def analysis.type_check.type_check_commands
     0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::run_type_check_graph]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 164:0-177:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 161:0-174:1 -/
 def analysis.type_check.run_type_check_graph
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rewriter : analysis.type_check.TypeCheckRelationRewriter) :
@@ -21399,7 +21179,8 @@ def analysis.type_check.run_type_check_graph
     analysis.type_check.TypeCheckRelationRewriter)
   := do
   let cmd_ids ←
-    sail_plan_analyzer.analysis.dml.reachable_commands_with_expressions graph1
+    sail_plan_analyzer.analysis.command.reachable_commands_with_expressions
+      graph1
   let b ← alloc.vec.Vec.is_empty cmd_ids
   if b
   then
@@ -21497,7 +21278,7 @@ def analysis.type_check.run_propagate_pass
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::PropagateTypes}::run]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 324:8-348:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 225:8-249:5 -/
 @[rust_loop_body]
 def analysis.type_check.PropagateTypes.run_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -21540,7 +21321,7 @@ def analysis.type_check.PropagateTypes.run_loop.body
   else ok (done (core.result.Result.Ok graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::PropagateTypes}::run]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 324:8-348:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 225:8-249:5 -/
 @[rust_loop]
 def analysis.type_check.PropagateTypes.run_loop
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -21562,7 +21343,7 @@ def analysis.type_check.PropagateTypes.run_loop
     (graph1, lambda_round)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::PropagateTypes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 302:4-348:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 203:4-249:5 -/
 def analysis.type_check.PropagateTypes.run
   (self : analysis.type_check.PropagateTypes)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -21720,7 +21501,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
@@ -21730,7 +21511,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.preserves
   ok true
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -21756,7 +21537,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.ensures
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -21776,7 +21557,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 722:4-751:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 623:4-652:5 -/
 def analysis.type_check.CheckTypes.run
   (self : analysis.type_check.CheckTypes)
   (graph1 : sail_plan_core.graph.PlanGraph) :
@@ -21876,7 +21657,7 @@ def analysis.type_check.CheckTypes.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.type_check.CheckTypes)
@@ -21887,7 +21668,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.apply
   analysis.type_check.CheckTypes.run self graph1
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.type_check.CheckTypes := {
@@ -21901,7 +21682,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
@@ -21917,7 +21698,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMDesugared
   (M : Type _) : sail_plan_core.rule.Provides analysis.type_check.CheckTypes M
@@ -21928,7 +21709,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMDesugared
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def
   analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -21940,7 +21721,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def
   analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -21952,7 +21733,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 713:0-718:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 614:0-619:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMWellTyped
   (M : Type _) : sail_plan_core.rule.Provides analysis.type_check.CheckTypes M
@@ -21963,7 +21744,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMWellTyped
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl core::clone::Clone for sail_plan_analyzer::analysis::type_check::StringBinaryKind}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5072:9-5072:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4973:9-4973:14
     Visibility: public -/
 def analysis.type_check.StringBinaryKind.Insts.CoreCloneClone.clone
   (self : analysis.type_check.StringBinaryKind) :
@@ -21972,7 +21753,7 @@ def analysis.type_check.StringBinaryKind.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl core::clone::Clone for sail_plan_analyzer::analysis::type_check::StringBinaryKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5072:9-5072:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4973:9-4973:14 -/
 @[reducible]
 impl_def analysis.type_check.StringBinaryKind.Insts.CoreCloneClone :
   core.clone.Clone analysis.type_check.StringBinaryKind := {

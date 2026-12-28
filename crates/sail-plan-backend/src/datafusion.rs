@@ -7,7 +7,6 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -17,7 +16,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::{
-    CommandKind, Deferred, DmlCommand, PlanGraph, PlanRoot, RelationId, RelationKind,
+    CommandKind, Deferred, DisplayCommand, PlanGraph, PlanRoot, RelationId, RelationKind,
 };
 use sail_plan_engine::schedule::PhysicalPlan;
 
@@ -25,6 +24,7 @@ use crate::arrow::{
     relabel_schema_timestamps, relation_schema_to_arrow, relation_schema_to_internal_arrow,
     schema_to_arrow, validate_arrow_schema_match,
 };
+use crate::command::build_command_execution_plan;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::{
     build_aggregate_execution_plan, build_distinct_execution_plan, build_empty_execution_plan,
@@ -33,7 +33,7 @@ use crate::kernel::{
     build_monotonic_id_execution_plan, build_project_execution_plan, build_range_execution_plan,
     build_repartition_execution_plan, build_sample_execution_plan, build_scan_execution_plan,
     build_schema_pivot_execution_plan, build_seeded_random_execution_plan,
-    build_set_op_execution_plan, build_show_string_execution_plan, build_sort_execution_plan,
+    build_set_op_execution_plan, build_sort_execution_plan,
     build_spark_partition_id_execution_plan, build_tail_execution_plan,
     build_values_execution_plan, build_window_execution_plan, project_to_schema,
 };
@@ -77,13 +77,25 @@ fn compute_root_output_schema(
                 PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
             })?;
             match &command.kind {
-                CommandKind::ShowString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("show_string", arrow_schema::DataType::Utf8, false),
-                ]))),
-                CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
-                ]))),
-                CommandKind::Explain { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                CommandKind::Display(DisplayCommand::ShowString(_)) => {
+                    Ok(Arc::new(arrow_schema::Schema::new(vec![
+                        arrow_schema::Field::new(
+                            "show_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        ),
+                    ])))
+                }
+                CommandKind::Display(DisplayCommand::HtmlString(_)) => {
+                    Ok(Arc::new(arrow_schema::Schema::new(vec![
+                        arrow_schema::Field::new(
+                            "html_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        ),
+                    ])))
+                }
+                CommandKind::Explain(_) => Ok(Arc::new(arrow_schema::Schema::new(vec![
                     arrow_schema::Field::new("plan", arrow_schema::DataType::Utf8, false),
                 ]))),
                 CommandKind::Noop => match &command.schema {
@@ -94,13 +106,15 @@ fn compute_root_output_schema(
                     )?)),
                     Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
                 },
-                CommandKind::Dml(_)
-                | CommandKind::Session(_)
-                | CommandKind::Catalog(_)
+                CommandKind::Catalog(_)
                 | CommandKind::Write(_)
+                | CommandKind::Maintenance(_)
+                | CommandKind::Cache(_)
+                | CommandKind::Session(_)
                 | CommandKind::Procedure(_)
-                | CommandKind::Maintenance(_) => {
-                    if let Some(site) = command.site()
+                | CommandKind::Streaming(_) => {
+                    if !command.skipped
+                        && let Some(site) = command.site()
                         && lease.site_builder(site.0).is_none()
                     {
                         return Err(PlanBackendError::MissingBinding(format!(
@@ -191,11 +205,12 @@ pub async fn build_explain_target_execution_plan(
     let command = graph.command(command_id).ok_or_else(|| {
         PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
     })?;
-    let CommandKind::Explain { target, .. } = command.kind else {
+    let CommandKind::Explain(explain) = command.kind else {
         return Err(PlanBackendError::Admission(
             "expected Explain command root".to_string(),
         ));
     };
+    let target = explain.target;
     let target_output_schema = compute_root_output_schema(graph, target, lease)?;
     let (plan, exit_schema) =
         build_execution_plan_for_root(graph, target, lease, kernels, state).await?;
@@ -214,34 +229,19 @@ async fn build_execution_plan_for_root(
     let reachable_relations = if let PlanRoot::Command(command_id) = root
         && let Some(command) = graph.command(command_id)
     {
-        match &command.kind {
-            CommandKind::Dml(dml) => match dml {
-                DmlCommand::Delete { .. } | DmlCommand::Update { .. } => {
-                    vec![false; relation_count]
+        let mut mask = vec![false; relation_count];
+        let mut stack = Vec::new();
+        command.push_executable_relations(&mut stack);
+        while let Some(rel_id) = stack.pop() {
+            let idx = rel_id.0 as usize;
+            if idx < mask.len() && !mask[idx] {
+                mask[idx] = true;
+                if let Some(rel) = graph.relation(rel_id) {
+                    rel.kind.push_inputs(&mut stack);
                 }
-                DmlCommand::Merge { source, .. } => {
-                    let mut mask = vec![false; relation_count];
-                    let mut stack = vec![*source];
-                    while let Some(rel_id) = stack.pop() {
-                        let idx = rel_id.0 as usize;
-                        if idx < mask.len() && !mask[idx] {
-                            mask[idx] = true;
-                            if let Some(rel) = graph.relation(rel_id) {
-                                rel.kind.push_inputs(&mut stack);
-                            }
-                        }
-                    }
-                    mask
-                }
-                DmlCommand::ScopedExpressions { .. } => graph.reachable_relations(),
-            },
-            CommandKind::Catalog(
-                sail_plan_core::graph::CatalogCommand::CreateView { .. }
-                | sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
-                | sail_plan_core::graph::CatalogCommand::DescribeQuery { .. },
-            ) => vec![false; relation_count],
-            _ => graph.reachable_relations(),
+            }
         }
+        mask
     } else {
         graph.reachable_relations()
     };
@@ -492,134 +492,32 @@ async fn build_execution_plan_for_root(
             let command = graph.command(command_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
             })?;
-            let plan = match &command.kind {
-                CommandKind::Noop => {
-                    Arc::new(EmptyExec::new(Arc::new(arrow_schema::Schema::empty())))
-                }
-                CommandKind::ShowString {
-                    input,
-                    num_rows,
-                    truncate,
-                    vertical,
-                } => {
+            let mut exec_inputs = Vec::new();
+            command.push_executable_relations(&mut exec_inputs);
+            let child_plans = exec_inputs
+                .iter()
+                .map(|id| {
                     let child = built
-                        .get(input.0 as usize)
+                        .get(id.0 as usize)
                         .and_then(|p| p.clone())
                         .ok_or_else(|| {
                             PlanBackendError::Admission(format!(
-                                "missing input {} for ShowString",
-                                input.0
+                                "missing executable input {} for command {}",
+                                id.0, command_id.0
                             ))
                         })?;
-                    let child = restore_user_facing_schema(graph, *input, child)?;
-                    build_show_string_execution_plan(child, *num_rows, *truncate, *vertical, false)?
-                }
-                CommandKind::HtmlString {
-                    input,
-                    num_rows,
-                    truncate,
-                } => {
-                    let child = built
-                        .get(input.0 as usize)
-                        .and_then(|p| p.clone())
-                        .ok_or_else(|| {
-                            PlanBackendError::Admission(format!(
-                                "missing input {} for HtmlString",
-                                input.0
-                            ))
-                        })?;
-                    let child = restore_user_facing_schema(graph, *input, child)?;
-                    build_show_string_execution_plan(child, *num_rows, *truncate, false, true)?
-                }
-                CommandKind::Session(_)
-                | CommandKind::Catalog(_)
-                | CommandKind::Write(_)
-                | CommandKind::Procedure(_)
-                | CommandKind::Maintenance(_) => {
-                    let site = command.site().ok_or_else(|| {
-                        PlanBackendError::Admission(format!(
-                            "missing site for native command {}",
-                            command_id.0
-                        ))
-                    })?;
-                    let skip_inputs = matches!(
-                        &command.kind,
-                        CommandKind::Catalog(
-                            sail_plan_core::graph::CatalogCommand::CreateView { .. }
-                                | sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
-                                | sail_plan_core::graph::CatalogCommand::DescribeQuery { .. },
-                        )
-                    );
-                    let child_plans = if skip_inputs {
-                        Vec::new()
-                    } else {
-                        let mut inputs = Vec::new();
-                        command.push_input_relations(&mut inputs);
-                        inputs
-                            .iter()
-                            .map(|id| {
-                                let child = built
-                                    .get(id.0 as usize)
-                                    .and_then(|p| p.clone())
-                                    .ok_or_else(|| {
-                                        PlanBackendError::Admission(format!(
-                                            "missing input {} for command {}",
-                                            id.0, command_id.0
-                                        ))
-                                    })?;
-                                restore_user_facing_schema(graph, *id, child)
-                            })
-                            .collect::<PlanBackendResult<Vec<_>>>()?
-                    };
-                    let builder = lease.site_builder(site.0).ok_or_else(|| {
-                        PlanBackendError::MissingBinding(format!(
-                            "missing pinned builder for command site {}",
-                            site.0
-                        ))
-                    })?;
-                    builder.build(child_plans, state).await?
-                }
-                CommandKind::Explain { .. } => {
-                    return Err(PlanBackendError::Unsupported(
-                        "Explain command should be handled by sail-plan-service".to_string(),
-                    ));
-                }
-                CommandKind::Dml(dml) => match dml {
-                    DmlCommand::Delete { site, .. } | DmlCommand::Update { site, .. } => {
-                        let builder = lease.site_builder(site.0).ok_or_else(|| {
-                            PlanBackendError::MissingBinding(format!(
-                                "missing pinned builder for DML command site {}",
-                                site.0
-                            ))
-                        })?;
-                        builder.build(Vec::new(), state).await?
-                    }
-                    DmlCommand::Merge { site, source, .. } => {
-                        let source_plan = built
-                            .get(source.0 as usize)
-                            .and_then(|p| p.clone())
-                            .ok_or_else(|| {
-                                PlanBackendError::Admission(format!(
-                                    "missing source relation {} for MERGE command",
-                                    source.0
-                                ))
-                            })?;
-                        let source_plan = restore_user_facing_schema(graph, *source, source_plan)?;
-                        let builder = lease.site_builder(site.0).ok_or_else(|| {
-                            PlanBackendError::MissingBinding(format!(
-                                "missing pinned builder for DML command site {}",
-                                site.0
-                            ))
-                        })?;
-                        builder.build(vec![source_plan], state).await?
-                    }
-                    DmlCommand::ScopedExpressions { .. } => {
-                        return Err(PlanBackendError::Unsupported(
-                            "ScopedExpressions cannot be executed directly".to_string(),
-                        ));
-                    }
-                },
-            };
+                    restore_user_facing_schema(graph, *id, child)
+                })
+                .collect::<PlanBackendResult<Vec<_>>>()?;
+            let plan = build_command_execution_plan(
+                command_id,
+                command,
+                child_plans,
+                output_schema,
+                lease,
+                state,
+            )
+            .await?;
             (plan, None)
         }
     };

@@ -157,7 +157,7 @@ fn apply_bound_command_inputs(
     }
     let remapped = command.remap_relations(rel_map.as_slice())?;
     if let Some(slot) = graph.command_mut(command_id) {
-        slot.kind = remapped;
+        *slot = remapped;
     }
     Ok(())
 }

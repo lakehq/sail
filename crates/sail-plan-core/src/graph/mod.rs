@@ -23,23 +23,39 @@ mod value;
 use alloc::vec::Vec;
 
 pub use crate::graph::command::{
-    AlterTableOpCmd, AlterViewOpCmd, BucketByCmd, CatalogCommand, ColumnChangeCmd,
-    ColumnPositionCmd, Command, CommandEffect, CommandExprItem, CommandExprScope, CommandKind,
-    CommandOption, CommandPartitionItem, CommandSortOrder, CommandTemporal, CreateTableModeCmd,
-    DmlAssignment, DmlCommand, DmlExprScope, ExplainModeCmd, InsertModeCmd, LakehouseTargetCmd,
-    MaintenanceCommand, MergeActionKind, MergeClause, MergeClauseKind, PartitionColumnCmd,
-    PartitionTransformCmd, ProcedureCommand, SaveModeCmd, SaveTypeCmd, ScopedDmlExpr,
-    SessionCommand, SnapshotReferenceCreateModeCmd, SnapshotReferenceOpCmd,
-    SnapshotReferenceTypeCmd, StorageLevelCmd, TableColumnDefCmd, TableColumnIdentityCmd,
-    TableConstraintCmd, TableDefinitionCmd, TableFileFormatCmd, TableRowFormatCmd,
-    TableSaveMethodCmd, ViewColumnDefCmd, WriteCommand, WriteSortColumn, WriteStreamSinkCmd,
-    WriteToModeCmd,
+    AlterTable, AlterTableOp, AlterView, AlterViewOp, AnalyzeTable, AnalyzeTables, Assignment,
+    BucketBy, CacheCommand, CacheTable, CallProcedure, CallTableProcedure, CatalogCommand,
+    Checkpoint, CloneTable, ColumnChange, ColumnMapping, ColumnPath, ColumnPosition, Command,
+    CommandEffects, CommandKind, CommandOption, CommandResultCardinality, CommandResultContract,
+    CommandResultProduction, CommandSortOrder, CommentOnCatalog, CommentOnColumn,
+    CommentOnDatabase, CommentOnTable, ConvertTable, CreateCatalog, CreateDatabase, CreateTable,
+    CreateTableMode, CreateTemporaryView, CreateView, DatabaseExists, Delete, DescribeCatalog,
+    DescribeDatabase, DescribeFunction, DescribeQuery, DescribeTable, DisplayCommand, DropDatabase,
+    DropFunction, DropTable, DropTemporaryView, DropView, DynamicExpression, DynamicExpressionRole,
+    DynamicExpressionStatus, Explain, ExplainMode, ExpressionScope, ExpressionUseContext,
+    FunctionExists, GetDatabase, GetFunction, GetTable, HtmlString, Insert, InsertMode, IsCached,
+    ListCatalogs, ListColumns, ListDatabases, ListFunctions, ListTables, ListViews, Load,
+    MaintenanceCommand, Merge, MergeActionKind, MergeClause, MergeClauseKind, ObjectName,
+    OutputMode, PartitionColumn, PartitionItem, PartitionSpec, PartitionTransform, PathTarget,
+    ProcedureCommand, ProcedureTarget, RecoverPartitions, RefreshByPath, RefreshFunction,
+    RefreshTable, RegisterFunction, RegisterTableFunction, ReplaceOn, ReplaceUsing, ReplaceWhere,
+    ResetVariable, SchemaBinding, ScopeInput, ScopedExpression, SessionCommand, SetCurrentCatalog,
+    SetCurrentDatabase, SetCurrentNamespace, SetVariable, ShowCreateTable, ShowFunctions,
+    ShowPartitions, ShowString, ShowTableExtended, ShowTableProperties, ShowTables, SinkTarget,
+    SnapshotReferenceCreateMode, SnapshotReferenceOp, SnapshotReferenceType, StartStream,
+    StorageLevel, StreamingCommand, StreamingSink, TableColumnDef, TableColumnIdentity,
+    TableConstraint, TableContents, TableDefinition, TableExists, TableFileFormat, TableLike,
+    TableRowFormat, TableTemporal, TargetRelation, Truncate, UncacheTable, Update, ViewColumnDef,
+    WriteCommand, WriteExistencePolicy, WriteInput, WriteOptions, WriteSaveMode, WriteSortColumn,
+    WriteTarget,
 };
 pub use crate::graph::compare::{
     ExprComparePolicy, expr_is_deterministic_for_grouping, expr_is_safe_to_share, exprs_equal,
     exprs_equal_bound, exprs_equal_bound_display_key, exprs_equal_syntax,
 };
-pub use crate::graph::context::{PlanContext, PlanningOptions, SemanticOptions};
+pub use crate::graph::context::{
+    PlanContext, PlanningOptions, SemanticOptions, StoreAssignmentPolicy,
+};
 pub use crate::graph::data_type::{
     Attribute, DataType, Field, IntervalUnit, RelationSchema, Schema, TimeUnit, TimestampZone,
     UnionField, UnionMode,

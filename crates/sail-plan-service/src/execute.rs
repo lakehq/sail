@@ -13,7 +13,9 @@ use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
 };
-use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot, TaskPlacement};
+use sail_plan_core::graph::{
+    CommandKind, Deferred, DisplayCommand, PlanGraph, PlanRoot, TaskPlacement,
+};
 use sail_plan_engine::schedule::AnalyzedPlan;
 
 use crate::compile::{
@@ -70,22 +72,35 @@ pub fn analyzed_plan_output_schema(
                 ))
             })?;
             match &command.kind {
-                CommandKind::ShowString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("show_string", arrow_schema::DataType::Utf8, false),
-                ]))),
-                CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
-                ]))),
-                CommandKind::Explain { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                CommandKind::Display(DisplayCommand::ShowString(_)) => {
+                    Ok(Arc::new(arrow_schema::Schema::new(vec![
+                        arrow_schema::Field::new(
+                            "show_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        ),
+                    ])))
+                }
+                CommandKind::Display(DisplayCommand::HtmlString(_)) => {
+                    Ok(Arc::new(arrow_schema::Schema::new(vec![
+                        arrow_schema::Field::new(
+                            "html_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        ),
+                    ])))
+                }
+                CommandKind::Explain(_) => Ok(Arc::new(arrow_schema::Schema::new(vec![
                     arrow_schema::Field::new("plan", arrow_schema::DataType::Utf8, false),
                 ]))),
-                CommandKind::Noop => Ok(Arc::new(arrow_schema::Schema::empty())),
-                CommandKind::Dml(_)
-                | CommandKind::Session(_)
+                CommandKind::Noop
                 | CommandKind::Catalog(_)
                 | CommandKind::Write(_)
+                | CommandKind::Maintenance(_)
+                | CommandKind::Cache(_)
+                | CommandKind::Session(_)
                 | CommandKind::Procedure(_)
-                | CommandKind::Maintenance(_) => match &command.schema {
+                | CommandKind::Streaming(_) => match &command.schema {
                     Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
                         graph.symbols(),
                         graph.data_types(),
@@ -128,10 +143,13 @@ pub async fn build(
 ) -> PlanServiceResult<BuiltExecutionPlan> {
     if let PlanRoot::Command(cmd_id) = compiled.graph().root()
         && let Some(cmd) = compiled.graph().command(cmd_id)
-        && let CommandKind::Explain { mode, target } = cmd.kind
+        && let CommandKind::Explain(explain) = cmd.kind
     {
         return crate::explain::build_compiled_explain_execution_plan(
-            context, compiled, mode, target,
+            context,
+            compiled,
+            explain.mode,
+            explain.target,
         )
         .await;
     }

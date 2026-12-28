@@ -235,7 +235,7 @@ impl FunctionBindingQueue {
             }
             if !cmd_blocked {
                 let mut exprs = Vec::new();
-                crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut exprs);
+                crate::analysis::command::push_analyzed_command_expressions(cmd, &mut exprs);
                 if !exprs.is_empty()
                     && !any_expr_stack_subquery_blocked(
                         graph,
@@ -679,7 +679,7 @@ fn collect_command_pending_functions(
         }
     }
     let mut exprs = Vec::new();
-    crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut exprs);
+    crate::analysis::command::push_analyzed_command_expressions(cmd, &mut exprs);
     if exprs.is_empty() {
         return;
     }

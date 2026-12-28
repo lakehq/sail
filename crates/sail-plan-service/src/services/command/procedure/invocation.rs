@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use arrow::datatypes::DataType;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType, provider_as_source};
@@ -15,7 +12,6 @@ use datafusion::physical_plan::expressions::Column as PhysicalColumn;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionContext;
-use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, LogicalPlanBuilder};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
@@ -28,279 +24,34 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
-    LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
-    LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedurePlanningTarget,
-    LakeProcedurePredicate, LakeProcedureProvider, LakeProcedureResolution,
-    LakeProcedureRootPlacement, LakeProcedureTableTarget, LakeProcedureTarget, LakeProcedureValue,
+    LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType, LakeProcedureInvocation,
+    LakeProcedureInvocationId, LakeProcedurePlanningTarget, LakeProcedurePredicate,
+    LakeProcedureProvider, LakeProcedureRootPlacement, LakeProcedureTableTarget,
+    LakeProcedureTarget, LakeProcedureValue,
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
-use sail_plan_backend::arrow::{field_to_arrow, require_symbol, schema_from_arrow};
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    CommandEffect, CommandId, CommandKind, Deferred, ExpressionId, LakehouseTargetCmd, Origin,
-    PlanGraph, ProcedureCommand, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
-    SymbolTable,
+    Deferred, Origin, PlanGraph, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
 };
-use sail_plan_engine::schedule::PhysicalPlan;
 use uuid::Uuid;
 
 use crate::compile::compile;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{PlanningOperation, parse_multipart_identifier};
-use crate::services::command::{normalize_table_location_url, resolve_default_table_location};
+use crate::services::command::catalog::table::create::resolve_default_table_location;
+use crate::services::command::procedure::argument::{
+    BoundProcedureArg, bind_procedure_arguments, evaluate_literal_string_argument,
+    evaluate_procedure_argument, expr_arrow_data_type, parse_and_resolve_procedure_predicate,
+};
+use crate::services::command::procedure::{ResolvedLakeProcedure, is_procedure_path};
 
-struct ResolvedLakeProcedure {
-    catalog: String,
-    namespace: Vec<String>,
-    lake_source: String,
-    provider: Arc<dyn LakeProcedureProvider>,
-    procedure: LakeProcedure,
-}
-
-#[derive(Clone)]
-enum BoundProcedureArg {
-    LiteralString(String),
-    Expr(ExpressionId),
-}
-
-async fn lookup_procedure_for_command(
-    context: &SessionContext,
-    graph: &PlanGraph,
-    command: &ProcedureCommand,
-) -> PlanServiceResult<(
-    ResolvedLakeProcedure,
-    Vec<BoundProcedureArg>,
-    Vec<(String, BoundProcedureArg)>,
-)> {
-    match command {
-        ProcedureCommand::CallProcedure {
-            procedure,
-            arguments,
-            named_arguments,
-            ..
-        } => {
-            let procedure_parts: Vec<String> = procedure
-                .iter()
-                .map(|sym| require_symbol(graph.symbols(), *sym))
-                .collect::<PlanBackendResult<Vec<_>>>()?;
-            let part_refs: Vec<&str> = procedure_parts.iter().map(String::as_str).collect();
-            let (procedure_catalog, procedure_namespace, procedure_leaf) = match part_refs
-                .as_slice()
-            {
-                [namespace, proc_name] => (None, *namespace, *proc_name),
-                [catalog, namespace, proc_name] => (Some(*catalog), *namespace, *proc_name),
-                _ => {
-                    return Err(PlanServiceError::InvalidInput(format!(
-                        "procedure name must be <namespace>.<procedure> or <catalog>.<namespace>.<procedure>: {}",
-                        procedure_parts.join(".")
-                    )));
-                }
-            };
-            let manager = context.extension::<CatalogManager>()?;
-            let procedure_catalog = manager.resolve_catalog_reference(procedure_catalog)?;
-            let procedure_namespace = vec![procedure_namespace.to_string()];
-            let registry = context.extension::<DataSourceRegistry>()?;
-            let mut resolved_procedure = None;
-            for (lake_source_name, lake_source) in registry.lake_sources()? {
-                let Some(provider) = lake_source.procedure_provider() else {
-                    continue;
-                };
-                match provider.resolve_procedure(&procedure_namespace, procedure_leaf) {
-                    LakeProcedureResolution::Supported(proc_def) => {
-                        resolved_procedure = Some((lake_source_name, provider, proc_def));
-                        break;
-                    }
-                    LakeProcedureResolution::Unsupported { reason } => {
-                        return Err(PlanServiceError::Unsupported(reason));
-                    }
-                    LakeProcedureResolution::Unrecognized => {}
-                }
-            }
-            let Some((lake_source_name, provider, proc_def)) = resolved_procedure else {
-                return Err(PlanServiceError::InvalidInput(format!(
-                    "Procedure not found: {}",
-                    procedure_parts.join(".")
-                )));
-            };
-            let positional = arguments
-                .iter()
-                .copied()
-                .map(BoundProcedureArg::Expr)
-                .collect();
-            let mut named = Vec::with_capacity(named_arguments.len());
-            for &(name_sym, expr_id) in named_arguments {
-                let name = require_symbol(graph.symbols(), name_sym)?;
-                named.push((name, BoundProcedureArg::Expr(expr_id)));
-            }
-            Ok((
-                ResolvedLakeProcedure {
-                    catalog: procedure_catalog.to_string(),
-                    namespace: procedure_namespace,
-                    lake_source: lake_source_name,
-                    provider,
-                    procedure: proc_def,
-                },
-                positional,
-                named,
-            ))
-        }
-        ProcedureCommand::CallTableProcedure {
-            format,
-            procedure,
-            target,
-            arguments,
-            ..
-        } => {
-            let format = require_symbol(graph.symbols(), *format)?;
-            let procedure_name = require_symbol(graph.symbols(), *procedure)?;
-            let parts: Vec<String> = match target {
-                LakehouseTargetCmd::Table(syms) => syms
-                    .iter()
-                    .map(|sym| require_symbol(graph.symbols(), *sym))
-                    .collect::<PlanBackendResult<Vec<_>>>()?,
-                LakehouseTargetCmd::Path(path_sym) => {
-                    let path = require_symbol(graph.symbols(), *path_sym)?;
-                    let url = normalize_table_location_url(&path)?;
-                    vec![format.clone(), url]
-                }
-            };
-            let manager = context.extension::<CatalogManager>()?;
-            let is_path = matches!(
-                parts.as_slice(),
-                [source, path] if source.eq_ignore_ascii_case(&format) && is_procedure_path(path)
-            );
-            let catalog = if is_path {
-                manager.resolve_catalog_reference(None)?.to_string()
-            } else {
-                let status = manager.get_table_or_view(&parts).await?;
-                if !matches!(status.kind, TableKind::Table { .. }) {
-                    return Err(PlanServiceError::InvalidInput(format!(
-                        "Lakehouse procedure '{procedure_name}' requires a table, but '{}' is a view",
-                        parts.join(".")
-                    )));
-                }
-                manager
-                    .resolve_table_reference_with_default_catalog(
-                        &manager.resolve_catalog_reference(None)?,
-                        &parts,
-                    )?
-                    .catalog()
-                    .to_string()
-            };
-            let registry = context.extension::<DataSourceRegistry>()?;
-            let provider = registry
-                .get_lake_source(&format)?
-                .procedure_provider()
-                .ok_or_else(|| {
-                    PlanServiceError::Unsupported(format!(
-                        "Lake source '{format}' does not provide procedures"
-                    ))
-                })?;
-            let proc_def = match provider.get_procedure(&procedure_name) {
-                LakeProcedureResolution::Supported(proc_def) => proc_def,
-                LakeProcedureResolution::Unsupported { reason } => {
-                    return Err(PlanServiceError::Unsupported(reason));
-                }
-                LakeProcedureResolution::Unrecognized => {
-                    return Err(PlanServiceError::InvalidInput(format!(
-                        "Procedure not found: {format}.{procedure_name}"
-                    )));
-                }
-            };
-            let table_arg = parts
-                .iter()
-                .map(|part| format!("`{}`", part.replace('`', "``")))
-                .collect::<Vec<_>>()
-                .join(".");
-            let mut named = Vec::with_capacity(arguments.len());
-            for &(name_sym, expr_id) in arguments {
-                let name = require_symbol(graph.symbols(), name_sym)?;
-                named.push((name, BoundProcedureArg::Expr(expr_id)));
-            }
-            Ok((
-                ResolvedLakeProcedure {
-                    catalog,
-                    namespace: vec![format.clone()],
-                    lake_source: format,
-                    provider,
-                    procedure: proc_def,
-                },
-                vec![BoundProcedureArg::LiteralString(table_arg)],
-                named,
-            ))
-        }
-    }
-}
-
-/// Stage 1: validates procedure existence, target, and parameter arity during source collection
-/// and returns its output schema and effect metadata.
-pub(crate) async fn resolve_native_procedure_command(
+pub(super) async fn plan_lake_procedure(
     op: &mut PlanningOperation,
-    graph: &PlanGraph,
-    command_id: CommandId,
-    _scope_id: u32,
-) -> PlanServiceResult<ExternalSchemaDescription> {
-    let command = graph.command(command_id).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing procedure command {}", command_id.0))
-    })?;
-    let CommandKind::Procedure(proc_cmd) = &command.kind else {
-        return Err(PlanServiceError::InvalidInput(
-            "expected native Procedure command".to_string(),
-        ));
-    };
-    let (resolved, positional, named) =
-        lookup_procedure_for_command(&op.context, graph, proc_cmd).await?;
-    resolved.procedure.validate()?;
-    let _ = bind_procedure_arguments(&resolved.procedure, positional, named)?;
-    let output_schema = resolved.procedure.schema();
-    let effect = match resolved.procedure.access {
-        LakeProcedureAccess::MetadataRead => CommandEffect::ReadOnly,
-        LakeProcedureAccess::MetadataCommit => CommandEffect::DataPublication,
-    };
-    let mut symbols = SymbolTable::new();
-    let mut data_types = Vec::new();
-    let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
-    Ok(ExternalSchemaDescription {
-        symbols,
-        data_types,
-        schema,
-        expression_target_schema: None,
-        effect,
-        requires_driver_handle: false,
-    })
-}
-
-/// Stage 2: evaluates already-analyzed and bound procedure argument expressions from `physical`
-/// and pins the lazy `LakeProcedureBuilder` in `op.registry`.
-pub(crate) async fn finalize_native_procedure_builder(
-    op: &mut PlanningOperation,
-    physical: &PhysicalPlan,
-    command_id: CommandId,
-) -> PlanServiceResult<()> {
-    let graph = physical.graph();
-    let command = graph.command(command_id).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing procedure command {}", command_id.0))
-    })?;
-    let CommandKind::Procedure(proc_cmd) = &command.kind else {
-        return Ok(());
-    };
-    let site = command.site().ok_or_else(|| {
-        PlanServiceError::InvalidInput("procedure command missing site id".to_string())
-    })?;
-    let (resolved, positional, named) =
-        lookup_procedure_for_command(&op.context, graph, proc_cmd).await?;
-    let builder = plan_lake_procedure_native(op, graph, resolved, positional, named).await?;
-    op.registry.register_site_builder(0, site.0, builder);
-    Ok(())
-}
-
-async fn plan_lake_procedure_native(
-    op: &PlanningOperation,
     graph: &PlanGraph,
     resolved: ResolvedLakeProcedure,
     arguments: Vec<BoundProcedureArg>,
@@ -313,8 +64,8 @@ async fn plan_lake_procedure_native(
         provider,
         procedure,
     } = resolved;
-    let context = &op.context;
-    let config = &op.config;
+    let context = op.context.clone();
+    let config = op.config.clone();
     let manager = context.extension::<CatalogManager>()?;
     let registry = context.extension::<DataSourceRegistry>()?;
     procedure.validate()?;
@@ -347,7 +98,7 @@ async fn plan_lake_procedure_native(
                             .to_string(),
                     ));
                 }
-                evaluate_procedure_graph_argument(op, graph, expr_id, &source, parameter.data_type)?
+                evaluate_procedure_argument(op, graph, expr_id, &source, parameter.data_type)?
             }
             None => LakeProcedureValue::Null,
         });
@@ -363,8 +114,8 @@ async fn plan_lake_procedure_native(
             "migrate" | "snapshot" | "register_table"
         ) {
         bind_iceberg_catalog_procedure_tables(
-            context,
-            config,
+            &context,
+            &config,
             &manager,
             &procedure_catalog,
             &mut invocation,
@@ -520,7 +271,7 @@ async fn plan_lake_procedure_native(
                 canonical_table.extend(table_status.database.iter().cloned());
                 canonical_table.push(table_status.name.clone());
                 let planning = resolve_procedure_table_planning(
-                    context,
+                    &context,
                     manager.as_ref(),
                     &canonical_table,
                     format,
@@ -745,173 +496,6 @@ impl PinnedPlanBuilder for LakeProcedureBuilder {
     }
 }
 
-fn expr_arrow_data_type(graph: &PlanGraph, expr_id: ExpressionId) -> PlanServiceResult<DataType> {
-    let expr = graph.expression(expr_id).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing procedure argument {}", expr_id.0))
-    })?;
-    let Deferred::Ready(field) = &expr.field else {
-        return Err(PlanServiceError::InvalidInput(
-            "unresolved procedure argument type".to_string(),
-        ));
-    };
-    let arrow_field = field_to_arrow(graph.symbols(), graph.data_types(), field)?;
-    Ok(arrow_field.data_type().clone())
-}
-
-fn evaluate_literal_string_argument(
-    text: String,
-    data_type: LakeProcedureDataType,
-) -> PlanServiceResult<LakeProcedureValue> {
-    match data_type {
-        LakeProcedureDataType::Utf8
-        | LakeProcedureDataType::SqlPredicate
-        | LakeProcedureDataType::RelationName => Ok(LakeProcedureValue::Utf8(text)),
-        other => Err(PlanServiceError::InvalidInput(format!(
-            "cannot pass table target string for procedure argument type {other:?}"
-        ))),
-    }
-}
-
-fn procedure_target_arrow_type(data_type: LakeProcedureDataType, timezone: &str) -> DataType {
-    match data_type {
-        LakeProcedureDataType::Boolean => DataType::Boolean,
-        LakeProcedureDataType::Int32 => DataType::Int32,
-        LakeProcedureDataType::Int64 => DataType::Int64,
-        LakeProcedureDataType::Utf8
-        | LakeProcedureDataType::SqlPredicate
-        | LakeProcedureDataType::RelationName => DataType::Utf8,
-        LakeProcedureDataType::TimestampMicros => {
-            let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone);
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz_label.as_ref())))
-        }
-        LakeProcedureDataType::StringArray => {
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
-        }
-        LakeProcedureDataType::Int64Array => {
-            DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
-        }
-        LakeProcedureDataType::StringMap => DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("key", DataType::Utf8, false),
-                    Field::new("value", DataType::Utf8, true),
-                ])),
-                false,
-            )),
-            false,
-        ),
-    }
-}
-
-fn evaluate_procedure_graph_argument(
-    op: &PlanningOperation,
-    graph: &PlanGraph,
-    expr_id: ExpressionId,
-    source: &DataType,
-    data_type: LakeProcedureDataType,
-) -> PlanServiceResult<LakeProcedureValue> {
-    if matches!(
-        data_type,
-        LakeProcedureDataType::Boolean
-            | LakeProcedureDataType::Utf8
-            | LakeProcedureDataType::SqlPredicate
-            | LakeProcedureDataType::RelationName
-    ) {
-        if data_type == LakeProcedureDataType::Boolean {
-            if source.is_numeric() {
-                return Err(PlanServiceError::InvalidInput(format!(
-                    "Procedure argument cannot be implicitly cast from {source} to Boolean"
-                )));
-            }
-        } else if source.is_nested() {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "Procedure argument cannot be implicitly cast from {source} to String"
-            )));
-        }
-    }
-    if matches!(
-        data_type,
-        LakeProcedureDataType::Int64Array | LakeProcedureDataType::StringArray
-    ) {
-        match source {
-            DataType::Null => {}
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::FixedSizeList(field, _) => {
-                if data_type == LakeProcedureDataType::StringArray && field.data_type().is_nested()
-                {
-                    return Err(PlanServiceError::InvalidInput(
-                        "Procedure string array argument cannot contain nested elements"
-                            .to_string(),
-                    ));
-                }
-            }
-            _ => {
-                return Err(PlanServiceError::InvalidInput(
-                    "Procedure array argument must be an array".to_string(),
-                ));
-            }
-        }
-    }
-
-    let target_type = procedure_target_arrow_type(data_type, &op.config.session_timezone);
-    let target_field = Field::new("arg", target_type, true);
-    let value = match crate::services::function::evaluate_constant_expression_with_cast(
-        graph,
-        expr_id,
-        crate::services::function::ConstantCastOptions {
-            target_field: &target_field,
-            is_try: false,
-            ansi_mode: op.config.ansi_mode,
-            session_timezone: &op.config.session_timezone,
-        },
-        op.kernels.as_ref(),
-        &op.registry,
-    ) {
-        crate::services::function::ConstantEvalOutcome::Value(s) => s,
-        crate::services::function::ConstantEvalOutcome::NotFoldable => {
-            return Err(PlanServiceError::InvalidInput(
-                "Procedure arguments must be foldable constants".to_string(),
-            ));
-        }
-        crate::services::function::ConstantEvalOutcome::Error(error) => {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "Procedure arguments must be foldable constants: {error}"
-            )));
-        }
-    };
-    scalar_to_procedure_value(value)
-}
-
-async fn parse_and_resolve_procedure_predicate(
-    op: &PlanningOperation,
-    sql: &str,
-    schema: &Arc<Schema>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let mut child_catalog = op.catalog_state.clone();
-    let fragment = op.require_sql_frontend()?.translate_sql_expr(
-        sql,
-        op.plan_context(),
-        &mut child_catalog,
-    )?;
-    let (df_expr, is_volatile) = crate::services::dml::resolve_row_level_expr_fragment(
-        op,
-        &fragment,
-        Some(child_catalog),
-        schema,
-        None,
-        None,
-    )
-    .await?;
-    if is_volatile || df_expr.is_volatile() {
-        return Err(PlanServiceError::InvalidInput(
-            "Procedure predicates must be deterministic".to_string(),
-        ));
-    }
-    Ok(df_expr)
-}
-
 async fn bind_iceberg_catalog_procedure_tables(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -1040,156 +624,6 @@ async fn resolve_procedure_table_planning(
     Ok(ProcedureTablePlanning { binding, access })
 }
 
-fn bind_procedure_arguments<T>(
-    procedure: &LakeProcedure,
-    positional: Vec<T>,
-    named: Vec<(String, T)>,
-) -> PlanServiceResult<Vec<Option<T>>> {
-    if positional.len() > procedure.parameters.len() {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "Too many arguments for procedure '{}': expected at most {}, got {}",
-            procedure.name,
-            procedure.parameters.len(),
-            positional.len()
-        )));
-    }
-    let mut values: Vec<Option<T>> = (0..procedure.parameters.len()).map(|_| None).collect();
-    for (index, value) in positional.into_iter().enumerate() {
-        values[index] = Some(value);
-    }
-    for (name, value) in named {
-        let index = procedure
-            .parameters
-            .iter()
-            .position(|parameter| parameter.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "Unknown argument '{name}' for procedure '{}'",
-                    procedure.name
-                ))
-            })?;
-        if values[index].is_some() {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "Duplicate argument '{}' for procedure '{}'",
-                procedure.parameters[index].name, procedure.name
-            )));
-        }
-        values[index] = Some(value);
-    }
-
-    procedure
-        .parameters
-        .iter()
-        .zip(values)
-        .map(|(parameter, value)| match value {
-            Some(value) => Ok(Some(value)),
-            None if parameter.required => Err(PlanServiceError::InvalidInput(format!(
-                "Missing required argument '{}' for procedure '{}'",
-                parameter.name, procedure.name
-            ))),
-            None => Ok(None),
-        })
-        .collect()
-}
-
-fn scalar_to_procedure_value(value: ScalarValue) -> PlanServiceResult<LakeProcedureValue> {
-    if value.is_null() {
-        return Ok(LakeProcedureValue::Null);
-    }
-    match value {
-        value @ ScalarValue::Map(_) => scalar_to_string_map(&value),
-        ScalarValue::List(array) => {
-            if array.len() != 1 {
-                return Err(PlanServiceError::InvalidInput(
-                    "Procedure array argument must be scalar".to_string(),
-                ));
-            }
-            let values = array.value(0);
-            if let Some(strings) = values.as_any().downcast_ref::<StringArray>() {
-                return Ok(LakeProcedureValue::StringArray(
-                    strings
-                        .iter()
-                        .map(|value| value.map(str::to_owned))
-                        .collect(),
-                ));
-            }
-            let values = values
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| {
-                    PlanServiceError::InvalidInput(
-                        "Unsupported procedure array element type".to_string(),
-                    )
-                })?;
-            Ok(LakeProcedureValue::Int64Array(values.iter().collect()))
-        }
-        ScalarValue::Boolean(Some(value)) => Ok(LakeProcedureValue::Boolean(value)),
-        ScalarValue::Int32(Some(value)) => Ok(LakeProcedureValue::Int32(value)),
-        ScalarValue::Int64(Some(value)) => Ok(LakeProcedureValue::Int64(value)),
-        ScalarValue::Utf8(Some(value)) => Ok(LakeProcedureValue::Utf8(value)),
-        ScalarValue::TimestampMicrosecond(Some(value), _) => {
-            Ok(LakeProcedureValue::TimestampMicros(value))
-        }
-        value => Err(PlanServiceError::InvalidInput(format!(
-            "Unsupported procedure argument value after cast: {value:?}"
-        ))),
-    }
-}
-
-fn scalar_to_string_map(value: &ScalarValue) -> PlanServiceResult<LakeProcedureValue> {
-    let ScalarValue::Map(array) = value else {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "Cannot cast procedure argument {value:?} to map<string,string>"
-        )));
-    };
-    let mut rows = array.iter();
-    let row = rows.next().ok_or_else(|| {
-        PlanServiceError::InvalidInput(
-            "Procedure map argument must contain exactly one scalar value".to_string(),
-        )
-    })?;
-    if rows.next().is_some() {
-        return Err(PlanServiceError::InvalidInput(
-            "Procedure map argument must contain exactly one scalar value".to_string(),
-        ));
-    }
-    let Some(entries) = row else {
-        return Ok(LakeProcedureValue::Null);
-    };
-    let [keys, values] = entries.columns() else {
-        return Err(PlanServiceError::InvalidInput(
-            "Procedure map argument must contain key and value columns".to_string(),
-        ));
-    };
-    let keys = keys.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-        PlanServiceError::InvalidInput("Procedure map keys must be strings".to_string())
-    })?;
-    let values = values
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput("Procedure map values must be strings".to_string())
-        })?;
-    let mut result = BTreeMap::new();
-    for index in 0..keys.len() {
-        if keys.is_null(index) || values.is_null(index) {
-            return Err(PlanServiceError::InvalidInput(
-                "Procedure map keys and values must not be null".to_string(),
-            ));
-        }
-        let key = keys.value(index).to_string();
-        if result
-            .insert(key.clone(), values.value(index).to_string())
-            .is_some()
-        {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "Procedure map argument contains duplicate key '{key}'"
-            )));
-        }
-    }
-    Ok(LakeProcedureValue::StringMap(result))
-}
-
 fn table_name_for_display(status: &TableStatus) -> String {
     status
         .catalog
@@ -1199,10 +633,6 @@ fn table_name_for_display(status: &TableStatus) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join(".")
-}
-
-fn is_procedure_path(path: &str) -> bool {
-    Path::new(path).is_absolute() || path.starts_with('/') || path.contains(":/")
 }
 
 fn procedure_path_source(path: String) -> SourceInfo {

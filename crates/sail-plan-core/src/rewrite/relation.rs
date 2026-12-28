@@ -128,9 +128,9 @@ pub fn set_mapped_relation_root(
                         remap_subquery_relations_in_expr_tree(graph, expr_roots[expr_i], mapped);
                         expr_i += 1;
                     }
-                    let remapped_kind = command.remap_relations(mapped)?;
+                    let remapped_cmd = command.remap_relations(mapped)?;
                     if let Some(slot) = graph.command_mut(command_id) {
-                        slot.kind = remapped_kind;
+                        *slot = remapped_cmd;
                     }
                 }
                 idx += 1;

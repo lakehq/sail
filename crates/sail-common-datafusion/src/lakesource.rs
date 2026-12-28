@@ -563,9 +563,60 @@ pub enum LakeSourceAlterTableOperation {
     },
 }
 
-/// A lakehouse data source with table metadata, DML, and DDL semantics.
+/// Kind of write operation whose output schema is queried from a storage provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteOutputKind {
+    Insert,
+    Delete,
+    Update,
+    Merge,
+    CreateTableAsSelect,
+}
+
+/// Static write and maintenance capabilities exposed by a storage provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LakeWriteCapabilities {
+    pub append: bool,
+    pub overwrite: bool,
+    pub conditional_overwrite: bool,
+    pub replace_on: bool,
+    pub replace_using: bool,
+    pub delete: bool,
+    pub update: bool,
+    pub merge: bool,
+    pub schema_evolution: bool,
+    pub atomic_publication: bool,
+    pub partition_writes: bool,
+    pub check_constraints: bool,
+    pub generated_columns: bool,
+    pub identity_columns: bool,
+    pub in_place_table_replace: bool,
+    pub staged_table_replace: bool,
+    pub liquid_clustering: bool,
+}
+
+/// A lakehouse data source with table metadata, write, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Returns the static write capabilities supported by this storage provider.
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities::default()
+    }
+
+    /// Returns the user-facing Arrow output schema for the given write operation kind.
+    fn write_output_schema(
+        &self,
+        _kind: WriteOutputKind,
+    ) -> datafusion::arrow::datatypes::SchemaRef {
+        Arc::new(datafusion::arrow::datatypes::Schema::empty())
+    }
+
+    /// Returns whether merge planning should pre-compute an evolved target schema from source
+    /// proposals given the resolved target table options/properties.
+    fn pre_evolves_merge_target_schema(&self, _options: &[OptionLayer]) -> bool {
+        false
+    }
+
     /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
     fn with_metadata_columns(
         &self,

@@ -10,7 +10,7 @@ use sail_common::config::PlannerMode;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 pub use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
-pub use sail_plan_core::graph::{ExplainModeCmd, PlanGraph};
+pub use sail_plan_core::graph::{ExplainMode, PlanGraph};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
 pub use sail_plan_service::diagnostics::OriginMap;
@@ -33,7 +33,7 @@ pub fn global_function_primitives() -> Arc<FunctionPrimitiveRegistry> {
 
 /// Unified planner handle installed on a session when `AppConfig.planner` is `Unified`.
 ///
-/// Exposes only native portable `PlanGraph` and `ExplainModeCmd` operations. Callers translating
+/// Exposes only native portable `PlanGraph` and `ExplainMode` operations. Callers translating
 /// from Sail spec use `sail_plan_service::migration` at the upstream adapter boundary.
 #[derive(Clone)]
 pub struct UnifiedPlanner {
@@ -104,7 +104,7 @@ impl UnifiedPlanner {
         op: PlanningOperation,
         origins: OriginMap,
         graph: PlanGraph,
-        mode: ExplainModeCmd,
+        mode: ExplainMode,
     ) -> PlanServiceResult<String> {
         explain_graph_with_operation(op, origins, graph, mode).await
     }

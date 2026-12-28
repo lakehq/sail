@@ -224,18 +224,25 @@ impl PlanGraph {
         Ok(next)
     }
 
-    /// Extracts a closed, compacted subgraph rooted at `root`.
+    /// Extracts a closed, compacted subgraph rooted at `root` without cloning the full graph.
     pub fn extract_relation_subgraph(&self, root: RelationId) -> PlanResult<Self> {
-        let mut subgraph = self.clone();
-        subgraph.set_relation_root(root)?;
-        subgraph.compact()
+        if (root.0 as usize) >= self.relations.len() {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        }
+        self.compact_from_root(PlanRoot::Relation(root))
     }
 
-    /// Extracts a closed, compacted subgraph rooted at command `root`.
+    /// Extracts a closed, compacted subgraph rooted at command `root` without cloning the full
+    /// graph.
     pub fn extract_command_subgraph(&self, root: CommandId) -> PlanResult<Self> {
-        let mut subgraph = self.clone();
-        subgraph.set_command_root(root)?;
-        subgraph.compact()
+        if (root.0 as usize) >= self.commands.len() {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        }
+        self.compact_from_root(PlanRoot::Command(root))
     }
 
     // --- Shared Graph Builder Helpers ---

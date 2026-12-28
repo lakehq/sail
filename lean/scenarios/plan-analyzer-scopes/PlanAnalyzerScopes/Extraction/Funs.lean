@@ -5435,8 +5435,7 @@ def analysis.bind_scopes.apply_bound_command_inputs
       analysis.bind_scopes.apply_bound_command_inputs_loop1 original bound
         rel_map1 0#usize
     let s1 ← alloc.vec.Vec.as_slice rel_map2
-    let r ←
-      sail_plan_core.graph.command.ops.Command.remap_relations command s1
+    let r ← sail_plan_core.graph.command.Command.remap_relations command s1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5446,9 +5445,8 @@ def analysis.bind_scopes.apply_bound_command_inputs
       | core.option.Option.None =>
         let graph1 := command_mut_back core.option.Option.None
         ok (core.result.Result.Ok (), graph1)
-      | core.option.Option.Some slot =>
-        let graph1 :=
-          command_mut_back (core.option.Option.Some { slot with kind := val })
+      | core.option.Option.Some _ =>
+        let graph1 := command_mut_back (core.option.Option.Some val)
         ok (core.result.Result.Ok (), graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -5557,8 +5555,8 @@ def analysis.bind_scopes.bind_reachable_command_inputs_loop.body
         | core.option.Option.Some command =>
           let inputs ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
           let inputs1 ←
-            sail_plan_core.graph.command.ops.Command.push_input_relations
-              command inputs
+            sail_plan_core.graph.command.Command.push_input_relations command
+              inputs
           let b1 ← alloc.vec.Vec.is_empty inputs1
           if b1
           then let cmd_i1 ← cmd_i + 1#usize

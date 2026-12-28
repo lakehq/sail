@@ -471,6 +471,50 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn write_capabilities(&self) -> sail_common_datafusion::lakesource::LakeWriteCapabilities {
+        sail_common_datafusion::lakesource::LakeWriteCapabilities {
+            append: true,
+            overwrite: true,
+            conditional_overwrite: true,
+            replace_on: true,
+            replace_using: true,
+            delete: true,
+            update: true,
+            merge: true,
+            schema_evolution: true,
+            atomic_publication: true,
+            partition_writes: true,
+            check_constraints: true,
+            generated_columns: true,
+            identity_columns: true,
+            in_place_table_replace: true,
+            staged_table_replace: false,
+            liquid_clustering: true,
+        }
+    }
+
+    fn write_output_schema(
+        &self,
+        kind: sail_common_datafusion::lakesource::WriteOutputKind,
+    ) -> datafusion::arrow::datatypes::SchemaRef {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use sail_common_datafusion::command::CommandOutput;
+        use sail_common_datafusion::lakesource::WriteOutputKind;
+
+        match kind {
+            WriteOutputKind::Delete | WriteOutputKind::Update => {
+                Arc::new(Schema::new(vec![Field::new(
+                    "num_affected_rows",
+                    DataType::Int64,
+                    false,
+                )]))
+            }
+            WriteOutputKind::Merge => CommandOutput::MergeRows.schema(),
+            WriteOutputKind::CreateTableAsSelect => CommandOutput::Count.schema(),
+            WriteOutputKind::Insert => Arc::new(Schema::empty()),
+        }
+    }
+
     fn with_metadata_columns(
         &self,
         source: &dyn TableSource,

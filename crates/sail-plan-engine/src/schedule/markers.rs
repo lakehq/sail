@@ -99,6 +99,40 @@ impl PhysicalPlan {
     pub fn root_placement(&self) -> sail_plan_core::graph::TaskPlacement {
         self.graph.root_placement()
     }
+
+    pub(crate) fn apply_command_preparation(
+        &mut self,
+        command_id: sail_plan_core::graph::CommandId,
+        response: &crate::runtime::CommandPrepareResponse,
+        origin: sail_plan_core::graph::Origin,
+    ) -> PlanResult<()> {
+        let Some(cmd) = self.graph.command_mut(command_id) else {
+            return Err(sail_plan_core::error::PlanError::InvalidIndex { origin });
+        };
+        if let Some(effects) = response.effects {
+            cmd.effects = sail_plan_core::graph::Deferred::Ready(effects);
+        }
+        if let Some(placement) = response.placement {
+            cmd.placement = sail_plan_core::graph::Deferred::Ready(placement);
+        }
+        if let Some(inputs) = &response.executable_inputs {
+            cmd.executable_inputs = sail_plan_core::graph::Deferred::Ready(inputs.clone());
+        }
+        if let Some(req) = response.requires_driver_handle {
+            cmd.requires_driver_handle = req;
+        }
+        if response.skipped {
+            cmd.skipped = true;
+            cmd.effects = sail_plan_core::graph::Deferred::Ready(
+                sail_plan_core::graph::CommandEffects::read_only(),
+            );
+            cmd.executable_inputs = sail_plan_core::graph::Deferred::Ready(alloc::vec::Vec::new());
+            cmd.placement = sail_plan_core::graph::Deferred::Ready(
+                sail_plan_core::graph::TaskPlacement::Driver,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Typed plan pairing a `PlanGraph` with a compile-time marker `M`.

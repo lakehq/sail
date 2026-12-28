@@ -7,14 +7,14 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, BinaryOperatorKind, CallArgument,
     CaseExpression, CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred,
-    Distinct, DmlExprScope, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field,
-    Filter, FunctionCall, Generate, GetStructField, GroupingSetExpr, InListExpression, Join,
-    JoinCondition, JoinKeyPair, JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin,
-    LikeExpression, Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation,
-    RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
-    Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
-    SparkPartitionId, SymbolId, Tail, TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values,
-    WindowExpression, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    Distinct, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter,
+    FunctionCall, Generate, GetStructField, GroupingSetExpr, InListExpression, Join, JoinCondition,
+    JoinKeyPair, JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression,
+    Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension,
+    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot,
+    SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail,
+    TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values, WindowExpression,
+    WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -23,9 +23,9 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::dml::{
-    CommandExprRewriter, combine_relation_schemas, command_dml_relations, command_primary_input,
-    reachable_commands_with_expressions, rewrite_command_expressions,
+use crate::analysis::command::{
+    CommandExprRewriter, mark_resolved_dynamic_expressions, reachable_commands_with_expressions,
+    resolve_expression_scope_schema, rewrite_command_expressions,
 };
 use crate::analysis::helpers::{
     remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
@@ -146,15 +146,12 @@ fn type_check_commands(
             false
         };
         if !inputs_have_pending_fn {
-            let (target_schema, source_schema, combined_schema) =
-                build_command_type_check_schemas(graph, mapped, cmd_id)?;
             let mut cmd_rewriter = TypeCheckCommandExprRewriter {
                 rel_rewriter: rewriter,
-                target_schema,
-                source_schema,
-                combined_schema,
+                mapped,
             };
             rewrite_command_expressions(graph, cmd_id, &mut cmd_rewriter)?;
+            mark_resolved_dynamic_expressions(graph, cmd_id);
         }
         i += 1;
     }
@@ -176,125 +173,29 @@ fn run_type_check_graph(
     }
 }
 
-fn resolve_command_target_schema(
-    target: Option<RelationSchema>,
-    input: &Option<RelationSchema>,
-) -> RelationSchema {
-    if let Some(s) = target {
-        return s;
-    }
-    if let Some(s) = input {
-        return s.clone();
-    }
-    RelationSchema::new(Vec::new())
-}
-
-fn build_command_type_check_schemas(
-    graph: &PlanGraph,
-    mapped: &[Option<RelationId>],
-    cmd_id: sail_plan_core::graph::CommandId,
-) -> PlanResult<(RelationSchema, Option<RelationSchema>, RelationSchema)> {
-    if let Some((orig_target, orig_source)) = command_dml_relations(graph, cmd_id) {
-        let mapped_target = require_mapped_relation(mapped, orig_target, Origin::none())?;
-        let target_schema = graph
-            .require_relation_schema(mapped_target, Origin::none())?
-            .clone();
-        let source_schema = match orig_source {
-            Some(src) => {
-                let mapped_src = require_mapped_relation(mapped, src, Origin::none())?;
-                Some(
-                    graph
-                        .require_relation_schema(mapped_src, Origin::none())?
-                        .clone(),
-                )
-            }
-            None => None,
-        };
-        let combined_schema = match &source_schema {
-            Some(src) => combine_relation_schemas(&target_schema, src),
-            None => target_schema.clone(),
-        };
-        return Ok((target_schema, source_schema, combined_schema));
-    }
-    let input_schema = match command_primary_input(graph, cmd_id) {
-        Some(inp) => {
-            let mapped_inp = require_mapped_relation(mapped, inp, Origin::none())?;
-            Some(
-                graph
-                    .require_relation_schema(mapped_inp, Origin::none())?
-                    .clone(),
-            )
-        }
-        None => None,
-    };
-    let target_schema = resolve_command_target_schema(
-        graph.command_expression_target_schema(cmd_id),
-        &input_schema,
-    );
-    let combined_schema = match &input_schema {
-        Some(src) => combine_relation_schemas(&target_schema, src),
-        None => target_schema.clone(),
-    };
-    Ok((target_schema, input_schema, combined_schema))
-}
-
 struct TypeCheckCommandExprRewriter<'a> {
     rel_rewriter: &'a TypeCheckRelationRewriter,
-    target_schema: RelationSchema,
-    source_schema: Option<RelationSchema>,
-    combined_schema: RelationSchema,
-}
-
-impl TypeCheckCommandExprRewriter<'_> {
-    fn rewrite_for_scope(
-        &self,
-        graph: &mut PlanGraph,
-        expr: ExpressionId,
-        scope: sail_plan_core::graph::CommandExprScope,
-    ) -> PlanResult<ExpressionId> {
-        match scope {
-            sail_plan_core::graph::CommandExprScope::Scalar => {
-                let empty_schema = RelationSchema::new(Vec::new());
-                self.rel_rewriter
-                    .type_check_expression(graph, expr, &empty_schema)
-            }
-            sail_plan_core::graph::CommandExprScope::TargetTable => self
-                .rel_rewriter
-                .type_check_expression(graph, expr, &self.target_schema),
-            sail_plan_core::graph::CommandExprScope::TargetAndInput { .. } => self
-                .rel_rewriter
-                .type_check_expression(graph, expr, &self.combined_schema),
-            sail_plan_core::graph::CommandExprScope::Dml(dml_scope) => match dml_scope {
-                DmlExprScope::Target => {
-                    self.rel_rewriter
-                        .type_check_expression(graph, expr, &self.target_schema)
-                }
-                DmlExprScope::Source => {
-                    if let Some(src) = &self.source_schema {
-                        return self.rel_rewriter.type_check_expression(graph, expr, src);
-                    }
-                    self.rel_rewriter
-                        .type_check_expression(graph, expr, &self.target_schema)
-                }
-                DmlExprScope::TargetAndSource => {
-                    self.rel_rewriter
-                        .type_check_expression(graph, expr, &self.combined_schema)
-                }
-            },
-        }
-    }
+    mapped: &'a [Option<RelationId>],
 }
 
 impl CommandExprRewriter for TypeCheckCommandExprRewriter<'_> {
     fn rewrite_expr(
         &mut self,
         graph: &mut PlanGraph,
-        _command_id: sail_plan_core::graph::CommandId,
+        command_id: sail_plan_core::graph::CommandId,
         expr: ExpressionId,
-        scope: sail_plan_core::graph::CommandExprScope,
-        _allow_default: bool,
+        scope: &sail_plan_core::graph::ExpressionScope,
+        _context: sail_plan_core::graph::ExpressionUseContext,
     ) -> PlanResult<ExpressionId> {
-        self.rewrite_for_scope(graph, expr, scope)
+        let active_schema = resolve_expression_scope_schema(
+            graph,
+            command_id,
+            Some(self.mapped),
+            scope,
+            Origin::none(),
+        )?;
+        self.rel_rewriter
+            .type_check_expression(graph, expr, &active_schema)
     }
 }
 
@@ -366,7 +267,7 @@ fn propagate_ready_in_place(graph: &mut PlanGraph) {
     let mut cmd_exprs = Vec::new();
     for (i, cmd) in graph.commands().iter().enumerate() {
         if i < reachable_commands.len() && reachable_commands[i] {
-            crate::analysis::dml::push_analyzed_command_expressions(cmd, &mut cmd_exprs);
+            crate::analysis::command::push_analyzed_command_expressions(cmd, &mut cmd_exprs);
         }
     }
     if !cmd_exprs.is_empty() {

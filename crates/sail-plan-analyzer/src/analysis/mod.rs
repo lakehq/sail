@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod bind_scopes;
+pub mod command;
 mod desugar;
-mod dml;
 mod helpers;
 mod pivot;
 mod resolve_columns;
@@ -11,6 +11,9 @@ mod source;
 mod type_check;
 
 pub use crate::analysis::bind_scopes::BindScopes;
+pub use crate::analysis::command::{
+    combine_relation_schemas, graph_has_default_column_value, insert_default_slot_count,
+};
 pub use crate::analysis::desugar::DesugarPlan;
 pub use crate::analysis::pivot::{
     ExternalPivotResolution, ImportResolvedPivots, PendingPivotItem, ResolvedPivotEntry,
@@ -25,8 +28,9 @@ pub use crate::analysis::resolve_functions::{
     has_any_pending_function,
 };
 pub use crate::analysis::source::{
-    ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
-    ImportResolvedSources, PendingSourceItem, ResolvedSourceEntry, ResolvedSourcePayload,
-    collect_pending_sources, collect_reachable_scan_sites, count_fragment_sites,
+    CommandResolutionAction, ExternalSchemaBinding, ExternalSchemaDescription,
+    ExternalSourceDescription, ExternalViewDescription, ImportResolvedSources, PendingSourceItem,
+    ResolvedSourceEntry, ResolvedSourcePayload, collect_pending_sources,
+    collect_reachable_scan_sites, count_fragment_sites,
 };
 pub use crate::analysis::type_check::{CheckTypes, PropagateTypes};

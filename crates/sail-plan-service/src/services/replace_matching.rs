@@ -1438,5 +1438,8 @@ fn nested_struct_fields_subset(source: &DataType, target: &DataType) -> bool {
 }
 
 fn strict_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
-    crate::services::dml::strict_store_assignment_compatible(write_type, target_type)
+    crate::services::command::write::assignment::strict_store_assignment_compatible(
+        write_type,
+        target_type,
+    )
 }

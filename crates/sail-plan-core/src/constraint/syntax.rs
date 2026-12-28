@@ -4,8 +4,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::graph::{
-    ColumnReference, CommandKind, Deferred, DmlCommand, Expression, ExpressionId, ExpressionKind,
-    PlanGraph, PlanRoot, Relation, RelationId, RelationKind, SelectItem, WindowSpec,
+    ColumnReference, CommandKind, Deferred, Expression, ExpressionId, ExpressionKind, PlanGraph,
+    PlanRoot, Relation, RelationId, RelationKind, SelectItem, WindowSpec, WriteCommand,
 };
 use crate::rule::Constraint;
 
@@ -103,12 +103,12 @@ fn are_relations_decorrelated(graph: &PlanGraph) -> bool {
     true
 }
 
-fn dml_delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
+fn delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
     match graph.root() {
         PlanRoot::Command(command_id) => match graph.command(command_id) {
             Some(command) => match &command.kind {
-                CommandKind::Dml(DmlCommand::Delete { target, .. })
-                | CommandKind::Dml(DmlCommand::Update { target, .. }) => Some(*target),
+                CommandKind::Write(WriteCommand::Delete(cmd)) => Some(cmd.target.relation),
+                CommandKind::Write(WriteCommand::Update(cmd)) => Some(cmd.target.relation),
                 _ => None,
             },
             None => None,
@@ -118,7 +118,7 @@ fn dml_delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
 }
 
 fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
-    if let Some(target) = dml_delete_or_update_target(graph) {
+    if let Some(target) = delete_or_update_target(graph) {
         return are_relation_subtree_expressions_decorrelated(graph, target);
     }
     let reachable_expressions = graph.reachable_analyzed_expressions();
@@ -165,7 +165,8 @@ fn are_relation_subtree_expressions_decorrelated(graph: &PlanGraph, root: Relati
     true
 }
 
-/// Checks that every reachable command declares its schema, effect policy, and placement.
+/// Checks that every reachable command declares its schema, result contract, effects,
+/// executable inputs, and placement.
 pub fn are_effects_planned(graph: &PlanGraph) -> bool {
     if !graph.is_valid_storage() {
         return false;
@@ -175,8 +176,10 @@ pub fn are_effects_planned(graph: &PlanGraph) -> bool {
         if i < reachable.len()
             && reachable[i]
             && !(command.schema.is_ready()
-                && command.effect.is_ready()
-                && command.placement.is_ready())
+                && command.result.is_ready()
+                && command.effects.is_ready()
+                && command.placement.is_ready()
+                && command.executable_inputs.is_ready())
         {
             return false;
         }

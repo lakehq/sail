@@ -36,8 +36,8 @@ use sail_common_datafusion::lakerelation::{
 use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
 use sail_common_datafusion::variant::VARIANT_METADATA_MARKER_KEY;
 use sail_plan_analyzer::analysis::{
-    ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
-    ResolvedSourcePayload,
+    CommandResolutionAction, ExternalSchemaDescription, ExternalSourceDescription,
+    ExternalViewDescription, ResolvedSourcePayload,
 };
 use sail_plan_backend::arrow::{schema_from_arrow, schema_to_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
@@ -46,8 +46,8 @@ use sail_plan_backend::registry::{
     ResourceRegistry, SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
 use sail_plan_core::graph::{
-    CommandEffect, CommandKind, Empty, Origin, PlanGraph, PlanRoot, Project, Relation,
-    RelationKind, SelectItem, SourceCapabilities, SymbolTable,
+    CommandEffects, Empty, Origin, PlanGraph, PlanRoot, Project, Relation, RelationKind,
+    SelectItem, SourceCapabilities, SymbolTable,
 };
 use sail_plan_engine::runtime::{
     DecodedSourceOption, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
@@ -78,53 +78,14 @@ pub async fn resolve_source_request(
                     "command source lookup fragment is missing command root".to_string(),
                 ));
             };
-            let cmd = command_fragment.command(command_id).ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "missing command node {} in command fragment",
-                    command_id.0
-                ))
-            })?;
-            let desc = match &cmd.kind {
-                CommandKind::Dml(_) => {
-                    crate::services::dml::resolve_native_dml_command(
-                        op,
-                        command_fragment.as_ref(),
-                        command_id,
-                        scope_id,
-                    )
-                    .await?
-                }
-                CommandKind::Procedure(_) => {
-                    crate::services::procedure::resolve_native_procedure_command(
-                        op,
-                        command_fragment.as_ref(),
-                        command_id,
-                        scope_id,
-                    )
-                    .await?
-                }
-                CommandKind::Session(_)
-                | CommandKind::Catalog(_)
-                | CommandKind::Write(_)
-                | CommandKind::Maintenance(_) => {
-                    crate::services::command::resolve_native_command(
-                        op,
-                        command_fragment.as_ref(),
-                        origins,
-                        command_id,
-                        scope_id,
-                    )
-                    .await?
-                }
-                CommandKind::Explain { .. }
-                | CommandKind::Noop
-                | CommandKind::ShowString { .. }
-                | CommandKind::HtmlString { .. } => {
-                    return Err(PlanServiceError::InvalidInput(
-                        "unexpected source lookup for non-site command".to_string(),
-                    ));
-                }
-            };
+            let desc = crate::services::command::resolve(
+                op,
+                command_fragment.as_ref(),
+                origins,
+                command_id,
+                scope_id,
+            )
+            .await?;
             return Ok(ResolvedSourcePayload::Schema(desc));
         }
         SourceLookupSyntax::TableFunction {
@@ -330,7 +291,7 @@ pub async fn resolve_source_request(
                 }
             }
 
-            let evolved_target_override = catalog_state.take_dml_evolved_target_schema(name);
+            let evolved_target_override = catalog_state.take_evolved_write_target_schema(name);
             let mut payload = resolution
                 .resolve_named_table(
                     registry,
@@ -370,8 +331,13 @@ pub async fn resolve_source_request(
                 symbols,
                 data_types,
                 schema,
-                expression_target_schema: None,
-                effect: CommandEffect::ReadOnly,
+                result: None,
+                schema_bindings: Vec::new(),
+                insert_defaults: None,
+                action: CommandResolutionAction::Keep,
+                effects: CommandEffects::read_only(),
+                skipped: false,
+                executable_inputs: None,
                 requires_driver_handle: false,
             }))
         }
@@ -424,8 +390,13 @@ async fn resolve_relation_extension(
                 symbols,
                 data_types,
                 schema,
-                expression_target_schema: None,
-                effect: CommandEffect::ReadOnly,
+                result: None,
+                schema_bindings: Vec::new(),
+                insert_defaults: None,
+                action: CommandResolutionAction::Keep,
+                effects: CommandEffects::read_only(),
+                skipped: false,
+                executable_inputs: None,
                 requires_driver_handle: false,
             }))
         }
@@ -500,8 +471,13 @@ async fn resolve_relation_extension(
                 symbols,
                 data_types,
                 schema,
-                expression_target_schema: None,
-                effect: CommandEffect::ReadOnly,
+                result: None,
+                schema_bindings: Vec::new(),
+                insert_defaults: None,
+                action: CommandResolutionAction::Keep,
+                effects: CommandEffects::read_only(),
+                skipped: false,
+                executable_inputs: None,
                 requires_driver_handle: false,
             }))
         }
@@ -959,8 +935,13 @@ async fn resolve_inline_udtf_extension(
         symbols,
         data_types,
         schema,
-        expression_target_schema: None,
-        effect: CommandEffect::ReadOnly,
+        result: None,
+        schema_bindings: Vec::new(),
+        insert_defaults: None,
+        action: CommandResolutionAction::Keep,
+        effects: CommandEffects::read_only(),
+        skipped: false,
+        executable_inputs: None,
         requires_driver_handle: false,
     }))
 }

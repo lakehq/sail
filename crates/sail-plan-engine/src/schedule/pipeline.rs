@@ -39,8 +39,9 @@ use crate::schedule::markers::{
     summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
 };
 use crate::schedule::steps::{
-    build_function_discovery_requests, build_function_requests_with_queue, build_pivot_requests,
-    build_prepared_subquery_requests, build_scan_read_requests, build_source_requests,
+    PendingCommandPrepareItem, build_command_prepare_requests, build_function_discovery_requests,
+    build_function_requests_with_queue, build_pivot_requests, build_prepared_subquery_requests,
+    build_scan_read_requests, build_source_requests, collect_pending_command_preparations,
     pending_source_target,
 };
 
@@ -145,6 +146,12 @@ struct PendingScanReadWait {
     slot: RequestSlot,
 }
 
+struct PendingCommandPrepareWait {
+    item: PendingCommandPrepareItem,
+    origin: Origin,
+    slot: RequestSlot,
+}
+
 enum EngineStage {
     BindScopes(Plan<InputValidatedMarker>),
     CollectSources(Plan<InputValidatedMarker>),
@@ -219,6 +226,11 @@ enum EngineStage {
     EnforcePhysicalRequirements(Plan<StrategiesSelectedMarker>),
     ValidateExchanges(Plan<RequirementsMetMarker>),
     BindColumns(Plan<ExchangesValidMarker>),
+    CollectCommandPreparations(PhysicalPlan),
+    WaitCommandPreparations {
+        physical: PhysicalPlan,
+        waits: Vec<PendingCommandPrepareWait>,
+    },
     FinalizePhysical(PhysicalPlan),
 }
 
@@ -256,7 +268,9 @@ impl EngineStage {
             Self::EnforcePhysicalRequirements(p) => p.graph(),
             Self::ValidateExchanges(p) => p.graph(),
             Self::BindColumns(p) => p.graph(),
-            Self::FinalizePhysical(p) => p.graph(),
+            Self::CollectCommandPreparations(p)
+            | Self::WaitCommandPreparations { physical: p, .. }
+            | Self::FinalizePhysical(p) => p.graph(),
         }
     }
 }
@@ -729,9 +743,27 @@ fn step_bind_columns(head: StateHead, plan: Plan<ExchangesValidMarker>) -> PlanR
     }
     let physical = PhysicalPlan::from_plan(plan);
     Ok(StepOutcome::Advanced {
-        state: head.into_state(EngineStage::FinalizePhysical(physical)),
+        state: head.into_state(EngineStage::CollectCommandPreparations(physical)),
         rule: String::from("BindColumns"),
     })
+}
+
+fn step_collect_command_preparations(
+    mut head: StateHead,
+    physical: PhysicalPlan,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_command_preparations(physical.graph());
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::FinalizePhysical(physical)),
+        ))
+    } else {
+        let pairs = build_command_prepare_requests(physical.graph(), items)?;
+        let waits = enqueue_command_prepare_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitCommandPreparations { physical, waits },
+        )))
+    }
 }
 
 fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
@@ -757,7 +789,8 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         | EngineStage::WaitPivots { .. }
         | EngineStage::WaitFunctions { .. }
         | EngineStage::WaitPreparedSubqueryFunctions { .. }
-        | EngineStage::WaitScanReads { .. } => Err(PlanError::InvalidResponse {
+        | EngineStage::WaitScanReads { .. }
+        | EngineStage::WaitCommandPreparations { .. } => Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         }),
         EngineStage::CollectDiscoveries(plan) => step_collect_discoveries(head, plan),
@@ -864,6 +897,9 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
             })
         }
         EngineStage::BindColumns(plan) => step_bind_columns(head, plan),
+        EngineStage::CollectCommandPreparations(physical) => {
+            step_collect_command_preparations(head, physical)
+        }
         EngineStage::FinalizePhysical(physical) => {
             Ok(StepOutcome::Complete(PlanningOutput::Physical(physical)))
         }
@@ -967,6 +1003,17 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportScanReads"),
+            })
+        }
+        EngineStage::WaitCommandPreparations {
+            mut physical,
+            waits,
+        } => {
+            apply_command_prepare_responses(&mut physical, waits, batch)?;
+            state.stage = EngineStage::FinalizePhysical(physical);
+            Ok(StepOutcome::Advanced {
+                state,
+                rule: String::from("PrepareCommand"),
             })
         }
         _ => Err(PlanError::InvalidResponse {
@@ -1256,6 +1303,47 @@ fn decode_scan_read_responses(
         }
     }
     Ok(decisions)
+}
+
+fn enqueue_command_prepare_requests(
+    runtime: &mut PlanningRuntime,
+    pairs: Vec<(
+        PendingCommandPrepareItem,
+        crate::runtime::CommandPrepareRequest,
+    )>,
+) -> PlanResult<Vec<PendingCommandPrepareWait>> {
+    let mut waits = Vec::with_capacity(pairs.len());
+    for (item, request) in pairs {
+        let origin = request.origin;
+        let slot = runtime.request(
+            RequestKind::PrepareCommand,
+            origin,
+            RequestPayload::PrepareCommand(request),
+        )?;
+        waits.push(PendingCommandPrepareWait { item, origin, slot });
+    }
+    Ok(waits)
+}
+
+fn apply_command_prepare_responses(
+    physical: &mut PhysicalPlan,
+    waits: Vec<PendingCommandPrepareWait>,
+    batch: &ResponseBatch,
+) -> PlanResult<()> {
+    for wait in waits {
+        let response = batch.get(wait.slot)?;
+        match &response.payload {
+            ResponsePayload::CommandPrepared(prepared) => {
+                physical.apply_command_preparation(wait.item.command, prepared, wait.origin)?;
+            }
+            _ => {
+                return Err(PlanError::InvalidResponse {
+                    origin: wait.origin,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- Per-Expansion-Path View Ancestry & Cycle Detection ---

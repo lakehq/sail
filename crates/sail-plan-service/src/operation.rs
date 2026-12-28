@@ -37,9 +37,9 @@ pub struct ExtensionHandle(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FunctionRegistrationHandle(pub u32);
 
-/// Typed handle identifying a resolved row-level DML target pinned for one command site.
+/// Typed handle identifying a resolved write target pinned for one command site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DmlTargetHandle(pub u32);
+pub struct WriteTargetHandle(pub u32);
 
 /// Typed handle identifying a speculative planning scope for session catalog registrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,7 +222,7 @@ pub fn parse_multipart_identifier(input: &str) -> PlanServiceResult<Vec<String>>
 }
 
 /// Immutable statement-level evaluation snapshot captured once when a top-level planning
-/// operation starts and inherited by all nested views, subqueries, pivots, and DML commands.
+/// operation starts and inherited by all nested views, subqueries, pivots, and write commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluationContext {
     pub operation_id: u64,
@@ -357,8 +357,9 @@ pub struct CatalogLookupState {
     next_extension_id: u32,
     function_registrations: HashMap<FunctionRegistrationHandle, HostFunctionRegistration>,
     next_function_registration_id: u32,
-    dml_targets: HashMap<DmlTargetHandle, Arc<crate::services::dml::ResolvedRowLevelTarget>>,
-    dml_evolved_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
+    write_targets:
+        HashMap<WriteTargetHandle, Arc<crate::services::command::write::ResolvedWriteTarget>>,
+    evolved_write_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
     pending_temp_views: HashMap<SiteId, PendingTempViewCapture>,
     command_source_aliases: HashMap<SiteId, Option<String>>,
 }
@@ -723,42 +724,42 @@ impl CatalogLookupState {
         Ok(())
     }
 
-    /// Pins resolved row-level target metadata for a native DML command site within this operation.
-    pub(crate) fn pin_dml_target(
+    /// Pins resolved write target metadata for a command site within this operation.
+    pub(crate) fn pin_write_target(
         &mut self,
-        site: DmlTargetHandle,
-        target: Arc<crate::services::dml::ResolvedRowLevelTarget>,
+        site: WriteTargetHandle,
+        target: Arc<crate::services::command::write::ResolvedWriteTarget>,
     ) {
-        self.dml_targets.insert(site, target);
+        self.write_targets.insert(site, target);
     }
 
-    pub(crate) fn dml_target(
+    pub(crate) fn write_target(
         &self,
-        site: DmlTargetHandle,
-    ) -> Option<&Arc<crate::services::dml::ResolvedRowLevelTarget>> {
-        self.dml_targets.get(&site)
+        site: WriteTargetHandle,
+    ) -> Option<&Arc<crate::services::command::write::ResolvedWriteTarget>> {
+        self.write_targets.get(&site)
     }
 
-    pub(crate) fn pin_dml_evolved_target_schema(
+    pub(crate) fn pin_evolved_write_target_schema(
         &mut self,
         table_parts: Vec<String>,
         schema: Arc<arrow_schema::Schema>,
     ) {
-        self.dml_evolved_target_schema = Some((table_parts, schema));
+        self.evolved_write_target_schema = Some((table_parts, schema));
     }
 
-    pub(crate) fn take_dml_evolved_target_schema(
+    pub(crate) fn take_evolved_write_target_schema(
         &mut self,
         name: &[String],
     ) -> Option<Arc<arrow_schema::Schema>> {
-        if let Some((ref parts, _)) = self.dml_evolved_target_schema
+        if let Some((ref parts, _)) = self.evolved_write_target_schema
             && parts.len() == name.len()
             && parts
                 .iter()
                 .zip(name.iter())
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
         {
-            return self.dml_evolved_target_schema.take().map(|(_, s)| s);
+            return self.evolved_write_target_schema.take().map(|(_, s)| s);
         }
         None
     }

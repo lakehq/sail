@@ -9,8 +9,9 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities, Origin,
-    PlanGraph, RelationId, Schema, SiteId, SymbolTable, TypedValue, ValueStore,
+    CommandEffects, CommandId, DataType, ExpressionFragment, ExpressionId, Field,
+    FunctionInvocationCapabilities, Origin, PlanGraph, RelationId, Schema, SiteId, SymbolTable,
+    TaskPlacement, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
@@ -33,6 +34,7 @@ pub enum RequestKind {
     ResolvePivot,
     BindFunction,
     PlanScanRead,
+    PrepareCommand,
 }
 
 /// Decoded key-value source option sent to the service.
@@ -189,6 +191,17 @@ pub struct ScanReadLookupRequest {
     pub filter_fragment: Option<ExpressionFragment>,
 }
 
+/// Request payload asking the service to prepare host execution resources for one command
+/// after analysis, optimization, and column binding are complete.
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
+pub struct CommandPrepareRequest {
+    pub site: SiteId,
+    pub command: CommandId,
+    pub origin: Origin,
+    pub for_explain: bool,
+    pub command_fragment: Box<PlanGraph>,
+}
+
 /// Request payload issued by the engine to the service.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum RequestPayload {
@@ -197,6 +210,7 @@ pub enum RequestPayload {
     ResolvePivot(PivotLookupRequest),
     BindFunction(FunctionBindLookupRequest),
     PlanScanRead(ScanReadLookupRequest),
+    PrepareCommand(CommandPrepareRequest),
 }
 
 /// One external request emitted by the engine on suspension.
@@ -216,6 +230,16 @@ pub struct ScanReadLookupResponse {
     pub partition_count: u32,
 }
 
+/// Host preparation response for a `PrepareCommand` request.
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
+pub struct CommandPrepareResponse {
+    pub effects: Option<CommandEffects>,
+    pub placement: Option<TaskPlacement>,
+    pub executable_inputs: Option<Vec<RelationId>>,
+    pub requires_driver_handle: Option<bool>,
+    pub skipped: bool,
+}
+
 /// Typed payload returned by the service for one request.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum ResponsePayload {
@@ -224,6 +248,7 @@ pub enum ResponsePayload {
     PivotResolved(ExternalPivotResolution),
     FunctionBound(ExternalFunctionBinding),
     ScanReadPlanned(ScanReadLookupResponse),
+    CommandPrepared(CommandPrepareResponse),
 }
 
 /// One external response delivered back to the engine on resumption.
@@ -469,6 +494,10 @@ fn is_matching_response(
             | (
                 RequestKind::PlanScanRead,
                 ResponsePayload::ScanReadPlanned(_)
+            )
+            | (
+                RequestKind::PrepareCommand,
+                ResponsePayload::CommandPrepared(_)
             )
     )
 }

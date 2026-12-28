@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod command;
-pub(crate) mod dml;
 mod function;
 mod pivot;
-pub(crate) mod procedure;
 mod pushdown;
-mod replace_matching;
+pub(crate) mod replace_matching;
 mod source;
 
-pub(crate) use crate::services::command::lookup_insert_target_columns;
 pub use crate::services::function::{bind_function_request, discover_function_request};
 pub use crate::services::pivot::resolve_pivot_request;
 pub use crate::services::pushdown::plan_scan_read_request;

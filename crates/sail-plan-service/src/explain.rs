@@ -16,8 +16,8 @@ use sail_plan_backend::datafusion::{
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
-    CommandId, CommandKind, Deferred, DmlCommand, ExplainModeCmd, PlanGraph, PlanRoot, RelationId,
-    RelationKind,
+    CommandId, CommandKind, Deferred, DisplayCommand, ExplainMode, PlanGraph, PlanRoot, RelationId,
+    RelationKind, WriteCommand,
 };
 
 use crate::compile::{
@@ -38,11 +38,11 @@ fn render_explain_text(
     raw_execution_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     exit_schema: Option<Arc<arrow_schema::Schema>>,
     target_output_schema: &arrow_schema::Schema,
-    mode: ExplainModeCmd,
+    mode: ExplainMode,
     observations: Option<&ExplainObservations>,
 ) -> PlanServiceResult<String> {
     let state = context.state();
-    let backend_rule_names: Vec<String> = if matches!(mode, ExplainModeCmd::Verbose) {
+    let backend_rule_names: Vec<String> = if matches!(mode, ExplainMode::Verbose) {
         if raw_execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
             Vec::new()
         } else {
@@ -69,13 +69,13 @@ fn render_explain_text(
 
     let mut output = String::new();
     match mode {
-        ExplainModeCmd::Unspecified | ExplainModeCmd::Simple => {
+        ExplainMode::Unspecified | ExplainMode::Simple => {
             let _ = writeln!(output, "== Unified Physical Plan ==");
             let _ = write!(output, "{target_tree}");
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
-        ExplainModeCmd::Codegen => {
+        ExplainMode::Codegen => {
             let _ = writeln!(output, "Whole-stage codegen is not supported.\n");
             let _ = writeln!(output, "== Unified Physical Plan ==");
             let _ = write!(output, "{target_tree}");
@@ -90,10 +90,10 @@ fn render_explain_text(
                 let _ = write!(output, "{distributed}");
             }
         }
-        ExplainModeCmd::Extended
-        | ExplainModeCmd::Cost
-        | ExplainModeCmd::Formatted
-        | ExplainModeCmd::Analyze => {
+        ExplainMode::Extended
+        | ExplainMode::Cost
+        | ExplainMode::Formatted
+        | ExplainMode::Analyze => {
             let analyzed_display = observations
                 .and_then(|o| o.analyzed_graph.as_deref())
                 .unwrap_or(target_tree.as_str());
@@ -104,7 +104,7 @@ fn render_explain_text(
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
-        ExplainModeCmd::Verbose => {
+        ExplainMode::Verbose => {
             if let Some(input_display) = observations.and_then(|o| o.input_graph.as_deref()) {
                 let _ = writeln!(output, "== Input Unified Plan ==");
                 let _ = write!(output, "{input_display}");
@@ -144,7 +144,7 @@ pub async fn explain_graph_with_operation_and_metrics(
     op: PlanningOperation,
     origins: OriginMap,
     graph: PlanGraph,
-    mode: ExplainModeCmd,
+    mode: ExplainMode,
 ) -> PlanServiceResult<(String, PlanningMetrics)> {
     let context = op.context.clone();
     let options = ExplainObservationOptions::for_mode(mode);
@@ -182,7 +182,7 @@ pub async fn explain_graph_with_operation(
     op: PlanningOperation,
     origins: OriginMap,
     graph: PlanGraph,
-    mode: ExplainModeCmd,
+    mode: ExplainMode,
 ) -> PlanServiceResult<String> {
     Ok(
         explain_graph_with_operation_and_metrics(op, origins, graph, mode)
@@ -197,7 +197,7 @@ pub async fn explain_graph_with_operation(
 pub(crate) async fn build_compiled_explain_execution_plan(
     context: &SessionContext,
     compiled: &CompiledPlan,
-    mode: ExplainModeCmd,
+    mode: ExplainMode,
     target: PlanRoot,
 ) -> PlanServiceResult<BuiltExecutionPlan> {
     let state = context.state();
@@ -256,70 +256,57 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
         CommandKind::Noop => {
             let _ = writeln!(output, "{indent}Noop");
         }
-        CommandKind::Explain { mode, target } => {
-            let _ = writeln!(output, "{indent}Explain[mode={mode:?}]");
-            match *target {
+        CommandKind::Explain(explain) => {
+            let _ = writeln!(output, "{indent}Explain[mode={:?}]", explain.mode);
+            match explain.target {
                 PlanRoot::Relation(rel) => format_relation(graph, rel, depth + 1, output),
                 PlanRoot::Command(child_cmd) => format_command(graph, child_cmd, depth + 1, output),
             }
         }
-        CommandKind::ShowString {
-            input,
-            num_rows,
-            truncate,
-            vertical,
-        } => {
+        CommandKind::Display(DisplayCommand::ShowString(cmd)) => {
             let _ = writeln!(
                 output,
-                "{indent}ShowString[rows={num_rows}, truncate={truncate}, vertical={vertical}]"
+                "{indent}ShowString[rows={}, truncate={}, vertical={}]",
+                cmd.num_rows, cmd.truncate, cmd.vertical
             );
-            format_relation(graph, *input, depth + 1, output);
+            format_relation(graph, cmd.input, depth + 1, output);
         }
-        CommandKind::HtmlString {
-            input,
-            num_rows,
-            truncate,
-        } => {
+        CommandKind::Display(DisplayCommand::HtmlString(cmd)) => {
             let _ = writeln!(
                 output,
-                "{indent}HtmlString[rows={num_rows}, truncate={truncate}]"
+                "{indent}HtmlString[rows={}, truncate={}]",
+                cmd.num_rows, cmd.truncate
             );
-            format_relation(graph, *input, depth + 1, output);
+            format_relation(graph, cmd.input, depth + 1, output);
         }
-        CommandKind::Dml(DmlCommand::Delete {
-            target, condition, ..
-        }) => {
-            let _ = writeln!(output, "{indent}DmlDelete[cond={condition:?}]");
-            format_relation(graph, *target, depth + 1, output);
+        CommandKind::Write(WriteCommand::Delete(cmd)) => {
+            let _ = writeln!(output, "{indent}Delete[cond={:?}]", cmd.condition);
+            format_relation(graph, cmd.target.relation, depth + 1, output);
         }
-        CommandKind::Dml(DmlCommand::Update {
-            target,
-            condition,
-            assignments,
-            ..
-        }) => {
+        CommandKind::Write(WriteCommand::Update(cmd)) => {
             let _ = writeln!(
                 output,
-                "{indent}DmlUpdate[cond={condition:?}, assignments={}]",
-                assignments.len()
+                "{indent}Update[cond={:?}, assignments={}]",
+                cmd.condition,
+                cmd.assignments.len()
             );
-            format_relation(graph, *target, depth + 1, output);
+            format_relation(graph, cmd.target.relation, depth + 1, output);
         }
-        CommandKind::Dml(DmlCommand::Merge {
-            target,
-            source,
-            clauses,
-            ..
-        }) => {
-            let _ = writeln!(output, "{indent}DmlMerge[clauses={}]", clauses.len());
-            format_relation(graph, *target, depth + 1, output);
-            format_relation(graph, *source, depth + 1, output);
+        CommandKind::Write(WriteCommand::Merge(cmd)) => {
+            let _ = writeln!(output, "{indent}Merge[clauses={}]", cmd.clauses.len());
+            format_relation(graph, cmd.target.relation, depth + 1, output);
+            format_relation(graph, cmd.source, depth + 1, output);
         }
-        CommandKind::Dml(DmlCommand::ScopedExpressions { target, source, .. }) => {
-            let _ = writeln!(output, "{indent}DmlScopedExpressions");
-            format_relation(graph, *target, depth + 1, output);
-            if let Some(src) = source {
-                format_relation(graph, *src, depth + 1, output);
+        CommandKind::Write(cmd) => {
+            let _ = writeln!(
+                output,
+                "{indent}WriteCommand[{:?}]",
+                std::mem::discriminant(cmd)
+            );
+            let mut inputs = Vec::new();
+            cmd.push_input_relations(&mut inputs);
+            for input in inputs {
+                format_relation(graph, input, depth + 1, output);
             }
         }
         CommandKind::Session(cmd) => {
@@ -328,6 +315,11 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
                 "{indent}SessionCommand[{:?}]",
                 std::mem::discriminant(cmd)
             );
+            let mut inputs = Vec::new();
+            cmd.push_input_relations(&mut inputs);
+            for input in inputs {
+                format_relation(graph, input, depth + 1, output);
+            }
         }
         CommandKind::Catalog(cmd) => {
             let _ = writeln!(
@@ -341,10 +333,22 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
                 format_relation(graph, input, depth + 1, output);
             }
         }
-        CommandKind::Write(cmd) => {
+        CommandKind::Cache(cmd) => {
             let _ = writeln!(
                 output,
-                "{indent}WriteCommand[{:?}]",
+                "{indent}CacheCommand[{:?}]",
+                std::mem::discriminant(cmd)
+            );
+            let mut inputs = Vec::new();
+            cmd.push_input_relations(&mut inputs);
+            for input in inputs {
+                format_relation(graph, input, depth + 1, output);
+            }
+        }
+        CommandKind::Streaming(cmd) => {
+            let _ = writeln!(
+                output,
+                "{indent}StreamingCommand[{:?}]",
                 std::mem::discriminant(cmd)
             );
             let mut inputs = Vec::new();
@@ -366,11 +370,6 @@ fn format_command(graph: &PlanGraph, command_id: CommandId, depth: usize, output
                 "{indent}MaintenanceCommand[{:?}]",
                 std::mem::discriminant(cmd)
             );
-            let mut inputs = Vec::new();
-            cmd.push_input_relations(&mut inputs);
-            for input in inputs {
-                format_relation(graph, input, depth + 1, output);
-            }
         }
     }
 }

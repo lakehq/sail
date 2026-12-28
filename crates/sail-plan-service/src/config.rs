@@ -135,12 +135,18 @@ impl ServicePlanConfig {
         operation_timestamp_microseconds: i64,
     ) -> PlanContext {
         let default_planning = PlanningOptions::default();
+        let store_assignment_policy = match self.store_assignment_policy {
+            StoreAssignmentPolicy::Ansi => sail_plan_core::graph::StoreAssignmentPolicy::Ansi,
+            StoreAssignmentPolicy::Strict => sail_plan_core::graph::StoreAssignmentPolicy::Strict,
+            StoreAssignmentPolicy::Legacy => sail_plan_core::graph::StoreAssignmentPolicy::Legacy,
+        };
         PlanContext {
             operation_id,
             registry_version: 1,
             semantic: SemanticOptions {
                 ansi_mode: self.ansi_mode,
                 case_sensitive: self.case_sensitive,
+                store_assignment_policy,
                 operation_timestamp_microseconds,
                 session_timezone: self.session_timezone.clone(),
                 default_timestamp_type_ntz: self.default_timestamp_type_ntz,

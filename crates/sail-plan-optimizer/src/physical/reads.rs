@@ -157,8 +157,8 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                 } else {
                     visited_commands[cmd_idx] = true;
                     if let Some(command) = graph.command(command_id) {
-                        if let CommandKind::Explain { target, .. } = &command.kind {
-                            current = *target;
+                        if let CommandKind::Explain(explain) = &command.kind {
+                            current = explain.target;
                         } else {
                             let mut inputs = Vec::new();
                             command.push_input_relations(&mut inputs);

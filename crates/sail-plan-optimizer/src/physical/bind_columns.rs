@@ -5,14 +5,14 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, AggregateOutputSlot, AggregateSlotMapping, ColumnReference, CommandExprItem,
-    CommandExprScope, CommandId, CommandKind, Deferred, Distinct, DmlCommand, DmlExprScope,
-    ExchangeDistribution, ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind,
-    Filter, FunctionKind, Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition,
+    Aggregate, AggregateOutputSlot, AggregateSlotMapping, AlterTableOp, CatalogCommand,
+    ColumnReference, Command, CommandId, CommandKind, Deferred, Distinct, ExchangeDistribution,
+    ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, ExpressionScope, Filter,
+    FunctionKind, Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition,
     JoinKeyPair, Origin, PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind,
-    RelationSchema, Repartition, RepartitionKind, Scan, ScanRead, Schema, SelectItem, Sort,
-    SortOrderExpr, Values, WindowItem, WindowRelation, expr_is_deterministic_for_grouping,
-    exprs_equal_bound,
+    RelationSchema, Repartition, RepartitionKind, Scan, ScanRead, Schema, ScopeInput,
+    ScopedExpression, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
+    expr_is_deterministic_for_grouping, exprs_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
@@ -81,14 +81,14 @@ fn bind_commands_columns(graph: &mut PlanGraph, cmd_ids: &[CommandId]) -> PlanRe
 }
 
 fn is_skipped_if_exists_check_constraint(command: &sail_plan_core::graph::Command) -> bool {
+    if command.skipped {
+        return true;
+    }
     matches!(
         &command.kind,
-        CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
-            if_exists: true,
-            operation: sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint { .. },
-            ..
-        })
-    ) && command.expression_target_schema.is_none()
+        CommandKind::Catalog(CatalogCommand::AlterTable(alter))
+            if alter.if_exists && matches!(alter.operation, AlterTableOp::AddCheckConstraint { .. })
+    ) && command.schema_bindings.is_empty()
 }
 
 fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> {
@@ -111,59 +111,64 @@ fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> {
     out
 }
 
-fn bind_command_expr_item(
-    graph: &mut PlanGraph,
-    item: CommandExprItem,
-    empty_schema: &RelationSchema,
-    target_schema: &RelationSchema,
-    source_schema: &Option<RelationSchema>,
-    combined_schema: &RelationSchema,
-) -> PlanResult<ExpressionId> {
-    match item.scope {
-        CommandExprScope::Scalar => {
-            bind_expression_to_relation(graph, item.expression, empty_schema)
+fn resolve_scope_input_schema(
+    graph: &PlanGraph,
+    command: &sail_plan_core::graph::Command,
+    input: ScopeInput,
+    origin: Origin,
+) -> PlanResult<RelationSchema> {
+    match input {
+        ScopeInput::Relation(rel_id) => Ok(graph.require_relation_schema(rel_id, origin)?.clone()),
+        ScopeInput::Schema { index, .. } => {
+            if let Some(binding) = command.schema_bindings.get(index as usize) {
+                return Ok(binding.schema.clone());
+            }
+            let mut inputs = Vec::new();
+            command.push_input_relations(&mut inputs);
+            if !inputs.is_empty()
+                && let Some(schema) = graph.relation_schema(inputs[0])
+            {
+                return Ok(schema.clone());
+            }
+            Ok(RelationSchema::new(Vec::new()))
         }
-        CommandExprScope::TargetTable | CommandExprScope::Dml(DmlExprScope::Target) => {
-            bind_expression_to_relation(graph, item.expression, target_schema)
-        }
-        CommandExprScope::TargetAndInput { .. }
-        | CommandExprScope::Dml(DmlExprScope::TargetAndSource) => {
-            bind_expression_to_relation(graph, item.expression, combined_schema)
-        }
-        CommandExprScope::Dml(DmlExprScope::Source) => match source_schema {
-            Some(src) => bind_expression_to_relation(graph, item.expression, src),
-            None => bind_expression_to_relation(graph, item.expression, target_schema),
-        },
     }
 }
 
-fn bind_command_expr_items(
+fn resolve_scope_schema(
+    graph: &PlanGraph,
+    command: &sail_plan_core::graph::Command,
+    scope: &ExpressionScope,
+    origin: Origin,
+) -> PlanResult<RelationSchema> {
+    if scope.inputs.is_empty() {
+        return Ok(RelationSchema::new(Vec::new()));
+    }
+    let mut combined = resolve_scope_input_schema(graph, command, scope.inputs[0], origin)?;
+    let mut i = 1usize;
+    while i < scope.inputs.len() {
+        let next = resolve_scope_input_schema(graph, command, scope.inputs[i], origin)?;
+        combined = combine_relation_schemas(&combined, &next);
+        i += 1;
+    }
+    Ok(combined)
+}
+
+fn bind_command_scoped_items(
     graph: &mut PlanGraph,
-    items: &[CommandExprItem],
-    empty_schema: &RelationSchema,
-    target_schema: &RelationSchema,
-    source_schema: &Option<RelationSchema>,
-    combined_schema: &RelationSchema,
-    expr_map: &mut [Option<ExpressionId>],
-) -> PlanResult<()> {
+    command: &Command,
+    items: &[ScopedExpression],
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut bound_ids = Vec::with_capacity(items.len());
     let mut idx = 0usize;
     while idx < items.len() {
-        let item = items[idx];
-        let bound_expr = bind_command_expr_item(
-            graph,
-            item,
-            empty_schema,
-            target_schema,
-            source_schema,
-            combined_schema,
-        )?;
-        let slot_idx = item.expression.0 as usize;
-        if slot_idx < expr_map.len() {
-            expr_map[slot_idx] = Some(bound_expr);
-        }
+        let active_schema = resolve_scope_schema(graph, command, &items[idx].scope, origin)?;
+        let bound = bind_expression_to_relation(graph, items[idx].expression, &active_schema)?;
+        bound_ids.push(bound);
         idx += 1;
     }
-    Ok(())
+    Ok(bound_ids)
 }
 
 fn bind_command_columns(graph: &mut PlanGraph, cmd_id: CommandId) -> PlanResult<()> {
@@ -173,91 +178,19 @@ fn bind_command_columns(graph: &mut PlanGraph, cmd_id: CommandId) -> PlanResult<
         });
     };
     let origin = command.origin;
-    let mut items: Vec<CommandExprItem> = Vec::new();
+    let mut items: Vec<ScopedExpression> = Vec::new();
     command.push_scoped_expressions(&mut items);
     if items.is_empty() {
         return Ok(());
     }
-    let (target_schema, source_schema, combined_schema) =
-        build_command_bind_schemas(graph, &command, origin)?;
-    let empty_schema = RelationSchema::new(Vec::new());
-    let orig_expr_len = graph.expressions().len();
-    let mut expr_map: Vec<Option<ExpressionId>> = Vec::with_capacity(orig_expr_len);
-    let mut i = 0usize;
-    while i < orig_expr_len {
-        expr_map.push(Some(ExpressionId(i as u32)));
-        i += 1;
-    }
-    bind_command_expr_items(
-        graph,
-        items.as_slice(),
-        &empty_schema,
-        &target_schema,
-        &source_schema,
-        &combined_schema,
-        expr_map.as_mut_slice(),
-    )?;
-    let remapped = command.remap_expressions(expr_map.as_slice())?;
+    let bound_ids = bind_command_scoped_items(graph, &command, items.as_slice(), origin)?;
     if let Some(slot) = graph.command_mut(cmd_id) {
-        slot.kind = remapped;
+        slot.apply_scoped_expressions(bound_ids.as_slice());
     }
     Ok(())
 }
 
-fn resolve_command_bind_target_schema(
-    target: &Option<RelationSchema>,
-    input: &Option<RelationSchema>,
-) -> RelationSchema {
-    if let Some(s) = target {
-        return s.clone();
-    }
-    if let Some(s) = input {
-        return s.clone();
-    }
-    RelationSchema::new(Vec::new())
-}
-
-fn build_command_bind_schemas(
-    graph: &PlanGraph,
-    command: &sail_plan_core::graph::Command,
-    origin: Origin,
-) -> PlanResult<(RelationSchema, Option<RelationSchema>, RelationSchema)> {
-    if let CommandKind::Dml(dml) = &command.kind {
-        let (target, source) = match dml {
-            DmlCommand::Delete { target, .. } | DmlCommand::Update { target, .. } => {
-                (*target, None)
-            }
-            DmlCommand::Merge { target, source, .. } => (*target, Some(*source)),
-            DmlCommand::ScopedExpressions { target, source, .. } => (*target, *source),
-        };
-        let target_schema = graph.require_relation_schema(target, origin)?.clone();
-        let source_schema = match source {
-            Some(src) => Some(graph.require_relation_schema(src, origin)?.clone()),
-            None => None,
-        };
-        let combined_schema = match &source_schema {
-            Some(src) => combine_schemas_for_dml(&target_schema, src),
-            None => target_schema.clone(),
-        };
-        return Ok((target_schema, source_schema, combined_schema));
-    }
-    let mut inputs = Vec::new();
-    command.push_input_relations(&mut inputs);
-    let input_schema = if inputs.is_empty() {
-        None
-    } else {
-        Some(graph.require_relation_schema(inputs[0], origin)?.clone())
-    };
-    let target_schema =
-        resolve_command_bind_target_schema(&command.expression_target_schema, &input_schema);
-    let combined_schema = match &input_schema {
-        Some(src) => combine_schemas_for_dml(&target_schema, src),
-        None => target_schema.clone(),
-    };
-    Ok((target_schema, input_schema, combined_schema))
-}
-
-fn combine_schemas_for_dml(target: &RelationSchema, source: &RelationSchema) -> RelationSchema {
+fn combine_relation_schemas(target: &RelationSchema, source: &RelationSchema) -> RelationSchema {
     let mut attributes = Vec::with_capacity(target.attributes.len() + source.attributes.len());
     for attr in &target.attributes {
         attributes.push(attr.clone());

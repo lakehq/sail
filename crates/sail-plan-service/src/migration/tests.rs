@@ -1327,8 +1327,9 @@ async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dy
 {
     use sail_plan_core::graph::{
         BinaryOperator, ColumnReference, Command, CommandKind, DataType as CoreDataType, Deferred,
-        DmlCommand, DmlExprScope, Expression, ExpressionKind, Field as CoreField, LocalRelation,
-        Relation, RelationKind, RelationSchema, ScopedDmlExpr, SubqueryAlias, TaskPlacement,
+        DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Expression,
+        ExpressionKind, ExpressionScope, ExpressionUseContext, Field as CoreField, LocalRelation,
+        Relation, RelationKind, RelationSchema, ScopeInput, SubqueryAlias, TaskPlacement,
         UnresolvedColumn,
     };
     use sail_plan_engine::schedule::{
@@ -1446,7 +1447,7 @@ async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dy
     assert_eq!(compiled_in.output_schema().fields().len(), 1);
     assert_eq!(compiled_in.output_schema().field(0).name(), "id");
 
-    // 3. Native portable CommandKind::Dml(ScopedExpressions) enforces explicit visibility scopes.
+    // 3. Derived expression scopes enforce explicit visibility boundaries on dynamic expressions.
     let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let i32_dt = graph
         .add_data_type(CoreDataType::Int32)
@@ -1553,28 +1554,37 @@ async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dy
 
     // Valid: target-only reads t_only, source-only reads s_only, target+source reads both.
     let mut valid_graph = graph.clone();
+    let mut valid_cmd = Command::new(CommandKind::Noop, Origin::none());
+    valid_cmd.dynamic_expressions = vec![
+        DynamicExpression {
+            expression: t_ref,
+            role: DynamicExpressionRole::Standalone,
+            label: None,
+            scope: ExpressionScope::relation(t_rel),
+            context: ExpressionUseContext::scalar(),
+            status: DynamicExpressionStatus::Pending,
+        },
+        DynamicExpression {
+            expression: s_ref,
+            role: DynamicExpressionRole::Standalone,
+            label: None,
+            scope: ExpressionScope::relation(s_rel),
+            context: ExpressionUseContext::scalar(),
+            status: DynamicExpressionStatus::Pending,
+        },
+        DynamicExpression {
+            expression: both_eq,
+            role: DynamicExpressionRole::Standalone,
+            label: None,
+            scope: ExpressionScope {
+                inputs: vec![ScopeInput::Relation(t_rel), ScopeInput::Relation(s_rel)],
+            },
+            context: ExpressionUseContext::scalar(),
+            status: DynamicExpressionStatus::Pending,
+        },
+    ];
     let cmd_id = valid_graph
-        .add_command(Command::new(
-            CommandKind::Dml(DmlCommand::ScopedExpressions {
-                target: t_rel,
-                source: Some(s_rel),
-                items: vec![
-                    ScopedDmlExpr {
-                        expression: t_ref,
-                        scope: DmlExprScope::Target,
-                    },
-                    ScopedDmlExpr {
-                        expression: s_ref,
-                        scope: DmlExprScope::Source,
-                    },
-                    ScopedDmlExpr {
-                        expression: both_eq,
-                        scope: DmlExprScope::TargetAndSource,
-                    },
-                ],
-            }),
-            Origin::none(),
-        ))
+        .add_command(valid_cmd)
         .map_err(|e| format!("{e:?}"))?;
     valid_graph
         .set_command_root(cmd_id)
@@ -1585,27 +1595,26 @@ async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dy
             PlanningProgress::Advanced { state, .. } => progress = advance(state),
             PlanningProgress::Complete(PlanningOutput::Physical(p)) => break p,
             PlanningProgress::Failed(err) => {
-                return Err(format!("valid DML graph failed: {err:?}").into());
+                return Err(format!("valid scoped expression graph failed: {err:?}").into());
             }
-            _ => return Err("unexpected progress for valid DML graph".into()),
+            _ => return Err("unexpected progress for valid scoped expression graph".into()),
         }
     };
     assert_eq!(physical.root_placement(), TaskPlacement::Driver);
 
     // Forbidden: Target-only scope referencing a source column must fail column resolution.
     let mut forbidden_graph = graph;
+    let mut bad_cmd_node = Command::new(CommandKind::Noop, Origin::none());
+    bad_cmd_node.dynamic_expressions = vec![DynamicExpression {
+        expression: s_ref,
+        role: DynamicExpressionRole::Standalone,
+        label: None,
+        scope: ExpressionScope::relation(t_rel),
+        context: ExpressionUseContext::scalar(),
+        status: DynamicExpressionStatus::Pending,
+    }];
     let bad_cmd = forbidden_graph
-        .add_command(Command::new(
-            CommandKind::Dml(DmlCommand::ScopedExpressions {
-                target: t_rel,
-                source: Some(s_rel),
-                items: vec![ScopedDmlExpr {
-                    expression: s_ref,
-                    scope: DmlExprScope::Target,
-                }],
-            }),
-            Origin::none(),
-        ))
+        .add_command(bad_cmd_node)
         .map_err(|e| format!("{e:?}"))?;
     forbidden_graph
         .set_command_root(bad_cmd)
@@ -1621,7 +1630,7 @@ async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dy
     };
     assert!(
         failed,
-        "target-only DML scope must reject references to source-only columns"
+        "target-only scope must reject references to source-only columns"
     );
 
     Ok(())
@@ -2564,7 +2573,7 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
     use sail_common_datafusion::lakesource::{
         LakeSource, PhysicalDeleteRequest, PhysicalMergeRequest, PhysicalUpdateRequest,
     };
-    use sail_plan_core::graph::{CommandKind, DmlCommand, PlanRoot, TaskPlacement};
+    use sail_plan_core::graph::{CommandKind, PlanRoot, TaskPlacement, WriteCommand};
 
     use crate::migration::{analyze_spec, build_physical_plan_with_placement};
     use crate::operation::PlanningOperation;
@@ -2725,7 +2734,7 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         .await?;
     register_catalog_table(&session, "dml_source", "test_dml_source", source_provider).await?;
 
-    // 1. Real SQL DELETE translates directly to native CommandKind::Dml(Delete) and executes.
+    // 1. Real SQL DELETE translates directly to CommandKind::Write(Delete) and executes.
     let del_sql = parse_sql("DELETE FROM dml_target WHERE id > 1")?;
     let del_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
     let del_op_id = del_op.eval_context.operation_id;
@@ -2735,8 +2744,8 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         PlanRoot::Command(cmd_id) => {
             let cmd = del_compiled.graph().command(cmd_id).ok_or("command")?;
             assert!(
-                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Delete { .. })),
-                "expected native DmlCommand::Delete root"
+                matches!(cmd.kind, CommandKind::Write(WriteCommand::Delete(_))),
+                "expected native WriteCommand::Delete root"
             );
             assert_eq!(cmd.placement.as_ready(), Some(&TaskPlacement::Worker));
         }
@@ -2752,7 +2761,7 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         assert!(recorded[0].condition.is_some());
     }
 
-    // 2. Real SQL UPDATE with correlated subquery predicate uses native CommandKind::Dml(Update)
+    // 2. Real SQL UPDATE with correlated subquery predicate uses CommandKind::Write(Update)
     //    inside one enclosing PlanningOperation.
     let upd_sql = parse_sql(
         "UPDATE dml_target AS t SET val = val + 1 \
@@ -2766,8 +2775,8 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         PlanRoot::Command(cmd_id) => {
             let cmd = upd_compiled.graph().command(cmd_id).ok_or("command")?;
             assert!(
-                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Update { .. })),
-                "expected native DmlCommand::Update root"
+                matches!(cmd.kind, CommandKind::Write(WriteCommand::Update(_))),
+                "expected native WriteCommand::Update root"
             );
         }
         other => return Err(format!("expected command root, got {other:?}").into()),
@@ -2783,7 +2792,7 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         assert_eq!(recorded[0].assignments.len(), 1);
     }
 
-    // 3. Real SQL multi-clause MERGE uses native CommandKind::Dml(Merge) in one operation,
+    // 3. Real SQL multi-clause MERGE uses CommandKind::Write(Merge) in one operation,
     //    and backend supplies the compiled source ExecutionPlan directly.
     let merge_sql = parse_sql(
         "MERGE INTO dml_target AS t \
@@ -2802,8 +2811,8 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         PlanRoot::Command(cmd_id) => {
             let cmd = merge_compiled.graph().command(cmd_id).ok_or("command")?;
             assert!(
-                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Merge { .. })),
-                "expected native DmlCommand::Merge root"
+                matches!(cmd.kind, CommandKind::Write(WriteCommand::Merge(_))),
+                "expected native WriteCommand::Merge root"
             );
         }
         other => return Err(format!("expected command root, got {other:?}").into()),
@@ -2835,7 +2844,7 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
         "NOT MATCHED BY TARGET must forbid target column references"
     );
 
-    // 5. EXPLAIN on native DML renders DmlDelete / DmlUpdate / DmlMerge without executing.
+    // 5. EXPLAIN on write commands renders Delete / Update / Merge without executing.
     let explain_out = explain_plan(
         &session,
         &config,
@@ -2845,8 +2854,8 @@ async fn native_dml_commands_plan_and_execute_in_one_operation()
     )
     .await?;
     assert!(
-        explain_out.contains("DmlMerge"),
-        "EXPLAIN on MERGE should render native DmlMerge, got:\n{explain_out}"
+        explain_out.contains("Merge[clauses="),
+        "EXPLAIN on MERGE should render Merge, got:\n{explain_out}"
     );
 
     Ok(())
@@ -3789,8 +3798,8 @@ async fn prepared_optimizer_calls_survive_user_shadowing_and_emit_no_pending_ste
 async fn native_command_matches_migration_adapter_for_schema_effects_placement_and_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     use sail_plan_core::graph::{
-        CatalogCommand, Command, CommandKind, ExplainModeCmd, PlanGraph, PlanRoot, Range, Relation,
-        RelationKind, SessionCommand, TaskPlacement,
+        CatalogCommand, Command, CommandKind, CreateTemporaryView, Explain, ExplainMode, PlanGraph,
+        PlanRoot, Range, Relation, RelationKind, SessionCommand, SetVariable, TaskPlacement,
     };
 
     let session_native = create_test_context()?;
@@ -3822,9 +3831,8 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             .map_err(|e| format!("{e:?}"))?;
         let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
         let cmd = g_native
-            .add_command(Command::new(
-                CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
-                    site,
+            .add_command(Command::with_site(
+                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
                     view: view_sym,
                     is_global: false,
                     input: range,
@@ -3833,7 +3841,8 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
                     replace: true,
                     comment: None,
                     properties: Vec::new(),
-                }),
+                })),
+                site,
                 Origin::none(),
             ))
             .map_err(|e| format!("{e:?}"))?;
@@ -3870,8 +3879,8 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             return Err("expected adapter command root".into());
         };
         assert_eq!(
-            compiled_native.graph().command(nc).map(|c| c.effect),
-            compiled_adapter.graph().command(ac).map(|c| c.effect),
+            compiled_native.graph().command(nc).map(|c| c.effects),
+            compiled_adapter.graph().command(ac).map(|c| c.effects),
         );
 
         let built_n = crate::execute::build(&session_native, &compiled_native).await?;
@@ -3906,12 +3915,12 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             .map_err(|e| format!("{e:?}"))?;
         let site = g_native.allocate_site_id().map_err(|e| format!("{e:?}"))?;
         let cmd = g_native
-            .add_command(Command::new(
-                CommandKind::Session(SessionCommand::SetVariable {
-                    site,
+            .add_command(Command::with_site(
+                CommandKind::Session(SessionCommand::SetVariable(SetVariable {
                     variable: var_sym,
                     value: val_sym,
-                }),
+                })),
+                site,
                 Origin::none(),
             ))
             .map_err(|e| format!("{e:?}"))?;
@@ -3974,10 +3983,10 @@ async fn native_command_matches_migration_adapter_for_schema_effects_placement_a
             .map_err(|e| format!("{e:?}"))?;
         let cmd = g_native
             .add_command(Command::new(
-                CommandKind::Explain {
-                    mode: ExplainModeCmd::Simple,
+                CommandKind::Explain(Explain {
+                    mode: ExplainMode::Simple,
                     target: PlanRoot::Relation(range),
-                },
+                }),
                 Origin::none(),
             ))
             .map_err(|e| format!("{e:?}"))?;

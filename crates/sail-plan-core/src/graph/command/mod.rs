@@ -1,641 +1,268 @@
 // SPDX-License-Identifier: Apache-2.0
 
-mod ops;
-mod types;
+pub mod cache;
+pub mod catalog;
+pub mod display;
+pub mod effect;
+pub mod explain;
+pub mod maintenance;
+pub mod procedure;
+pub mod scope;
+pub mod session;
+pub mod streaming;
+pub mod write;
 
+use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::graph::PlanRoot;
-pub use crate::graph::command::types::{
-    AlterTableOpCmd, AlterViewOpCmd, BucketByCmd, ColumnChangeCmd, ColumnPositionCmd,
-    CommandOption, CommandPartitionItem, CommandSortOrder, CommandTemporal, CreateTableModeCmd,
-    ExplainModeCmd, InsertModeCmd, LakehouseTargetCmd, PartitionColumnCmd, PartitionTransformCmd,
-    SaveModeCmd, SaveTypeCmd, SnapshotReferenceCreateModeCmd, SnapshotReferenceOpCmd,
-    SnapshotReferenceTypeCmd, StorageLevelCmd, TableColumnDefCmd, TableColumnIdentityCmd,
-    TableConstraintCmd, TableDefinitionCmd, TableFileFormatCmd, TableRowFormatCmd,
-    TableSaveMethodCmd, ViewColumnDefCmd, WriteSortColumn, WriteStreamSinkCmd, WriteToModeCmd,
+pub use self::cache::{CacheCommand, CacheTable, IsCached, StorageLevel, UncacheTable};
+pub use self::catalog::CatalogCommand;
+pub use self::catalog::function::{
+    DescribeFunction, DropFunction, FunctionExists, GetFunction, ListFunctions, RefreshFunction,
+    RegisterFunction, RegisterTableFunction, ShowFunctions,
 };
-use crate::graph::data_type::{RelationSchema, Schema};
+pub use self::catalog::namespace::{
+    CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase, DatabaseExists,
+    DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase, ListCatalogs, ListDatabases,
+};
+pub use self::catalog::table::alter::{
+    AlterTable, AlterTableOp, ColumnChange, ColumnPosition, SnapshotReferenceCreateMode,
+    SnapshotReferenceOp, SnapshotReferenceType,
+};
+pub use self::catalog::table::clone::{CloneTable, TableTemporal};
+pub use self::catalog::table::create::{CreateTable, CreateTableMode, TableContents, TableLike};
+pub use self::catalog::table::definition::{
+    BucketBy, PartitionColumn, PartitionTransform, TableColumnDef, TableColumnIdentity,
+    TableConstraint, TableDefinition, TableFileFormat, TableRowFormat,
+};
+pub use self::catalog::table::{
+    CommentOnColumn, CommentOnTable, ConvertTable, DescribeQuery, DescribeTable, DropTable,
+    GetTable, ListColumns, ListTables, ShowCreateTable, ShowPartitions, ShowTableExtended,
+    ShowTableProperties, ShowTables, TableExists,
+};
+pub use self::catalog::view::{
+    AlterView, AlterViewOp, CreateTemporaryView, CreateView, DropTemporaryView, DropView,
+    ListViews, ViewColumnDef,
+};
+pub use self::display::{DisplayCommand, HtmlString, ShowString};
+pub use self::effect::CommandEffects;
+pub use self::explain::{Explain, ExplainMode};
+pub use self::maintenance::{
+    AnalyzeTable, AnalyzeTables, MaintenanceCommand, RecoverPartitions, RefreshByPath, RefreshTable,
+};
+pub use self::procedure::{CallProcedure, CallTableProcedure, ProcedureCommand, ProcedureTarget};
+pub use self::scope::{
+    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, ExpressionScope,
+    ExpressionUseContext, SchemaBinding, ScopeInput, ScopedExpression,
+};
+pub use self::session::{
+    Checkpoint, ResetVariable, SessionCommand, SetCurrentCatalog, SetCurrentDatabase,
+    SetCurrentNamespace, SetVariable,
+};
+pub use self::streaming::{OutputMode, StartStream, StreamingCommand, StreamingSink};
+pub use self::write::{
+    Assignment, ColumnMapping, Delete, Insert, InsertMode, Load, Merge, MergeActionKind,
+    MergeClause, MergeClauseKind, PartitionItem, PartitionSpec, PathTarget, ReplaceOn,
+    ReplaceUsing, ReplaceWhere, SinkTarget, TargetRelation, Truncate, Update, WriteCommand,
+    WriteExistencePolicy, WriteInput, WriteOptions, WriteSaveMode, WriteTarget,
+};
+use crate::error::{PlanError, PlanResult};
+use crate::graph::PlanGraph;
+use crate::graph::data_type::Schema;
 use crate::graph::deferred::Deferred;
-use crate::graph::id::{DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
+use crate::graph::id::{CommandId, DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::TaskPlacement;
+use crate::rewrite::{require_mapped_expression, require_mapped_relation};
 
-/// Publication and effect policy declared by a command.
+/// Multipart catalog object identity.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ObjectName(pub Vec<SymbolId>);
+
+impl ObjectName {
+    pub fn new(parts: Vec<SymbolId>) -> Self {
+        Self(parts)
+    }
+
+    pub fn parts(&self) -> &[SymbolId] {
+        self.0.as_slice()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Column path, including nested struct fields.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ColumnPath(pub Vec<SymbolId>);
+
+impl ColumnPath {
+    pub fn new(parts: Vec<SymbolId>) -> Self {
+        Self(parts)
+    }
+
+    pub fn parts(&self) -> &[SymbolId] {
+        self.0.as_slice()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Key-value string option or property attached to a command.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum CommandEffect {
-    ReadOnly,
-    SessionState,
-    CatalogMetadata,
-    DataPublication,
+pub struct CommandOption {
+    pub key: SymbolId,
+    pub value: SymbolId,
 }
 
-/// Visibility scope for a DML expression relative to the command target and source relations.
+/// One sort item for table write ordering (`ALTER TABLE ... WRITE ORDERED BY`).
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct CommandSortOrder {
+    pub field: PartitionTransform,
+    pub ascending: bool,
+    pub nulls_first: bool,
+}
+
+/// One sort column for `WriteOptions` or `TableDefinition.sort_by`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct WriteSortColumn {
+    pub column: ColumnPath,
+    pub ascending: bool,
+    pub nulls_first: bool,
+}
+
+/// Row cardinality contract of a command result.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum DmlExprScope {
-    /// Sees only the target relation (DELETE/UPDATE predicates, UPDATE values,
-    /// MERGE NOT MATCHED BY SOURCE predicates and values).
-    Target,
-    /// Sees only the source relation (MERGE NOT MATCHED BY TARGET predicates and values).
-    Source,
-    /// Sees both target and source relations (MERGE ON condition, MATCHED predicates and values).
-    TargetAndSource,
+pub enum CommandResultCardinality {
+    ZeroRows,
+    SingleRow,
+    Dynamic,
 }
 
-/// Explicit visibility scope for any expression attached directly to a `Command`.
+/// Value production contract of a command result.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum CommandExprScope {
-    /// Sees no table columns (procedure arguments, partition spec values, temporal expressions).
-    Scalar,
-    /// Sees DML target and/or source relations explicitly.
-    Dml(DmlExprScope),
-    /// Sees the resolved target table schema (falling back to command input schema when creating
-    /// a new path target), used for `WriteTo(Overwrite)`, `InsertInto(Replace)`, and
-    /// `AlterTable(AddCheckConstraint)`.
-    TargetTable,
-    /// Sees both the resolved target table schema (with optional `target_alias`) and the command
-    /// input relation schema, used for `InsertInto(ReplaceOn)`.
-    TargetAndInput { target_alias: Option<SymbolId> },
+pub enum CommandResultProduction {
+    Empty,
+    ConstantBool(bool),
+    AffectedRows,
+    ProviderMetrics,
+    QueryOrProcedure,
+    FormattedText,
 }
 
-/// One root expression owned directly by a command paired with its explicit visibility scope.
+/// Portable result behavior contract independent of command family, effects, and placement.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct CommandExprItem {
-    pub expression: ExpressionId,
-    pub scope: CommandExprScope,
+pub struct CommandResultContract {
+    pub cardinality: CommandResultCardinality,
+    pub production: CommandResultProduction,
+    pub skipped_production: CommandResultProduction,
 }
 
-/// One typed column assignment (`destination = value`) in an UPDATE or MERGE command.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct DmlAssignment {
-    pub target_column: Vec<SymbolId>,
-    pub value: ExpressionId,
+impl CommandResultContract {
+    pub const fn empty() -> Self {
+        Self {
+            cardinality: CommandResultCardinality::ZeroRows,
+            production: CommandResultProduction::Empty,
+            skipped_production: CommandResultProduction::Empty,
+        }
+    }
+
+    pub const fn status_bool(value: bool) -> Self {
+        Self {
+            cardinality: CommandResultCardinality::SingleRow,
+            production: CommandResultProduction::ConstantBool(value),
+            skipped_production: CommandResultProduction::ConstantBool(value),
+        }
+    }
+
+    pub const fn formatted_text() -> Self {
+        Self {
+            cardinality: CommandResultCardinality::SingleRow,
+            production: CommandResultProduction::FormattedText,
+            skipped_production: CommandResultProduction::FormattedText,
+        }
+    }
+
+    pub const fn affected_rows() -> Self {
+        Self {
+            cardinality: CommandResultCardinality::SingleRow,
+            production: CommandResultProduction::AffectedRows,
+            skipped_production: CommandResultProduction::Empty,
+        }
+    }
+
+    pub const fn provider_metrics() -> Self {
+        Self {
+            cardinality: CommandResultCardinality::SingleRow,
+            production: CommandResultProduction::ProviderMetrics,
+            skipped_production: CommandResultProduction::Empty,
+        }
+    }
+
+    pub const fn dynamic() -> Self {
+        Self {
+            cardinality: CommandResultCardinality::Dynamic,
+            production: CommandResultProduction::QueryOrProcedure,
+            skipped_production: CommandResultProduction::Empty,
+        }
+    }
 }
 
-/// One expression resolved against an explicit DML visibility scope.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct ScopedDmlExpr {
-    pub expression: ExpressionId,
-    pub scope: DmlExprScope,
-}
-
-/// Visibility class of a MERGE clause.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum MergeClauseKind {
-    Matched,
-    NotMatchedByTarget,
-    NotMatchedBySource,
-}
-
-/// Action carried by one ordered MERGE clause.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum MergeActionKind {
-    Delete,
-    UpdateAll,
-    UpdateSet(Vec<DmlAssignment>),
-    InsertAll,
-    InsertColumns {
-        columns: Vec<Vec<SymbolId>>,
-        values: Vec<ExpressionId>,
-    },
-}
-
-/// One ordered MERGE clause preserving SQL clause order.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct MergeClause {
-    pub kind: MergeClauseKind,
-    pub condition: Option<ExpressionId>,
-    pub condition_source: Option<SymbolId>,
-    pub action: MergeActionKind,
-}
-
-/// Native portable DML command resolved with explicit target/source visibility rules.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum DmlCommand {
-    Delete {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        table_alias: Option<SymbolId>,
-        target: RelationId,
-        condition: Option<ExpressionId>,
-        condition_source: Option<SymbolId>,
-    },
-    Update {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        table_alias: Option<SymbolId>,
-        target: RelationId,
-        condition: Option<ExpressionId>,
-        condition_source: Option<SymbolId>,
-        assignments: Vec<DmlAssignment>,
-    },
-    Merge {
-        site: SiteId,
-        target_table: Vec<SymbolId>,
-        target_alias: Option<SymbolId>,
-        source_alias: Option<SymbolId>,
-        target: RelationId,
-        source: RelationId,
-        match_condition: ExpressionId,
-        match_condition_source: Option<SymbolId>,
-        clauses: Vec<MergeClause>,
-        with_schema_evolution: bool,
-    },
-    /// Scoped DML expression resolution command with explicit target and optional source relations.
-    ScopedExpressions {
-        target: RelationId,
-        source: Option<RelationId>,
-        items: Vec<ScopedDmlExpr>,
-    },
-}
-
-/// Native session state inspection and mutation commands.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum SessionCommand {
-    CurrentCatalog {
-        site: SiteId,
-    },
-    SetCurrentCatalog {
-        site: SiteId,
-        catalog: SymbolId,
-    },
-    CurrentDatabase {
-        site: SiteId,
-    },
-    SetCurrentDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-    },
-    SetCurrentNamespace {
-        site: SiteId,
-        name: Vec<SymbolId>,
-    },
-    SetVariable {
-        site: SiteId,
-        variable: SymbolId,
-        value: SymbolId,
-    },
-    ResetVariable {
-        site: SiteId,
-        variable: Option<SymbolId>,
-    },
-}
-
-/// Native catalog, database, table, view, and function DDL and inspection commands.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum CatalogCommand {
-    ListCatalogs {
-        site: SiteId,
-        pattern: Option<SymbolId>,
-    },
-    CreateCatalog {
-        site: SiteId,
-        catalog: SymbolId,
-        options: Vec<CommandOption>,
-    },
-    DescribeCatalog {
-        site: SiteId,
-        catalog: Vec<SymbolId>,
-        extended: bool,
-    },
-    CommentOnCatalog {
-        site: SiteId,
-        catalog: Vec<SymbolId>,
-        value: Option<SymbolId>,
-    },
-    ListDatabases {
-        site: SiteId,
-        qualifier: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-    },
-    GetDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-    },
-    DatabaseExists {
-        site: SiteId,
-        database: Vec<SymbolId>,
-    },
-    CreateDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-        if_not_exists: bool,
-        comment: Option<SymbolId>,
-        location: Option<SymbolId>,
-        properties: Vec<CommandOption>,
-    },
-    DropDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-        if_exists: bool,
-        cascade: bool,
-    },
-    DescribeDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-        extended: bool,
-    },
-    CommentOnDatabase {
-        site: SiteId,
-        database: Vec<SymbolId>,
-        value: Option<SymbolId>,
-    },
-    ShowTables {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-    },
-    ShowTableExtended {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: SymbolId,
-    },
-    ListTables {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-    },
-    GetTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    TableExists {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    ListColumns {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    ShowPartitions {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        partition: Vec<CommandPartitionItem>,
-    },
-    ShowTableProperties {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        property: Option<SymbolId>,
-    },
-    ShowCreateTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        as_serde: bool,
-    },
-    DescribeTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        extended: bool,
-        partition: Vec<CommandPartitionItem>,
-        column: Option<Vec<SymbolId>>,
-    },
-    DescribeQuery {
-        site: SiteId,
-        query: RelationId,
-    },
-    CreateTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        definition: TableDefinitionCmd,
-    },
-    CreateTableAsSelect {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        definition: TableDefinitionCmd,
-        query: RelationId,
-    },
-    CreateTableLike {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        source: Vec<SymbolId>,
-        definition: TableDefinitionCmd,
-    },
-    CloneTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        source: Vec<SymbolId>,
-        temporal: Option<CommandTemporal>,
-        definition: TableDefinitionCmd,
-    },
-    ConvertToDelta {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        collect_stats: bool,
-        partition_by: Vec<TableColumnDefCmd>,
-    },
-    DropTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        if_exists: bool,
-        purge: bool,
-    },
-    TruncateTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        partition: Vec<CommandPartitionItem>,
-    },
-    AlterTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        if_exists: bool,
-        operation: AlterTableOpCmd,
-    },
-    CommentOnTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        value: Option<SymbolId>,
-    },
-    CommentOnColumn {
-        site: SiteId,
-        column: Vec<SymbolId>,
-        value: Option<SymbolId>,
-    },
-    ListViews {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-    },
-    CreateView {
-        site: SiteId,
-        view: Vec<SymbolId>,
-        definition_sql: SymbolId,
-        input: RelationId,
-        columns: Option<Vec<ViewColumnDefCmd>>,
-        if_not_exists: bool,
-        replace: bool,
-        comment: Option<SymbolId>,
-        properties: Vec<CommandOption>,
-    },
-    DropView {
-        site: SiteId,
-        view: Vec<SymbolId>,
-        if_exists: bool,
-    },
-    AlterView {
-        site: SiteId,
-        view: Vec<SymbolId>,
-        if_exists: bool,
-        operation: AlterViewOpCmd,
-    },
-    CreateTemporaryView {
-        site: SiteId,
-        view: SymbolId,
-        is_global: bool,
-        input: RelationId,
-        columns: Option<Vec<ViewColumnDefCmd>>,
-        if_not_exists: bool,
-        replace: bool,
-        comment: Option<SymbolId>,
-        properties: Vec<CommandOption>,
-    },
-    DropTemporaryView {
-        site: SiteId,
-        view: SymbolId,
-        is_global: bool,
-        if_exists: bool,
-    },
-    ShowFunctions {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-        show_user_functions: bool,
-        show_system_functions: bool,
-    },
-    ListFunctions {
-        site: SiteId,
-        database: Option<Vec<SymbolId>>,
-        pattern: Option<SymbolId>,
-    },
-    GetFunction {
-        site: SiteId,
-        function: Vec<SymbolId>,
-    },
-    FunctionExists {
-        site: SiteId,
-        function: Vec<SymbolId>,
-    },
-    DescribeFunction {
-        site: SiteId,
-        function: Vec<SymbolId>,
-        extended: bool,
-    },
-    RegisterFunction {
-        site: SiteId,
-        name: SymbolId,
-        deterministic: bool,
-        output_type: Option<DataTypeId>,
-        registration_handle: u32,
-    },
-    RegisterTableFunction {
-        site: SiteId,
-        name: SymbolId,
-        deterministic: bool,
-        output_type: Option<DataTypeId>,
-        registration_handle: u32,
-    },
-    RefreshFunction {
-        site: SiteId,
-        function: Vec<SymbolId>,
-    },
-    DropFunction {
-        site: SiteId,
-        function: Vec<SymbolId>,
-        if_exists: bool,
-        is_temporary: bool,
-    },
-}
-
-/// Native data publication, insert, streaming write, and checkpoint commands.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum WriteCommand {
-    Write {
-        site: SiteId,
-        input: RelationId,
-        source: Option<SymbolId>,
-        save_type: SaveTypeCmd,
-        mode: Option<SaveModeCmd>,
-        sort_columns: Vec<WriteSortColumn>,
-        partitioning_columns: Vec<PartitionTransformCmd>,
-        clustering_columns: Vec<SymbolId>,
-        bucket_by: Option<BucketByCmd>,
-        options: Vec<CommandOption>,
-    },
-    WriteTo {
-        site: SiteId,
-        input: RelationId,
-        provider: Option<SymbolId>,
-        table: Vec<SymbolId>,
-        mode: WriteToModeCmd,
-        partitioning_columns: Vec<PartitionTransformCmd>,
-        clustering_columns: Vec<SymbolId>,
-        options: Vec<CommandOption>,
-        table_properties: Vec<CommandOption>,
-    },
-    WriteStream {
-        site: SiteId,
-        input: RelationId,
-        format: SymbolId,
-        options: Vec<CommandOption>,
-        partitioning_column_names: Vec<SymbolId>,
-        query_name: SymbolId,
-        has_foreach_writer: bool,
-        has_foreach_batch: bool,
-        clustering_column_names: Vec<SymbolId>,
-        sink_destination: Option<WriteStreamSinkCmd>,
-    },
-    InsertInto {
-        site: SiteId,
-        input: RelationId,
-        table: Vec<SymbolId>,
-        mode: InsertModeCmd,
-        partition: Vec<CommandPartitionItem>,
-        if_not_exists: bool,
-    },
-    InsertOverwriteDirectory {
-        site: SiteId,
-        input: RelationId,
-        local: bool,
-        location: Option<SymbolId>,
-        file_format: Option<TableFileFormatCmd>,
-        row_format: Option<TableRowFormatCmd>,
-        options: Vec<CommandOption>,
-    },
-    RemoteCheckpoint {
-        site: SiteId,
-        relation_id: SymbolId,
-        input: RelationId,
-    },
-}
-
-/// Native lakehouse and catalog procedure call commands.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum ProcedureCommand {
-    CallProcedure {
-        site: SiteId,
-        procedure: Vec<SymbolId>,
-        arguments: Vec<ExpressionId>,
-        named_arguments: Vec<(SymbolId, ExpressionId)>,
-    },
-    CallTableProcedure {
-        site: SiteId,
-        format: SymbolId,
-        procedure: SymbolId,
-        target: LakehouseTargetCmd,
-        arguments: Vec<(SymbolId, ExpressionId)>,
-    },
-}
-
-/// Native cache, refresh, load, and statistics maintenance commands.
-#[derive(Clone)]
-#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum MaintenanceCommand {
-    RecoverPartitions {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    IsCached {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    CacheTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        lazy: bool,
-        storage_level: Option<StorageLevelCmd>,
-        query: Option<RelationId>,
-    },
-    UncacheTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        if_exists: bool,
-    },
-    ClearCache {
-        site: SiteId,
-    },
-    RefreshTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-    },
-    RefreshByPath {
-        site: SiteId,
-        path: SymbolId,
-    },
-    LoadData {
-        site: SiteId,
-        local: bool,
-        location: SymbolId,
-        table: Vec<SymbolId>,
-        overwrite: bool,
-        partition: Vec<CommandPartitionItem>,
-    },
-    AnalyzeTable {
-        site: SiteId,
-        table: Vec<SymbolId>,
-        partition: Vec<CommandPartitionItem>,
-        columns: Vec<Vec<SymbolId>>,
-        no_scan: bool,
-    },
-    AnalyzeTables {
-        site: SiteId,
-        from: Option<Vec<SymbolId>>,
-        no_scan: bool,
-    },
-}
-
-/// Closed set of native command kinds in a `PlanGraph`.
+/// Closed set of semantic command families in a `PlanGraph`.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum CommandKind {
-    Explain {
-        mode: ExplainModeCmd,
-        target: PlanRoot,
-    },
-    Noop,
-    ShowString {
-        input: RelationId,
-        num_rows: u32,
-        truncate: u32,
-        vertical: bool,
-    },
-    HtmlString {
-        input: RelationId,
-        num_rows: u32,
-        truncate: u32,
-    },
-    Dml(DmlCommand),
-    Session(SessionCommand),
     Catalog(CatalogCommand),
     Write(WriteCommand),
-    Procedure(ProcedureCommand),
     Maintenance(MaintenanceCommand),
+    Cache(CacheCommand),
+    Session(SessionCommand),
+    Procedure(ProcedureCommand),
+    Streaming(StreamingCommand),
+    Display(DisplayCommand),
+    Explain(Explain),
+    Noop,
 }
 
-/// Command arena entry.
+/// Command arena entry owning semantic kind, host resolution site, result contract, effects,
+/// placement, explicit executable input slots, schema-only bindings, and dynamic expressions.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Command {
     pub kind: CommandKind,
+    pub site: Option<SiteId>,
     pub schema: Deferred<Schema>,
-    /// Optional target table schema resolved by the host for target-table-scoped command
-    /// expressions (`WriteTo(Overwrite)`, `InsertInto(Replace/ReplaceOn)`,
-    /// `AlterTable(AddCheckConstraint)`).
-    pub expression_target_schema: Option<RelationSchema>,
-    pub effect: Deferred<CommandEffect>,
+    pub result: Deferred<CommandResultContract>,
+    pub effects: Deferred<CommandEffects>,
     pub placement: Deferred<TaskPlacement>,
+    pub executable_inputs: Deferred<Vec<RelationId>>,
+    /// Schema-only bindings resolved by the host for command-owned expressions without
+    /// introducing synthetic scan relations.
+    pub schema_bindings: Vec<SchemaBinding>,
+    /// Dynamically introduced command expressions (defaults, generated columns, constraints,
+    /// option-derived predicates, schema-evolution proposals) scheduled in the same graph.
+    pub dynamic_expressions: Vec<DynamicExpression>,
+    /// Marks a conditional command whose mutation and inactive expressions have been skipped.
+    pub skipped: bool,
     pub requires_driver_handle: bool,
     pub origin: Origin,
 }
@@ -644,12 +271,875 @@ impl Command {
     pub fn new(kind: CommandKind, origin: Origin) -> Self {
         Self {
             kind,
+            site: None,
             schema: Deferred::pending(),
-            expression_target_schema: None,
-            effect: Deferred::pending(),
+            result: Deferred::pending(),
+            effects: Deferred::pending(),
             placement: Deferred::pending(),
+            executable_inputs: Deferred::pending(),
+            schema_bindings: Vec::new(),
+            dynamic_expressions: Vec::new(),
+            skipped: false,
             requires_driver_handle: false,
             origin,
         }
     }
+
+    pub fn with_site(kind: CommandKind, site: SiteId, origin: Origin) -> Self {
+        let mut cmd = Self::new(kind, origin);
+        cmd.site = Some(site);
+        cmd
+    }
+
+    /// Returns the host-resolution site ID for commands resolved against host services.
+    pub fn site(&self) -> Option<SiteId> {
+        self.site
+    }
+
+    /// Returns the unconditional declared effects when known purely from the command kind,
+    /// or `None` when effects depend on resolved host/provider metadata (for example procedures
+    /// or table-kind-dependent drops).
+    pub fn declared_effects(&self) -> Option<CommandEffects> {
+        if self.skipped {
+            return Some(CommandEffects::read_only());
+        }
+        self.kind.declared_effects()
+    }
+
+    /// Computes the default ordered executable relational inputs selected by this command kind.
+    pub fn default_executable_inputs(&self) -> Vec<RelationId> {
+        if self.skipped {
+            return Vec::new();
+        }
+        self.kind.default_executable_inputs()
+    }
+
+    /// Pushes all direct structural child relation IDs referenced by this command onto `out`.
+    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+        self.kind.push_input_relations(out);
+        let mut i = 0usize;
+        while i < self.dynamic_expressions.len() {
+            push_scope_relation_inputs(self.dynamic_expressions[i].scope.inputs.as_slice(), out);
+            i += 1;
+        }
+    }
+
+    /// Pushes the ordered executable relational input slots selected for backend construction
+    /// and execution lease collection.
+    pub fn push_executable_relations(&self, out: &mut Vec<RelationId>) {
+        match &self.executable_inputs {
+            Deferred::Ready(inputs) => {
+                let mut i = 0usize;
+                while i < inputs.len() {
+                    out.push(inputs[i]);
+                    i += 1;
+                }
+            }
+            Deferred::Pending(_) => {
+                let defaults = self.default_executable_inputs();
+                let mut i = 0usize;
+                while i < defaults.len() {
+                    out.push(defaults[i]);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Pushes all direct nested command IDs referenced by this command onto `out`.
+    pub fn push_nested_commands(&self, out: &mut Vec<CommandId>) {
+        self.kind.push_nested_commands(out);
+    }
+
+    /// Pushes all structural root expression IDs owned by this command (including dynamic and
+    /// skipped/deferred expressions) for graph integrity, remapping, and compaction.
+    pub fn push_expressions(&self, out: &mut Vec<ExpressionId>) {
+        self.kind.push_all_expressions(out);
+        let mut i = 0usize;
+        while i < self.dynamic_expressions.len() {
+            out.push(self.dynamic_expressions[i].expression);
+            i += 1;
+        }
+    }
+
+    /// Pushes active root expression uses owned by this command paired with their derived
+    /// visibility scope, semantic context, and slot index.
+    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        if self.skipped {
+            return;
+        }
+        self.kind.push_scoped_expressions(out);
+        let mut i = 0usize;
+        while i < self.dynamic_expressions.len() {
+            let item = &self.dynamic_expressions[i];
+            if !matches!(item.status, DynamicExpressionStatus::Failed) {
+                let slot = out.len() as u32;
+                out.push(ScopedExpression {
+                    expression: item.expression,
+                    scope: item.scope.clone(),
+                    context: item.context,
+                    slot,
+                });
+            }
+            i += 1;
+        }
+    }
+
+    /// Remaps every `RelationId`, `ExpressionId`, and nested `CommandId` inside this command.
+    pub fn remap_ids(
+        &self,
+        relation_map: &[Option<RelationId>],
+        expression_map: &[Option<ExpressionId>],
+        command_map: &[Option<CommandId>],
+    ) -> PlanResult<Command> {
+        let kind = self
+            .kind
+            .remap_ids(relation_map, expression_map, command_map, self.origin)?;
+        let executable_inputs =
+            remap_deferred_relations(&self.executable_inputs, Some(relation_map), self.origin)?;
+        let dynamic_expressions = remap_dynamic_expressions(
+            self.dynamic_expressions.as_slice(),
+            Some(relation_map),
+            Some(expression_map),
+            self.origin,
+        )?;
+        Ok(Command {
+            kind,
+            site: self.site,
+            schema: self.schema.clone(),
+            result: self.result,
+            effects: self.effects,
+            placement: self.placement,
+            executable_inputs,
+            schema_bindings: self.schema_bindings.clone(),
+            dynamic_expressions,
+            skipped: self.skipped,
+            requires_driver_handle: self.requires_driver_handle,
+            origin: self.origin,
+        })
+    }
+
+    /// Remaps only `RelationId` references inside this command.
+    pub fn remap_relations(&self, relation_map: &[Option<RelationId>]) -> PlanResult<Command> {
+        let kind = self.kind.remap_relations(relation_map, self.origin)?;
+        let executable_inputs =
+            remap_deferred_relations(&self.executable_inputs, Some(relation_map), self.origin)?;
+        let dynamic_expressions = remap_dynamic_expressions(
+            self.dynamic_expressions.as_slice(),
+            Some(relation_map),
+            None,
+            self.origin,
+        )?;
+        Ok(Command {
+            kind,
+            site: self.site,
+            schema: self.schema.clone(),
+            result: self.result,
+            effects: self.effects,
+            placement: self.placement,
+            executable_inputs,
+            schema_bindings: self.schema_bindings.clone(),
+            dynamic_expressions,
+            skipped: self.skipped,
+            requires_driver_handle: self.requires_driver_handle,
+            origin: self.origin,
+        })
+    }
+
+    /// Replaces active scoped root expression IDs by slot index in the exact order produced by
+    /// `push_scoped_expressions`, preserving occurrence isolation when two uses initially share
+    /// the same `ExpressionId` under different scopes or contexts.
+    pub fn apply_scoped_expressions(&mut self, replacements: &[ExpressionId]) {
+        if self.skipped {
+            return;
+        }
+        let mut cursor = 0usize;
+        self.kind
+            .apply_scoped_expressions(replacements, &mut cursor);
+        let mut i = 0usize;
+        while i < self.dynamic_expressions.len() {
+            if !matches!(
+                self.dynamic_expressions[i].status,
+                DynamicExpressionStatus::Failed
+            ) {
+                if cursor < replacements.len() {
+                    self.dynamic_expressions[i].expression = replacements[cursor];
+                }
+                cursor += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Remaps only `ExpressionId` references inside this command.
+    pub fn remap_expressions(
+        &self,
+        expression_map: &[Option<ExpressionId>],
+    ) -> PlanResult<(CommandKind, Vec<DynamicExpression>)> {
+        let kind = self.kind.remap_expressions(expression_map, self.origin)?;
+        let dynamic_expressions = remap_dynamic_expressions(
+            self.dynamic_expressions.as_slice(),
+            None,
+            Some(expression_map),
+            self.origin,
+        )?;
+        Ok((kind, dynamic_expressions))
+    }
+
+    /// Validates every symbol, data type, metadata, relation, expression, schema binding,
+    /// and nested command reference inside this command against `graph`.
+    pub fn is_valid(&self, graph: &PlanGraph, max_command_rank: usize) -> bool {
+        let schema_ok = match &self.schema {
+            Deferred::Ready(schema) => graph.is_valid_schema(schema),
+            Deferred::Pending(()) => true,
+        };
+        let exec_ok = match &self.executable_inputs {
+            Deferred::Ready(inputs) => all_rels_ok(graph, inputs.as_slice()),
+            Deferred::Pending(()) => true,
+        };
+        let bindings_ok = all_schema_bindings_ok(graph, self.schema_bindings.as_slice());
+        let dynamic_ok = all_dynamic_expressions_ok(
+            graph,
+            self.dynamic_expressions.as_slice(),
+            self.schema_bindings.len(),
+        );
+        schema_ok
+            && exec_ok
+            && bindings_ok
+            && dynamic_ok
+            && self.kind.is_valid(graph, max_command_rank)
+    }
+}
+
+impl CommandKind {
+    pub fn declared_effects(&self) -> Option<CommandEffects> {
+        match self {
+            CommandKind::Noop => Some(CommandEffects::read_only()),
+            CommandKind::Explain(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Display(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Session(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Cache(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Maintenance(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Streaming(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Catalog(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Write(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Procedure(_) => None,
+        }
+    }
+
+    pub fn default_executable_inputs(&self) -> Vec<RelationId> {
+        match self {
+            CommandKind::Noop | CommandKind::Explain(_) | CommandKind::Procedure(_) => Vec::new(),
+            CommandKind::Display(cmd) => {
+                let mut out = Vec::new();
+                cmd.push_input_relations(&mut out);
+                out
+            }
+            CommandKind::Session(cmd) => {
+                let mut out = Vec::new();
+                cmd.push_input_relations(&mut out);
+                out
+            }
+            CommandKind::Streaming(cmd) => {
+                let mut out = Vec::new();
+                cmd.push_input_relations(&mut out);
+                out
+            }
+            CommandKind::Cache(cmd) => {
+                let mut out = Vec::new();
+                cmd.push_input_relations(&mut out);
+                out
+            }
+            CommandKind::Maintenance(_) => Vec::new(),
+            CommandKind::Write(write) => match write {
+                WriteCommand::Insert(cmd) => vec![cmd.input.relation],
+                WriteCommand::Delete(_) | WriteCommand::Update(_) => Vec::new(),
+                WriteCommand::Merge(cmd) => vec![cmd.source],
+                WriteCommand::Truncate(_) | WriteCommand::Load(_) => Vec::new(),
+            },
+            CommandKind::Catalog(cat) => match cat {
+                CatalogCommand::CreateTable(cmd) => match &cmd.contents {
+                    TableContents::Query(input) => vec![input.relation],
+                    TableContents::Empty | TableContents::Like(_) => Vec::new(),
+                },
+                CatalogCommand::CreateView(_)
+                | CatalogCommand::CreateTemporaryView(_)
+                | CatalogCommand::DescribeQuery(_) => Vec::new(),
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+        match self {
+            CommandKind::Noop | CommandKind::Procedure(_) | CommandKind::Maintenance(_) => {}
+            CommandKind::Explain(cmd) => cmd.push_input_relations(out),
+            CommandKind::Display(cmd) => cmd.push_input_relations(out),
+            CommandKind::Session(cmd) => cmd.push_input_relations(out),
+            CommandKind::Cache(cmd) => cmd.push_input_relations(out),
+            CommandKind::Streaming(cmd) => cmd.push_input_relations(out),
+            CommandKind::Catalog(cmd) => cmd.push_input_relations(out),
+            CommandKind::Write(cmd) => cmd.push_input_relations(out),
+        }
+    }
+
+    pub fn push_nested_commands(&self, out: &mut Vec<CommandId>) {
+        if let CommandKind::Explain(cmd) = self {
+            cmd.push_nested_commands(out);
+        }
+    }
+
+    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        match self {
+            CommandKind::Noop
+            | CommandKind::Explain(_)
+            | CommandKind::Display(_)
+            | CommandKind::Session(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Streaming(_) => {}
+            CommandKind::Catalog(cmd) => cmd.push_scoped_expressions(out),
+            CommandKind::Write(cmd) => cmd.push_scoped_expressions(out),
+            CommandKind::Procedure(cmd) => cmd.push_scoped_expressions(out),
+            CommandKind::Maintenance(cmd) => cmd.push_scoped_expressions(out),
+        }
+    }
+
+    pub fn apply_scoped_expressions(&mut self, replacements: &[ExpressionId], cursor: &mut usize) {
+        match self {
+            CommandKind::Noop
+            | CommandKind::Explain(_)
+            | CommandKind::Display(_)
+            | CommandKind::Session(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Streaming(_) => {}
+            CommandKind::Catalog(cmd) => cmd.apply_scoped_expressions(replacements, cursor),
+            CommandKind::Write(cmd) => cmd.apply_scoped_expressions(replacements, cursor),
+            CommandKind::Procedure(cmd) => cmd.apply_scoped_expressions(replacements, cursor),
+            CommandKind::Maintenance(cmd) => cmd.apply_scoped_expressions(replacements, cursor),
+        }
+    }
+
+    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+        match self {
+            CommandKind::Noop
+            | CommandKind::Explain(_)
+            | CommandKind::Display(_)
+            | CommandKind::Session(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Streaming(_) => {}
+            CommandKind::Catalog(cmd) => cmd.push_all_expressions(out),
+            CommandKind::Write(cmd) => cmd.push_all_expressions(out),
+            CommandKind::Procedure(cmd) => cmd.push_all_expressions(out),
+            CommandKind::Maintenance(cmd) => cmd.push_all_expressions(out),
+        }
+    }
+
+    pub fn remap_ids(
+        &self,
+        relation_map: &[Option<RelationId>],
+        expression_map: &[Option<ExpressionId>],
+        command_map: &[Option<CommandId>],
+        origin: Origin,
+    ) -> PlanResult<CommandKind> {
+        match self {
+            CommandKind::Noop => Ok(CommandKind::Noop),
+            CommandKind::Explain(cmd) => Ok(CommandKind::Explain(cmd.remap_ids(
+                Some(relation_map),
+                Some(command_map),
+                origin,
+            )?)),
+            CommandKind::Display(cmd) => Ok(CommandKind::Display(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Session(cmd) => Ok(CommandKind::Session(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Cache(cmd) => Ok(CommandKind::Cache(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Streaming(cmd) => Ok(CommandKind::Streaming(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Catalog(cmd) => Ok(CommandKind::Catalog(cmd.remap_ids(
+                Some(relation_map),
+                Some(expression_map),
+                origin,
+            )?)),
+            CommandKind::Write(cmd) => Ok(CommandKind::Write(cmd.remap_ids(
+                Some(relation_map),
+                Some(expression_map),
+                origin,
+            )?)),
+            CommandKind::Procedure(cmd) => Ok(CommandKind::Procedure(
+                cmd.remap_expressions(Some(expression_map), origin)?,
+            )),
+            CommandKind::Maintenance(cmd) => Ok(CommandKind::Maintenance(
+                cmd.remap_expressions(Some(expression_map), origin)?,
+            )),
+        }
+    }
+
+    pub fn remap_relations(
+        &self,
+        relation_map: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<CommandKind> {
+        match self {
+            CommandKind::Noop => Ok(CommandKind::Noop),
+            CommandKind::Explain(cmd) => Ok(CommandKind::Explain(cmd.remap_ids(
+                Some(relation_map),
+                None,
+                origin,
+            )?)),
+            CommandKind::Display(cmd) => Ok(CommandKind::Display(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Session(cmd) => Ok(CommandKind::Session(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Cache(cmd) => Ok(CommandKind::Cache(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Streaming(cmd) => Ok(CommandKind::Streaming(
+                cmd.remap_relations(Some(relation_map), origin)?,
+            )),
+            CommandKind::Catalog(cmd) => Ok(CommandKind::Catalog(cmd.remap_ids(
+                Some(relation_map),
+                None,
+                origin,
+            )?)),
+            CommandKind::Write(cmd) => Ok(CommandKind::Write(cmd.remap_ids(
+                Some(relation_map),
+                None,
+                origin,
+            )?)),
+            CommandKind::Procedure(cmd) => Ok(CommandKind::Procedure(cmd.clone())),
+            CommandKind::Maintenance(cmd) => Ok(CommandKind::Maintenance(cmd.clone())),
+        }
+    }
+
+    pub fn remap_expressions(
+        &self,
+        expression_map: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<CommandKind> {
+        match self {
+            CommandKind::Noop
+            | CommandKind::Explain(_)
+            | CommandKind::Display(_)
+            | CommandKind::Session(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Streaming(_) => Ok(self.clone()),
+            CommandKind::Catalog(cmd) => Ok(CommandKind::Catalog(cmd.remap_ids(
+                None,
+                Some(expression_map),
+                origin,
+            )?)),
+            CommandKind::Write(cmd) => Ok(CommandKind::Write(cmd.remap_ids(
+                None,
+                Some(expression_map),
+                origin,
+            )?)),
+            CommandKind::Procedure(cmd) => Ok(CommandKind::Procedure(
+                cmd.remap_expressions(Some(expression_map), origin)?,
+            )),
+            CommandKind::Maintenance(cmd) => Ok(CommandKind::Maintenance(
+                cmd.remap_expressions(Some(expression_map), origin)?,
+            )),
+        }
+    }
+
+    pub fn is_valid(&self, graph: &PlanGraph, max_command_rank: usize) -> bool {
+        match self {
+            CommandKind::Noop => true,
+            CommandKind::Explain(cmd) => cmd.is_valid(graph, max_command_rank),
+            CommandKind::Display(cmd) => cmd.is_valid(graph),
+            CommandKind::Session(cmd) => cmd.is_valid(graph),
+            CommandKind::Cache(cmd) => cmd.is_valid(graph),
+            CommandKind::Streaming(cmd) => cmd.is_valid(graph),
+            CommandKind::Catalog(cmd) => cmd.is_valid(graph),
+            CommandKind::Write(cmd) => cmd.is_valid(graph),
+            CommandKind::Procedure(cmd) => cmd.is_valid(graph),
+            CommandKind::Maintenance(cmd) => cmd.is_valid(graph),
+        }
+    }
+}
+
+// --- Shared Remapping and Validation Primitives ---
+
+pub(crate) fn map_cmd(
+    command_map: Option<&[Option<CommandId>]>,
+    id: CommandId,
+    origin: Origin,
+) -> PlanResult<CommandId> {
+    match command_map {
+        Some(map) => {
+            let Some(&Some(mapped)) = map.get(id.0 as usize) else {
+                return Err(PlanError::InvalidIndex { origin });
+            };
+            Ok(mapped)
+        }
+        None => Ok(id),
+    }
+}
+
+pub(crate) fn map_rel(
+    relation_map: Option<&[Option<RelationId>]>,
+    id: RelationId,
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    match relation_map {
+        Some(map) => require_mapped_relation(map, id, origin),
+        None => Ok(id),
+    }
+}
+
+pub(crate) fn map_opt_rel(
+    relation_map: Option<&[Option<RelationId>]>,
+    id: Option<RelationId>,
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    match id {
+        Some(rel) => Ok(Some(map_rel(relation_map, rel, origin)?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn map_expr(
+    expression_map: Option<&[Option<ExpressionId>]>,
+    id: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    match expression_map {
+        Some(map) => require_mapped_expression(map, id, origin),
+        None => Ok(id),
+    }
+}
+
+pub(crate) fn map_opt_expr(
+    expression_map: Option<&[Option<ExpressionId>]>,
+    id: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    match id {
+        Some(expr) => Ok(Some(map_expr(expression_map, expr, origin)?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn remap_expr_list(
+    exprs: &[ExpressionId],
+    expression_map: Option<&[Option<ExpressionId>]>,
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    let mut i = 0usize;
+    while i < exprs.len() {
+        out.push(map_expr(expression_map, exprs[i], origin)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub(crate) fn remap_named_expr_list(
+    exprs: &[(SymbolId, ExpressionId)],
+    expression_map: Option<&[Option<ExpressionId>]>,
+    origin: Origin,
+) -> PlanResult<Vec<(SymbolId, ExpressionId)>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    let mut i = 0usize;
+    while i < exprs.len() {
+        let (name, expr) = exprs[i];
+        out.push((name, map_expr(expression_map, expr, origin)?));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn remap_deferred_relations(
+    inputs: &Deferred<Vec<RelationId>>,
+    relation_map: Option<&[Option<RelationId>]>,
+    origin: Origin,
+) -> PlanResult<Deferred<Vec<RelationId>>> {
+    match inputs {
+        Deferred::Pending(()) => Ok(Deferred::pending()),
+        Deferred::Ready(rels) => {
+            let mut out = Vec::with_capacity(rels.len());
+            let mut i = 0usize;
+            while i < rels.len() {
+                out.push(map_rel(relation_map, rels[i], origin)?);
+                i += 1;
+            }
+            Ok(Deferred::Ready(out))
+        }
+    }
+}
+
+fn push_scope_relation_inputs(inputs: &[ScopeInput], out: &mut Vec<RelationId>) {
+    let mut j = 0usize;
+    while j < inputs.len() {
+        let input = inputs[j];
+        match input {
+            ScopeInput::Relation(rel_id) => out.push(rel_id),
+            ScopeInput::Schema { .. } => {}
+        }
+        j += 1;
+    }
+}
+
+fn all_rels_ok(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < inputs.len() {
+        if !rel_ok(graph, inputs[i]) {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+fn schema_binding_ok(graph: &PlanGraph, binding: &SchemaBinding) -> bool {
+    let schema_ok = graph.is_valid_relation_schema(&binding.schema);
+    let qual_ok = opt_sym_ok(graph, binding.qualifier);
+    schema_ok && qual_ok
+}
+
+fn all_schema_bindings_ok(graph: &PlanGraph, bindings: &[SchemaBinding]) -> bool {
+    let mut ok = true;
+    let mut bi = 0usize;
+    while bi < bindings.len() {
+        if !schema_binding_ok(graph, &bindings[bi]) {
+            ok = false;
+        }
+        bi += 1;
+    }
+    ok
+}
+
+fn all_scope_inputs_ok(
+    graph: &PlanGraph,
+    inputs: &[ScopeInput],
+    schema_binding_len: usize,
+) -> bool {
+    let mut ok = true;
+    let mut si = 0usize;
+    while si < inputs.len() {
+        let input = inputs[si];
+        let item_ok = match input {
+            ScopeInput::Relation(rel_id) => rel_ok(graph, rel_id),
+            ScopeInput::Schema { index, alias } => {
+                (index as usize) < schema_binding_len && opt_sym_ok(graph, alias)
+            }
+        };
+        if !item_ok {
+            ok = false;
+        }
+        si += 1;
+    }
+    ok
+}
+
+fn dynamic_expression_ok(
+    graph: &PlanGraph,
+    dyn_expr: &DynamicExpression,
+    schema_binding_len: usize,
+) -> bool {
+    let e_ok = expr_ok(graph, dyn_expr.expression);
+    let l_ok = opt_sym_ok(graph, dyn_expr.label);
+    let s_ok = all_scope_inputs_ok(graph, dyn_expr.scope.inputs.as_slice(), schema_binding_len);
+    e_ok && l_ok && s_ok
+}
+
+fn all_dynamic_expressions_ok(
+    graph: &PlanGraph,
+    items: &[DynamicExpression],
+    schema_binding_len: usize,
+) -> bool {
+    let mut ok = true;
+    let mut di = 0usize;
+    while di < items.len() {
+        if !dynamic_expression_ok(graph, &items[di], schema_binding_len) {
+            ok = false;
+        }
+        di += 1;
+    }
+    ok
+}
+
+fn remap_scope_inputs(
+    inputs: &[ScopeInput],
+    relation_map: Option<&[Option<RelationId>]>,
+    origin: Origin,
+) -> PlanResult<Vec<ScopeInput>> {
+    let mut mapped_inputs = Vec::with_capacity(inputs.len());
+    let mut j = 0usize;
+    while j < inputs.len() {
+        let input = inputs[j];
+        let mapped = match input {
+            ScopeInput::Relation(rel_id) => {
+                ScopeInput::Relation(map_rel(relation_map, rel_id, origin)?)
+            }
+            ScopeInput::Schema { index, alias } => ScopeInput::Schema { index, alias },
+        };
+        mapped_inputs.push(mapped);
+        j += 1;
+    }
+    Ok(mapped_inputs)
+}
+
+fn remap_dynamic_expressions(
+    items: &[DynamicExpression],
+    relation_map: Option<&[Option<RelationId>]>,
+    expression_map: Option<&[Option<ExpressionId>]>,
+    origin: Origin,
+) -> PlanResult<Vec<DynamicExpression>> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let item = &items[i];
+        let mapped_inputs = remap_scope_inputs(item.scope.inputs.as_slice(), relation_map, origin)?;
+        out.push(DynamicExpression {
+            expression: map_expr(expression_map, item.expression, origin)?,
+            role: item.role,
+            label: item.label,
+            scope: ExpressionScope {
+                inputs: mapped_inputs,
+            },
+            context: item.context,
+            status: item.status,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub(crate) fn sym_ok(graph: &PlanGraph, id: SymbolId) -> bool {
+    graph.symbols().contains(id)
+}
+
+pub(crate) fn opt_sym_ok(graph: &PlanGraph, id: Option<SymbolId>) -> bool {
+    match id {
+        Some(s) => sym_ok(graph, s),
+        None => true,
+    }
+}
+
+pub(crate) fn syms_ok(graph: &PlanGraph, ids: &[SymbolId]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < ids.len() && valid {
+        valid = sym_ok(graph, ids[i]);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn name_ok(graph: &PlanGraph, name: &ObjectName) -> bool {
+    !name.0.is_empty() && syms_ok(graph, name.0.as_slice())
+}
+
+pub(crate) fn opt_name_ok(graph: &PlanGraph, name: &Option<ObjectName>) -> bool {
+    match name {
+        Some(n) => name_ok(graph, n),
+        None => true,
+    }
+}
+
+pub(crate) fn column_path_ok(graph: &PlanGraph, path: &ColumnPath) -> bool {
+    !path.0.is_empty() && syms_ok(graph, path.0.as_slice())
+}
+
+pub(crate) fn opt_column_path_ok(graph: &PlanGraph, path: &Option<ColumnPath>) -> bool {
+    match path {
+        Some(p) => column_path_ok(graph, p),
+        None => true,
+    }
+}
+
+pub(crate) fn all_column_paths_ok(graph: &PlanGraph, paths: &[ColumnPath]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < paths.len() && valid {
+        valid = column_path_ok(graph, &paths[i]);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn rel_ok(graph: &PlanGraph, id: RelationId) -> bool {
+    (id.0 as usize) < graph.relations().len()
+}
+
+pub(crate) fn opt_rel_ok(graph: &PlanGraph, id: Option<RelationId>) -> bool {
+    match id {
+        Some(r) => rel_ok(graph, r),
+        None => true,
+    }
+}
+
+pub(crate) fn expr_ok(graph: &PlanGraph, id: ExpressionId) -> bool {
+    (id.0 as usize) < graph.expressions().len()
+}
+
+pub(crate) fn opt_expr_ok(graph: &PlanGraph, id: Option<ExpressionId>) -> bool {
+    match id {
+        Some(e) => expr_ok(graph, e),
+        None => true,
+    }
+}
+
+pub(crate) fn dt_ok(graph: &PlanGraph, id: DataTypeId) -> bool {
+    (id.0 as usize) < graph.data_types().len()
+}
+
+pub(crate) fn options_ok(graph: &PlanGraph, options: &[CommandOption]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < options.len() && valid {
+        valid = sym_ok(graph, options[i].key) && sym_ok(graph, options[i].value);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn all_write_sorts_ok(graph: &PlanGraph, sorts: &[WriteSortColumn]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < sorts.len() && valid {
+        valid = column_path_ok(graph, &sorts[i].column);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn all_command_sort_orders_ok(graph: &PlanGraph, order: &[CommandSortOrder]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < order.len() && valid {
+        valid = catalog::table::definition::partition_transform_ok(graph, &order[i].field);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn all_exprs_ok(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < exprs.len() && valid {
+        valid = expr_ok(graph, exprs[i]);
+        i += 1;
+    }
+    valid
+}
+
+pub(crate) fn all_named_exprs_ok(graph: &PlanGraph, exprs: &[(SymbolId, ExpressionId)]) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < exprs.len() && valid {
+        let (name, expr) = exprs[i];
+        valid = sym_ok(graph, name) && expr_ok(graph, expr);
+        i += 1;
+    }
+    valid
 }

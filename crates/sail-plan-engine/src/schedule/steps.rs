@@ -10,18 +10,19 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    ColumnReference, CompactTableBuilder, DataTypeId, Deferred, ExpressionFragment, ExpressionId,
-    ExpressionKind, Field, Metadata, MetadataEntry, Origin, PlanGraph, RelationId, RelationKind,
-    Schema, SiteId, SnapshotSelector, SourceOption, SourceSyntax, SymbolId, SymbolTable,
-    TypedValue, UnresolvedColumn, ValueStore,
+    ColumnReference, CommandId, CommandKind, CompactTableBuilder, DataTypeId, Deferred,
+    ExpressionFragment, ExpressionId, ExpressionKind, Field, Metadata, MetadataEntry, Origin,
+    PlanGraph, PlanRoot, RelationId, RelationKind, Schema, SiteId, SnapshotSelector, SourceOption,
+    SourceSyntax, SymbolId, SymbolTable, TypedValue, UnresolvedColumn, ValueStore,
 };
 use sail_plan_optimizer::logical::PreparedSystemCallSpec;
 use sail_plan_optimizer::physical::ScanReadCandidate;
 
 use crate::runtime::{
-    DecodedSourceOption, FunctionBindArgumentDescriptor, FunctionBindLookupRequest,
-    FunctionDiscoverLookupRequest, PivotLookupRequest, ScanReadLookupRequest,
-    SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax, SourceSchemaDescriptor,
+    CommandPrepareRequest, DecodedSourceOption, FunctionBindArgumentDescriptor,
+    FunctionBindLookupRequest, FunctionDiscoverLookupRequest, PivotLookupRequest,
+    ScanReadLookupRequest, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
+    SourceSchemaDescriptor,
 };
 
 // --- Request Builders ---
@@ -205,53 +206,6 @@ fn build_snapshot_lookup_selector(
     }
 }
 
-fn is_create_temp_view_root(graph: &PlanGraph) -> bool {
-    match graph.root() {
-        sail_plan_core::graph::PlanRoot::Command(cmd_id) => match graph.command(cmd_id) {
-            Some(cmd) => matches!(
-                cmd.kind,
-                sail_plan_core::graph::CommandKind::Catalog(
-                    sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
-                )
-            ),
-            None => false,
-        },
-        sail_plan_core::graph::PlanRoot::Relation(_) => false,
-    }
-}
-
-fn sample_input_of_relation(graph: &PlanGraph, id: RelationId) -> Option<RelationId> {
-    let rel = graph.relation(id)?;
-    match &rel.kind {
-        RelationKind::Sample(sample) => Some(sample.input),
-        _ => None,
-    }
-}
-
-fn relation_matches_scan_site(graph: &PlanGraph, id: RelationId, site: SiteId) -> bool {
-    let Some(rel) = graph.relation(id) else {
-        return false;
-    };
-    match &rel.kind {
-        RelationKind::Scan(scan) => scan.site == site,
-        _ => false,
-    }
-}
-
-fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
-    let len = graph.relations().len();
-    let mut i = 0usize;
-    while i < len {
-        if let Some(child_id) = sample_input_of_relation(graph, RelationId(i as u32))
-            && relation_matches_scan_site(graph, child_id, site)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
@@ -262,20 +216,19 @@ fn build_source_request(
             site,
             syntax,
             selector,
+            use_temp_view_schema_stub,
         } => {
             let origin = relation_origin(graph, *relation);
             let syntax = build_source_lookup_syntax(graph, *relation, syntax, origin)?;
             let selector = build_snapshot_lookup_selector(graph, selector, origin)?;
             let metadata_references = collect_metadata_column_references(graph);
-            let use_temp_view_schema_stub =
-                is_create_temp_view_root(graph) && !is_scan_site_sampled(graph, *site);
             Ok(SourceLookupRequest {
                 site: *site,
                 origin,
                 syntax,
                 selector,
                 metadata_references,
-                use_temp_view_schema_stub,
+                use_temp_view_schema_stub: *use_temp_view_schema_stub,
             })
         }
         PendingSourceItem::LocalRelation {
@@ -967,6 +920,66 @@ fn snapshot_version(
     };
     let version = graph.require_symbol_owned(snapshot.key.version, Origin::none())?;
     Ok(Some(version))
+}
+
+pub(crate) struct PendingCommandPrepareItem {
+    pub(crate) command: CommandId,
+    pub(crate) site: SiteId,
+    pub(crate) origin: Origin,
+}
+
+fn is_explain_root(graph: &PlanGraph) -> bool {
+    match graph.root() {
+        PlanRoot::Command(cmd_id) => match graph.command(cmd_id) {
+            Some(cmd) => matches!(cmd.kind, CommandKind::Explain(_)),
+            None => false,
+        },
+        PlanRoot::Relation(_) => false,
+    }
+}
+
+pub(crate) fn collect_pending_command_preparations(
+    graph: &PlanGraph,
+) -> Vec<PendingCommandPrepareItem> {
+    let reachable = graph.reachable_commands();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < graph.commands().len() {
+        if i < reachable.len() && reachable[i] {
+            let cmd = &graph.commands()[i];
+            if !cmd.skipped
+                && let Some(site) = cmd.site()
+            {
+                items.push(PendingCommandPrepareItem {
+                    command: CommandId(i as u32),
+                    site,
+                    origin: cmd.origin,
+                });
+            }
+        }
+        i += 1;
+    }
+    items
+}
+
+pub(crate) fn build_command_prepare_requests(
+    graph: &PlanGraph,
+    items: Vec<PendingCommandPrepareItem>,
+) -> PlanResult<Vec<(PendingCommandPrepareItem, CommandPrepareRequest)>> {
+    let for_explain = is_explain_root(graph);
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let command_fragment = Box::new(graph.extract_command_subgraph(item.command)?);
+        let request = CommandPrepareRequest {
+            site: item.site,
+            command: item.command,
+            origin: item.origin,
+            for_explain,
+            command_fragment,
+        };
+        pairs.push((item, request));
+    }
+    Ok(pairs)
 }
 
 fn verify_scan_site(graph: &PlanGraph, candidate: &ScanReadCandidate) -> PlanResult<()> {

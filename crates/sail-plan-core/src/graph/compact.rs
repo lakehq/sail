@@ -29,12 +29,12 @@ use crate::graph::{PlanGraph, PlanRoot};
 use crate::rewrite::{remap_call_arguments, require_mapped_expression, require_mapped_relation};
 
 impl PlanGraph {
-    /// Marks commands reachable from the graph root, including nested commands such as
+    /// Marks commands reachable from `root`, including nested commands such as
     /// `Explain { target: PlanRoot::Command(_) }`.
-    pub fn reachable_commands(&self) -> Vec<bool> {
+    pub fn reachable_commands_from(&self, root: PlanRoot) -> Vec<bool> {
         let mut reachable = vec![false; self.commands.len()];
         let mut stack = Vec::new();
-        if let PlanRoot::Command(command_id) = self.root {
+        if let PlanRoot::Command(command_id) = root {
             stack.push(command_id);
         }
         while let Some(command_id) = stack.pop() {
@@ -49,14 +49,23 @@ impl PlanGraph {
         reachable
     }
 
-    /// Marks relations reachable from the graph root, including subquery and command inputs.
-    pub fn reachable_relations(&self) -> Vec<bool> {
-        let reachable_commands = self.reachable_commands();
+    /// Marks commands reachable from the graph root, including nested commands such as
+    /// `Explain { target: PlanRoot::Command(_) }`.
+    pub fn reachable_commands(&self) -> Vec<bool> {
+        self.reachable_commands_from(self.root)
+    }
+
+    /// Marks relations reachable from `root`, including subquery and command inputs.
+    pub fn reachable_relations_from(
+        &self,
+        root: PlanRoot,
+        reachable_commands: &[bool],
+    ) -> Vec<bool> {
         let mut reachable_rel = vec![false; self.relations.len()];
         let mut reachable_expr = vec![false; self.expressions.len()];
         let mut rel_stack = Vec::new();
         let mut expr_stack = Vec::new();
-        match self.root {
+        match root {
             PlanRoot::Relation(relation_id) => rel_stack.push(relation_id),
             PlanRoot::Command(_) => {
                 for (i, command) in self.commands.iter().enumerate() {
@@ -92,11 +101,18 @@ impl PlanGraph {
         reachable_rel
     }
 
-    /// Marks expressions reachable from the reachable commands and relations (including pushed
-    /// filters, routing keys, and expressions inside subqueries).
-    pub fn reachable_expressions(&self) -> Vec<bool> {
+    /// Marks relations reachable from the graph root, including subquery and command inputs.
+    pub fn reachable_relations(&self) -> Vec<bool> {
         let reachable_commands = self.reachable_commands();
-        let reachable_relations = self.reachable_relations();
+        self.reachable_relations_from(self.root, reachable_commands.as_slice())
+    }
+
+    /// Marks expressions reachable from the given reachable command and relation masks.
+    pub fn reachable_expressions_from(
+        &self,
+        reachable_commands: &[bool],
+        reachable_relations: &[bool],
+    ) -> Vec<bool> {
         let mut reachable_expressions = vec![false; self.expressions.len()];
         let mut stack = Vec::new();
         for (i, command) in self.commands.iter().enumerate() {
@@ -121,9 +137,20 @@ impl PlanGraph {
         reachable_expressions
     }
 
+    /// Marks expressions reachable from the reachable commands and relations (including pushed
+    /// filters, routing keys, and expressions inside subqueries).
+    pub fn reachable_expressions(&self) -> Vec<bool> {
+        let reachable_commands = self.reachable_commands();
+        let reachable_relations = self.reachable_relations();
+        self.reachable_expressions_from(
+            reachable_commands.as_slice(),
+            reachable_relations.as_slice(),
+        )
+    }
+
     /// Marks expressions reachable from reachable relations and from command expressions that
     /// participate in the unified analysis pipeline (excluding deferred-scope syntax fragments
-    /// such as static `InsertInto` partition values and `ReplaceOn` conditions).
+    /// such as static `Insert` partition values and `ReplaceOn` conditions).
     pub fn reachable_analyzed_expressions(&self) -> Vec<bool> {
         let reachable_commands = self.reachable_commands();
         let reachable_relations = self.reachable_relations();
@@ -161,17 +188,21 @@ impl PlanGraph {
         reachable_expressions
     }
 
-    /// Compacts the graph from its root, dropping unreachable commands, relations, and
-    /// expressions while preserving all reachable indices, schemas, resources, and contracts.
-    pub fn compact(&self) -> PlanResult<PlanGraph> {
+    /// Compacts the graph starting from an arbitrary `root`, extracting only its reachable
+    /// closure without cloning unreachable commands, relations, or expressions.
+    pub fn compact_from_root(&self, target_root: PlanRoot) -> PlanResult<PlanGraph> {
         if !self.is_valid_storage() {
             return Err(PlanError::InvalidStorage {
                 origin: Origin::none(),
             });
         }
-        let reachable_commands = self.reachable_commands();
-        let reachable_relations = self.reachable_relations();
-        let reachable_expressions = self.reachable_expressions();
+        let reachable_commands = self.reachable_commands_from(target_root);
+        let reachable_relations =
+            self.reachable_relations_from(target_root, reachable_commands.as_slice());
+        let reachable_expressions = self.reachable_expressions_from(
+            reachable_commands.as_slice(),
+            reachable_relations.as_slice(),
+        );
 
         let (relation_map, next_rel) = build_relation_index_map(reachable_relations.as_slice());
         let (expression_map, next_expr) =
@@ -198,7 +229,7 @@ impl PlanGraph {
             relation_map.as_slice(),
             expression_map.as_slice(),
         )?;
-        let root = match self.root {
+        let root = match target_root {
             PlanRoot::Relation(relation_id) => {
                 let mapped =
                     require_mapped_relation(relation_map.as_slice(), relation_id, Origin::none())?;
@@ -227,6 +258,12 @@ impl PlanGraph {
             next_attribute_id: self.next_attribute_id,
             next_site_id: self.next_site_id,
         })
+    }
+
+    /// Compacts the graph from its root, dropping unreachable commands, relations, and
+    /// expressions while preserving all reachable indices, schemas, resources, and contracts.
+    pub fn compact(&self) -> PlanResult<PlanGraph> {
+        self.compact_from_root(self.root)
     }
 
     /// Replaces each `(old_expr, new_expr)` pair across the entire graph while preserving strict

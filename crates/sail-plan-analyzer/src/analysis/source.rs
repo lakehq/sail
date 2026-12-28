@@ -7,22 +7,25 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression,
-    CommandEffect, CommandId, CommandKind, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionDefinition, FunctionId,
-    FunctionKey, FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField, GroupingSetExpr,
-    Hint, InListExpression, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LambdaExpression,
-    LambdaParam, LateralJoin, LikeExpression, Limit, Metadata, MetadataEntry, MonotonicId,
-    MultiAliasSyntax, NamedWindows, Origin, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope,
-    PlanRoot, Project, PushedFilter, Relation, RelationExtension, RelationId, RelationKind,
-    RelationSchema, Repartition, RepartitionKind, Sample, SampleFraction, Scan, ScanRead, Schema,
+    CatalogCommand, CommandEffects, CommandId, CommandKind, CommandResultContract, CreateTable,
+    CreateTableMode, DataType, DataTypeId, Deferred, Expression, ExpressionFragment, ExpressionId,
+    ExpressionKind, Field, Filter, FunctionCall, FunctionDefinition, FunctionId, FunctionKey,
+    FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField, GroupingSetExpr, Hint,
+    InListExpression, Insert, InsertMode, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
+    LambdaExpression, LambdaParam, LateralJoin, LikeExpression, Limit, Metadata, MetadataEntry,
+    MonotonicId, MultiAliasSyntax, NamedWindows, ObjectName, Origin, PartitionColumn,
+    PartitionSpec, PathTarget, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot,
+    Project, PushedFilter, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
+    Repartition, RepartitionKind, Sample, SampleFraction, Scan, ScanRead, Schema, SchemaBinding,
     SchemaPivot, SeededRandom, SelectItem, SetOperation, SiteId, SnapshotDefinition, SnapshotId,
     SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
     SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
-    SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail,
-    TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn,
-    UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn,
-    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
-    WithCtes, WithParameters, WithRelations,
+    SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableContents, TableDefinition,
+    TableFileFormat, TableSampleMethod, Tail, TimestampZone, TypedValue, UnionField, UnpivotSyntax,
+    UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value, ValueId, ValueReplacement, Values,
+    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
+    WindowItem, WindowRelation, WindowSpec, WithCtes, WithParameters, WithRelations, WriteCommand,
+    WriteExistencePolicy, WriteTarget,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -31,8 +34,10 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::dml::{
-    CommandExprRewriter, reachable_commands_with_expressions, rewrite_command_expressions,
+use crate::analysis::command::{
+    CommandExprRewriter, any_reachable_command_requires_target_before_scans,
+    reachable_commands_with_expressions, rewrite_command_expressions,
+    scan_allows_temp_view_schema_stub,
 };
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
@@ -44,6 +49,7 @@ pub enum PendingSourceItem {
         site: SiteId,
         syntax: SourceSyntax,
         selector: SnapshotSelector,
+        use_temp_view_schema_stub: bool,
     },
     LocalRelation {
         relation: RelationId,
@@ -86,6 +92,38 @@ pub struct ExternalViewDescription {
     pub view_identity: Option<SymbolId>,
 }
 
+/// One schema-only binding returned by host resolution for command-owned expressions.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ExternalSchemaBinding {
+    pub schema: Schema,
+    pub qualifier: Option<SymbolId>,
+    pub plan_id: Option<i64>,
+}
+
+/// Portable command-resolution rewrite applied inside the authoritative `PlanGraph` once
+/// catalog existence and destination resolution facts arrive.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum CommandResolutionAction {
+    Keep,
+    QualifyInsertTarget(Vec<SymbolId>),
+    RewriteInsertToCreateTable {
+        name: Vec<SymbolId>,
+        mode: CreateTableMode,
+        external: bool,
+        location: Option<SymbolId>,
+        file_format: Option<SymbolId>,
+    },
+    RewriteCreateTableToPathInsert {
+        format: SymbolId,
+        path: SymbolId,
+        mode: InsertMode,
+        existence: WriteExistencePolicy,
+    },
+    Skip,
+}
+
 /// Self-contained portable schema description for a local relation, extension, or command.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
@@ -93,8 +131,13 @@ pub struct ExternalSchemaDescription {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
     pub schema: Schema,
-    pub expression_target_schema: Option<Schema>,
-    pub effect: CommandEffect,
+    pub result: Option<CommandResultContract>,
+    pub schema_bindings: Vec<ExternalSchemaBinding>,
+    pub insert_defaults: Option<Vec<Option<ExpressionFragment>>>,
+    pub action: CommandResolutionAction,
+    pub effects: CommandEffects,
+    pub skipped: bool,
+    pub executable_inputs: Option<Vec<RelationId>>,
     pub requires_driver_handle: bool,
 }
 
@@ -162,46 +205,6 @@ fn rewrite_commands_for_views(
         i += 1;
     }
     Ok(())
-}
-
-fn is_alter_table_add_check_if_exists(graph: &PlanGraph, command_id: CommandId) -> bool {
-    match graph.command(command_id) {
-        Some(c) => matches!(
-            &c.kind,
-            CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
-                if_exists: true,
-                operation: sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint { .. },
-                ..
-            })
-        ),
-        None => false,
-    }
-}
-
-fn maybe_build_noop_true_expr(
-    graph: &mut PlanGraph,
-    command_id: CommandId,
-    target_missing: bool,
-) -> PlanResult<Option<ExpressionId>> {
-    if !target_missing {
-        return Ok(None);
-    }
-    if !is_alter_table_add_check_if_exists(graph, command_id) {
-        return Ok(None);
-    }
-    let bool_type = graph.add_data_type(DataType::Boolean)?;
-    let true_val = graph.add_value(Value::Boolean(true))?;
-    let lit_sym = graph.intern_symbol("true")?;
-    let expr_id = graph.add_expression(Expression {
-        kind: ExpressionKind::Literal(TypedValue {
-            data_type: bool_type,
-            value: Some(true_val),
-        }),
-        field: Deferred::Ready(Field::new(lit_sym, bool_type, false)),
-        properties: Deferred::Ready(sail_plan_core::graph::ExpressionProperties::pure_total()),
-        origin: Origin::none(),
-    })?;
-    Ok(Some(expr_id))
 }
 
 /// Counts the exact number of `SiteId` values allocated when importing `fragment` via
@@ -289,16 +292,8 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
             origin: Origin::none(),
         });
     }
-    let reachable = graph.reachable_relations();
+    let defer_scans = any_reachable_command_requires_target_before_scans(graph);
     let mut pending = Vec::new();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len()
-            && reachable[i]
-            && let Some(item) = pending_source_from_relation(RelationId(i as u32), relation)
-        {
-            pending.push(item);
-        }
-    }
     let reachable_commands = graph.reachable_commands();
     for (i, command) in graph.commands().iter().enumerate() {
         if i < reachable_commands.len()
@@ -312,10 +307,26 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
             });
         }
     }
+    if defer_scans && !pending.is_empty() {
+        return Ok(pending);
+    }
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len()
+            && reachable[i]
+            && let Some(item) = pending_source_from_relation(graph, RelationId(i as u32), relation)
+        {
+            pending.push(item);
+        }
+    }
     Ok(pending)
 }
 
-fn pending_source_from_relation(id: RelationId, relation: &Relation) -> Option<PendingSourceItem> {
+fn pending_source_from_relation(
+    graph: &PlanGraph,
+    id: RelationId,
+    relation: &Relation,
+) -> Option<PendingSourceItem> {
     match &relation.kind {
         RelationKind::Scan(scan) => {
             let Deferred::Pending(syntax) = &scan.source else {
@@ -325,11 +336,13 @@ fn pending_source_from_relation(id: RelationId, relation: &Relation) -> Option<P
                 Deferred::Pending(selector) => selector.clone(),
                 Deferred::Ready(_) => SnapshotSelector::Latest,
             };
+            let use_temp_view_schema_stub = scan_allows_temp_view_schema_stub(graph, scan.site);
             Some(PendingSourceItem::Scan {
                 relation: id,
                 site: scan.site,
                 syntax: syntax.clone(),
                 selector,
+                use_temp_view_schema_stub,
             })
         }
         RelationKind::LocalRelation(local) => {
@@ -479,59 +492,66 @@ fn import_resolved_source(
                         kind,
                         payload_id: 0,
                         inputs: Vec::new(),
-                        effect: description.effect,
+                        effect: description.effects,
                     });
                 }
                 relation.schema = Deferred::Ready(relation_schema);
                 Ok(())
             } else if let Some(command_id) = entry.command {
-                let (target_rel_schema, target_missing) =
-                    match &description.expression_target_schema {
-                        Some(target_schema) => {
-                            let symbol_map = remap_symbol_table(graph, &description.symbols)?;
-                            let type_map = remap_data_type_table(
-                                graph,
-                                description.data_types.as_slice(),
-                                symbol_map.as_slice(),
-                            )?;
-                            let remapped_target = remap_schema(
-                                target_schema,
-                                symbol_map.as_slice(),
-                                type_map.as_slice(),
-                            )?;
-                            let attributes =
-                                graph.allocate_attributes(remapped_target.fields.as_slice())?;
-                            (
-                                Some(RelationSchema {
-                                    attributes,
-                                    metadata: remapped_target.metadata,
-                                }),
-                                false,
-                            )
-                        }
-                        None => (None, true),
-                    };
-                let noop_true_expr = maybe_build_noop_true_expr(graph, command_id, target_missing)?;
+                let needs_symbol_map = !description.schema_bindings.is_empty()
+                    || !matches!(
+                        description.action,
+                        CommandResolutionAction::Keep | CommandResolutionAction::Skip
+                    );
+                let symbol_map = if needs_symbol_map {
+                    remap_symbol_table(graph, &description.symbols)?
+                } else {
+                    Vec::new()
+                };
+                let bindings = if !description.schema_bindings.is_empty() {
+                    let type_map = remap_data_type_table(
+                        graph,
+                        description.data_types.as_slice(),
+                        symbol_map.as_slice(),
+                    )?;
+                    import_external_schema_bindings(
+                        graph,
+                        description.schema_bindings.as_slice(),
+                        symbol_map.as_slice(),
+                        type_map.as_slice(),
+                    )?
+                } else {
+                    Vec::new()
+                };
+                apply_command_resolution_action(
+                    graph,
+                    command_id,
+                    &description.action,
+                    symbol_map.as_slice(),
+                )?;
                 let Some(command) = graph.command_mut(command_id) else {
                     return Err(PlanError::InvalidResponse {
                         origin: Origin::none(),
                     });
                 };
                 command.schema = Deferred::Ready(schema);
-                command.expression_target_schema = target_rel_schema;
-                command.effect = Deferred::Ready(description.effect);
+                if let Some(result) = description.result {
+                    command.result = Deferred::Ready(result);
+                }
+                command.schema_bindings = bindings;
+                command.effects = Deferred::Ready(description.effects);
+                command.skipped = description.skipped
+                    || matches!(description.action, CommandResolutionAction::Skip);
+                if let Some(exec_inputs) = &description.executable_inputs {
+                    command.executable_inputs = Deferred::Ready(exec_inputs.clone());
+                }
                 command.requires_driver_handle = description.requires_driver_handle;
-                if let Some(true_expr) = noop_true_expr
-                    && let CommandKind::Catalog(sail_plan_core::graph::CatalogCommand::AlterTable {
-                        operation:
-                            sail_plan_core::graph::AlterTableOpCmd::AddCheckConstraint {
-                                expression,
-                                ..
-                            },
-                        ..
-                    }) = &mut command.kind
-                {
-                    *expression = true_expr;
+                if let Some(slot_defaults) = &description.insert_defaults {
+                    crate::analysis::command::apply_insert_default_fragments(
+                        graph,
+                        command_id,
+                        slot_defaults.as_slice(),
+                    )?;
                 }
                 Ok(())
             } else {
@@ -539,6 +559,175 @@ fn import_resolved_source(
                     origin: Origin::none(),
                 })
             }
+        }
+    }
+}
+
+fn import_external_schema_bindings(
+    graph: &mut PlanGraph,
+    ext_bindings: &[ExternalSchemaBinding],
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<SchemaBinding>> {
+    let mut bindings = Vec::with_capacity(ext_bindings.len());
+    let mut bi = 0usize;
+    while bi < ext_bindings.len() {
+        let ext_binding = &ext_bindings[bi];
+        let remapped_schema = remap_schema(&ext_binding.schema, symbol_map, type_map)?;
+        let attributes = graph.allocate_attributes(remapped_schema.fields.as_slice())?;
+        let qualifier = match ext_binding.qualifier {
+            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+            None => None,
+        };
+        bindings.push(SchemaBinding {
+            schema: RelationSchema {
+                attributes,
+                metadata: remapped_schema.metadata,
+            },
+            qualifier,
+            plan_id: ext_binding.plan_id,
+        });
+        bi += 1;
+    }
+    Ok(bindings)
+}
+
+fn remap_symbol_slice(syms: &[SymbolId], symbol_map: &[SymbolId]) -> PlanResult<Vec<SymbolId>> {
+    let mut out = Vec::with_capacity(syms.len());
+    let mut i = 0usize;
+    while i < syms.len() {
+        out.push(require_mapped_symbol(syms[i], symbol_map)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn apply_command_resolution_action(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    action: &CommandResolutionAction,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    match action {
+        CommandResolutionAction::Keep | CommandResolutionAction::Skip => Ok(()),
+        CommandResolutionAction::QualifyInsertTarget(name_syms) => {
+            let mapped = remap_symbol_slice(name_syms.as_slice(), symbol_map)?;
+            if let Some(cmd) = graph.command_mut(command_id)
+                && let CommandKind::Write(WriteCommand::Insert(insert)) = &mut cmd.kind
+            {
+                insert.target = WriteTarget::Table(ObjectName::new(mapped));
+            }
+            Ok(())
+        }
+        CommandResolutionAction::RewriteInsertToCreateTable {
+            name,
+            mode,
+            external,
+            location,
+            file_format,
+        } => {
+            let mapped_name = remap_symbol_slice(name.as_slice(), symbol_map)?;
+            let mapped_loc = match location {
+                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
+                None => None,
+            };
+            let mapped_fmt = match file_format {
+                Some(sym) => Some(TableFileFormat::General {
+                    format: require_mapped_symbol(*sym, symbol_map)?,
+                }),
+                None => None,
+            };
+            let Some(cmd) = graph.command_mut(command_id) else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            if let CommandKind::Write(WriteCommand::Insert(insert)) = &cmd.kind {
+                let mut partition_by =
+                    Vec::with_capacity(insert.input.options.partitioning_columns.len());
+                let mut i = 0usize;
+                while i < insert.input.options.partitioning_columns.len() {
+                    partition_by.push(PartitionColumn::Transform(
+                        insert.input.options.partitioning_columns[i].clone(),
+                    ));
+                    i += 1;
+                }
+                let cluster_by = if insert.input.options.clustering_columns.is_empty() {
+                    None
+                } else {
+                    let mut cols =
+                        Vec::with_capacity(insert.input.options.clustering_columns.len());
+                    let mut ci = 0usize;
+                    while ci < insert.input.options.clustering_columns.len() {
+                        cols.push(sail_plan_core::graph::ColumnPath::new(vec![
+                            insert.input.options.clustering_columns[ci],
+                        ]));
+                        ci += 1;
+                    }
+                    Some(cols)
+                };
+                let definition = TableDefinition {
+                    external: *external,
+                    columns: Vec::new(),
+                    comment: None,
+                    constraints: Vec::new(),
+                    location: mapped_loc,
+                    file_format: mapped_fmt,
+                    row_format: None,
+                    partition_by,
+                    sort_by: insert.input.options.sort_columns.clone(),
+                    bucket_by: insert.input.options.bucket_by.clone(),
+                    cluster_by,
+                    options: insert.input.options.options.clone(),
+                    properties: insert.input.options.table_properties.clone(),
+                };
+                let contents = TableContents::Query(insert.input.clone());
+                cmd.kind = CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+                    name: ObjectName::new(mapped_name),
+                    definition,
+                    mode: *mode,
+                    contents,
+                    empty_result: true,
+                    allow_format_path_write: false,
+                }));
+            }
+            Ok(())
+        }
+        CommandResolutionAction::RewriteCreateTableToPathInsert {
+            format,
+            path,
+            mode,
+            existence,
+        } => {
+            let mapped_fmt = require_mapped_symbol(*format, symbol_map)?;
+            let mapped_path = require_mapped_symbol(*path, symbol_map)?;
+            let Some(cmd) = graph.command_mut(command_id) else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            if let CommandKind::Catalog(CatalogCommand::CreateTable(create)) = &cmd.kind
+                && let TableContents::Query(input) = &create.contents
+            {
+                let target = WriteTarget::Path(PathTarget {
+                    location: Some(mapped_path),
+                    provider: Some(mapped_fmt),
+                    local: false,
+                    file_format: Some(TableFileFormat::General { format: mapped_fmt }),
+                    row_format: None,
+                    is_directory_insert: false,
+                });
+                cmd.kind = CommandKind::Write(WriteCommand::Insert(Insert {
+                    target,
+                    input: input.clone(),
+                    mode: mode.clone(),
+                    partition: PartitionSpec::default(),
+                    existence: *existence,
+                    is_sql_insert: false,
+                    resolve_format_path: false,
+                }));
+            }
+            Ok(())
         }
     }
 }
@@ -679,8 +868,8 @@ impl CommandExprRewriter for RemapViewCommandExprRewriter<'_> {
         graph: &mut PlanGraph,
         _command_id: CommandId,
         expr: ExpressionId,
-        _scope: sail_plan_core::graph::CommandExprScope,
-        _allow_default: bool,
+        _scope: &sail_plan_core::graph::ExpressionScope,
+        _context: sail_plan_core::graph::ExpressionUseContext,
     ) -> PlanResult<ExpressionId> {
         remap_view_subquery_expr(graph, expr, self.mapped_rels)
     }

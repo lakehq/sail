@@ -36,7 +36,7 @@ aeneas-args = ["-emit-json"]
 backend = "lean"
 package = "sail-plan-analyzer"
 include = [
-  "sail_plan_analyzer::analysis::dml",
+  "sail_plan_analyzer::analysis::command",
   "sail_plan_analyzer::analysis::helpers",
   "sail_plan_analyzer::analysis::source",
   "sail_plan_analyzer::analysis::pivot",
@@ -72,7 +72,7 @@ charon-args = [
   "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
-  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::command::_",
   "--opaque=sail_plan_analyzer::analysis::helpers::_",
   "--opaque=sail_plan_analyzer::analysis::source::_",
 ]
@@ -98,7 +98,7 @@ charon-args = [
   "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
-  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::command::_",
   "--opaque=sail_plan_analyzer::analysis::helpers::_",
 ]
 aeneas-args = [
@@ -123,7 +123,7 @@ charon-args = [
   "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
-  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::command::_",
   "--opaque=sail_plan_analyzer::analysis::helpers::_",
 ]
 aeneas-args = [
@@ -148,7 +148,7 @@ charon-args = [
   "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
-  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::command::_",
   "--opaque=sail_plan_analyzer::analysis::helpers::_",
 ]
 aeneas-args = [

@@ -7,15 +7,15 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, BinaryOperator, CallArgument, CaseExpression, CastExpression,
-    CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Empty,
-    Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax,
-    Generate, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind,
-    LateralJoin, Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation,
-    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, ResolvedPivotData,
-    ResolvedPivotValue, Sample, Schema, SelectItem, SetOperation, Sort, SortOrderExpr,
-    SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail, TemporalLiteralKind,
-    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value,
-    Values, WildcardOptions, WindowItem, WindowRelation,
+    CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Empty, Expression,
+    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate,
+    GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin,
+    Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation, RelationExtension,
+    RelationId, RelationKind, Repartition, RepartitionKind, ResolvedPivotData, ResolvedPivotValue,
+    Sample, Schema, SelectItem, SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId,
+    SymbolTable, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
+    UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value, Values, WildcardOptions, WindowItem,
+    WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, ExpressionVisitor, RelationRewriter, WalkControl,
@@ -24,9 +24,9 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::dml::{
-    CommandExprRewriter, command_dml_relations, command_primary_input,
-    reachable_commands_with_expressions, rewrite_command_expressions,
+use crate::analysis::command::{
+    CommandExprRewriter, command_primary_input, reachable_commands_with_expressions,
+    rewrite_command_expressions,
 };
 use crate::analysis::helpers::{
     rebuild_expression_with_mapped_children, remap_mapped_opt_expr, remap_mapped_sort_orders,
@@ -79,13 +79,8 @@ fn desugar_commands(
     let mut i = 0usize;
     while i < cmd_ids.len() {
         let cmd_id = cmd_ids[i];
-        let (target_scope, source_scope, combined_scope) =
-            build_command_desugar_scopes(graph, rewriter, cmd_id)?;
         let mut cmd_rewriter = DesugarCommandExprRewriter {
             rel_rewriter: rewriter,
-            target_scope,
-            source_scope,
-            combined_scope,
         };
         rewrite_command_expressions(graph, cmd_id, &mut cmd_rewriter)?;
         i += 1;
@@ -93,21 +88,32 @@ fn desugar_commands(
     Ok(())
 }
 
-fn scope_info_from_relation_schema(
-    schema: &sail_plan_core::graph::RelationSchema,
-    qualifier: Vec<SymbolId>,
+fn scope_info_from_schema_binding(
+    binding: &sail_plan_core::graph::SchemaBinding,
+    alias_override: Option<SymbolId>,
 ) -> ScopeInfo {
-    let mut columns = Vec::with_capacity(schema.attributes.len());
-    for attr in &schema.attributes {
+    let qualifier = match alias_override.or(binding.qualifier) {
+        Some(q) => vec![q],
+        None => Vec::new(),
+    };
+    let plan_ids = match binding.plan_id {
+        Some(pid) => vec![pid],
+        None => Vec::new(),
+    };
+    let mut columns = Vec::with_capacity(binding.schema.attributes.len());
+    let mut i = 0usize;
+    while i < binding.schema.attributes.len() {
+        let attr = &binding.schema.attributes[i];
         columns.push(ScopedColumn {
             name: attr.field.name,
             qualifier: qualifier.clone(),
-            plan_ids: Vec::new(),
+            plan_ids: plan_ids.clone(),
             data_type: Some(attr.field.data_type),
             hidden_metadata: false,
             hidden_using_key: false,
             origin: None,
         });
+        i += 1;
     }
     ScopeInfo {
         columns,
@@ -115,45 +121,45 @@ fn scope_info_from_relation_schema(
     }
 }
 
-fn build_command_desugar_scopes(
+fn resolve_scope_input_info(
     graph: &PlanGraph,
-    rewriter: &DesugarPlanRelationRewriter,
-    cmd_id: sail_plan_core::graph::CommandId,
-) -> PlanResult<(ScopeInfo, Option<ScopeInfo>, ScopeInfo)> {
-    if let Some((orig_target, orig_source)) = command_dml_relations(graph, cmd_id) {
-        let target_scope =
-            require_scope(rewriter.scopes.as_slice(), orig_target, Origin::none())?.clone();
-        let source_scope = match orig_source {
-            Some(src) => {
-                Some(require_scope(rewriter.scopes.as_slice(), src, Origin::none())?.clone())
+    scopes: &[Option<ScopeInfo>],
+    command_id: sail_plan_core::graph::CommandId,
+    input: sail_plan_core::graph::ScopeInput,
+) -> PlanResult<ScopeInfo> {
+    match input {
+        sail_plan_core::graph::ScopeInput::Relation(rel_id) => {
+            Ok(require_scope(scopes, rel_id, Origin::none())?.clone())
+        }
+        sail_plan_core::graph::ScopeInput::Schema { index, alias } => {
+            if let Some(binding) = graph.command_schema_binding(command_id, index) {
+                return Ok(scope_info_from_schema_binding(binding, alias));
             }
-            None => None,
-        };
-        let combined_scope = match &source_scope {
-            Some(src) => combine_scopes(&target_scope, src),
-            None => target_scope.clone(),
-        };
-        return Ok((target_scope, source_scope, combined_scope));
-    }
-    let input_scope = match command_primary_input(graph, cmd_id) {
-        Some(inp) => Some(require_scope(rewriter.scopes.as_slice(), inp, Origin::none())?.clone()),
-        None => None,
-    };
-    let target_scope = match graph.command_expression_target_schema(cmd_id) {
-        Some(target_schema) => scope_info_from_relation_schema(&target_schema, Vec::new()),
-        None => match &input_scope {
-            Some(s) => s.clone(),
-            None => ScopeInfo {
+            if let Some(primary) = command_primary_input(graph, command_id) {
+                return Ok(require_scope(scopes, primary, Origin::none())?.clone());
+            }
+            Ok(ScopeInfo {
                 columns: Vec::new(),
                 transparent_parent: None,
-            },
-        },
-    };
-    let combined_scope = match &input_scope {
-        Some(src) => combine_scopes(&target_scope, src),
-        None => target_scope.clone(),
-    };
-    Ok((target_scope, input_scope, combined_scope))
+            })
+        }
+    }
+}
+
+fn append_remaining_scopes(
+    graph: &PlanGraph,
+    scopes: &[Option<ScopeInfo>],
+    command_id: sail_plan_core::graph::CommandId,
+    inputs: &[sail_plan_core::graph::ScopeInput],
+    mut combined: ScopeInfo,
+) -> PlanResult<ScopeInfo> {
+    let mut i = 2usize;
+    while i < inputs.len() {
+        let next = resolve_scope_input_info(graph, scopes, command_id, inputs[i])?;
+        combined = combine_scopes(&combined, &next);
+        i += 1;
+    }
+    Ok(combined)
 }
 
 fn combine_scopes(target: &ScopeInfo, source: &ScopeInfo) -> ScopeInfo {
@@ -172,9 +178,6 @@ fn combine_scopes(target: &ScopeInfo, source: &ScopeInfo) -> ScopeInfo {
 
 struct DesugarCommandExprRewriter<'a> {
     rel_rewriter: &'a DesugarPlanRelationRewriter,
-    target_scope: ScopeInfo,
-    source_scope: Option<ScopeInfo>,
-    combined_scope: ScopeInfo,
 }
 
 fn scope_has_any_plan_ids(scope: &ScopeInfo) -> bool {
@@ -230,122 +233,84 @@ fn scope_contains_visible_column(
     false
 }
 
-fn inspect_spark_connect_merge_expr(
-    graph: &PlanGraph,
-    expr_id: ExpressionId,
-    target_scope: &ScopeInfo,
-    source_scope: &ScopeInfo,
-    target_len: u32,
-    case_sensitive: bool,
-    stack: &mut Vec<ExpressionId>,
-) -> Option<usize> {
-    let expr = graph.expression(expr_id)?;
-    match &expr.kind {
-        ExpressionKind::Lambda(_) => None,
-        ExpressionKind::Column(ColumnReference::Unresolved(u))
-            if u.qualifier.is_empty()
-                && u.plan_id.is_none()
-                && !u.is_metadata_column
-                && u.resolved_index.is_none() =>
-        {
-            if let Some(t_idx) = find_unique_column_index_in_scope(
-                graph.symbols(),
-                target_scope,
-                u.name,
-                case_sensitive,
-            ) {
-                Some(t_idx as usize)
-            } else if !scope_contains_visible_column(
-                graph.symbols(),
-                target_scope,
-                u.name,
-                case_sensitive,
-            ) {
-                #[expect(clippy::manual_map)]
-                match find_unique_column_index_in_scope(
-                    graph.symbols(),
-                    source_scope,
-                    u.name,
-                    case_sensitive,
-                ) {
-                    Some(s_idx) => Some((target_len + s_idx) as usize),
-                    None => None,
-                }
-            } else {
-                None
-            }
-        }
-        _ => {
-            expr.push_children(stack);
-            None
-        }
-    }
-}
-
-fn set_unresolved_column_index(graph: &mut PlanGraph, expr_id: ExpressionId, slot_idx: usize) {
-    if let Some(expr_mut) = graph.expression_mut(expr_id)
-        && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &mut expr_mut.kind
-    {
-        u.resolved_index = Some(slot_idx);
-    }
-}
-
-fn disambiguate_spark_connect_merge_columns(
+fn disambiguate_spark_connect_merge_columns_functional(
     graph: &mut PlanGraph,
     root: ExpressionId,
     target_scope: &ScopeInfo,
-    source_scope_opt: &Option<ScopeInfo>,
+    source_scope: &ScopeInfo,
     case_sensitive: bool,
-) {
-    let Some(source_scope) = source_scope_opt else {
-        return;
-    };
+) -> PlanResult<ExpressionId> {
     if scope_has_any_plan_ids(target_scope) || !scope_has_any_plan_ids(source_scope) {
-        return;
+        return Ok(root);
     }
-    let expr_count = graph.expressions().len();
-    let mut visited = vec![false; expr_count];
-    let mut stack = vec![root];
     let target_len = target_scope.columns.len() as u32;
-    while let Some(expr_id) = stack.pop() {
-        let idx = expr_id.0 as usize;
-        if idx < visited.len() && !visited[idx] {
-            visited[idx] = true;
-            if let Some(slot_idx) = inspect_spark_connect_merge_expr(
-                graph,
-                expr_id,
-                target_scope,
-                source_scope,
-                target_len,
-                case_sensitive,
-                &mut stack,
-            ) {
-                set_unresolved_column_index(graph, expr_id, slot_idx);
-            }
-        }
-    }
+    let mut rewriter = MergeUnqualifiedDisambiguator {
+        target_scope,
+        source_scope,
+        target_len,
+        case_sensitive,
+    };
+    rewrite_expression(graph, root, false, &mut rewriter)
 }
 
-fn build_target_and_input_scope(
-    graph: &PlanGraph,
-    command_id: sail_plan_core::graph::CommandId,
-    target_alias: Option<SymbolId>,
-    default_target: &ScopeInfo,
-    source_scope: &Option<ScopeInfo>,
-) -> ScopeInfo {
-    let target_scope = if let Some(alias) = target_alias {
-        if let Some(schema) = graph.command_expression_target_schema(command_id) {
-            scope_info_from_relation_schema(&schema, vec![alias])
-        } else {
-            default_target.clone()
+struct MergeUnqualifiedDisambiguator<'a> {
+    target_scope: &'a ScopeInfo,
+    source_scope: &'a ScopeInfo,
+    target_len: u32,
+    case_sensitive: bool,
+}
+
+impl ExpressionRewriter for MergeUnqualifiedDisambiguator<'_> {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(mut u))
+                if u.qualifier.is_empty()
+                    && u.plan_id.is_none()
+                    && !u.is_metadata_column
+                    && u.resolved_index.is_none() =>
+            {
+                let slot_opt = if let Some(t_idx) = find_unique_column_index_in_scope(
+                    graph.symbols(),
+                    self.target_scope,
+                    u.name,
+                    self.case_sensitive,
+                ) {
+                    Some(t_idx as usize)
+                } else if !scope_contains_visible_column(
+                    graph.symbols(),
+                    self.target_scope,
+                    u.name,
+                    self.case_sensitive,
+                ) {
+                    find_unique_column_index_in_scope(
+                        graph.symbols(),
+                        self.source_scope,
+                        u.name,
+                        self.case_sensitive,
+                    )
+                    .map(|s_idx| (self.target_len + s_idx) as usize)
+                } else {
+                    None
+                };
+                if let Some(slot_idx) = slot_opt {
+                    u.resolved_index = Some(slot_idx);
+                    return graph.add_expression(Expression::new(
+                        ExpressionKind::Column(ColumnReference::Unresolved(u)),
+                        origin,
+                    ));
+                }
+                Ok(id)
+            }
+            ExpressionKind::Lambda(_) => Ok(id),
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
         }
-    } else {
-        default_target.clone()
-    };
-    if let Some(src) = source_scope {
-        combine_scopes(&target_scope, src)
-    } else {
-        target_scope
     }
 }
 
@@ -355,55 +320,44 @@ impl DesugarCommandExprRewriter<'_> {
         graph: &mut PlanGraph,
         command_id: sail_plan_core::graph::CommandId,
         expr: ExpressionId,
-        scope: sail_plan_core::graph::CommandExprScope,
+        scope: &sail_plan_core::graph::ExpressionScope,
     ) -> PlanResult<ExpressionId> {
-        match scope {
-            sail_plan_core::graph::CommandExprScope::Scalar => {
-                let empty_scope = ScopeInfo {
-                    columns: Vec::new(),
-                    transparent_parent: None,
-                };
-                self.rel_rewriter
-                    .desugar_expression(graph, expr, &empty_scope)
-            }
-            sail_plan_core::graph::CommandExprScope::TargetTable => self
+        let scopes = self.rel_rewriter.scopes.as_slice();
+        if scope.inputs.is_empty() {
+            let empty_scope = ScopeInfo {
+                columns: Vec::new(),
+                transparent_parent: None,
+            };
+            return self
                 .rel_rewriter
-                .desugar_expression(graph, expr, &self.target_scope),
-            sail_plan_core::graph::CommandExprScope::TargetAndInput { target_alias } => {
-                let combined = build_target_and_input_scope(
-                    graph,
-                    command_id,
-                    target_alias,
-                    &self.target_scope,
-                    &self.source_scope,
-                );
-                self.rel_rewriter.desugar_expression(graph, expr, &combined)
-            }
-            sail_plan_core::graph::CommandExprScope::Dml(dml_scope) => match dml_scope {
-                DmlExprScope::Target => {
-                    self.rel_rewriter
-                        .desugar_expression(graph, expr, &self.target_scope)
-                }
-                DmlExprScope::Source => {
-                    if let Some(src) = &self.source_scope {
-                        return self.rel_rewriter.desugar_expression(graph, expr, src);
-                    }
-                    self.rel_rewriter
-                        .desugar_expression(graph, expr, &self.target_scope)
-                }
-                DmlExprScope::TargetAndSource => {
-                    disambiguate_spark_connect_merge_columns(
-                        graph,
-                        expr,
-                        &self.target_scope,
-                        &self.source_scope,
-                        self.rel_rewriter.case_sensitive,
-                    );
-                    self.rel_rewriter
-                        .desugar_expression(graph, expr, &self.combined_scope)
-                }
-            },
+                .desugar_expression(graph, expr, &empty_scope);
         }
+        if scope.inputs.len() == 1 {
+            let single = resolve_scope_input_info(graph, scopes, command_id, scope.inputs[0])?;
+            return self.rel_rewriter.desugar_expression(graph, expr, &single);
+        }
+        let first = resolve_scope_input_info(graph, scopes, command_id, scope.inputs[0])?;
+        let second = resolve_scope_input_info(graph, scopes, command_id, scope.inputs[1])?;
+        let effective_expr = if scope.inputs.len() == 2 {
+            disambiguate_spark_connect_merge_columns_functional(
+                graph,
+                expr,
+                &first,
+                &second,
+                self.rel_rewriter.case_sensitive,
+            )?
+        } else {
+            expr
+        };
+        let combined = append_remaining_scopes(
+            graph,
+            scopes,
+            command_id,
+            scope.inputs.as_slice(),
+            combine_scopes(&first, &second),
+        )?;
+        self.rel_rewriter
+            .desugar_expression(graph, effective_expr, &combined)
     }
 }
 
@@ -413,8 +367,8 @@ impl CommandExprRewriter for DesugarCommandExprRewriter<'_> {
         graph: &mut PlanGraph,
         command_id: sail_plan_core::graph::CommandId,
         expr: ExpressionId,
-        scope: sail_plan_core::graph::CommandExprScope,
-        _allow_default: bool,
+        scope: &sail_plan_core::graph::ExpressionScope,
+        _context: sail_plan_core::graph::ExpressionUseContext,
     ) -> PlanResult<ExpressionId> {
         self.rewrite_for_scope(graph, command_id, expr, scope)
     }

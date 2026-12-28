@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sail_plan_backend::arrow::require_symbol;
+use sail_plan_backend::arrow::{require_symbol, schema_from_arrow};
 use sail_plan_backend::datafusion::compute_plan_output_schema;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::{
@@ -10,11 +10,12 @@ use sail_plan_backend::registry::{
     parse_leased_function_id,
 };
 use sail_plan_core::graph::{
-    AlterTableOpCmd, CallArgument, CatalogCommand, CommandId, CommandKind, DataType, Deferred,
-    DmlCommand, ExplainModeCmd, Expression, ExpressionFragment, ExpressionId, ExpressionKind,
-    FunctionSyntax, InsertModeCmd, Origin, PlanContext, PlanGraph, PlanRoot, RelationId,
-    RelationKind, SaveTypeCmd, TableSaveMethodCmd, TimeUnit, TimestampZone, TypedValue, Value,
-    WriteCommand, WriteToModeCmd,
+    CallArgument, Command, CommandEffects, CommandId, CommandKind, CommandResultContract, DataType,
+    Deferred, DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, ExplainMode,
+    Expression, ExpressionFragment, ExpressionId, ExpressionKind, ExpressionScope,
+    ExpressionUseContext, FunctionSyntax, Origin, PlanContext, PlanGraph, PlanRoot, RelationId,
+    RelationKind, RelationSchema, Schema, SchemaBinding, SymbolTable, TimeUnit, TimestampZone,
+    TypedValue, Value,
 };
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
@@ -38,6 +39,7 @@ pub struct PlanningMetrics {
     pub pivot_requests: usize,
     pub function_bind_requests: usize,
     pub scan_read_requests: usize,
+    pub command_prepare_requests: usize,
 }
 
 /// Observation options controlling which read-only graph snapshots are captured during
@@ -50,20 +52,20 @@ pub struct ExplainObservationOptions {
 }
 
 impl ExplainObservationOptions {
-    pub fn for_mode(mode: ExplainModeCmd) -> Self {
+    pub fn for_mode(mode: ExplainMode) -> Self {
         match mode {
-            ExplainModeCmd::Unspecified | ExplainModeCmd::Simple | ExplainModeCmd::Codegen => {
+            ExplainMode::Unspecified | ExplainMode::Simple | ExplainMode::Codegen => {
                 Self::default()
             }
-            ExplainModeCmd::Extended
-            | ExplainModeCmd::Cost
-            | ExplainModeCmd::Formatted
-            | ExplainModeCmd::Analyze => Self {
+            ExplainMode::Extended
+            | ExplainMode::Cost
+            | ExplainMode::Formatted
+            | ExplainMode::Analyze => Self {
                 capture_input: false,
                 capture_analyzed: true,
                 record_steps: false,
             },
-            ExplainModeCmd::Verbose => Self {
+            ExplainMode::Verbose => Self {
                 capture_input: true,
                 capture_analyzed: true,
                 record_steps: true,
@@ -128,15 +130,327 @@ impl CompiledPlan {
     }
 }
 
-pub(crate) fn explain_root_mode(graph: &PlanGraph) -> Option<(ExplainModeCmd, PlanRoot)> {
+/// Schema-only binding input for standalone expression analysis through `analyze_expressions`.
+pub struct ExpressionSchemaBinding<'a> {
+    pub schema: &'a arrow_schema::Schema,
+    pub qualifier: Option<&'a str>,
+    pub plan_id: Option<i64>,
+}
+
+/// One expression item submitted to `analyze_expressions`.
+pub struct ExpressionAnalysisItem<'a> {
+    pub fragment: &'a ExpressionFragment,
+    pub root_index: usize,
+    pub scope: ExpressionScope,
+    pub context: ExpressionUseContext,
+    pub role: DynamicExpressionRole,
+    pub required: bool,
+}
+
+/// Analyzed expression batch returned by `analyze_expressions`, preserving the analyzed graph,
+/// allocated schema bindings, and per-item outcomes in submission order.
+pub struct AnalyzedExpressionBatch {
+    pub analyzed: AnalyzedPlan,
+    pub command_id: CommandId,
+    pub expressions: Vec<(ExpressionId, DynamicExpressionStatus)>,
+}
+
+impl AnalyzedExpressionBatch {
+    pub fn graph(&self) -> &PlanGraph {
+        self.analyzed.graph()
+    }
+
+    pub fn schema_binding(&self, index: u32) -> Option<&SchemaBinding> {
+        self.analyzed
+            .graph()
+            .command_schema_binding(self.command_id, index)
+    }
+}
+
+/// Convenience API for standalone command expression analysis backed by the shared unified
+/// scheduler (`ScheduleMode::Analyze`) using schema-only bindings and dynamic expressions
+/// directly inside `op`, with no temporary compilation or synthetic scan relations.
+pub async fn analyze_expressions(
+    op: &mut PlanningOperation,
+    bindings: &[ExpressionSchemaBinding<'_>],
+    items: &[ExpressionAnalysisItem<'_>],
+) -> PlanServiceResult<AnalyzedExpressionBatch> {
+    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let mut schema_bindings = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let rel_schema = intern_arrow_schema_binding(&mut graph, binding.schema)?;
+        let qualifier = binding
+            .qualifier
+            .map(|q| graph.intern_symbol(q).map_err(PlanBackendError::from))
+            .transpose()?;
+        schema_bindings.push(SchemaBinding {
+            schema: rel_schema,
+            qualifier,
+            plan_id: binding.plan_id,
+        });
+    }
+
+    // Import each distinct fragment pointer once when contiguous items share a multi-root fragment,
+    // while still preserving per-use dynamic expression slots in submission order.
+    let mut dynamic_expressions = Vec::with_capacity(items.len());
+    let mut last_ptr: Option<usize> = None;
+    let mut last_imported: Vec<ExpressionId> = Vec::new();
+    for item in items {
+        let ptr = item.fragment as *const ExpressionFragment as usize;
+        if last_ptr != Some(ptr) {
+            last_imported = graph
+                .import_expression_fragment(item.fragment, &[], None)
+                .map_err(PlanBackendError::from)?;
+            last_ptr = Some(ptr);
+        }
+        let Some(&expr_id) = last_imported.get(item.root_index) else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "missing expression root {} in expression fragment",
+                item.root_index
+            )));
+        };
+        let mut ctx = item.context;
+        ctx.required = item.required;
+        dynamic_expressions.push(DynamicExpression {
+            expression: expr_id,
+            role: item.role,
+            label: None,
+            scope: item.scope.clone(),
+            context: ctx,
+            status: DynamicExpressionStatus::Pending,
+        });
+    }
+
+    let mut origins = OriginMap::new();
+    populate_expression_origins(&mut graph, &mut origins);
+
+    let mut cmd = Command::new(CommandKind::Noop, Origin::none());
+    cmd.schema = Deferred::Ready(Schema::new(Vec::new()));
+    cmd.result = Deferred::Ready(CommandResultContract::empty());
+    cmd.effects = Deferred::Ready(CommandEffects::read_only());
+    cmd.executable_inputs = Deferred::Ready(Vec::new());
+    cmd.schema_bindings = schema_bindings;
+    cmd.dynamic_expressions = dynamic_expressions;
+
+    let cmd_id = graph
+        .add_command(cmd)
+        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
+    graph
+        .set_command_root(cmd_id)
+        .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
+
+    let mut metrics = PlanningMetrics::default();
+    let output = Box::pin(drive_schedule_observed(
+        op,
+        &mut origins,
+        ScheduleMode::Analyze,
+        graph,
+        &mut metrics,
+        None,
+        None,
+    ))
+    .await?;
+    let analyzed = match output {
+        PlanningOutput::Analyzed(analyzed) => analyzed,
+        PlanningOutput::Physical(_) => {
+            return Err(PlanServiceError::InvalidInput(
+                "expected analyzed output from Analyze schedule".to_string(),
+            ));
+        }
+    };
+    let PlanRoot::Command(final_cmd_id) = analyzed.graph().root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "expected command root in analyzed expression batch".to_string(),
+        ));
+    };
+    let command = analyzed.graph().command(final_cmd_id).ok_or_else(|| {
+        PlanServiceError::InvalidInput("missing root command in analyzed expression batch".into())
+    })?;
+    let expressions = command
+        .dynamic_expressions
+        .iter()
+        .map(|d| (d.expression, d.status))
+        .collect();
+    Ok(AnalyzedExpressionBatch {
+        analyzed,
+        command_id: final_cmd_id,
+        expressions,
+    })
+}
+
+pub(crate) fn intern_arrow_schema_binding(
+    graph: &mut PlanGraph,
+    schema: &arrow_schema::Schema,
+) -> PlanServiceResult<RelationSchema> {
+    let mut tmp_symbols = SymbolTable::new();
+    let mut tmp_types = Vec::new();
+    let portable_schema = schema_from_arrow(&mut tmp_symbols, &mut tmp_types, schema)?;
+    let mut sym_map = Vec::with_capacity(tmp_symbols.len());
+    for i in 0..tmp_symbols.len() {
+        let s = tmp_symbols
+            .get(sail_plan_core::graph::SymbolId(i as u32))
+            .unwrap_or("");
+        sym_map.push(graph.intern_symbol(s).map_err(PlanBackendError::from)?);
+    }
+    let mut type_map = Vec::with_capacity(tmp_types.len());
+    for dt in &tmp_types {
+        let mapped = remap_portable_data_type(dt, &sym_map, &type_map);
+        type_map.push(
+            graph
+                .add_data_type(mapped)
+                .map_err(PlanBackendError::from)?,
+        );
+    }
+    let fields: Vec<sail_plan_core::graph::Field> = portable_schema
+        .fields
+        .iter()
+        .map(|f| remap_portable_field(f, &sym_map, &type_map))
+        .collect();
+    let attributes = graph
+        .allocate_attributes(fields.as_slice())
+        .map_err(PlanBackendError::from)?;
+    Ok(RelationSchema::new(attributes))
+}
+
+fn remap_portable_field(
+    field: &sail_plan_core::graph::Field,
+    sym_map: &[sail_plan_core::graph::SymbolId],
+    type_map: &[sail_plan_core::graph::DataTypeId],
+) -> sail_plan_core::graph::Field {
+    sail_plan_core::graph::Field {
+        name: sym_map[field.name.0 as usize],
+        data_type: type_map[field.data_type.0 as usize],
+        nullable: field.nullable,
+        metadata: sail_plan_core::graph::Metadata {
+            entries: field
+                .metadata
+                .entries
+                .iter()
+                .map(|e| sail_plan_core::graph::MetadataEntry {
+                    key: sym_map[e.key.0 as usize],
+                    value: sym_map[e.value.0 as usize],
+                })
+                .collect(),
+        },
+    }
+}
+
+fn remap_portable_data_type(
+    dt: &DataType,
+    sym_map: &[sail_plan_core::graph::SymbolId],
+    type_map: &[sail_plan_core::graph::DataTypeId],
+) -> DataType {
+    match dt {
+        DataType::Timestamp { unit, zone } => DataType::Timestamp {
+            unit: *unit,
+            zone: match zone {
+                TimestampZone::None => TimestampZone::None,
+                TimestampZone::Local => TimestampZone::Local,
+                TimestampZone::Named(sym) => TimestampZone::Named(sym_map[sym.0 as usize]),
+            },
+        },
+        DataType::List { item } => DataType::List {
+            item: remap_portable_field(item, sym_map, type_map),
+        },
+        DataType::LargeList { item } => DataType::LargeList {
+            item: remap_portable_field(item, sym_map, type_map),
+        },
+        DataType::FixedSizeList { item, length } => DataType::FixedSizeList {
+            item: remap_portable_field(item, sym_map, type_map),
+            length: *length,
+        },
+        DataType::Struct { fields } => DataType::Struct {
+            fields: fields
+                .iter()
+                .map(|f| remap_portable_field(f, sym_map, type_map))
+                .collect(),
+        },
+        DataType::Map {
+            entry_name,
+            key,
+            value,
+            keys_sorted,
+        } => DataType::Map {
+            entry_name: sym_map[entry_name.0 as usize],
+            key: remap_portable_field(key, sym_map, type_map),
+            value: remap_portable_field(value, sym_map, type_map),
+            keys_sorted: *keys_sorted,
+        },
+        DataType::Union { fields, mode } => DataType::Union {
+            fields: fields
+                .iter()
+                .map(|uf| sail_plan_core::graph::UnionField {
+                    tag: uf.tag,
+                    field: remap_portable_field(&uf.field, sym_map, type_map),
+                })
+                .collect(),
+            mode: *mode,
+        },
+        DataType::Dictionary { key, value } => DataType::Dictionary {
+            key: type_map[key.0 as usize],
+            value: type_map[value.0 as usize],
+        },
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn populate_expression_origins(graph: &mut PlanGraph, origins: &mut OriginMap) {
+    let expr_count = graph.expressions().len();
+    for i in 0..expr_count {
+        let expr_id = ExpressionId(i as u32);
+        let label = match graph.expression(expr_id).map(|e| &e.kind) {
+            Some(ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(
+                col,
+            ))) => {
+                let mut parts: Vec<&str> = col
+                    .qualifier
+                    .iter()
+                    .filter_map(|&s| graph.symbols().get(s))
+                    .collect();
+                if let Some(name) = graph.symbols().get(col.name) {
+                    parts.push(name);
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join("."))
+                }
+            }
+            Some(ExpressionKind::FunctionCall(call)) => match &call.function {
+                Deferred::Pending(syntax) => {
+                    let parts: Vec<&str> = syntax
+                        .name
+                        .iter()
+                        .filter_map(|&s| graph.symbols().get(s))
+                        .collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join("."))
+                    }
+                }
+                Deferred::Ready(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = label {
+            let origin = origins.record(name, None);
+            if let Some(expr) = graph.expression_mut(expr_id) {
+                expr.origin = origin;
+            }
+        }
+    }
+}
+
+pub(crate) fn explain_root_mode(graph: &PlanGraph) -> Option<(ExplainMode, PlanRoot)> {
     let PlanRoot::Command(cmd_id) = graph.root() else {
         return None;
     };
     let command = graph.command(cmd_id)?;
-    let CommandKind::Explain { mode, target } = command.kind else {
+    let CommandKind::Explain(explain) = &command.kind else {
         return None;
     };
-    Some((mode, target))
+    Some((explain.mode, explain.target))
 }
 
 fn render_explain_target_tree(graph: &PlanGraph) -> String {
@@ -146,45 +460,11 @@ fn render_explain_target_tree(graph: &PlanGraph) -> String {
     }
 }
 
-/// Prepares a portable `PlanGraph` once inside `op` (qualifying `saveAsTable` write targets
-/// against the operation snapshot and resolving standalone `DEFAULT` values in `InsertInto`
-/// inputs) so `analyze` and `compile` share one canonical native entry path.
-async fn prepare_graph_for_operation(
-    op: &mut PlanningOperation,
-    mut graph: PlanGraph,
-) -> PlanServiceResult<PlanGraph> {
-    qualify_write_target_in_graph(op, &mut graph).await?;
-    if graph
-        .expressions()
-        .iter()
-        .any(|e| matches!(e.kind, ExpressionKind::DefaultColumnValue))
-    {
-        graph = resolve_insert_defaults_in_graph(op, graph).await?;
-    }
-    Ok(graph)
-}
-
-/// Returns the effective command root, looking through a wrapping `CommandKind::Explain`
-/// whose target is another command.
-fn effective_command_root(graph: &PlanGraph) -> Option<CommandId> {
-    let PlanRoot::Command(command_id) = graph.root() else {
-        return None;
-    };
-    if let Some(command) = graph.command(command_id)
-        && let CommandKind::Explain {
-            target: PlanRoot::Command(inner_id),
-            ..
-        } = command.kind
-    {
-        return Some(inner_id);
-    }
-    Some(command_id)
-}
-
-/// Finalizes a `Compile` output into a `CompiledPlan` through one shared command-builder
-/// finalization, resource-collection, lease-transfer, and output-schema computation path.
+/// Generic compilation finalization: collects reachable resources, constructs the execution
+/// lease, computes the backend output schema from the completed portable plan, and returns
+/// `CompiledPlan`.
 async fn finalize_compiled_plan(
-    mut op: PlanningOperation,
+    op: PlanningOperation,
     origins: OriginMap,
     output: PlanningOutput,
     observations: Option<ExplainObservations>,
@@ -197,49 +477,6 @@ async fn finalize_compiled_plan(
             ));
         }
     };
-    if let Some(command_id) = effective_command_root(plan.graph())
-        && let Some(command) = plan.graph().command(command_id)
-    {
-        match &command.kind {
-            CommandKind::Dml(
-                DmlCommand::Delete { .. } | DmlCommand::Update { .. } | DmlCommand::Merge { .. },
-            ) => {
-                crate::services::dml::finalize_native_dml_builder(&mut op, &plan, command_id)
-                    .await?;
-            }
-            CommandKind::Procedure(_) => {
-                crate::services::procedure::finalize_native_procedure_builder(
-                    &mut op, &plan, command_id,
-                )
-                .await?;
-            }
-            CommandKind::Catalog(
-                CatalogCommand::CreateView { .. }
-                | CatalogCommand::CreateTemporaryView { .. }
-                | CatalogCommand::CloneTable { .. }
-                | CatalogCommand::ShowPartitions { .. }
-                | CatalogCommand::DescribeTable { .. }
-                | CatalogCommand::TruncateTable { .. }
-                | CatalogCommand::AlterTable {
-                    operation: AlterTableOpCmd::AddCheckConstraint { .. },
-                    ..
-                },
-            )
-            | CommandKind::Write(
-                WriteCommand::WriteTo {
-                    mode: WriteToModeCmd::Overwrite { .. },
-                    ..
-                }
-                | WriteCommand::InsertInto { .. },
-            ) => {
-                crate::services::command::finalize_native_command_builder(
-                    &mut op, &plan, command_id,
-                )
-                .await?;
-            }
-            _ => {}
-        }
-    }
     let reachable = collect_reachable_resources(plan.graph())?;
     let lease = op.registry.into_execution_lease(&reachable)?;
     let output_schema = compute_plan_output_schema(&plan, &lease)?;
@@ -273,7 +510,6 @@ pub async fn analyze_with_origins_and_metrics(
     graph: PlanGraph,
     metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<AnalyzedPlan> {
-    let graph = prepare_graph_for_operation(op, graph).await?;
     let explain_opts = explain_root_mode(&graph)
         .map(|(mode, _)| ExplainObservationOptions::for_mode(mode))
         .unwrap_or_default();
@@ -452,7 +688,6 @@ pub async fn compile_observed_with_operation<F>(
 where
     F: FnMut(&PlanGraph) -> String + Send,
 {
-    let graph = prepare_graph_for_operation(&mut op, graph).await?;
     let input_graph = options.capture_input.then(|| render_graph(&graph));
     let observable = options.capture_analyzed || options.record_steps;
     let mut analyzed_graph: Option<String> = None;
@@ -492,15 +727,6 @@ where
     })
 }
 
-/// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`.
-pub(crate) async fn analyze_graph_with_operation(
-    op: &mut PlanningOperation,
-    graph: PlanGraph,
-) -> PlanServiceResult<AnalyzedPlan> {
-    let mut metrics = PlanningMetrics::default();
-    analyze_graph_with_operation_metrics(op, graph, &mut metrics).await
-}
-
 pub(crate) type StepObserver<'a, 'b> = &'a mut (dyn FnMut(&PlanningStep, &PlanGraph) + Send + 'b);
 
 /// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`,
@@ -532,16 +758,6 @@ pub(crate) async fn analyze_graph_with_operation_observed(
     }
 }
 
-/// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`,
-/// accumulating external request metrics into `metrics`.
-pub(crate) async fn analyze_graph_with_operation_metrics(
-    op: &mut PlanningOperation,
-    graph: PlanGraph,
-    metrics: &mut PlanningMetrics,
-) -> PlanServiceResult<AnalyzedPlan> {
-    analyze_graph_with_operation_observed(op, graph, metrics, None, None).await
-}
-
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`.
 pub async fn compile_graph_with_operation(
     op: PlanningOperation,
@@ -563,7 +779,6 @@ pub(crate) async fn compile_graph_with_operation_observed(
     scope_override: Option<sail_plan_engine::runtime::ScopeId>,
     observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<CompiledPlan> {
-    let graph = prepare_graph_for_operation(&mut op, graph).await?;
     if observer.is_none()
         && let Some((mode, _)) = explain_root_mode(&graph)
     {
@@ -635,35 +850,17 @@ fn drive_schedule_observed<'a, 'b>(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>,
 > {
-    let check_constraint_name = if let PlanRoot::Command(cmd_id) = graph.root()
-        && let Some(cmd) = graph.command(cmd_id)
-        && let CommandKind::Catalog(CatalogCommand::AlterTable {
-            operation: AlterTableOpCmd::AddCheckConstraint { name, .. },
-            ..
-        }) = &cmd.kind
-    {
-        graph.symbols().get(*name).map(ToString::to_string)
-    } else {
-        None
-    };
+    let error_context = crate::services::command::extract_error_context(&graph);
     let progress = if observer.is_some() {
         start_observable(mode, graph)
     } else {
         start(mode, graph)
     };
     let fut = drive_progress_observed(op, origins, progress, metrics, scope_override, observer);
-    if let Some(constraint_name) = check_constraint_name {
+    if let Some(ctx) = error_context {
         Box::pin(async move {
-            fut.await.map_err(|err| {
-                let msg = err.to_string();
-                if msg.contains("[DELTA_") {
-                    err
-                } else {
-                    PlanServiceError::InvalidInput(format!(
-                        "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{constraint_name}`: {msg}"
-                    ))
-                }
-            })
+            fut.await
+                .map_err(|err| crate::services::command::enrich_error(&ctx, err))
         })
     } else {
         fut
@@ -798,32 +995,8 @@ async fn fulfill_requests(
     active_rule: Option<&str>,
     mut observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<Vec<Response>> {
-    // Validate native DML targets and policy before resolving target/source scan relations in the
-    // same batch so invalid DML targets (e.g., views or disallowed store assignment policy) report
-    // their expected diagnostics immediately.
-    let mut order: Vec<usize> = (0..requests.len()).collect();
-    order.sort_by_key(|&idx| {
-        let is_dml = matches!(
-            &requests[idx].payload,
-            RequestPayload::ResolveSource(req)
-                if matches!(
-                    &req.syntax,
-                    sail_plan_engine::runtime::SourceLookupSyntax::Command { command_fragment }
-                        if matches!(
-                            command_fragment.root(),
-                            PlanRoot::Command(cmd_id)
-                                if matches!(
-                                    command_fragment.command(cmd_id).map(|c| &c.kind),
-                                    Some(CommandKind::Dml(_))
-                                )
-                        )
-                )
-        );
-        !is_dml
-    });
-    let mut ordered_responses: Vec<Option<Response>> = (0..requests.len()).map(|_| None).collect();
-    for idx in order {
-        let request = &requests[idx];
+    let mut responses = Vec::with_capacity(requests.len());
+    for request in &requests {
         let payload = match &request.payload {
             RequestPayload::ResolveSource(source_request) => {
                 metrics.source_requests += 1;
@@ -904,8 +1077,14 @@ async fn fulfill_requests(
                     plan_scan_read_request(&op.registry, op.kernels.as_ref(), read_request)?;
                 ResponsePayload::ScanReadPlanned(planned)
             }
+            RequestPayload::PrepareCommand(prepare_request) => {
+                metrics.command_prepare_requests += 1;
+                let prepared =
+                    crate::services::command::prepare(op, request.scope.0, prepare_request).await?;
+                ResponsePayload::CommandPrepared(prepared)
+            }
         };
-        ordered_responses[idx] = Some(Response {
+        responses.push(Response {
             id: request.id,
             operation_id: request.operation_id,
             scope: request.scope,
@@ -913,28 +1092,63 @@ async fn fulfill_requests(
             payload,
         });
     }
-    Ok(ordered_responses.into_iter().flatten().collect())
+    Ok(responses)
 }
 
+/// Collects host resources reachable from the executable roots, planned executable input slots,
+/// active command sites, and active expression implementations of `graph`.
 pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<ReachableResources> {
     let mut reachable = ReachableResources::default();
-    let effective_cmd = effective_command_root(graph);
-    let skip_body_relations = effective_cmd.is_some_and(|cmd_id| {
-        matches!(
-            graph.command(cmd_id).map(|c| &c.kind),
-            Some(CommandKind::Catalog(
-                CatalogCommand::CreateView { .. }
-                    | CatalogCommand::CreateTemporaryView { .. }
-                    | CatalogCommand::DescribeQuery { .. },
-            ))
-        )
-    });
-    if !skip_body_relations {
-        for (i, is_reachable) in graph.reachable_relations().into_iter().enumerate() {
-            if !is_reachable {
+    let mut rel_visited = vec![false; graph.relations().len()];
+    let mut cmd_visited = vec![false; graph.commands().len()];
+    let mut expr_visited = vec![false; graph.expressions().len()];
+    let mut rel_stack: Vec<RelationId> = Vec::new();
+    let mut cmd_stack: Vec<CommandId> = Vec::new();
+    let mut expr_stack: Vec<ExpressionId> = Vec::new();
+
+    match graph.root() {
+        PlanRoot::Relation(rel_id) => rel_stack.push(rel_id),
+        PlanRoot::Command(cmd_id) => cmd_stack.push(cmd_id),
+    }
+
+    while !cmd_stack.is_empty() || !rel_stack.is_empty() || !expr_stack.is_empty() {
+        while let Some(cmd_id) = cmd_stack.pop() {
+            let idx = cmd_id.0 as usize;
+            if idx >= cmd_visited.len() || cmd_visited[idx] {
                 continue;
             }
-            let rel_id = RelationId(i as u32);
+            cmd_visited[idx] = true;
+            let Some(command) = graph.command(cmd_id) else {
+                continue;
+            };
+            if let CommandKind::Explain(explain) = &command.kind {
+                match explain.target {
+                    PlanRoot::Relation(rel_id) => rel_stack.push(rel_id),
+                    PlanRoot::Command(inner_id) => cmd_stack.push(inner_id),
+                }
+                continue;
+            }
+            if command.skipped {
+                continue;
+            }
+            if let Some(site) = command.site() {
+                reachable.site_builders.insert(site.0);
+            }
+            command.push_executable_relations(&mut rel_stack);
+            command.kind.push_all_expressions(&mut expr_stack);
+            for dyn_expr in &command.dynamic_expressions {
+                if !matches!(dyn_expr.status, DynamicExpressionStatus::Failed) {
+                    expr_stack.push(dyn_expr.expression);
+                }
+            }
+        }
+
+        while let Some(rel_id) = rel_stack.pop() {
+            let idx = rel_id.0 as usize;
+            if idx >= rel_visited.len() || rel_visited[idx] {
+                continue;
+            }
+            rel_visited[idx] = true;
             let Some(relation) = graph.relation(rel_id) else {
                 continue;
             };
@@ -957,24 +1171,17 @@ pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<Reach
                 }
                 _ => {}
             }
+            relation.kind.push_inputs(&mut rel_stack);
+            relation.kind.push_root_expressions(&mut expr_stack);
         }
-    }
-    for (i, is_reachable) in graph.reachable_commands().into_iter().enumerate() {
-        if !is_reachable {
-            continue;
-        }
-        if let Some(command) = graph.command(CommandId(i as u32))
-            && let Some(site) = command.site()
-        {
-            reachable.site_builders.insert(site.0);
-        }
-    }
-    if !skip_body_relations {
-        for (i, is_reachable) in graph.reachable_expressions().into_iter().enumerate() {
-            if !is_reachable {
+
+        while let Some(expr_id) = expr_stack.pop() {
+            let idx = expr_id.0 as usize;
+            if idx >= expr_visited.len() || expr_visited[idx] {
                 continue;
             }
-            let Some(expression) = graph.expression(ExpressionId(i as u32)) else {
+            expr_visited[idx] = true;
+            let Some(expression) = graph.expression(expr_id) else {
                 continue;
             };
             if let ExpressionKind::FunctionCall(call) = &expression.kind
@@ -986,291 +1193,12 @@ pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<Reach
                     reachable.bound_functions.insert(bound_id);
                 }
             }
+            expression.push_children(&mut expr_stack);
+            expression.push_subquery_relations(&mut rel_stack);
         }
     }
+
     Ok(reachable)
-}
-
-/// Resolves the target table name of `saveAsTable` writes against the session catalog and
-/// database captured in `op.eval_context`, before source resolution can trigger mid-statement
-/// database changes.
-async fn qualify_write_target_in_graph(
-    op: &PlanningOperation,
-    graph: &mut PlanGraph,
-) -> PlanServiceResult<()> {
-    let Some(cmd_id) = effective_command_root(graph) else {
-        return Ok(());
-    };
-    let table_parts = match graph.command(cmd_id).map(|c| &c.kind) {
-        Some(CommandKind::Write(WriteCommand::Write {
-            save_type:
-                SaveTypeCmd::Table {
-                    table,
-                    save_method: TableSaveMethodCmd::SaveAsTable,
-                },
-            ..
-        })) => {
-            let mut parts = Vec::with_capacity(table.len());
-            for &sym in table {
-                parts.push(require_symbol(graph.symbols(), sym)?);
-            }
-            parts
-        }
-        _ => return Ok(()),
-    };
-    let Ok(manager) = sail_common_datafusion::extension::SessionExtensionAccessor::extension::<
-        sail_catalog::manager::CatalogManager,
-    >(&op.context) else {
-        return Ok(());
-    };
-    let is_path_table = manager
-        .delta_table_path(&table_parts)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-        || (table_parts.len() == 2
-            && sail_common_datafusion::extension::SessionExtensionAccessor::extension::<
-                sail_common_datafusion::datasource::DataSourceRegistry,
-            >(&op.context)
-            .ok()
-            .and_then(|reg| {
-                reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
-                    .ok()
-            })
-            .is_some());
-    if is_path_table {
-        return Ok(());
-    }
-    let Some(fqn) = op
-        .eval_context
-        .qualify_object_name(&table_parts)
-        .or_else(|| {
-            manager
-                .resolve_fully_qualified_object_name(&table_parts)
-                .ok()
-        })
-    else {
-        return Ok(());
-    };
-    let mut fqn_syms = Vec::with_capacity(fqn.len());
-    for part in &fqn {
-        fqn_syms.push(graph.intern_symbol(part).map_err(PlanBackendError::from)?);
-    }
-    if let Some(cmd) = graph.command_mut(cmd_id)
-        && let CommandKind::Write(WriteCommand::Write {
-            save_type: SaveTypeCmd::Table { ref mut table, .. },
-            ..
-        }) = cmd.kind
-    {
-        *table = fqn_syms;
-    }
-    Ok(())
-}
-
-/// Resolves `ExpressionKind::DefaultColumnValue` nodes directly inside a native `PlanGraph`
-/// for `WriteCommand::InsertInto` against target table column defaults using the operation
-/// snapshot.
-async fn resolve_insert_defaults_in_graph(
-    op: &mut PlanningOperation,
-    mut graph: PlanGraph,
-) -> PlanServiceResult<PlanGraph> {
-    let Some(cmd_id) = effective_command_root(&graph) else {
-        return Ok(graph);
-    };
-    let (table_parts, mode_columns, static_partition_cols, start_rel) =
-        match graph.command(cmd_id).map(|c| &c.kind) {
-            Some(CommandKind::Write(WriteCommand::InsertInto {
-                input,
-                table,
-                mode,
-                partition,
-                ..
-            })) => {
-                let mut parts = Vec::with_capacity(table.len());
-                for &sym in table {
-                    parts.push(require_symbol(graph.symbols(), sym)?);
-                }
-                let mode_cols = match mode {
-                    InsertModeCmd::InsertByColumns { columns, .. } => {
-                        let mut cols = Vec::with_capacity(columns.len());
-                        for &c in columns {
-                            cols.push(require_symbol(graph.symbols(), c)?);
-                        }
-                        Some(cols)
-                    }
-                    _ => None,
-                };
-                let mut static_parts = Vec::new();
-                for item in partition {
-                    if item.value.is_some() {
-                        static_parts.push(require_symbol(graph.symbols(), item.column)?);
-                    }
-                }
-                (parts, mode_cols, static_parts, *input)
-            }
-            _ => return Ok(graph),
-        };
-    let qualified_parts = op
-        .eval_context
-        .qualify_object_name(&table_parts)
-        .unwrap_or(table_parts);
-    let target_columns =
-        crate::services::lookup_insert_target_columns(&op.context, &op.config, &qualified_parts)
-            .await;
-
-    let mut stack = vec![start_rel];
-    let mut visited = vec![false; graph.relations().len()];
-    while let Some(rel_id) = stack.pop() {
-        let idx = rel_id.0 as usize;
-        if idx >= visited.len() || visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        let kind_snapshot = graph.relation(rel_id).map(|r| r.kind.clone());
-        let Some(kind) = kind_snapshot else {
-            continue;
-        };
-        match kind {
-            RelationKind::Values(mut values) => {
-                let mut modified = false;
-                for row in &mut values.rows {
-                    for (slot_idx, expr_id) in row.iter_mut().enumerate() {
-                        if graph_expr_contains_default(&graph, *expr_id) {
-                            if !graph_expr_is_standalone_default(&graph, *expr_id) {
-                                return Err(PlanServiceError::InvalidInput(
-                                    "DEFAULT must be a standalone INSERT value".to_string(),
-                                ));
-                            }
-                            let target = map_slot_to_target_column(
-                                slot_idx,
-                                &target_columns,
-                                mode_columns.as_deref(),
-                                &static_partition_cols,
-                                op.config.case_sensitive,
-                            );
-                            let new_expr_id =
-                                resolve_target_default_into_graph(op, &mut graph, target)?;
-                            *expr_id = new_expr_id;
-                            modified = true;
-                        }
-                    }
-                }
-                if modified && let Some(rel) = graph.relation_mut(rel_id) {
-                    rel.kind = RelationKind::Values(values);
-                }
-            }
-            RelationKind::Project(mut project) => {
-                let mut modified = false;
-                for (slot_idx, item) in project.items.iter_mut().enumerate() {
-                    if let sail_plan_core::graph::SelectItem::Expression { expression, .. } = item
-                        && graph_expr_contains_default(&graph, *expression)
-                    {
-                        if !graph_expr_is_standalone_default(&graph, *expression) {
-                            return Err(PlanServiceError::InvalidInput(
-                                "DEFAULT must be a standalone INSERT value".to_string(),
-                            ));
-                        }
-                        let target = map_slot_to_target_column(
-                            slot_idx,
-                            &target_columns,
-                            mode_columns.as_deref(),
-                            &static_partition_cols,
-                            op.config.case_sensitive,
-                        );
-                        let new_expr_id =
-                            resolve_target_default_into_graph(op, &mut graph, target)?;
-                        *expression = replace_standalone_default_in_graph(
-                            &mut graph,
-                            *expression,
-                            new_expr_id,
-                        )?;
-                        modified = true;
-                    }
-                }
-                if modified && let Some(rel) = graph.relation_mut(rel_id) {
-                    rel.kind = RelationKind::Project(project.clone());
-                }
-                stack.push(project.input);
-            }
-            RelationKind::SubqueryAlias(s) => stack.push(s.input),
-            RelationKind::Limit(l) => stack.push(l.input),
-            RelationKind::Sort(s) => stack.push(s.input),
-            RelationKind::Filter(f) => stack.push(f.input),
-            RelationKind::SetOperation(s) => {
-                stack.push(s.left);
-                stack.push(s.right);
-            }
-            _ => {}
-        }
-    }
-    Ok(graph)
-}
-
-fn graph_expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = vec![root];
-    let mut visited = vec![false; graph.expressions().len()];
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if idx >= visited.len() || visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
-        if matches!(expr.kind, ExpressionKind::DefaultColumnValue) {
-            return true;
-        }
-        expr.push_children(&mut stack);
-    }
-    false
-}
-
-fn graph_expr_is_standalone_default(graph: &PlanGraph, mut cur: ExpressionId) -> bool {
-    let mut visited = vec![false; graph.expressions().len()];
-    loop {
-        let idx = cur.0 as usize;
-        if idx >= visited.len() || visited[idx] {
-            return false;
-        }
-        visited[idx] = true;
-        let Some(expr) = graph.expression(cur) else {
-            return false;
-        };
-        match &expr.kind {
-            ExpressionKind::DefaultColumnValue => return true,
-            ExpressionKind::Alias(a) => cur = a.expression,
-            ExpressionKind::Cast(c) => cur = c.expression,
-            _ => return false,
-        }
-    }
-}
-
-fn replace_standalone_default_in_graph(
-    graph: &mut PlanGraph,
-    root: ExpressionId,
-    replacement: ExpressionId,
-) -> PlanServiceResult<ExpressionId> {
-    let Some(expr) = graph.expression(root).cloned() else {
-        return Ok(replacement);
-    };
-    match expr.kind {
-        ExpressionKind::DefaultColumnValue => Ok(replacement),
-        ExpressionKind::Alias(mut a) => {
-            a.expression = replace_standalone_default_in_graph(graph, a.expression, replacement)?;
-            Ok(graph
-                .add_expression(Expression::new(ExpressionKind::Alias(a), expr.origin))
-                .map_err(PlanBackendError::from)?)
-        }
-        ExpressionKind::Cast(mut c) => {
-            c.expression = replace_standalone_default_in_graph(graph, c.expression, replacement)?;
-            Ok(graph
-                .add_expression(Expression::new(ExpressionKind::Cast(c), expr.origin))
-                .map_err(PlanBackendError::from)?)
-        }
-        _ => Ok(replacement),
-    }
 }
 
 /// Adds a portable `Expression` representing `value` directly into `graph` without depending
@@ -1468,95 +1396,4 @@ pub(crate) fn scalar_value_to_graph_fragment(
     Ok(graph
         .extract_expression_fragment(&[expr_id], None, Vec::new())
         .map_err(PlanBackendError::from)?)
-}
-
-fn resolve_target_default_into_graph(
-    op: &mut PlanningOperation,
-    graph: &mut PlanGraph,
-    col: Option<&sail_common_datafusion::catalog::TableColumnStatus>,
-) -> PlanServiceResult<ExpressionId> {
-    let Some(col) = col else {
-        let null_dt = graph
-            .add_data_type(DataType::Null)
-            .map_err(PlanBackendError::from)?;
-        return Ok(graph
-            .add_expression(Expression::new(
-                ExpressionKind::Literal(TypedValue {
-                    data_type: null_dt,
-                    value: None,
-                }),
-                Origin::none(),
-            ))
-            .map_err(PlanBackendError::from)?);
-    };
-    let features =
-        sail_common_datafusion::column_features::ColumnFeatures::from_metadata_map(&col.metadata);
-    if let Ok(Some(default_val)) = features.current_default_value() {
-        return scalar_value_to_graph_expr(graph, &default_val);
-    }
-    if let Some(default_sql) = &col.default {
-        let frontend = op.sql_frontend.clone().ok_or_else(|| {
-            PlanServiceError::Unsupported(
-                "persisted column DEFAULT expression requires a SqlFrontend".to_string(),
-            )
-        })?;
-        let fragment = frontend
-            .translate_sql_expr(default_sql, op.plan_context(), &mut op.catalog_state)
-            .map_err(|e| {
-                PlanServiceError::InvalidInput(format!(
-                    "failed to parse DEFAULT expression '{default_sql}' for column '{}': {e}",
-                    col.name
-                ))
-            })?;
-        let roots = graph
-            .import_expression_fragment(&fragment, &[], None)
-            .map_err(PlanBackendError::from)?;
-        roots.into_iter().next().ok_or_else(|| {
-            PlanServiceError::InvalidInput("empty default expression fragment".to_string())
-        })
-    } else {
-        let null_dt = graph
-            .add_data_type(DataType::Null)
-            .map_err(PlanBackendError::from)?;
-        Ok(graph
-            .add_expression(Expression::new(
-                ExpressionKind::Literal(TypedValue {
-                    data_type: null_dt,
-                    value: None,
-                }),
-                Origin::none(),
-            ))
-            .map_err(PlanBackendError::from)?)
-    }
-}
-
-fn map_slot_to_target_column<'a>(
-    slot_idx: usize,
-    target_columns: &'a [sail_common_datafusion::catalog::TableColumnStatus],
-    mode_columns: Option<&[String]>,
-    static_partition_cols: &[String],
-    case_sensitive: bool,
-) -> Option<&'a sail_common_datafusion::catalog::TableColumnStatus> {
-    let names_equal = |left: &str, right: &str| {
-        if case_sensitive {
-            left == right
-        } else {
-            sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
-        }
-    };
-    if let Some(columns) = mode_columns {
-        let col_name = columns.get(slot_idx)?;
-        return target_columns
-            .iter()
-            .find(|c| names_equal(&c.name, col_name));
-    }
-    let non_static: Vec<&sail_common_datafusion::catalog::TableColumnStatus> = target_columns
-        .iter()
-        .filter(|c| {
-            !static_partition_cols
-                .iter()
-                .any(|p| names_equal(&c.name, p))
-        })
-        .collect();
-    non_static.get(slot_idx).copied()
 }

@@ -42,16 +42,25 @@ use sail_plan_backend::arrow::{schema_from_arrow, schema_to_arrow};
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    BinaryOperator, CallArgument, CaseExpression, CatalogCommand, ColumnReference, Command,
-    CommandEffect, CommandKind, CreateTableModeCmd, DataType as GraphDataType, DataTypeId,
-    Deferred, DmlAssignment, DmlCommand, ExplainModeCmd, Expression, ExpressionId, ExpressionKind,
-    Field as GraphField, Filter, InsertModeCmd, Join, JoinCriteriaSyntax, JoinKind,
-    LakehouseTargetCmd, MaintenanceCommand, MergeActionKind, MergeClause, MergeClauseKind,
-    Metadata, Origin, PivotSyntax, PlanContext, PlanGraph, PlanRoot, ProcedureCommand, Project,
-    Range, Relation, RelationId, RelationKind, SaveModeCmd, SaveTypeCmd, Scan, SelectItem,
-    SessionCommand, SiteId, SnapshotSelector, SourceSyntax, SubqueryAlias, SurfaceRelationOp,
-    SymbolTable, TableColumnDefCmd, TableDefinitionCmd, TableFileFormatCmd, TaskPlacement,
-    TypedValue, UnresolvedColumn, Value, ValueStore, WriteCommand,
+    AlterView, AlterViewOp, AnalyzeTable, AnalyzeTables, Assignment, BinaryOperator, CacheCommand,
+    CacheTable, CallArgument, CallProcedure, CallTableProcedure, CaseExpression, CatalogCommand,
+    Checkpoint, ColumnMapping, ColumnPath, ColumnReference, Command, CommandEffects, CommandKind,
+    CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase, CreateTable,
+    CreateTableMode as GraphCreateTableMode, CreateTemporaryView, DataType as GraphDataType,
+    DataTypeId, Deferred, Delete, DescribeCatalog, DescribeQuery, DisplayCommand,
+    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Explain, ExplainMode,
+    Expression, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext,
+    Field as GraphField, Filter, Insert, InsertMode, IsCached, Join, JoinCriteriaSyntax, JoinKind,
+    ListCatalogs, Load, MaintenanceCommand, Merge, MergeActionKind, MergeClause, MergeClauseKind,
+    Metadata, ObjectName, Origin, PartitionItem, PartitionSpec, PathTarget, PivotSyntax,
+    PlanContext, PlanGraph, PlanRoot, ProcedureCommand, ProcedureTarget, Project, Range,
+    RecoverPartitions, RefreshByPath, RefreshFunction, RefreshTable, Relation, RelationId,
+    RelationKind, ReplaceWhere, Scan, ScopeInput, SelectItem, SessionCommand, SetCurrentDatabase,
+    ShowPartitions, ShowString, SiteId, SnapshotSelector, SourceSyntax, SubqueryAlias,
+    SurfaceRelationOp, SymbolTable, TableColumnDef, TableContents, TableDefinition,
+    TableFileFormat, TargetRelation, TaskPlacement, TypedValue, UncacheTable, UnresolvedColumn,
+    Update, Value, ValueStore, WriteCommand, WriteExistencePolicy, WriteInput, WriteOptions,
+    WriteTarget,
 };
 use sail_plan_engine::schedule::{
     PlanningProgress, ScheduleMode, advance, cancel, start, start_observable,
@@ -959,9 +968,9 @@ fn build_create_table_graph(
     let int_ty = pe(graph.add_data_type(GraphDataType::Int32))?;
     let fmt_sym = pe(graph.intern_symbol("json"))?;
     let loc_sym = pe(graph.intern_symbol(loc))?;
-    let def = TableDefinitionCmd {
+    let def = TableDefinition {
         external: true,
-        columns: vec![TableColumnDefCmd {
+        columns: vec![TableColumnDef {
             name: id_sym,
             data_type: int_ty,
             metadata: Metadata::empty(),
@@ -974,22 +983,25 @@ fn build_create_table_graph(
         comment: None,
         constraints: Vec::new(),
         location: Some(loc_sym),
-        file_format: Some(TableFileFormatCmd::General { format: fmt_sym }),
+        file_format: Some(TableFileFormat::General { format: fmt_sym }),
         row_format: None,
         partition_by: Vec::new(),
         sort_by: Vec::new(),
         bucket_by: None,
         cluster_by: None,
-        mode: CreateTableModeCmd::Create,
         options: Vec::new(),
         properties: Vec::new(),
     };
-    let cmd = pe(graph.add_command(Command::new(
-        CommandKind::Catalog(CatalogCommand::CreateTable {
-            site,
-            table: vec![t_sym],
+    let cmd = pe(graph.add_command(Command::with_site(
+        CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+            name: ObjectName::new(vec![t_sym]),
             definition: def,
-        }),
+            mode: GraphCreateTableMode::Create,
+            contents: TableContents::Empty,
+            allow_format_path_write: false,
+            empty_result: false,
+        })),
+        site,
         Origin::none(),
     )))?;
     pe(graph.set_command_root(cmd))?;
@@ -1020,8 +1032,9 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Session(SessionCommand::CurrentCatalog { site }),
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Session(SessionCommand::CurrentCatalog),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1042,12 +1055,12 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 1, 4, 1)?;
         let cmd = pe(graph.add_command(Command::new(
-            CommandKind::ShowString {
+            CommandKind::Display(DisplayCommand::ShowString(ShowString {
                 input: range,
                 num_rows: 10,
                 truncate: 20,
                 vertical: false,
-            },
+            })),
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1097,7 +1110,10 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
                 .graph()
                 .command(cmd_id)
                 .ok_or("missing root command")?;
-            assert_eq!(cmd.effect.as_ready(), Some(&CommandEffect::CatalogMetadata));
+            assert_eq!(
+                cmd.effects.as_ready(),
+                Some(&CommandEffects::catalog_only())
+            );
         }
         let _built = build(&context, &compiled).await?;
         assert!(
@@ -1117,10 +1133,10 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
             PlanRoot::Relation(_) => return Err("expected command root".into()),
         };
         let explain_cmd = pe(graph.add_command(Command::new(
-            CommandKind::Explain {
+            CommandKind::Explain(Explain {
                 target: PlanRoot::Command(inner_cmd),
-                mode: ExplainModeCmd::Simple,
-            },
+                mode: ExplainMode::Simple,
+            }),
             Origin::none(),
         )))?;
         pe(graph.set_command_root(explain_cmd))?;
@@ -1164,9 +1180,8 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
         let range = add_range(&mut graph, 10, 13, 1)?;
         let site = pe(graph.allocate_site_id())?;
         let view_sym = pe(graph.intern_symbol("native_v"))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
-                site,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
                 input: range,
                 view: view_sym,
                 columns: None,
@@ -1175,7 +1190,8 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
                 if_not_exists: false,
                 is_global: false,
                 replace: true,
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1217,19 +1233,31 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
             let site = pe(graph.allocate_site_id())?;
             let fmt_sym = pe(graph.intern_symbol("json"))?;
             let path_sym = pe(graph.intern_symbol(&write_path.to_string_lossy()))?;
-            let cmd = pe(graph.add_command(Command::new(
-                CommandKind::Write(WriteCommand::Write {
-                    site,
-                    input: range,
-                    source: Some(fmt_sym),
-                    save_type: SaveTypeCmd::Path(path_sym),
-                    mode: Some(SaveModeCmd::ErrorIfExists),
-                    sort_columns: Vec::new(),
-                    partitioning_columns: Vec::new(),
-                    clustering_columns: Vec::new(),
-                    bucket_by: None,
-                    options: Vec::new(),
-                }),
+            let cmd = pe(graph.add_command(Command::with_site(
+                CommandKind::Write(WriteCommand::Insert(Insert {
+                    target: WriteTarget::Path(PathTarget {
+                        location: Some(path_sym),
+                        provider: Some(fmt_sym),
+                        local: false,
+                        file_format: None,
+                        row_format: None,
+                        is_directory_insert: false,
+                    }),
+                    input: WriteInput {
+                        relation: range,
+                        mapping: ColumnMapping::ByPosition,
+                        options: WriteOptions {
+                            provider: Some(fmt_sym),
+                            ..WriteOptions::default()
+                        },
+                    },
+                    mode: InsertMode::Append,
+                    partition: PartitionSpec::default(),
+                    existence: WriteExistencePolicy::ErrorIfExists,
+                    is_sql_insert: false,
+                    resolve_format_path: false,
+                })),
+                site,
                 Origin::none(),
             )))?;
             pe(graph.set_command_root(cmd))?;
@@ -1242,7 +1270,7 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
             op_explain,
             OriginMap::new(),
             g_explain,
-            ExplainModeCmd::Simple,
+            ExplainMode::Simple,
         )
         .await?;
         assert!(!explain_text.is_empty());
@@ -1273,18 +1301,24 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
             },
             Origin::none(),
         )))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Write(WriteCommand::InsertInto {
-                site,
-                input: range,
-                table: vec![tbl_sym],
-                mode: InsertModeCmd::Replace {
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Write(WriteCommand::Insert(Insert {
+                target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+                input: WriteInput {
+                    relation: range,
+                    mapping: ColumnMapping::ByPosition,
+                    options: WriteOptions::default(),
+                },
+                mode: InsertMode::ReplaceWhere(ReplaceWhere {
                     condition: cond,
                     condition_source: None,
-                },
-                partition: Vec::new(),
-                if_not_exists: false,
-            }),
+                }),
+                partition: PartitionSpec::default(),
+                existence: WriteExistencePolicy::RequireExisting,
+                is_sql_insert: true,
+                resolve_format_path: false,
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1298,13 +1332,13 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let proc_sym = pe(graph.intern_symbol("nonexistent_proc"))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure {
-                site,
-                procedure: vec![proc_sym],
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                procedure: ObjectName::new(vec![proc_sym]),
                 arguments: Vec::new(),
                 named_arguments: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1326,12 +1360,12 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         let range = add_range(&mut graph, 0, 2, 1)?;
         let site = pe(graph.allocate_site_id())?;
         let rel_sym = pe(graph.intern_symbol("ckpt_rel_1"))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Write(WriteCommand::RemoteCheckpoint {
-                site,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Session(SessionCommand::Checkpoint(Checkpoint {
                 input: range,
                 relation_id: rel_sym,
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1343,11 +1377,11 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("native_tbl"))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Maintenance(MaintenanceCommand::RefreshTable {
-                site,
-                table: vec![tbl_sym],
-            }),
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Maintenance(MaintenanceCommand::RefreshTable(RefreshTable {
+                table: ObjectName::new(vec![tbl_sym]),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1362,12 +1396,12 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
         let tbl_sym = pe(graph.intern_symbol("missing_cache_tbl"))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Maintenance(MaintenanceCommand::UncacheTable {
-                site,
-                table: vec![tbl_sym],
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Cache(CacheCommand::Uncache(UncacheTable {
+                table: ObjectName::new(vec![tbl_sym]),
                 if_exists: true,
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1386,15 +1420,17 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         let tbl_sym = pe(graph.intern_symbol("native_tbl"))?;
         let target_scan = add_named_scan(&mut graph, &["native_tbl"], Origin::none())?;
         let pred = add_bool_lit(&mut graph, true, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Dml(DmlCommand::Delete {
-                site,
-                table: vec![tbl_sym],
-                table_alias: None,
-                target: target_scan,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Write(WriteCommand::Delete(Delete {
+                target: TargetRelation {
+                    name: ObjectName::new(vec![tbl_sym]),
+                    alias: None,
+                    relation: target_scan,
+                },
                 condition: Some(pred),
                 condition_source: None,
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -1708,7 +1744,7 @@ async fn native_plan_time_evaluation_safety_counting_udf_and_lazy_branches() -> 
     {
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let graph = build_udf_query(op.plan_context())?;
-        let _ = explain_graph_with_operation(op, OriginMap::new(), graph, ExplainModeCmd::Extended)
+        let _ = explain_graph_with_operation(op, OriginMap::new(), graph, ExplainMode::Extended)
             .await?;
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
@@ -2274,22 +2310,22 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
         let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
         let db_sym = pe(graph.intern_symbol(db_name))?;
         let site = pe(graph.allocate_site_id())?;
-        let inner_cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::CreateDatabase {
-                site,
-                database: vec![db_sym],
+        let inner_cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
+                database: ObjectName::new(vec![db_sym]),
                 if_not_exists: false,
                 comment: None,
                 location: None,
                 properties: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         let explain_cmd = pe(graph.add_command(Command::new(
-            CommandKind::Explain {
-                mode: ExplainModeCmd::Simple,
+            CommandKind::Explain(Explain {
+                mode: ExplainMode::Simple,
                 target: PlanRoot::Command(inner_cmd),
-            },
+            }),
             Origin::none(),
         )))?;
         pe(graph.set_command_root(explain_cmd))?;
@@ -2374,13 +2410,13 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         )))?;
         let arg_name = pe(graph.intern_symbol("limit_rows"))?;
         let named_val = add_int32_lit(&mut graph, 5, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure {
-                site,
-                procedure: vec![proc_sym],
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                procedure: ObjectName::new(vec![proc_sym]),
                 arguments: vec![sum_expr],
                 named_arguments: vec![(arg_name, named_val)],
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -2401,14 +2437,14 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         let tbl = pe(graph.intern_symbol("missing_lake_tbl"))?;
         let arg_k = pe(graph.intern_symbol("retention_hours"))?;
         let arg_v = add_int32_lit(&mut graph, 168, Origin::none())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Procedure(ProcedureCommand::CallTableProcedure {
-                site,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Procedure(ProcedureCommand::CallTableProcedure(CallTableProcedure {
                 format: fmt,
                 procedure: proc_sym,
-                target: LakehouseTargetCmd::Table(vec![tbl]),
+                target: ProcedureTarget::Table(ObjectName::new(vec![tbl])),
                 arguments: vec![(arg_k, arg_v)],
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -2427,15 +2463,15 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
         let mut create_g = PlanGraph::from_empty(op_create.plan_context(), false, Origin::none());
         let db_sym = pe(create_g.intern_symbol("analytics_db"))?;
         let site = pe(create_g.allocate_site_id())?;
-        let cmd = pe(create_g.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::CreateDatabase {
-                site,
-                database: vec![db_sym],
+        let cmd = pe(create_g.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
+                database: ObjectName::new(vec![db_sym]),
                 if_not_exists: true,
                 comment: None,
                 location: None,
                 properties: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(create_g.set_command_root(cmd))?;
@@ -2448,11 +2484,11 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
             let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
             let db_sym = pe(graph.intern_symbol("analytics_db"))?;
             let site = pe(graph.allocate_site_id())?;
-            let cmd = pe(graph.add_command(Command::new(
-                CommandKind::Session(SessionCommand::SetCurrentDatabase {
-                    site,
-                    database: vec![db_sym],
-                }),
+            let cmd = pe(graph.add_command(Command::with_site(
+                CommandKind::Session(SessionCommand::SetCurrentDatabase(SetCurrentDatabase {
+                    database: ObjectName::new(vec![db_sym]),
+                })),
+                site,
                 Origin::none(),
             )))?;
             pe(graph.set_command_root(cmd))?;
@@ -2475,7 +2511,7 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
             op_explain,
             OriginMap::new(),
             explain_graph,
-            ExplainModeCmd::Extended,
+            ExplainMode::Extended,
         )
         .await?;
         assert_eq!(manager.default_database()?, initial_db);
@@ -2535,19 +2571,21 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
         let bad_col_sym = pe(graph.intern_symbol("nonexistent_col"))?;
         let rhs = add_int32_lit(&mut graph, 99, Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Dml(DmlCommand::Update {
-                site,
-                table: vec![tbl_sym],
-                table_alias: None,
-                target: target_scan,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Write(WriteCommand::Update(Update {
+                target: TargetRelation {
+                    name: ObjectName::new(vec![tbl_sym]),
+                    alias: None,
+                    relation: target_scan,
+                },
                 condition: None,
                 condition_source: None,
-                assignments: vec![DmlAssignment {
-                    target_column: vec![bad_col_sym],
+                assignments: vec![Assignment {
+                    column: ColumnPath::new(vec![bad_col_sym]),
                     value: rhs,
                 }],
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -2583,27 +2621,32 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
         // Illegal in NOT MATCHED BY TARGET: target-only column `t.t_val`.
         let illegal_t_val = add_col(&mut graph, &["t"], "t_val", Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Dml(DmlCommand::Merge {
-                site,
-                target_table: vec![tbl_sym],
-                target_alias: Some(t_alias),
-                source_alias: Some(s_alias),
-                target: target_scan,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Write(WriteCommand::Merge(Merge {
+                target: TargetRelation {
+                    name: ObjectName::new(vec![tbl_sym]),
+                    alias: Some(t_alias),
+                    relation: target_scan,
+                },
                 source: source_scan,
-                match_condition: match_cond,
-                match_condition_source: None,
+                source_alias: Some(s_alias),
+                condition: match_cond,
+                condition_source: None,
                 clauses: vec![MergeClause {
                     kind: MergeClauseKind::NotMatchedByTarget,
                     condition: None,
                     condition_source: None,
                     action: MergeActionKind::InsertColumns {
-                        columns: vec![vec![id_sym], vec![t_val_sym]],
+                        columns: vec![
+                            ColumnPath::new(vec![id_sym]),
+                            ColumnPath::new(vec![t_val_sym]),
+                        ],
                         values: vec![ins_id, illegal_t_val],
                     },
                 }],
-                with_schema_evolution: false,
-            }),
+                schema_evolution: false,
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -2847,7 +2890,7 @@ async fn native_lazy_boolean_short_circuit_volatile_child_and_constant_arg_safet
             op_e,
             OriginMap::new(),
             round_explain_graph,
-            ExplainModeCmd::Extended,
+            ExplainMode::Extended,
         )
         .await;
         assert_eq!(
@@ -3101,9 +3144,8 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
         )))?;
         let view_sym = pe(graph.intern_symbol("eval_ctx_view"))?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
-                site,
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
                 view: view_sym,
                 is_global: false,
                 input: view_body,
@@ -3112,7 +3154,8 @@ async fn native_udaf_reregistration_view_eval_context_and_cancellation_expiry() 
                 replace: true,
                 comment: None,
                 properties: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -4221,7 +4264,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
     let build_target_and_explain =
-        |plan_ctx: PlanContext, mode: ExplainModeCmd| -> TestResult<(PlanGraph, PlanGraph)> {
+        |plan_ctx: PlanContext, mode: ExplainMode| -> TestResult<(PlanGraph, PlanGraph)> {
             let mut target_graph = PlanGraph::from_empty(plan_ctx.clone(), false, Origin::none());
             let range = add_range(&mut target_graph, 0, 10, 1)?;
             let id_sym = pe(target_graph.intern_symbol("id"))?;
@@ -4253,10 +4296,10 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
             let mut explain_graph = target_graph.clone();
             let cmd = pe(
                 explain_graph.add_command(sail_plan_core::graph::Command::new(
-                    sail_plan_core::graph::CommandKind::Explain {
+                    sail_plan_core::graph::CommandKind::Explain(Explain {
                         mode,
                         target: PlanRoot::Relation(filt),
-                    },
+                    }),
                     Origin::none(),
                 )),
             )?;
@@ -4274,9 +4317,9 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
     };
 
     for mode in [
-        ExplainModeCmd::Simple,
-        ExplainModeCmd::Extended,
-        ExplainModeCmd::Verbose,
+        ExplainMode::Simple,
+        ExplainMode::Extended,
+        ExplainMode::Verbose,
     ] {
         // Entry 1: `explain_graph_with_operation`
         let op1 = new_native_op(&context, &config, Arc::clone(&kernels));
@@ -4324,15 +4367,15 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
         );
 
         match mode {
-            ExplainModeCmd::Simple => {
+            ExplainMode::Simple => {
                 assert!(text1.contains("== Unified Physical Plan =="));
                 assert!(!text1.contains("== Analyzed Unified Plan =="));
             }
-            ExplainModeCmd::Extended => {
+            ExplainMode::Extended => {
                 assert!(text1.contains("== Analyzed Unified Plan =="));
                 assert!(text1.contains("== Optimized Physical Unified Plan =="));
             }
-            ExplainModeCmd::Verbose => {
+            ExplainMode::Verbose => {
                 assert!(text1.contains("== Input Unified Plan =="));
                 assert!(text1.contains("== Planning Steps =="));
                 assert!(text1.contains("== Analyzed Unified Plan =="));
@@ -4344,8 +4387,7 @@ async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResul
 
     // Ordinary non-EXPLAIN compilation captures zero explain observations.
     let op_plain = new_native_op(&context, &config, Arc::clone(&kernels));
-    let (plain_target, _) =
-        build_target_and_explain(op_plain.plan_context(), ExplainModeCmd::Simple)?;
+    let (plain_target, _) = build_target_and_explain(op_plain.plan_context(), ExplainMode::Simple)?;
     let compiled_plain = compile(op_plain, plain_target).await?;
     assert!(compiled_plain.observations().is_none());
 
@@ -4424,200 +4466,195 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
-    type CommandBuilder = Box<dyn Fn(&mut PlanGraph, SiteId) -> PlanResult<CommandKind>>;
+    type CommandBuilder = Box<dyn Fn(&mut PlanGraph) -> PlanResult<CommandKind>>;
     let unsupported_builders: Vec<(&str, CommandBuilder)> = vec![
         (
             "CreateCatalog",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("c")?;
-                Ok(CommandKind::Catalog(CatalogCommand::CreateCatalog {
-                    site,
-                    catalog: s,
-                    options: Vec::new(),
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::CreateCatalog(
+                    CreateCatalog {
+                        catalog: s,
+                        options: Vec::new(),
+                    },
+                )))
             }),
         ),
         (
             "DescribeCatalog",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("c")?;
-                Ok(CommandKind::Catalog(CatalogCommand::DescribeCatalog {
-                    site,
-                    catalog: vec![s],
-                    extended: false,
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::DescribeCatalog(
+                    DescribeCatalog {
+                        catalog: ObjectName::new(vec![s]),
+                        extended: false,
+                    },
+                )))
             }),
         ),
         (
             "CommentOnCatalog",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("c")?;
-                Ok(CommandKind::Catalog(CatalogCommand::CommentOnCatalog {
-                    site,
-                    catalog: vec![s],
-                    value: None,
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::CommentOnCatalog(
+                    CommentOnCatalog {
+                        catalog: ObjectName::new(vec![s]),
+                        value: None,
+                    },
+                )))
             }),
         ),
         (
             "CommentOnDatabase",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("db")?;
-                Ok(CommandKind::Catalog(CatalogCommand::CommentOnDatabase {
-                    site,
-                    database: vec![s],
-                    value: None,
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::CommentOnDatabase(
+                    CommentOnDatabase {
+                        database: ObjectName::new(vec![s]),
+                        value: None,
+                    },
+                )))
             }),
         ),
         (
             "DescribeQuery",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let r = g.add_relation_detached(Relation::new(
                     RelationKind::Empty(sail_plan_core::graph::Empty {
                         produce_one_row: true,
                     }),
                     Origin::none(),
                 ))?;
-                Ok(CommandKind::Catalog(CatalogCommand::DescribeQuery {
-                    site,
-                    query: r,
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::DescribeQuery(
+                    DescribeQuery { query: r },
+                )))
             }),
         ),
         (
             "AlterView",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("v")?;
-                Ok(CommandKind::Catalog(CatalogCommand::AlterView {
-                    site,
-                    view: vec![s],
+                Ok(CommandKind::Catalog(CatalogCommand::AlterView(AlterView {
+                    view: ObjectName::new(vec![s]),
                     if_exists: false,
-                    operation: sail_plan_core::graph::AlterViewOpCmd::Unknown,
-                }))
+                    operation: AlterViewOp::Unknown,
+                })))
             }),
         ),
         (
             "RefreshFunction",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("f")?;
-                Ok(CommandKind::Catalog(CatalogCommand::RefreshFunction {
-                    site,
-                    function: vec![s],
-                }))
+                Ok(CommandKind::Catalog(CatalogCommand::RefreshFunction(
+                    RefreshFunction {
+                        function: ObjectName::new(vec![s]),
+                    },
+                )))
             }),
         ),
         (
             "RecoverPartitions",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
                 Ok(CommandKind::Maintenance(
-                    MaintenanceCommand::RecoverPartitions {
-                        site,
-                        table: vec![s],
-                    },
+                    MaintenanceCommand::RecoverPartitions(RecoverPartitions {
+                        table: ObjectName::new(vec![s]),
+                    }),
                 ))
             }),
         ),
         (
             "IsCached",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::IsCached {
-                    site,
-                    table: vec![s],
-                }))
+                Ok(CommandKind::Cache(CacheCommand::IsCached(IsCached {
+                    table: ObjectName::new(vec![s]),
+                })))
             }),
         ),
         (
             "CacheTable",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::CacheTable {
-                    site,
-                    table: vec![s],
+                Ok(CommandKind::Cache(CacheCommand::Cache(CacheTable {
+                    table: ObjectName::new(vec![s]),
                     lazy: false,
                     storage_level: None,
                     query: None,
-                }))
+                })))
             }),
         ),
         (
             "UncacheTable",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::UncacheTable {
-                    site,
-                    table: vec![s],
+                Ok(CommandKind::Cache(CacheCommand::Uncache(UncacheTable {
+                    table: ObjectName::new(vec![s]),
                     if_exists: true,
-                }))
+                })))
             }),
         ),
         (
             "ClearCache",
-            Box::new(|_, site| {
-                Ok(CommandKind::Maintenance(MaintenanceCommand::ClearCache {
-                    site,
-                }))
-            }),
+            Box::new(|_| Ok(CommandKind::Cache(CacheCommand::Clear))),
         ),
         (
             "RefreshTable",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::RefreshTable {
-                    site,
-                    table: vec![s],
-                }))
+                Ok(CommandKind::Maintenance(MaintenanceCommand::RefreshTable(
+                    RefreshTable {
+                        table: ObjectName::new(vec![s]),
+                    },
+                )))
             }),
         ),
         (
             "RefreshByPath",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("/tmp/p")?;
-                Ok(CommandKind::Maintenance(
-                    MaintenanceCommand::RefreshByPath { site, path: s },
-                ))
+                Ok(CommandKind::Maintenance(MaintenanceCommand::RefreshByPath(
+                    RefreshByPath { path: s },
+                )))
             }),
         ),
         (
             "LoadData",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
                 let p = g.intern_symbol("/tmp/p")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::LoadData {
-                    site,
+                Ok(CommandKind::Write(WriteCommand::Load(Load {
                     local: false,
                     location: p,
                     overwrite: false,
-                    table: vec![s],
+                    target: ObjectName::new(vec![s]),
                     partition: Vec::new(),
-                }))
+                })))
             }),
         ),
         (
             "AnalyzeTable",
-            Box::new(|g, site| {
+            Box::new(|g| {
                 let s = g.intern_symbol("t")?;
-                Ok(CommandKind::Maintenance(MaintenanceCommand::AnalyzeTable {
-                    site,
-                    table: vec![s],
-                    partition: Vec::new(),
-                    no_scan: false,
-                    columns: Vec::new(),
-                }))
+                Ok(CommandKind::Maintenance(MaintenanceCommand::AnalyzeTable(
+                    AnalyzeTable {
+                        table: ObjectName::new(vec![s]),
+                        partition: Vec::new(),
+                        no_scan: false,
+                        columns: Vec::new(),
+                    },
+                )))
             }),
         ),
         (
             "AnalyzeTables",
-            Box::new(|_, site| {
-                Ok(CommandKind::Maintenance(
-                    MaintenanceCommand::AnalyzeTables {
-                        site,
+            Box::new(|_| {
+                Ok(CommandKind::Maintenance(MaintenanceCommand::AnalyzeTables(
+                    AnalyzeTables {
                         from: None,
                         no_scan: false,
                     },
-                ))
+                )))
             }),
         ),
     ];
@@ -4627,8 +4664,8 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
-        let kind = pe(builder(&mut graph, site))?;
-        let cmd = pe(graph.add_command(Command::new(kind, Origin::none())))?;
+        let kind = pe(builder(&mut graph))?;
+        let cmd = pe(graph.add_command(Command::with_site(kind, site, Origin::none())))?;
         pe(graph.set_command_root(cmd))?;
         let err = compile(op, graph)
             .await
@@ -4662,11 +4699,9 @@ async fn self_contained_command_requests_and_udtf_fragment_scaling() -> TestResu
         // Add an unrelated relation to prove the command fragment compacts it away.
         let _unrelated = add_range(&mut graph, 0, 100, 1)?;
         let site = pe(graph.allocate_site_id())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::ListCatalogs {
-                site,
-                pattern: None,
-            }),
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::ListCatalogs(ListCatalogs { pattern: None })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -4736,7 +4771,6 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTarget, LakeProcedureValue,
     };
     use sail_common_datafusion::lakesource::LakeSource;
-    use sail_plan_core::graph::CommandPartitionItem;
 
     struct MockProbeLakeSource;
 
@@ -4846,13 +4880,13 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
         let sys_sym = pe(graph.intern_symbol("system"))?;
         let proc_sym = pe(graph.intern_symbol("probe_proc"))?;
         let arg = build_arg(&mut graph)?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Procedure(ProcedureCommand::CallProcedure {
-                site,
-                procedure: vec![sys_sym, proc_sym],
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Procedure(ProcedureCommand::CallProcedure(CallProcedure {
+                procedure: ObjectName::new(vec![sys_sym, proc_sym]),
                 arguments: vec![arg],
                 named_arguments: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -4904,15 +4938,11 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
 
         let op_exp = new_native_op(&context, &config, Arc::clone(&kernels));
         let graph_exp = build_proc_call_graph(op_exp.plan_context(), &make_udf_arg)?;
-        let exp_err = explain_graph_with_operation(
-            op_exp,
-            OriginMap::new(),
-            graph_exp,
-            ExplainModeCmd::Simple,
-        )
-        .await
-        .err()
-        .ok_or("expected EXPLAIN of ineligible procedure argument to fail")?;
+        let exp_err =
+            explain_graph_with_operation(op_exp, OriginMap::new(), graph_exp, ExplainMode::Simple)
+                .await
+                .err()
+                .ok_or("expected EXPLAIN of ineligible procedure argument to fail")?;
         assert!(
             exp_err.to_string().contains("foldable constants"),
             "unexpected EXPLAIN error: {exp_err}"
@@ -5128,15 +5158,15 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             Vec::new(),
             Origin::none(),
         ))?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::ShowPartitions {
-                site,
-                table: vec![tbl_sym],
-                partition: vec![CommandPartitionItem {
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
+                table: ObjectName::new(vec![tbl_sym]),
+                partition: vec![PartitionItem {
                     column: col_sym,
                     value: Some(call),
                 }],
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
@@ -5168,15 +5198,15 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             },
             Origin::none(),
         )))?;
-        let cmd_fail = pe(graph_fail.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::ShowPartitions {
-                site: site_fail,
-                table: vec![tbl_sym_fail],
-                partition: vec![CommandPartitionItem {
+        let cmd_fail = pe(graph_fail.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::ShowPartitions(ShowPartitions {
+                table: ObjectName::new(vec![tbl_sym_fail]),
+                partition: vec![PartitionItem {
                     column: col_sym_fail,
                     value: Some(div_zero),
                 }],
-            }),
+            })),
+            site_fail,
             Origin::none(),
         )))?;
         pe(graph_fail.set_command_root(cmd_fail))?;
@@ -6212,7 +6242,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
     let build_pivot_and_explain =
-        |plan_ctx: PlanContext, mode: ExplainModeCmd| -> TestResult<(PlanGraph, PlanGraph)> {
+        |plan_ctx: PlanContext, mode: ExplainMode| -> TestResult<(PlanGraph, PlanGraph)> {
             let mut target = PlanGraph::from_empty(plan_ctx, false, Origin::none());
             let scan = add_named_scan(&mut target, &["explain_pivot_sales"], Origin::none())?;
             let dept_col = add_col(&mut target, &[], "dept", Origin::none())?;
@@ -6250,10 +6280,10 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
 
             let mut explain_graph = target.clone();
             let cmd = pe(explain_graph.add_command(Command::new(
-                CommandKind::Explain {
+                CommandKind::Explain(Explain {
                     mode,
                     target: PlanRoot::Relation(pivot_rel),
-                },
+                }),
                 Origin::none(),
             )))?;
             pe(explain_graph.set_command_root(cmd))?;
@@ -6271,7 +6301,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
 
     // Compare Extended and Verbose explain across compile->build and analyze->optimize->build
     // on a PIVOT query, verifying single pivot read and equal request counts.
-    for mode in [ExplainModeCmd::Extended, ExplainModeCmd::Verbose] {
+    for mode in [ExplainMode::Extended, ExplainMode::Verbose] {
         let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));
         let (_, g_compile) = build_pivot_and_explain(op_compile.plan_context(), mode)?;
         let mut metrics_compile = PlanningMetrics::default();
@@ -6323,7 +6353,7 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
             text_compile, text_split,
             "pivot explain mismatch for {mode:?}"
         );
-        if mode == ExplainModeCmd::Verbose {
+        if mode == ExplainMode::Verbose {
             assert!(text_compile.contains("== Planning Steps =="));
             assert!(text_compile.contains("scope="));
         }
@@ -6337,9 +6367,8 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
         let range = add_range(&mut graph, 0, 1, 1)?;
         let view_sym = pe(graph.intern_symbol("never_created_by_explain_view"))?;
         let site = pe(graph.allocate_site_id())?;
-        let ddl_cmd = pe(graph.add_command(Command::new(
-            CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
-                site,
+        let ddl_cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
                 view: view_sym,
                 is_global: false,
                 input: range,
@@ -6348,14 +6377,15 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
                 replace: true,
                 comment: None,
                 properties: Vec::new(),
-            }),
+            })),
+            site,
             Origin::none(),
         )))?;
         let exp_cmd = pe(graph.add_command(Command::new(
-            CommandKind::Explain {
-                mode: ExplainModeCmd::Extended,
+            CommandKind::Explain(Explain {
+                mode: ExplainMode::Extended,
                 target: PlanRoot::Command(ddl_cmd),
-            },
+            }),
             Origin::none(),
         )))?;
         pe(graph.set_command_root(exp_cmd))?;
@@ -6377,8 +6407,8 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
 }
 
 #[tokio::test]
-async fn dml_batched_scoped_expressions_scaling() -> TestResult {
-    use sail_plan_core::graph::{DmlExprScope, FragmentInputId, RelationSchema, ScopedDmlExpr};
+async fn write_batched_scoped_expressions_scaling() -> TestResult {
+    use sail_plan_core::graph::{FragmentInputId, RelationSchema};
 
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
@@ -6441,14 +6471,22 @@ async fn dml_batched_scoped_expressions_scaling() -> TestResult {
 
             let mut items = Vec::with_capacity(num_assignments + 2);
             let t_base_only = add_col(&mut graph, &["t"], "base", Origin::none())?;
-            items.push(ScopedDmlExpr {
+            items.push(DynamicExpression {
                 expression: t_base_only,
-                scope: DmlExprScope::Target,
+                role: DynamicExpressionRole::Standalone,
+                label: None,
+                scope: ExpressionScope::relation(target_aliased),
+                context: ExpressionUseContext::scalar(),
+                status: DynamicExpressionStatus::Pending,
             });
             let s_id_only = add_col(&mut graph, &["s"], "id", Origin::none())?;
-            items.push(ScopedDmlExpr {
+            items.push(DynamicExpression {
                 expression: s_id_only,
-                scope: DmlExprScope::Source,
+                role: DynamicExpressionRole::Standalone,
+                label: None,
+                scope: ExpressionScope::relation(source_aliased),
+                context: ExpressionUseContext::scalar(),
+                status: DynamicExpressionStatus::Pending,
             });
             for i in 0..num_assignments {
                 let src_ref = add_col(&mut graph, &["s"], &format!("c_{i}"), Origin::none())?;
@@ -6461,20 +6499,24 @@ async fn dml_batched_scoped_expressions_scaling() -> TestResult {
                     },
                     Origin::none(),
                 )))?;
-                items.push(ScopedDmlExpr {
+                items.push(DynamicExpression {
                     expression: sum,
-                    scope: DmlExprScope::TargetAndSource,
+                    role: DynamicExpressionRole::Standalone,
+                    label: None,
+                    scope: ExpressionScope {
+                        inputs: vec![
+                            ScopeInput::Relation(target_aliased),
+                            ScopeInput::Relation(source_aliased),
+                        ],
+                    },
+                    context: ExpressionUseContext::scalar(),
+                    status: DynamicExpressionStatus::Pending,
                 });
             }
 
-            let cmd = pe(graph.add_command(Command::new(
-                CommandKind::Dml(DmlCommand::ScopedExpressions {
-                    target: target_aliased,
-                    source: Some(source_aliased),
-                    items,
-                }),
-                Origin::none(),
-            )))?;
+            let mut cmd_node = Command::new(CommandKind::Noop, Origin::none());
+            cmd_node.dynamic_expressions = items;
+            let cmd = pe(graph.add_command(cmd_node))?;
             pe(graph.set_command_root(cmd))?;
 
             let mut metrics = PlanningMetrics::default();
@@ -6484,12 +6526,12 @@ async fn dml_batched_scoped_expressions_scaling() -> TestResult {
             let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
                 return Err("expected command root".into());
             };
-            let Some(CommandKind::Dml(DmlCommand::ScopedExpressions { items, .. })) =
-                compiled.graph().command(root_cmd).map(|c| &c.kind)
-            else {
-                return Err("expected ScopedExpressions command".into());
-            };
-            assert_eq!(items.len(), num_assignments + 2);
+            let dynamic_len = compiled
+                .graph()
+                .command(root_cmd)
+                .map(|c| c.dynamic_expressions.len())
+                .ok_or("missing root command")?;
+            assert_eq!(dynamic_len, num_assignments + 2);
             Ok::<PlanningMetrics, Box<dyn std::error::Error>>(metrics)
         }
     };
@@ -6526,26 +6568,494 @@ async fn dml_batched_scoped_expressions_scaling() -> TestResult {
             Origin::none(),
         );
         source_rel.schema = Deferred::Ready(RelationSchema::new(source_attrs));
-        let source_id = pe(graph.add_relation_detached(source_rel))?;
+        let _source_id = pe(graph.add_relation_detached(source_rel))?;
 
         let bad_ref = add_col(&mut graph, &[], "c_0", Origin::none())?;
-        let cmd = pe(graph.add_command(Command::new(
-            CommandKind::Dml(DmlCommand::ScopedExpressions {
-                target: target_id,
-                source: Some(source_id),
-                items: vec![ScopedDmlExpr {
-                    expression: bad_ref,
-                    scope: DmlExprScope::Target,
-                }],
-            }),
-            Origin::none(),
-        )))?;
+        let mut cmd_node = Command::new(CommandKind::Noop, Origin::none());
+        cmd_node.dynamic_expressions = vec![DynamicExpression {
+            expression: bad_ref,
+            role: DynamicExpressionRole::Standalone,
+            label: None,
+            scope: ExpressionScope::relation(target_id),
+            context: ExpressionUseContext::scalar(),
+            status: DynamicExpressionStatus::Pending,
+        }];
+        let cmd = pe(graph.add_command(cmd_node))?;
         pe(graph.set_command_root(cmd))?;
         assert!(
             compile(op, graph).await.is_err(),
             "Target-only scope must reject references to source-only columns"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_effects_independent_flags_drop_table_and_explain_read_only() -> TestResult {
+    use sail_plan_core::graph::DropTable;
+
+    let read_only = CommandEffects::read_only();
+    assert!(read_only.is_read_only());
+    assert!(!CommandEffects::session_only().is_read_only());
+    let combined = CommandEffects::catalog_only().union(CommandEffects::data_only());
+    assert_eq!(combined, CommandEffects::catalog_and_data());
+    assert!(combined.contains(CommandEffects::catalog_only()));
+    assert!(combined.contains(CommandEffects::data_only()));
+    assert!(!combined.contains(CommandEffects::session_only()));
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let temp_dir = tempfile::tempdir()?;
+    let manager = context.extension::<CatalogManager>()?;
+
+    let ext_loc = temp_dir
+        .path()
+        .join("ext_drop")
+        .to_string_lossy()
+        .to_string();
+    let mgr_loc = temp_dir
+        .path()
+        .join("mgr_drop")
+        .to_string_lossy()
+        .to_string();
+    let col = CreateTableColumnOptions {
+        name: "id".to_string(),
+        data_type: DataType::Int32,
+        nullable: false,
+        comment: None,
+        default: None,
+        generated_always_as: None,
+        identity: None,
+        metadata: Default::default(),
+    };
+    manager
+        .create_table(
+            &["ext_drop_tbl".to_string()],
+            CreateTableOptions {
+                columns: vec![col.clone()],
+                comment: None,
+                constraints: Vec::new(),
+                location: Some(ext_loc),
+                format: "json".to_string(),
+                partition_by: Vec::new(),
+                sort_by: Vec::new(),
+                bucket_by: None,
+                cluster_by: None,
+                mode: CreateTableMode::Create,
+                properties: Vec::new(),
+                is_external: true,
+                is_write_precondition: false,
+            },
+        )
+        .await?;
+    manager
+        .create_table(
+            &["mgr_drop_tbl".to_string()],
+            CreateTableOptions {
+                columns: vec![col],
+                comment: None,
+                constraints: Vec::new(),
+                location: Some(mgr_loc),
+                format: "json".to_string(),
+                partition_by: Vec::new(),
+                sort_by: Vec::new(),
+                bucket_by: None,
+                cluster_by: None,
+                mode: CreateTableMode::Create,
+                properties: Vec::new(),
+                is_external: false,
+                is_write_precondition: false,
+            },
+        )
+        .await?;
+
+    let compile_drop = |tbl: &str| {
+        let context = context.clone();
+        let config = config.clone();
+        let kernels = Arc::clone(&kernels);
+        let tbl = tbl.to_string();
+        async move {
+            let op = new_native_op(&context, &config, kernels);
+            let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+            let site = pe(graph.allocate_site_id())?;
+            let sym = pe(graph.intern_symbol(&tbl))?;
+            let cmd = pe(graph.add_command(Command::with_site(
+                CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
+                    table: ObjectName::new(vec![sym]),
+                    if_exists: false,
+                    purge: false,
+                })),
+                site,
+                Origin::none(),
+            )))?;
+            pe(graph.set_command_root(cmd))?;
+            let compiled = compile(op, graph).await?;
+            let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
+                return Err("expected command root".into());
+            };
+            let effects = compiled
+                .graph()
+                .command(root_cmd)
+                .and_then(|c| c.effects.as_ready().copied())
+                .ok_or("missing resolved effects")?;
+            Ok::<CommandEffects, Box<dyn std::error::Error>>(effects)
+        }
+    };
+
+    assert_eq!(
+        compile_drop("ext_drop_tbl").await?,
+        CommandEffects::catalog_only()
+    );
+    assert_eq!(
+        compile_drop("mgr_drop_tbl").await?,
+        CommandEffects::catalog_and_data()
+    );
+
+    // Explain wrapping a mutating DropTable remains strictly read-only.
+    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let site = pe(graph.allocate_site_id())?;
+    let sym = pe(graph.intern_symbol("mgr_drop_tbl"))?;
+    let drop_cmd = pe(graph.add_command(Command::with_site(
+        CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
+            table: ObjectName::new(vec![sym]),
+            if_exists: false,
+            purge: false,
+        })),
+        site,
+        Origin::none(),
+    )))?;
+    let explain_cmd = pe(graph.add_command(Command::new(
+        CommandKind::Explain(Explain {
+            mode: ExplainMode::Simple,
+            target: PlanRoot::Command(drop_cmd),
+        }),
+        Origin::none(),
+    )))?;
+    pe(graph.set_command_root(explain_cmd))?;
+    let compiled = compile(op, graph).await?;
+    let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
+        return Err("expected command root".into());
+    };
+    let explain_effects = compiled
+        .graph()
+        .command(root_cmd)
+        .and_then(|c| c.effects.as_ready().copied())
+        .ok_or("missing explain effects")?;
+    assert!(explain_effects.is_read_only());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_to_format_path_rewrites_create_table_to_path_insert_in_graph() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let temp_dir = tempfile::tempdir()?;
+    let out_path = temp_dir.path().join("format_path_out");
+
+    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let range = add_range(&mut graph, 0, 3, 1)?;
+    let site = pe(graph.allocate_site_id())?;
+    let fmt_sym = pe(graph.intern_symbol("json"))?;
+    let path_sym = pe(graph.intern_symbol(&out_path.to_string_lossy()))?;
+    let cmd = pe(graph.add_command(Command::with_site(
+        CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+            name: ObjectName::new(vec![fmt_sym, path_sym]),
+            definition: TableDefinition::default(),
+            mode: GraphCreateTableMode::Create,
+            contents: TableContents::Query(WriteInput {
+                relation: range,
+                mapping: ColumnMapping::ByName,
+                options: WriteOptions::default(),
+            }),
+            empty_result: true,
+            allow_format_path_write: true,
+        })),
+        site,
+        Origin::none(),
+    )))?;
+    pe(graph.set_command_root(cmd))?;
+
+    let mut metrics = PlanningMetrics::default();
+    let compiled =
+        compile_graph_with_operation_metrics(op, OriginMap::new(), graph, &mut metrics).await?;
+    assert!(
+        metrics.command_prepare_requests > 0,
+        "expected scheduled PrepareCommand request"
+    );
+    let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
+        return Err("expected command root".into());
+    };
+    let resolved_cmd = compiled
+        .graph()
+        .command(root_cmd)
+        .ok_or("missing root command")?;
+    assert!(
+        matches!(
+            resolved_cmd.kind,
+            CommandKind::Write(WriteCommand::Insert(Insert {
+                target: WriteTarget::Path(_),
+                ..
+            }))
+        ),
+        "expected in-graph rewrite from CreateTable to Write::Insert(Path), got {:?}",
+        resolved_cmd.kind
+    );
+    assert_eq!(
+        resolved_cmd.effects.as_ready(),
+        Some(&CommandEffects::data_only())
+    );
+
+    let built = build(&context, &compiled).await?;
+    let _ = collect_batches(execute_built_plan(&context, built).await?).await?;
+    assert!(
+        out_path.exists(),
+        "rewritten path insert must produce output"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn skipped_table_save_and_temp_view_leases_exclude_inactive_body_scans() -> TestResult {
+    use sail_plan_core::graph::{CommandResultContract, WriteSaveMode};
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let src_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )?;
+    register_mem_table(&context, "lease_src_tbl", src_batch.clone()).await?;
+    register_mem_table(&context, "existing_save_tbl", src_batch).await?;
+
+    // 1. saveAsTable(IgnoreIfExists) on an existing table skips execution, clears executable
+    //    inputs, and excludes the inactive source scan from the execution lease.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["lease_src_tbl"], Origin::none())?;
+        let site = pe(graph.allocate_site_id())?;
+        let tbl_sym = pe(graph.intern_symbol("existing_save_tbl"))?;
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Write(WriteCommand::Insert(Insert {
+                target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+                input: WriteInput {
+                    relation: scan,
+                    mapping: ColumnMapping::ByName,
+                    options: WriteOptions::default(),
+                },
+                mode: InsertMode::Append,
+                partition: PartitionSpec::default(),
+                existence: WriteExistencePolicy::TableSave {
+                    save_mode: Some(WriteSaveMode::IgnoreIfExists),
+                },
+                is_sql_insert: false,
+                resolve_format_path: true,
+            })),
+            site,
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        let compiled = compile(op, graph).await?;
+        let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
+            return Err("expected command root".into());
+        };
+        let root = compiled
+            .graph()
+            .command(root_cmd)
+            .ok_or("missing root command")?;
+        assert!(root.skipped);
+        assert_eq!(root.effects.as_ready(), Some(&CommandEffects::read_only()));
+        assert_eq!(root.executable_inputs.as_ready().map(Vec::len), Some(0));
+        let reachable = collect_reachable_resources(compiled.graph())?;
+        assert!(reachable.sources.is_empty());
+        assert!(reachable.site_builders.is_empty());
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        assert!(batches.iter().all(|b| b.num_rows() == 0));
+    }
+
+    // 2. CreateTemporaryView records empty executable inputs so body scans are not retained
+    //    in the command execution lease.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["lease_src_tbl"], Origin::none())?;
+        let site = pe(graph.allocate_site_id())?;
+        let view_sym = pe(graph.intern_symbol("lease_tmp_v"))?;
+        let cmd = pe(graph.add_command(Command::with_site(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+                view: view_sym,
+                is_global: false,
+                input: scan,
+                columns: None,
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: Vec::new(),
+            })),
+            site,
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        let compiled = compile(op, graph).await?;
+        let reachable = collect_reachable_resources(compiled.graph())?;
+        assert!(
+            reachable.sources.is_empty(),
+            "CreateTemporaryView must not retain body scans in execution lease"
+        );
+        assert_eq!(reachable.site_builders.len(), 1);
+    }
+
+    // 3. A skipped command with a ConstantBool(true) result contract still produces its
+    //    Boolean status row rather than an empty batch.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let res_sym = pe(graph.intern_symbol("result"))?;
+        let bool_ty = pe(graph.add_data_type(GraphDataType::Boolean))?;
+        let mut cmd_node = Command::new(CommandKind::Noop, Origin::none());
+        cmd_node.skipped = true;
+        cmd_node.schema =
+            Deferred::Ready(sail_plan_core::graph::Schema::new(vec![GraphField::new(
+                res_sym, bool_ty, false,
+            )]));
+        cmd_node.result = Deferred::Ready(CommandResultContract::status_bool(true));
+        cmd_node.effects = Deferred::Ready(CommandEffects::read_only());
+        cmd_node.executable_inputs = Deferred::Ready(Vec::new());
+        let cmd = pe(graph.add_command(cmd_node))?;
+        pe(graph.set_command_root(cmd))?;
+        let compiled = compile(op, graph).await?;
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        let arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .ok_or("expected BooleanArray")?;
+        assert!(arr.value(0));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn analyze_expressions_isolates_shared_roots_and_optional_proposals() -> TestResult {
+    use sail_plan_service::compile::{
+        ExpressionAnalysisItem, ExpressionSchemaBinding, analyze_expressions,
+    };
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let mut op = new_native_op(&context, &config, kernels);
+
+    let target_schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Int32, true),
+    ]);
+    let source_schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Int64, true),
+    ]);
+
+    // Build a multi-root fragment where slot 0 and slot 1 share the exact same ExpressionId
+    // for unqualified `v`, and slot 2 references a missing column as an optional proposal.
+    let mut tmp = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let shared_v = add_col(&mut tmp, &[], "v", Origin::none())?;
+    let missing_col = add_col(&mut tmp, &[], "no_such_col", Origin::none())?;
+    let frag =
+        pe(tmp.extract_expression_fragment(&[shared_v, shared_v, missing_col], None, Vec::new()))?;
+
+    let batch = analyze_expressions(
+        &mut op,
+        &[
+            ExpressionSchemaBinding {
+                schema: &target_schema,
+                qualifier: Some("t"),
+                plan_id: None,
+            },
+            ExpressionSchemaBinding {
+                schema: &source_schema,
+                qualifier: Some("s"),
+                plan_id: None,
+            },
+        ],
+        &[
+            ExpressionAnalysisItem {
+                fragment: &frag,
+                root_index: 0,
+                scope: ExpressionScope::schema(0, None),
+                context: ExpressionUseContext::scalar(),
+                role: DynamicExpressionRole::Standalone,
+                required: true,
+            },
+            ExpressionAnalysisItem {
+                fragment: &frag,
+                root_index: 1,
+                scope: ExpressionScope::schema(1, None),
+                context: ExpressionUseContext::scalar(),
+                role: DynamicExpressionRole::Standalone,
+                required: true,
+            },
+            ExpressionAnalysisItem {
+                fragment: &frag,
+                root_index: 2,
+                scope: ExpressionScope::schema(0, None),
+                context: ExpressionUseContext::optional_proposal(),
+                role: DynamicExpressionRole::SchemaEvolutionProposal,
+                required: false,
+            },
+        ],
+    )
+    .await?;
+
+    assert_eq!(
+        batch.graph().relations().len(),
+        0,
+        "schema-only expression analysis must not introduce synthetic scan relations"
+    );
+    assert_eq!(batch.expressions.len(), 3);
+    assert_eq!(batch.expressions[0].1, DynamicExpressionStatus::Resolved);
+    assert_eq!(batch.expressions[1].1, DynamicExpressionStatus::Resolved);
+    assert_eq!(batch.expressions[2].1, DynamicExpressionStatus::Failed);
+    assert_ne!(
+        batch.expressions[0].0, batch.expressions[1].0,
+        "shared roots under distinct scopes must resolve independently"
+    );
+
+    let target_binding = batch.schema_binding(0).ok_or("missing target binding")?;
+    let source_binding = batch.schema_binding(1).ok_or("missing source binding")?;
+    let resolved_0 = batch
+        .graph()
+        .expression(batch.expressions[0].0)
+        .ok_or("missing expr 0")?;
+    let resolved_1 = batch
+        .graph()
+        .expression(batch.expressions[1].0)
+        .ok_or("missing expr 1")?;
+    assert_eq!(
+        resolved_0.kind,
+        ExpressionKind::Column(ColumnReference::Resolved(
+            target_binding.schema.attributes[1].id
+        ))
+    );
+    assert_eq!(
+        resolved_1.kind,
+        ExpressionKind::Column(ColumnReference::Resolved(
+            source_binding.schema.attributes[1].id
+        ))
+    );
 
     Ok(())
 }

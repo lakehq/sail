@@ -58,7 +58,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.requires
     graph
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_plan_root_relations]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12853:12-12857:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12807:12-12811:13 -/
 @[rust_loop_body]
 def analysis.desugar.collect_plan_root_relations_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -87,13 +87,13 @@ def analysis.desugar.collect_plan_root_relations_loop.body
       if b
       then
         let out1 ←
-          sail_plan_core.graph.command.ops.Command.push_input_relations cmd out
+          sail_plan_core.graph.command.Command.push_input_relations cmd out
         ok (cont (iter1, out1))
       else ok (cont (iter1, out))
     else ok (cont (iter1, out))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_plan_root_relations]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12853:12-12857:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12807:12-12811:13 -/
 @[rust_loop]
 def analysis.desugar.collect_plan_root_relations_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -108,7 +108,7 @@ def analysis.desugar.collect_plan_root_relations_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_plan_root_relations]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12847:0-12861:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12801:0-12815:1 -/
 def analysis.desugar.collect_plan_root_relations
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -133,7 +133,7 @@ def analysis.desugar.collect_plan_root_relations
     analysis.desugar.collect_plan_root_relations_loop iter reachable out
 
 /-- [sail_plan_analyzer::analysis::desugar::stamp_default_column_origins]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8601:4-8606:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8555:4-8560:5 -/
 @[rust_loop_body]
 def analysis.desugar.stamp_default_column_origins_loop.body
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -167,7 +167,7 @@ def analysis.desugar.stamp_default_column_origins_loop.body
   else ok (done (scope.columns, scope.transparent_parent))
 
 /-- [sail_plan_analyzer::analysis::desugar::stamp_default_column_origins]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8601:4-8606:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8555:4-8560:5 -/
 @[rust_loop]
 def analysis.desugar.stamp_default_column_origins_loop
   (scope : analysis.desugar.ScopeInfo)
@@ -181,7 +181,7 @@ def analysis.desugar.stamp_default_column_origins_loop
     (scope, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::stamp_default_column_origins]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8599:0-8607:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8553:0-8561:1 -/
 def analysis.desugar.stamp_default_column_origins
   (scope : analysis.desugar.ScopeInfo)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -192,7 +192,7 @@ def analysis.desugar.stamp_default_column_origins
   ok { columns := v, transparent_parent := o }
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_identifier_parts]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12107:4-12111:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12061:4-12065:1 -/
 @[rust_loop_body]
 def analysis.desugar.intern_identifier_parts_loop.body
   (iter : core.slice.iter.Iter alloc.string.String)
@@ -226,7 +226,7 @@ def analysis.desugar.intern_identifier_parts_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_identifier_parts]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12107:4-12111:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12061:4-12065:1 -/
 @[rust_loop]
 def analysis.desugar.intern_identifier_parts_loop
   (iter : core.slice.iter.Iter alloc.string.String)
@@ -242,7 +242,7 @@ def analysis.desugar.intern_identifier_parts_loop
     (iter, graph, sym_parts)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_identifier_parts]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12105:0-12111:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12059:0-12065:1 -/
 def analysis.desugar.intern_identifier_parts
   (graph : sail_plan_core.graph.PlanGraph) (parts : Slice alloc.string.String)
   :
@@ -258,7 +258,7 @@ def analysis.desugar.intern_identifier_parts
   analysis.desugar.intern_identifier_parts_loop iter graph sym_parts
 
 /-- [sail_plan_analyzer::analysis::desugar::scan_identifier_has_path_chars]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10481:4-10488:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10435:4-10442:1 -/
 @[rust_loop_body]
 def analysis.desugar.scan_identifier_has_path_chars_loop.body
   (bytes : Slice Std.U8) (i : Std.Usize) :
@@ -278,7 +278,7 @@ def analysis.desugar.scan_identifier_has_path_chars_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::scan_identifier_has_path_chars]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10481:4-10488:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10435:4-10442:1 -/
 @[rust_loop]
 def analysis.desugar.scan_identifier_has_path_chars_loop
   (bytes : Slice Std.U8) (i : Std.Usize) : RustM Bool := do
@@ -288,14 +288,14 @@ def analysis.desugar.scan_identifier_has_path_chars_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::scan_identifier_has_path_chars]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10478:0-10488:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10432:0-10442:1 -/
 def analysis.desugar.scan_identifier_has_path_chars
   (text : Str) : RustM Bool := do
   let bytes ← core.str.Str.as_bytes text
   analysis.desugar.scan_identifier_has_path_chars_loop bytes 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::ascii_printable_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10323:0-10421:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10277:0-10375:1 -/
 def analysis.desugar.ascii_printable_str (b : Std.U8) : RustM Str := do
   match b with
   | 32#uscalar => ok (toStr " ")
@@ -395,7 +395,7 @@ def analysis.desugar.ascii_printable_str (b : Std.U8) : RustM Str := do
   | _ => ok (toStr "")
 
 /-- [sail_plan_analyzer::analysis::desugar::split_identifier_parts]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10433:4-10438:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10387:4-10392:5 -/
 @[rust_loop_body]
 def analysis.desugar.split_identifier_parts_loop0.body
   (bytes : Slice Std.U8) (has_special : Bool) (k : Std.Usize) :
@@ -416,7 +416,7 @@ def analysis.desugar.split_identifier_parts_loop0.body
   else ok (done has_special)
 
 /-- [sail_plan_analyzer::analysis::desugar::split_identifier_parts]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10433:4-10438:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10387:4-10392:5 -/
 @[rust_loop]
 def analysis.desugar.split_identifier_parts_loop0
   (bytes : Slice Std.U8) (has_special : Bool) (k : Std.Usize) :
@@ -428,7 +428,7 @@ def analysis.desugar.split_identifier_parts_loop0
     (has_special, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::split_identifier_parts]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10449:4-10471:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10403:4-10425:5 -/
 @[rust_loop_body]
 def analysis.desugar.split_identifier_parts_loop1.body
   (current : alloc.string.String) (bytes : Slice Std.U8)
@@ -497,7 +497,7 @@ def analysis.desugar.split_identifier_parts_loop1.body
   else ok (done (parts, current1))
 
 /-- [sail_plan_analyzer::analysis::desugar::split_identifier_parts]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10449:4-10471:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10403:4-10425:5 -/
 @[rust_loop]
 def analysis.desugar.split_identifier_parts_loop1
   (current : alloc.string.String) (bytes : Slice Std.U8)
@@ -512,7 +512,7 @@ def analysis.desugar.split_identifier_parts_loop1
     (parts, current1, in_backticks, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::split_identifier_parts]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10429:0-10476:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10383:0-10430:1 -/
 def analysis.desugar.split_identifier_parts
   (text : Str) : RustM (alloc.vec.Vec alloc.string.String) := do
   let bytes ← core.str.Str.as_bytes text
@@ -547,7 +547,7 @@ def analysis.desugar.split_identifier_parts
       alloc.slice.Slice.into_vec y
 
 /-- [sail_plan_analyzer::analysis::desugar::split_scan_qualifier]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10490:0-10504:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10444:0-10458:1 -/
 def analysis.desugar.split_scan_qualifier
   (graph : sail_plan_core.graph.PlanGraph)
   (identifier : sail_plan_core.graph.id.SymbolId)
@@ -592,7 +592,7 @@ def analysis.desugar.split_scan_qualifier
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::fill_scope_types_from_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8827:4-8832:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8781:4-8786:5 -/
 @[rust_loop_body]
 def analysis.desugar.fill_scope_types_from_schema_loop.body
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -634,7 +634,7 @@ def analysis.desugar.fill_scope_types_from_schema_loop.body
   else ok (done (scope.columns, scope.transparent_parent))
 
 /-- [sail_plan_analyzer::analysis::desugar::fill_scope_types_from_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8827:4-8832:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8781:4-8786:5 -/
 @[rust_loop]
 def analysis.desugar.fill_scope_types_from_schema_loop
   (scope : analysis.desugar.ScopeInfo)
@@ -648,7 +648,7 @@ def analysis.desugar.fill_scope_types_from_schema_loop
     (scope, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::fill_scope_types_from_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8822:0-8833:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8776:0-8787:1 -/
 def analysis.desugar.fill_scope_types_from_schema
   (scope : analysis.desugar.ScopeInfo)
   (schema : sail_plan_core.graph.data_type.RelationSchema) :
@@ -659,7 +659,7 @@ def analysis.desugar.fill_scope_types_from_schema
   ok { columns := v, transparent_parent := o }
 
 /-- [sail_plan_analyzer::analysis::desugar::decimal_digit_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7361:0-7374:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7315:0-7328:1 -/
 def analysis.desugar.decimal_digit_str (digit : Std.Usize) : RustM Str := do
   match digit.val with
   | 0 => ok (toStr "0")
@@ -674,7 +674,7 @@ def analysis.desugar.decimal_digit_str (digit : Std.Usize) : RustM Str := do
   | _ => ok (toStr "9")
 
 /-- [sail_plan_analyzer::analysis::desugar::push_usize_decimal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7383:4-7386:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7337:4-7340:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_usize_decimal_loop0.body
   (value : Std.Usize) (digits : alloc.vec.Vec Std.Usize) :
@@ -690,7 +690,7 @@ def analysis.desugar.push_usize_decimal_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_usize_decimal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7383:4-7386:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7337:4-7340:5 -/
 @[rust_loop]
 def analysis.desugar.push_usize_decimal_loop0
   (value : Std.Usize) (digits : alloc.vec.Vec Std.Usize) :
@@ -702,7 +702,7 @@ def analysis.desugar.push_usize_decimal_loop0
     (value, digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_usize_decimal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7388:4-7391:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7342:4-7345:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_usize_decimal_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -721,7 +721,7 @@ def analysis.desugar.push_usize_decimal_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_usize_decimal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7388:4-7391:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7342:4-7345:5 -/
 @[rust_loop]
 def analysis.desugar.push_usize_decimal_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -734,7 +734,7 @@ def analysis.desugar.push_usize_decimal_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_usize_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7377:0-7392:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7331:0-7346:1 -/
 def analysis.desugar.push_usize_decimal
   (target : alloc.string.String) (value : Std.Usize) :
   RustM alloc.string.String
@@ -748,7 +748,7 @@ def analysis.desugar.push_usize_decimal
     analysis.desugar.push_usize_decimal_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_col_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7355:0-7359:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7309:0-7313:1 -/
 def analysis.desugar.intern_col_index
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -760,7 +760,7 @@ def analysis.desugar.intern_col_index
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_value_col_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4199:4-4203:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4153:4-4157:1 -/
 @[rust_loop_body]
 def analysis.desugar.intern_value_col_names_loop.body
   (iter : core.ops.range.Range Std.Usize)
@@ -793,7 +793,7 @@ def analysis.desugar.intern_value_col_names_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_value_col_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4199:4-4203:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4153:4-4157:1 -/
 @[rust_loop]
 def analysis.desugar.intern_value_col_names_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -808,7 +808,7 @@ def analysis.desugar.intern_value_col_names_loop
     (iter, graph, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_value_col_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4197:0-4203:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4151:0-4157:1 -/
 def analysis.desugar.intern_value_col_names
   (graph : sail_plan_core.graph.PlanGraph) (col_count : Std.Usize) :
   RustM ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -820,7 +820,7 @@ def analysis.desugar.intern_value_col_names
     { start := 0#usize, «end» := col_count } graph names
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopedColumn}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 423:9-423:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 377:9-377:14
     Visibility: public -/
 def analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone
   (self : analysis.desugar.ScopedColumn) :
@@ -854,7 +854,7 @@ def analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopedColumn}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 423:9-423:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 377:9-377:14 -/
 @[reducible]
 impl_def analysis.desugar.ScopedColumn.Insts.CoreCloneClone : core.clone.Clone
   analysis.desugar.ScopedColumn := {
@@ -864,7 +864,7 @@ impl_def analysis.desugar.ScopedColumn.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopeInfo}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 461:9-461:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 415:9-415:14
     Visibility: public -/
 def analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone
   (self : analysis.desugar.ScopeInfo) : RustM analysis.desugar.ScopeInfo := do
@@ -878,7 +878,7 @@ def analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone
   ok { columns := v, transparent_parent := o }
 
 /-- [sail_plan_analyzer::analysis::desugar::require_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3966:0-3975:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3920:0-3929:1 -/
 def analysis.desugar.require_scope
   (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
   (id : sail_plan_core.graph.id.RelationId)
@@ -904,7 +904,7 @@ def analysis.desugar.require_scope
       ok (core.result.Result.Ok si)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3938:4-3942:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3892:4-3896:1 -/
 @[rust_loop_body]
 def analysis.desugar.remap_inputs_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -936,7 +936,7 @@ def analysis.desugar.remap_inputs_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3938:4-3942:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3892:4-3896:1 -/
 @[rust_loop]
 def analysis.desugar.remap_inputs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -952,7 +952,7 @@ def analysis.desugar.remap_inputs_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3932:0-3942:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3886:0-3896:1 -/
 def analysis.desugar.remap_inputs
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (inputs : Slice sail_plan_core.graph.id.RelationId)
@@ -968,7 +968,7 @@ def analysis.desugar.remap_inputs
   analysis.desugar.remap_inputs_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::desugar::is_empty_wildcard_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12277:0-12285:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12231:0-12239:1 -/
 def analysis.desugar.is_empty_wildcard_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -1027,7 +1027,7 @@ def analysis.desugar.is_empty_wildcard_expr
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_count_star_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12617:0-12638:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12571:0-12592:1 -/
 def analysis.desugar.replace_count_star_args
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -1091,7 +1091,7 @@ def analysis.desugar.replace_count_star_args
     else ok (core.result.Result.Ok (), graph, arguments)
 
 /-- [sail_plan_analyzer::analysis::desugar::regex_token_can_skip]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4464:0-4473:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4418:0-4427:1 -/
 def analysis.desugar.regex_token_can_skip
   (token : analysis.desugar.RegexToken) (pos : Std.Usize)
   (text_len : Std.Usize) :
@@ -1138,7 +1138,7 @@ def analysis.desugar.regex_token_can_skip
   | analysis.desugar.RegexAtom.AnchorEnd => ok (pos = text_len)
 
 /-- [sail_plan_analyzer::analysis::desugar::advance_regex_epsilon]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4477:4-4482:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4431:4-4436:5 -/
 @[rust_loop_body]
 def analysis.desugar.advance_regex_epsilon_loop.body
   (tokens : Slice analysis.desugar.RegexToken) (pos : Std.Usize)
@@ -1165,7 +1165,7 @@ def analysis.desugar.advance_regex_epsilon_loop.body
   else ok (done states)
 
 /-- [sail_plan_analyzer::analysis::desugar::advance_regex_epsilon]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4477:4-4482:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4431:4-4436:5 -/
 @[rust_loop]
 def analysis.desugar.advance_regex_epsilon_loop
   (tokens : Slice analysis.desugar.RegexToken) (states : Slice Bool)
@@ -1178,7 +1178,7 @@ def analysis.desugar.advance_regex_epsilon_loop
     (states, s)
 
 /-- [sail_plan_analyzer::analysis::desugar::advance_regex_epsilon]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4475:0-4483:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4429:0-4437:1 -/
 @[reducible]
 def analysis.desugar.advance_regex_epsilon
   (tokens : Slice analysis.desugar.RegexToken) (states : Slice Bool)
@@ -1189,7 +1189,7 @@ def analysis.desugar.advance_regex_epsilon
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::regex_class_contains]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4440:4-4448:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4394:4-4402:1 -/
 @[rust_loop_body]
 def analysis.desugar.regex_class_contains_loop.body
   (ranges : Slice (Std.U8 × Std.U8)) (b : Std.U8) (i : Std.Usize) :
@@ -1212,7 +1212,7 @@ def analysis.desugar.regex_class_contains_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::regex_class_contains]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4440:4-4448:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4394:4-4402:1 -/
 @[rust_loop]
 def analysis.desugar.regex_class_contains_loop
   (ranges : Slice (Std.U8 × Std.U8)) (b : Std.U8) (i : Std.Usize) :
@@ -1223,14 +1223,14 @@ def analysis.desugar.regex_class_contains_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::regex_class_contains]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4438:0-4448:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4392:0-4402:1 -/
 @[reducible]
 def analysis.desugar.regex_class_contains
   (ranges : Slice (Std.U8 × Std.U8)) (b : Std.U8) : RustM Bool := do
   analysis.desugar.regex_class_contains_loop ranges b 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::is_regex_space]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4296:0-4298:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4250:0-4252:1 -/
 def analysis.desugar.is_regex_space (b : Std.U8) : RustM Bool := do
   if b = 32#u8
   then ok true
@@ -1248,7 +1248,7 @@ def analysis.desugar.is_regex_space (b : Std.U8) : RustM Bool := do
              else ok (b = 12#u8)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_regex_word]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4292:0-4294:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4246:0-4248:1 -/
 def analysis.desugar.is_regex_word (b : Std.U8) : RustM Bool := do
   if b >= 97#u8
   then
@@ -1290,14 +1290,14 @@ def analysis.desugar.is_regex_word (b : Std.U8) : RustM Bool := do
       else ok (b = 95#u8)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_regex_digit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4287:0-4289:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4241:0-4243:1 -/
 def analysis.desugar.is_regex_digit (b : Std.U8) : RustM Bool := do
   if b >= 48#u8
   then ok (b <= 57#u8)
   else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::regex_atom_matches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4450:0-4462:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4404:0-4416:1 -/
 def analysis.desugar.regex_atom_matches
   (atom : analysis.desugar.RegexAtom) (b : Std.U8) : RustM Bool := do
   match atom with
@@ -1320,7 +1320,7 @@ def analysis.desugar.regex_atom_matches
   | analysis.desugar.RegexAtom.AnchorEnd => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_quant]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4414:0-4424:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4368:0-4378:1 -/
 def analysis.desugar.parse_regex_quant
   (bytes : Slice Std.U8) (i : Std.Usize) :
   RustM (analysis.desugar.RegexQuant × Std.Usize)
@@ -1343,7 +1343,7 @@ def analysis.desugar.parse_regex_quant
     | _ => ok (analysis.desugar.RegexQuant.One, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::decode_regex_escape_byte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4300:0-4307:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4254:0-4261:1 -/
 def analysis.desugar.decode_regex_escape_byte (b : Std.U8) : RustM Std.U8 := do
   match b with
   | 110#uscalar => ok 10#u8
@@ -1352,7 +1352,7 @@ def analysis.desugar.decode_regex_escape_byte (b : Std.U8) : RustM Std.U8 := do
   | _ => ok b
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_escape_atom]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4385:0-4395:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4339:0-4349:1 -/
 def analysis.desugar.parse_regex_escape_atom
   (esc : Std.U8) : RustM analysis.desugar.RegexAtom := do
   match esc with
@@ -1367,7 +1367,7 @@ def analysis.desugar.parse_regex_escape_atom
     ok (analysis.desugar.RegexAtom.Byte i)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_class]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4318:4-4344:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4272:4-4298:5 -/
 @[rust_loop_body]
 def analysis.desugar.parse_regex_class_loop.body
   (bytes : Slice Std.U8) (i : Std.Usize)
@@ -1491,7 +1491,7 @@ def analysis.desugar.parse_regex_class_loop.body
   else ok (done (i, ranges))
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_class]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4318:4-4344:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4272:4-4298:5 -/
 @[rust_loop]
 def analysis.desugar.parse_regex_class_loop
   (bytes : Slice Std.U8) (i : Std.Usize)
@@ -1504,7 +1504,7 @@ def analysis.desugar.parse_regex_class_loop
     (i, ranges, first)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_class]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4309:0-4349:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4263:0-4303:1 -/
 def analysis.desugar.parse_regex_class
   (bytes : Slice Std.U8) (start : Std.Usize) :
   RustM (analysis.desugar.RegexAtom × Std.Usize)
@@ -1536,7 +1536,7 @@ def analysis.desugar.parse_regex_class
   else ok (analysis.desugar.RegexAtom.Class negated ranges1, i3)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_atom]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4397:0-4412:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4351:0-4366:1 -/
 def analysis.desugar.parse_regex_atom
   (bytes : Slice Std.U8) (i : Std.Usize) :
   RustM (analysis.desugar.RegexAtom × Std.Usize)
@@ -1573,7 +1573,7 @@ def analysis.desugar.parse_regex_atom
             ok (analysis.desugar.RegexAtom.Byte b, i1)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_branch]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4429:4-4434:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4383:4-4388:5 -/
 @[rust_loop_body]
 def analysis.desugar.parse_regex_branch_loop.body
   (bytes : Slice Std.U8) (tokens : alloc.vec.Vec analysis.desugar.RegexToken)
@@ -1592,7 +1592,7 @@ def analysis.desugar.parse_regex_branch_loop.body
   else ok (done tokens)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_branch]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4429:4-4434:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4383:4-4388:5 -/
 @[rust_loop]
 def analysis.desugar.parse_regex_branch_loop
   (bytes : Slice Std.U8) (tokens : alloc.vec.Vec analysis.desugar.RegexToken)
@@ -1605,7 +1605,7 @@ def analysis.desugar.parse_regex_branch_loop
     (tokens, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::parse_regex_branch]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4426:0-4436:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4380:0-4390:1 -/
 def analysis.desugar.parse_regex_branch
   (bytes : Slice Std.U8) :
   RustM (alloc.vec.Vec analysis.desugar.RegexToken)
@@ -1614,7 +1614,7 @@ def analysis.desugar.parse_regex_branch
   analysis.desugar.parse_regex_branch_loop bytes tokens 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::match_regex_branch]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4496:8-4512:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4450:8-4466:9 -/
 @[rust_loop_body]
 def analysis.desugar.match_regex_branch_loop0_loop0.body
   (tokens : alloc.vec.Vec analysis.desugar.RegexToken) (n : Std.Usize)
@@ -1673,7 +1673,7 @@ def analysis.desugar.match_regex_branch_loop0_loop0.body
   else ok (done next)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_regex_branch]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4496:8-4512:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4450:8-4466:9 -/
 @[rust_loop]
 def analysis.desugar.match_regex_branch_loop0_loop0
   (tokens : alloc.vec.Vec analysis.desugar.RegexToken) (n : Std.Usize)
@@ -1687,7 +1687,7 @@ def analysis.desugar.match_regex_branch_loop0_loop0
     (next, s)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_regex_branch]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4492:4-4516:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4446:4-4470:5 -/
 @[rust_loop_body]
 def analysis.desugar.match_regex_branch_loop0.body
   (text : Slice Std.U8) (tokens : alloc.vec.Vec analysis.desugar.RegexToken)
@@ -1713,7 +1713,7 @@ def analysis.desugar.match_regex_branch_loop0.body
   else ok (done states)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_regex_branch]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4492:4-4516:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4446:4-4470:5 -/
 @[rust_loop]
 def analysis.desugar.match_regex_branch_loop0
   (text : Slice Std.U8) (tokens : alloc.vec.Vec analysis.desugar.RegexToken)
@@ -1726,7 +1726,7 @@ def analysis.desugar.match_regex_branch_loop0
     (states, pos)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_regex_branch]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4485:0-4518:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4439:0-4472:1 -/
 def analysis.desugar.match_regex_branch
   (text : Slice Std.U8) (branch : Slice Std.U8) : RustM Bool := do
   let tokens ← analysis.desugar.parse_regex_branch branch
@@ -1748,7 +1748,7 @@ def analysis.desugar.match_regex_branch
     (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) states3 n
 
 /-- [sail_plan_analyzer::analysis::desugar::simple_regex_matches]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4524:4-4543:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4478:4-4497:1 -/
 @[rust_loop_body]
 def analysis.desugar.simple_regex_matches_loop.body
   (tb : Slice Std.U8) (pb : Slice Std.U8) (branch_start : Std.Usize)
@@ -1947,7 +1947,7 @@ def analysis.desugar.simple_regex_matches_loop.body
     ok (done b)
 
 /-- [sail_plan_analyzer::analysis::desugar::simple_regex_matches]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4524:4-4543:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4478:4-4497:1 -/
 @[rust_loop]
 def analysis.desugar.simple_regex_matches_loop
   (tb : Slice Std.U8) (pb : Slice Std.U8) (branch_start : Std.Usize)
@@ -1961,14 +1961,14 @@ def analysis.desugar.simple_regex_matches_loop
     (branch_start, in_class, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::simple_regex_matches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4520:0-4543:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4474:0-4497:1 -/
 @[reducible]
 def analysis.desugar.simple_regex_matches
   (tb : Slice Std.U8) (pb : Slice Std.U8) : RustM Bool := do
   analysis.desugar.simple_regex_matches_loop tb pb 0#usize false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop0.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -1985,7 +1985,7 @@ def analysis.desugar.strip_regex_backticks_loop0.body
   else ok (done start)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop0
   (bytes : Slice Std.U8) (start : Std.Usize) : RustM Std.Usize := do
@@ -1995,7 +1995,7 @@ def analysis.desugar.strip_regex_backticks_loop0
     start
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop1.body
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2011,7 +2011,7 @@ def analysis.desugar.strip_regex_backticks_loop1.body
   else ok (done «end»)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop1
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2023,7 +2023,7 @@ def analysis.desugar.strip_regex_backticks_loop1
     «end»
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop2.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -2040,7 +2040,7 @@ def analysis.desugar.strip_regex_backticks_loop2.body
   else ok (done start)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop2
   (bytes : Slice Std.U8) (start : Std.Usize) : RustM Std.Usize := do
@@ -2050,7 +2050,7 @@ def analysis.desugar.strip_regex_backticks_loop2
     start
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop3.body
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2066,7 +2066,7 @@ def analysis.desugar.strip_regex_backticks_loop3.body
   else ok (done «end»)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop3
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2078,7 +2078,7 @@ def analysis.desugar.strip_regex_backticks_loop3
     «end»
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop4.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -2095,7 +2095,7 @@ def analysis.desugar.strip_regex_backticks_loop4.body
   else ok (done start)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4249:4-4251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4203:4-4205:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop4
   (bytes : Slice Std.U8) (start : Std.Usize) : RustM Std.Usize := do
@@ -2105,7 +2105,7 @@ def analysis.desugar.strip_regex_backticks_loop4
     start
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop body 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_regex_backticks_loop5.body
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2121,7 +2121,7 @@ def analysis.desugar.strip_regex_backticks_loop5.body
   else ok (done «end»)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]: loop 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4253:4-4255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4207:4-4209:5 -/
 @[rust_loop]
 def analysis.desugar.strip_regex_backticks_loop5
   (bytes : Slice Std.U8) (start : Std.Usize) («end» : Std.Usize) :
@@ -2133,7 +2133,7 @@ def analysis.desugar.strip_regex_backticks_loop5
     «end»
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_regex_backticks]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4244:0-4257:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4198:0-4211:1 -/
 def analysis.desugar.strip_regex_backticks
   (bytes : Slice Std.U8) : RustM ((Slice Std.U8) × Bool) := do
   let i ← core.slice.Slice.len bytes
@@ -2185,7 +2185,7 @@ def analysis.desugar.strip_regex_backticks
     ok (s, false)
 
 /-- [sail_plan_analyzer::analysis::desugar::make_indexed_unresolved_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3994:0-4010:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3948:0-3964:1 -/
 def analysis.desugar.make_indexed_unresolved_col
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId) (index : Std.Usize)
@@ -2208,7 +2208,7 @@ def analysis.desugar.make_indexed_unresolved_col
   sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopedColumn}::has_plan_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 452:8-458:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 406:8-412:5 -/
 @[rust_loop_body]
 def analysis.desugar.ScopedColumn.has_plan_id_loop.body
   (pid : Std.I64) (iter : core.slice.iter.Iter Std.I64) :
@@ -2224,7 +2224,7 @@ def analysis.desugar.ScopedColumn.has_plan_id_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopedColumn}::has_plan_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 452:8-458:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 406:8-412:5 -/
 @[rust_loop]
 def analysis.desugar.ScopedColumn.has_plan_id_loop
   (iter : core.slice.iter.Iter Std.I64) (pid : Std.I64) : RustM Bool := do
@@ -2234,7 +2234,7 @@ def analysis.desugar.ScopedColumn.has_plan_id_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopedColumn}::has_plan_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 451:4-458:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 405:4-412:5 -/
 def analysis.desugar.ScopedColumn.has_plan_id
   (self : analysis.desugar.ScopedColumn) (pid : Std.I64) : RustM Bool := do
   let iter ←
@@ -2243,7 +2243,7 @@ def analysis.desugar.ScopedColumn.has_plan_id
   analysis.desugar.ScopedColumn.has_plan_id_loop iter pid
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopedColumn}::is_hidden]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 447:4-449:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 401:4-403:5 -/
 def analysis.desugar.ScopedColumn.is_hidden
   (self : analysis.desugar.ScopedColumn) : RustM Bool := do
   if self.hidden_metadata
@@ -2251,7 +2251,7 @@ def analysis.desugar.ScopedColumn.is_hidden
   else ok self.hidden_using_key
 
 /-- [sail_plan_analyzer::analysis::desugar::try_append_visible_regex_call_arg]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12499:0-12530:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12453:0-12484:1 -/
 def analysis.desugar.try_append_visible_regex_call_arg
   (graph : sail_plan_core.graph.PlanGraph) (pattern_text : Str)
   (plan_id : core.option.Option Std.I64) (col : analysis.desugar.ScopedColumn)
@@ -2315,7 +2315,7 @@ def analysis.desugar.try_append_visible_regex_call_arg
     else ok (core.result.Result.Ok false, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_regex_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12544:4-12560:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12498:4-12514:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_visible_regex_call_args_loop.body
   (plan_id : core.option.Option Std.I64) (scope : analysis.desugar.ScopeInfo)
@@ -2356,7 +2356,7 @@ def analysis.desugar.append_visible_regex_call_args_loop.body
   else ok (done (core.result.Result.Ok matched, graph, out))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_regex_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12544:4-12560:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12498:4-12514:1 -/
 @[rust_loop]
 def analysis.desugar.append_visible_regex_call_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2375,7 +2375,7 @@ def analysis.desugar.append_visible_regex_call_args_loop
     (graph, out, matched, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_regex_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12532:0-12560:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12486:0-12514:1 -/
 def analysis.desugar.append_visible_regex_call_args
   (graph : sail_plan_core.graph.PlanGraph)
   (pattern : sail_plan_core.graph.id.SymbolId)
@@ -2403,7 +2403,7 @@ def analysis.desugar.append_visible_regex_call_args
     ok (r1, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_unresolved_regex]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12488:0-12497:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12442:0-12451:1 -/
 def analysis.desugar.extract_unresolved_regex
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -2488,7 +2488,7 @@ def analysis.desugar.extract_unresolved_regex
       residual
 
 /-- [sail_plan_analyzer::analysis::desugar::call_args_have_wildcard_or_regex]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12474:4-12486:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12428:4-12440:1 -/
 @[rust_loop_body]
 def analysis.desugar.call_args_have_wildcard_or_regex_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2569,7 +2569,7 @@ def analysis.desugar.call_args_have_wildcard_or_regex_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::call_args_have_wildcard_or_regex]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12474:4-12486:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12428:4-12440:1 -/
 @[rust_loop]
 def analysis.desugar.call_args_have_wildcard_or_regex_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2583,7 +2583,7 @@ def analysis.desugar.call_args_have_wildcard_or_regex_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::call_args_have_wildcard_or_regex]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12472:0-12486:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12426:0-12440:1 -/
 @[reducible]
 def analysis.desugar.call_args_have_wildcard_or_regex
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2594,7 +2594,7 @@ def analysis.desugar.call_args_have_wildcard_or_regex
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::find_field_dt_in_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7472:4-7476:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7426:4-7430:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_field_dt_in_slice_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2624,7 +2624,7 @@ def analysis.desugar.find_field_dt_in_slice_loop.body
     else ok (cont (iter1, next_dt))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_field_dt_in_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7472:4-7476:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7426:4-7430:5 -/
 @[rust_loop]
 def analysis.desugar.find_field_dt_in_slice_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -2639,7 +2639,7 @@ def analysis.desugar.find_field_dt_in_slice_loop
     (iter, next_dt)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_field_dt_in_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7465:0-7478:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7419:0-7432:1 -/
 def analysis.desugar.find_field_dt_in_slice
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -2653,7 +2653,7 @@ def analysis.desugar.find_field_dt_in_slice
     case_sensitive core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_struct_field_dt]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7480:0-7490:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7434:0-7444:1 -/
 def analysis.desugar.lookup_struct_field_dt
   (graph : sail_plan_core.graph.PlanGraph)
   (struct_dt : sail_plan_core.graph.id.DataTypeId)
@@ -2740,7 +2740,7 @@ def analysis.desugar.lookup_struct_field_dt
       ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_field_name_symbols]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6338:4-6340:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6292:4-6294:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_field_name_symbols_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -2759,7 +2759,7 @@ def analysis.desugar.collect_field_name_symbols_loop.body
     ok (cont (iter1, names1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_field_name_symbols]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6338:4-6340:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6292:4-6294:5 -/
 @[rust_loop]
 def analysis.desugar.collect_field_name_symbols_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -2772,7 +2772,7 @@ def analysis.desugar.collect_field_name_symbols_loop
     (iter, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_field_name_symbols]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6336:0-6342:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6290:0-6296:1 -/
 def analysis.desugar.collect_field_name_symbols
   (fields : Slice sail_plan_core.graph.data_type.Field) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -2785,7 +2785,7 @@ def analysis.desugar.collect_field_name_symbols
   analysis.desugar.collect_field_name_symbols_loop iter names
 
 /-- [sail_plan_analyzer::analysis::desugar::find_struct_wildcard_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7506:4-7517:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7460:4-7471:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_struct_wildcard_fields_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2830,7 +2830,7 @@ def analysis.desugar.find_struct_wildcard_fields_loop0.body
   else ok (done found_dt)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_struct_wildcard_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7506:4-7517:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7460:4-7471:5 -/
 @[rust_loop]
 def analysis.desugar.find_struct_wildcard_fields_loop0
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2848,7 +2848,7 @@ def analysis.desugar.find_struct_wildcard_fields_loop0
     (found_dt, matched, c)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_struct_wildcard_fields]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7520:4-7525:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7474:4-7479:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_struct_wildcard_fields_loop1.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2873,7 +2873,7 @@ def analysis.desugar.find_struct_wildcard_fields_loop1.body
   else ok (done current_opt)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_struct_wildcard_fields]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7520:4-7525:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7474:4-7479:5 -/
 @[rust_loop]
 def analysis.desugar.find_struct_wildcard_fields_loop1
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2889,7 +2889,7 @@ def analysis.desugar.find_struct_wildcard_fields_loop1
     (current_opt, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_struct_wildcard_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7492:0-7531:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7446:0-7485:1 -/
 def analysis.desugar.find_struct_wildcard_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -2996,7 +2996,7 @@ def analysis.desugar.find_struct_wildcard_fields
         (alloc.vec.Vec sail_plan_core.graph.id.SymbolId) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::qualifier_matches_suffix]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4085:4-4095:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4039:4-4049:1 -/
 @[rust_loop_body]
 def analysis.desugar.qualifier_matches_suffix_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3023,7 +3023,7 @@ def analysis.desugar.qualifier_matches_suffix_loop.body
     else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::qualifier_matches_suffix]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4085:4-4095:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4039:4-4049:1 -/
 @[rust_loop]
 def analysis.desugar.qualifier_matches_suffix_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -3039,7 +3039,7 @@ def analysis.desugar.qualifier_matches_suffix_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::qualifier_matches_suffix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4075:0-4095:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4029:0-4049:1 -/
 def analysis.desugar.qualifier_matches_suffix
   (graph : sail_plan_core.graph.PlanGraph)
   (col_qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -3058,7 +3058,7 @@ def analysis.desugar.qualifier_matches_suffix
       case_sensitive offset
 
 /-- [sail_plan_analyzer::analysis::desugar::column_matches_target]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4054:0-4073:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4008:0-4027:1 -/
 def analysis.desugar.column_matches_target
   (graph : sail_plan_core.graph.PlanGraph)
   (col : analysis.desugar.ScopedColumn)
@@ -3138,7 +3138,7 @@ def analysis.desugar.column_matches_target
       else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_columns_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8701:4-8714:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8655:4-8668:5 -/
 @[rust_loop_body]
 def analysis.desugar.count_matching_columns_in_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3171,7 +3171,7 @@ def analysis.desugar.count_matching_columns_in_scope_loop.body
     else ok (cont (iter1, count))
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_columns_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8701:4-8714:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8655:4-8668:5 -/
 @[rust_loop]
 def analysis.desugar.count_matching_columns_in_scope_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -3187,7 +3187,7 @@ def analysis.desugar.count_matching_columns_in_scope_loop
     (iter, count)
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_columns_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8694:0-8716:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8648:0-8670:1 -/
 def analysis.desugar.count_matching_columns_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -3201,7 +3201,7 @@ def analysis.desugar.count_matching_columns_in_scope
     case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_extract_value_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7254:0-7276:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7208:0-7230:1 -/
 def analysis.desugar.wrap_extract_value_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -3246,7 +3246,7 @@ def analysis.desugar.wrap_extract_value_symbol
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_extract_value_suffix]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7219:4-7224:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7173:4-7178:1 -/
 @[rust_loop_body]
 def analysis.desugar.wrap_extract_value_suffix_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -3285,7 +3285,7 @@ def analysis.desugar.wrap_extract_value_suffix_loop.body
     ok (done (r, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_extract_value_suffix]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7219:4-7224:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7173:4-7178:1 -/
 @[rust_loop]
 def analysis.desugar.wrap_extract_value_suffix_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3304,7 +3304,7 @@ def analysis.desugar.wrap_extract_value_suffix_loop
     (graph, current, f_idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_extract_value_suffix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7209:0-7224:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7163:0-7178:1 -/
 @[reducible]
 def analysis.desugar.wrap_extract_value_suffix
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3320,7 +3320,7 @@ def analysis.desugar.wrap_extract_value_suffix
     utf8_type origin field_start
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_struct_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9388:4-9392:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9342:4-9346:5 -/
 @[rust_loop_body]
 def analysis.desugar.count_matching_struct_fields_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -3344,7 +3344,7 @@ def analysis.desugar.count_matching_struct_fields_loop.body
     else ok (cont (iter1, count))
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_struct_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9388:4-9392:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9342:4-9346:5 -/
 @[rust_loop]
 def analysis.desugar.count_matching_struct_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -3360,7 +3360,7 @@ def analysis.desugar.count_matching_struct_fields_loop
     (iter, count)
 
 /-- [sail_plan_analyzer::analysis::desugar::count_matching_struct_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9381:0-9394:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9335:0-9348:1 -/
 def analysis.desugar.count_matching_struct_fields
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -3374,7 +3374,7 @@ def analysis.desugar.count_matching_struct_fields
     case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::match_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9396:0-9431:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9350:0-9385:1 -/
 def analysis.desugar.match_struct_field
   (graph : sail_plan_core.graph.PlanGraph)
   (data_type : core.option.Option sail_plan_core.graph.id.DataTypeId)
@@ -3813,7 +3813,7 @@ def analysis.desugar.match_struct_field
         ok analysis.desugar.StructFieldMatch.Missing
 
 /-- [sail_plan_analyzer::analysis::desugar::find_recovered_extract_column]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9704:4-9715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9658:4-9669:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_recovered_extract_column_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -3860,7 +3860,7 @@ def analysis.desugar.find_recovered_extract_column_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_recovered_extract_column]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9704:4-9715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9658:4-9669:5 -/
 @[rust_loop]
 def analysis.desugar.find_recovered_extract_column_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -3876,7 +3876,7 @@ def analysis.desugar.find_recovered_extract_column_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_recovered_extract_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9694:0-9717:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9648:0-9671:1 -/
 @[reducible]
 def analysis.desugar.find_recovered_extract_column
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -3888,7 +3888,7 @@ def analysis.desugar.find_recovered_extract_column
     field_sym case_sensitive core.option.Option.None rec_start
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_matching_column_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8756:4-8771:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8710:4-8725:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_first_matching_column_in_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3924,7 +3924,7 @@ def analysis.desugar.find_first_matching_column_in_scope_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_matching_column_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8756:4-8771:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8710:4-8725:1 -/
 @[rust_loop]
 def analysis.desugar.find_first_matching_column_in_scope_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3940,7 +3940,7 @@ def analysis.desugar.find_first_matching_column_in_scope_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_matching_column_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8750:0-8771:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8704:0-8725:1 -/
 def analysis.desugar.find_first_matching_column_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -3957,7 +3957,7 @@ def analysis.desugar.find_first_matching_column_in_scope
     unresolved case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::copy_symbol_prefix]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7091:4-7094:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7045:4-7048:5 -/
 @[rust_loop_body]
 def analysis.desugar.copy_symbol_prefix_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (len : Std.Usize)
@@ -3974,7 +3974,7 @@ def analysis.desugar.copy_symbol_prefix_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::copy_symbol_prefix]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7091:4-7094:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7045:4-7048:5 -/
 @[rust_loop]
 def analysis.desugar.copy_symbol_prefix_loop
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (len : Std.Usize)
@@ -3987,7 +3987,7 @@ def analysis.desugar.copy_symbol_prefix_loop
     (out, j)
 
 /-- [sail_plan_analyzer::analysis::desugar::copy_symbol_prefix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7088:0-7096:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7042:0-7050:1 -/
 def analysis.desugar.copy_symbol_prefix
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (len : Std.Usize) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -3996,7 +3996,7 @@ def analysis.desugar.copy_symbol_prefix
   analysis.desugar.copy_symbol_prefix_loop qualifier len out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::try_match_qualified_struct_root_at]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7098:0-7120:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7052:0-7074:1 -/
 def analysis.desugar.try_match_qualified_struct_root_at
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (u : sail_plan_core.graph.expression.UnresolvedColumn) (split : Std.Usize)
@@ -4039,7 +4039,7 @@ def analysis.desugar.try_match_qualified_struct_root_at
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::find_qualified_struct_root]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7133:4-7136:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7087:4-7090:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_qualified_struct_root_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4071,7 +4071,7 @@ def analysis.desugar.find_qualified_struct_root_loop.body
   else ok (done matched_root)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_qualified_struct_root]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7133:4-7136:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7087:4-7090:5 -/
 @[rust_loop]
 def analysis.desugar.find_qualified_struct_root_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4089,7 +4089,7 @@ def analysis.desugar.find_qualified_struct_root_loop
     (matched_root, split)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_qualified_struct_root]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7122:0-7138:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7076:0-7092:1 -/
 def analysis.desugar.find_qualified_struct_root
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (u : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4106,7 +4106,7 @@ def analysis.desugar.find_qualified_struct_root
       core.option.Option.None split
 
 /-- [sail_plan_analyzer::analysis::desugar::find_scoped_struct_root]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7140:0-7207:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7094:0-7161:1 -/
 def analysis.desugar.find_scoped_struct_root
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (u : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4213,7 +4213,7 @@ def analysis.desugar.find_scoped_struct_root
       else ok o
 
 /-- [sail_plan_analyzer::analysis::desugar::try_desugar_scoped_struct_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7226:0-7252:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7180:0-7206:1 -/
 def analysis.desugar.try_desugar_scoped_struct_path
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (u : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4276,7 +4276,7 @@ def analysis.desugar.try_desugar_scoped_struct_path
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_str_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12968:4-12981:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12922:4-12935:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_contains_str_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (target : Str)
@@ -4303,7 +4303,7 @@ def analysis.desugar.scope_contains_str_name_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_str_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12968:4-12981:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12922:4-12935:1 -/
 @[rust_loop]
 def analysis.desugar.scope_contains_str_name_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -4317,7 +4317,7 @@ def analysis.desugar.scope_contains_str_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_str_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12962:0-12981:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12916:0-12935:1 -/
 def analysis.desugar.scope_contains_str_name
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (target : Str) (case_sensitive : Bool) :
@@ -4330,7 +4330,7 @@ def analysis.desugar.scope_contains_str_name
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::build_dotted_column_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12943:4-12954:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12897:4-12908:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_dotted_column_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4354,7 +4354,7 @@ def analysis.desugar.build_dotted_column_name_loop.body
       ok (cont (iter1, dotted2, ok1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_dotted_column_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12943:4-12954:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12897:4-12908:5 -/
 @[rust_loop]
 def analysis.desugar.build_dotted_column_name_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -4369,7 +4369,7 @@ def analysis.desugar.build_dotted_column_name_loop
     (iter, dotted, ok1)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_dotted_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12935:0-12960:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12889:0-12914:1 -/
 def analysis.desugar.build_dotted_column_name
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -4397,7 +4397,7 @@ def analysis.desugar.build_dotted_column_name
       alloc.string.String residual
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_dotted_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12983:0-12994:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12937:0-12948:1 -/
 def analysis.desugar.scope_has_dotted_column_name
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -4412,7 +4412,7 @@ def analysis.desugar.scope_has_dotted_column_name
     analysis.desugar.scope_contains_str_name graph scope s case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_with_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12911:4-12917:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12865:4-12871:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_column_with_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4434,7 +4434,7 @@ def analysis.desugar.scope_has_column_with_name_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_with_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12911:4-12917:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12865:4-12871:1 -/
 @[rust_loop]
 def analysis.desugar.scope_has_column_with_name_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -4448,7 +4448,7 @@ def analysis.desugar.scope_has_column_with_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_with_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12905:0-12917:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12859:0-12871:1 -/
 def analysis.desugar.scope_has_column_with_name
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool) :
@@ -4461,7 +4461,7 @@ def analysis.desugar.scope_has_column_with_name
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_matching_qualifier]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4103:4-4109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4057:4-4063:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_matching_qualifier_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4483,7 +4483,7 @@ def analysis.desugar.scope_has_matching_qualifier_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_matching_qualifier]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4103:4-4109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4057:4-4063:1 -/
 @[rust_loop]
 def analysis.desugar.scope_has_matching_qualifier_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -4498,7 +4498,7 @@ def analysis.desugar.scope_has_matching_qualifier_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_matching_qualifier]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4097:0-4109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4051:0-4063:1 -/
 def analysis.desugar.scope_has_matching_qualifier
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -4512,7 +4512,7 @@ def analysis.desugar.scope_has_matching_qualifier
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::is_qualified_missing_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3590:0-3610:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3544:0-3564:1 -/
 def analysis.desugar.is_qualified_missing_column
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4546,7 +4546,7 @@ def analysis.desugar.is_qualified_missing_column
   else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_matching_column_in_prefix]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8728:4-8746:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8682:4-8700:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_unique_matching_column_in_prefix_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4594,7 +4594,7 @@ def analysis.desugar.find_unique_matching_column_in_prefix_loop.body
   else ok (done (found, count))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_matching_column_in_prefix]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8728:4-8746:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8682:4-8700:5 -/
 @[rust_loop]
 def analysis.desugar.find_unique_matching_column_in_prefix_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4611,7 +4611,7 @@ def analysis.desugar.find_unique_matching_column_in_prefix_loop
     (found, count, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_matching_column_in_prefix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8718:0-8748:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8672:0-8702:1 -/
 def analysis.desugar.find_unique_matching_column_in_prefix
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (prefix_len : Std.Usize)
@@ -4628,7 +4628,7 @@ def analysis.desugar.find_unique_matching_column_in_prefix
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::find_same_origin_matching_column_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8647:4-8671:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8601:4-8625:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_same_origin_matching_column_in_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4692,7 +4692,7 @@ def analysis.desugar.find_same_origin_matching_column_in_scope_loop.body
   else ok (done (first_idx, all_same))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_same_origin_matching_column_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8647:4-8671:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8601:4-8625:5 -/
 @[rust_loop]
 def analysis.desugar.find_same_origin_matching_column_in_scope_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -4710,7 +4710,7 @@ def analysis.desugar.find_same_origin_matching_column_in_scope_loop
     (first_idx, expected_origin, all_same, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_same_origin_matching_column_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8637:0-8673:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8591:0-8627:1 -/
 def analysis.desugar.find_same_origin_matching_column_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4726,7 +4726,7 @@ def analysis.desugar.find_same_origin_matching_column_in_scope
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_column_index_for_desugar]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3560:0-3588:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3514:0-3542:1 -/
 def analysis.desugar.find_unique_column_index_for_desugar
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -4755,7 +4755,7 @@ def analysis.desugar.find_unique_column_index_for_desugar
     else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_column_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3612:0-3656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3566:0-3610:1 -/
 def analysis.desugar.desugar_column_expression
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (column : sail_plan_core.graph.expression.ColumnReference)
@@ -4851,7 +4851,7 @@ def analysis.desugar.desugar_column_expression
     sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_struct_wildcard_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12412:4-12435:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12366:4-12389:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_visible_struct_wildcard_call_args_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -4909,7 +4909,7 @@ def analysis.desugar.append_visible_struct_wildcard_call_args_loop.body
     ok (done (core.result.Result.Ok (i1 > before), graph, out))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_struct_wildcard_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12412:4-12435:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12366:4-12389:1 -/
 @[rust_loop]
 def analysis.desugar.append_visible_struct_wildcard_call_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4932,7 +4932,7 @@ def analysis.desugar.append_visible_struct_wildcard_call_args_loop
     (graph, out, j)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_struct_wildcard_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12388:0-12435:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12342:0-12389:1 -/
 def analysis.desugar.append_visible_struct_wildcard_call_args
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -4969,7 +4969,7 @@ def analysis.desugar.append_visible_struct_wildcard_call_args
         before 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_scope_wildcard_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12363:4-12386:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12317:4-12340:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_visible_scope_wildcard_call_args_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -5035,7 +5035,7 @@ def analysis.desugar.append_visible_scope_wildcard_call_args_loop.body
     ok (done (core.result.Result.Ok (i1 > before), graph, out))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_scope_wildcard_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12363:4-12386:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12317:4-12340:1 -/
 @[rust_loop]
 def analysis.desugar.append_visible_scope_wildcard_call_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5055,7 +5055,7 @@ def analysis.desugar.append_visible_scope_wildcard_call_args_loop
     (graph, out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_scope_wildcard_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12352:0-12386:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12306:0-12340:1 -/
 def analysis.desugar.append_visible_scope_wildcard_call_args
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -5071,7 +5071,7 @@ def analysis.desugar.append_visible_scope_wildcard_call_args
     scope visible_len case_sensitive origin out before 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::append_visible_wildcard_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12437:0-12470:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12391:0-12424:1 -/
 def analysis.desugar.append_visible_wildcard_call_args
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -5102,7 +5102,7 @@ def analysis.desugar.append_visible_wildcard_call_args
     ok (r1, graph1, out1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_wildcard_qualifier]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12296:0-12302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12250:0-12256:1 -/
 def analysis.desugar.extract_wildcard_qualifier
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5187,7 +5187,7 @@ def analysis.desugar.extract_wildcard_qualifier
       (alloc.vec.Vec sail_plan_core.graph.id.SymbolId) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_function_call_wildcard_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12579:4-12615:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12533:4-12569:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_function_call_wildcard_args_loop.body
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -5278,7 +5278,7 @@ def analysis.desugar.expand_function_call_wildcard_args_loop.body
   else ok (done (core.result.Result.Ok (), graph, expanded))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_function_call_wildcard_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12579:4-12615:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12533:4-12569:1 -/
 @[rust_loop]
 def analysis.desugar.expand_function_call_wildcard_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5300,7 +5300,7 @@ def analysis.desugar.expand_function_call_wildcard_args_loop
     (graph, expanded, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_function_call_wildcard_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12562:0-12615:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12516:0-12569:1 -/
 def analysis.desugar.expand_function_call_wildcard_args
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -5334,7 +5334,7 @@ def analysis.desugar.expand_function_call_wildcard_args
   else ok (core.result.Result.Ok (), graph, arguments)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_count_distinct_star_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12324:4-12350:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12278:4-12304:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_count_distinct_star_args_loop.body
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -5404,7 +5404,7 @@ def analysis.desugar.expand_count_distinct_star_args_loop.body
     else ok (done (core.result.Result.Ok (), graph, expanded))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_count_distinct_star_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12324:4-12350:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12278:4-12304:1 -/
 @[rust_loop]
 def analysis.desugar.expand_count_distinct_star_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5426,7 +5426,7 @@ def analysis.desugar.expand_count_distinct_star_args_loop
     (graph, expanded, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_count_distinct_star_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12304:0-12350:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12258:0-12304:1 -/
 def analysis.desugar.expand_count_distinct_star_args
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -5466,7 +5466,7 @@ def analysis.desugar.expand_count_distinct_star_args
         0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::is_function_syntax_distinct]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12287:0-12294:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12241:0-12248:1 -/
 def analysis.desugar.is_function_syntax_distinct
   (func : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.id.FunctionId
@@ -5479,7 +5479,7 @@ def analysis.desugar.is_function_syntax_distinct
   | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::is_count_function_syntax]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12261:0-12275:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12215:0-12229:1 -/
 def analysis.desugar.is_count_function_syntax
   (graph : sail_plan_core.graph.PlanGraph)
   (function : sail_plan_core.graph.deferred.Deferred
@@ -5506,7 +5506,7 @@ def analysis.desugar.is_count_function_syntax
   | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_desugar_subquery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12229:0-12234:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12183:0-12188:1 -/
 def analysis.desugar.remap_desugar_subquery
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -5524,7 +5524,7 @@ def analysis.desugar.remap_desugar_subquery
     | core.option.Option.Some remapped => ok remapped
 
 /-- [sail_plan_analyzer::analysis::desugar::is_outer_index_sentinel_qualifier]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10506:0-10508:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10460:0-10462:1 -/
 def analysis.desugar.is_outer_index_sentinel_qualifier
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
   (sentinel : sail_plan_core.graph.id.SymbolId) :
@@ -5539,7 +5539,7 @@ def analysis.desugar.is_outer_index_sentinel_qualifier
   else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::inspect_immediate_subquery_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10510:0-10538:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10464:0-10492:1 -/
 def analysis.desugar.inspect_immediate_subquery_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -5729,7 +5729,7 @@ def analysis.desugar.inspect_immediate_subquery_expr
     ok (o1, expr_stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::tag_single_immediate_outer_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10558:0-10584:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10512:0-10538:1 -/
 def analysis.desugar.tag_single_immediate_outer_column
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -5782,7 +5782,7 @@ def analysis.desugar.tag_single_immediate_outer_column
         ok (graph1, expr_stack1)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_immediate_subquery_exprs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10544:4-10554:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10498:4-10508:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_immediate_subquery_exprs_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5827,7 +5827,7 @@ def analysis.desugar.collect_immediate_subquery_exprs_loop.body
           ok (cont (rel_stack2, expr_stack1, visited1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_immediate_subquery_exprs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10544:4-10554:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10498:4-10508:5 -/
 @[rust_loop]
 def analysis.desugar.collect_immediate_subquery_exprs_loop
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -5843,7 +5843,7 @@ def analysis.desugar.collect_immediate_subquery_exprs_loop
     (rel_stack, expr_stack, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_immediate_subquery_exprs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10540:0-10556:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10494:0-10510:1 -/
 def analysis.desugar.collect_immediate_subquery_exprs
   (graph : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -5861,7 +5861,7 @@ def analysis.desugar.collect_immediate_subquery_exprs
     visited
 
 /-- [sail_plan_analyzer::analysis::desugar::tag_immediate_outer_columns_in_subquery]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10603:4-10618:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10557:4-10572:5 -/
 @[rust_loop_body]
 def analysis.desugar.tag_immediate_outer_columns_in_subquery_loop.body
   (outer_scope : analysis.desugar.ScopeInfo)
@@ -5898,7 +5898,7 @@ def analysis.desugar.tag_immediate_outer_columns_in_subquery_loop.body
         ok (cont (expr_stack2, graph1, visited1))
 
 /-- [sail_plan_analyzer::analysis::desugar::tag_immediate_outer_columns_in_subquery]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10603:4-10618:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10557:4-10572:5 -/
 @[rust_loop]
 def analysis.desugar.tag_immediate_outer_columns_in_subquery_loop
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5916,7 +5916,7 @@ def analysis.desugar.tag_immediate_outer_columns_in_subquery_loop
     (expr_stack, graph, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::tag_immediate_outer_columns_in_subquery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10586:0-10619:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10540:0-10573:1 -/
 def analysis.desugar.tag_immediate_outer_columns_in_subquery
   (graph : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -5944,7 +5944,7 @@ def analysis.desugar.tag_immediate_outer_columns_in_subquery
       graph outer_scope1 sentinel case_sensitive visible_len visited
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_utf8_literal_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10310:0-10321:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10264:0-10275:1 -/
 def analysis.desugar.extract_utf8_literal_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -6095,7 +6095,7 @@ def analysis.desugar.extract_utf8_literal_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_identifier_clause]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10270:0-10308:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10224:0-10262:1 -/
 def analysis.desugar.desugar_identifier_clause
   (graph : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -6191,7 +6191,7 @@ def analysis.desugar.desugar_identifier_clause
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_temporal_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10210:0-10268:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10164:0-10222:1 -/
 def analysis.desugar.desugar_temporal_literal
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.expression.TemporalLiteralKind)
@@ -6429,7 +6429,7 @@ def analysis.desugar.desugar_temporal_literal
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_extract_value_with_recovered]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9719:0-9773:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9673:0-9727:1 -/
 def analysis.desugar.desugar_extract_value_with_recovered
   (graph : sail_plan_core.graph.PlanGraph)
   (mapped_child : sail_plan_core.graph.id.ExpressionId)
@@ -6748,7 +6748,7 @@ def analysis.desugar.desugar_extract_value_with_recovered
           sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_top_alias_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3904:0-3910:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3858:0-3864:1 -/
 def analysis.desugar.extract_top_alias_name
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -6830,7 +6830,7 @@ def analysis.desugar.extract_top_alias_name
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_call_args_desugar]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3919:4-3930:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3873:4-3884:1 -/
 @[rust_loop_body]
 def analysis.desugar.remap_call_args_desugar_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -6872,7 +6872,7 @@ def analysis.desugar.remap_call_args_desugar_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_call_args_desugar]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3919:4-3930:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3873:4-3884:1 -/
 @[rust_loop]
 def analysis.desugar.remap_call_args_desugar_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -6890,7 +6890,7 @@ def analysis.desugar.remap_call_args_desugar_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_call_args_desugar]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3912:0-3930:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3866:0-3884:1 -/
 def analysis.desugar.remap_call_args_desugar
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -6909,7 +6909,7 @@ def analysis.desugar.remap_call_args_desugar
   analysis.desugar.remap_call_args_desugar_loop iter graph mapped origin out
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3659:4-3901:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3613:4-3855:5
     Visibility: public -/
 def
   analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -7745,7 +7745,7 @@ def
     ok (r, self, graph)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3658:0-3902:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3612:0-3856:1 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -7756,7 +7756,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expression_with_recovered]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3534:4-3549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3488:4-3503:5 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_expression_with_recovered
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -7782,7 +7782,7 @@ def
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3525:4-3532:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3479:4-3486:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7795,7 +7795,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
     self graph root scope core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3375:8-3379:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3329:8-3333:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -7830,7 +7830,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3375:8-3379:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3329:8-3333:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -7848,7 +7848,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3368:4-3379:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3322:4-3333:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7868,7 +7868,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_expr_list
     graph scope out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3485:8-3489:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3439:8-3443:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -7906,7 +7906,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3485:8-3489:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3439:8-3443:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -7925,7 +7925,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3478:4-3489:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3432:4-3443:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7946,7 +7946,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_value_rows
     self graph scope out
 
 /-- [sail_plan_analyzer::analysis::desugar::make_unresolved_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3977:0-3992:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3931:0-3946:1 -/
 def analysis.desugar.make_unresolved_col
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -7969,7 +7969,7 @@ def analysis.desugar.make_unresolved_col
   sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopedColumn}::plain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 435:4-445:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 389:4-399:5 -/
 def analysis.desugar.ScopedColumn.plain
   («name» : sail_plan_core.graph.id.SymbolId) :
   RustM analysis.desugar.ScopedColumn
@@ -7988,7 +7988,7 @@ def analysis.desugar.ScopedColumn.plain
     }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 496:8-498:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 450:8-452:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.from_names_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -8007,7 +8007,7 @@ def analysis.desugar.ScopeInfo.from_names_loop.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 496:8-498:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 450:8-452:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.from_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -8020,7 +8020,7 @@ def analysis.desugar.ScopeInfo.from_names_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 494:4-503:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 448:4-457:5 -/
 def analysis.desugar.ScopeInfo.from_names
   (names : Slice sail_plan_core.graph.id.SymbolId) :
   RustM analysis.desugar.ScopeInfo
@@ -8034,7 +8034,7 @@ def analysis.desugar.ScopeInfo.from_names
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_stat_binary_agg]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8218:0-8263:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8172:0-8217:1 -/
 def analysis.desugar.desugar_stat_binary_agg
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -8157,7 +8157,7 @@ def analysis.desugar.desugar_stat_binary_agg
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::combine_not_null_term]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4890:0-4913:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4844:0-4867:1 -/
 def analysis.desugar.combine_not_null_term
   (graph : sail_plan_core.graph.PlanGraph)
   (acc : sail_plan_core.graph.id.ExpressionId)
@@ -8199,7 +8199,7 @@ def analysis.desugar.combine_not_null_term
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_binary_not_null_predicate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4884:4-4888:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4838:4-4842:1 -/
 @[rust_loop_body]
 def analysis.desugar.extend_binary_not_null_predicate_loop.body
   (operator : sail_plan_core.graph.expression.BinaryOperator)
@@ -8231,7 +8231,7 @@ def analysis.desugar.extend_binary_not_null_predicate_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_binary_not_null_predicate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4884:4-4888:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4838:4-4842:1 -/
 @[rust_loop]
 def analysis.desugar.extend_binary_not_null_predicate_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -8249,7 +8249,7 @@ def analysis.desugar.extend_binary_not_null_predicate_loop
     (iter, graph, acc)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_binary_not_null_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4877:0-4888:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4831:0-4842:1 -/
 def analysis.desugar.extend_binary_not_null_predicate
   (graph : sail_plan_core.graph.PlanGraph)
   (acc : sail_plan_core.graph.id.ExpressionId)
@@ -8266,7 +8266,7 @@ def analysis.desugar.extend_binary_not_null_predicate
     operator origin
 
 /-- [sail_plan_analyzer::analysis::desugar::build_any_not_null_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4861:0-4875:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4815:0-4829:1 -/
 def analysis.desugar.build_any_not_null_predicate
   (graph : sail_plan_core.graph.PlanGraph)
   (cols : Slice sail_plan_core.graph.id.SymbolId)
@@ -8308,7 +8308,7 @@ def analysis.desugar.build_any_not_null_predicate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_gen_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4790:4-4800:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4744:4-4754:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_unpivot_gen_items_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -8349,7 +8349,7 @@ def analysis.desugar.append_unpivot_gen_items_loop.body
       ok (done (r1, graph1, proj_items, out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_gen_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4790:4-4800:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4744:4-4754:1 -/
 @[rust_loop]
 def analysis.desugar.append_unpivot_gen_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -8369,7 +8369,7 @@ def analysis.desugar.append_unpivot_gen_items_loop
     (iter, graph, proj_items, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_gen_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4783:0-4800:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4737:0-4754:1 -/
 def analysis.desugar.append_unpivot_gen_items
   (graph : sail_plan_core.graph.PlanGraph)
   (gen_col_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -8388,7 +8388,7 @@ def analysis.desugar.append_unpivot_gen_items
     out_names
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal_str]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7616:4-7619:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7570:4-7573:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_u64_decimal_str_loop0.body
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -8405,7 +8405,7 @@ def analysis.desugar.push_u64_decimal_str_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal_str]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7616:4-7619:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7570:4-7573:5 -/
 @[rust_loop]
 def analysis.desugar.push_u64_decimal_str_loop0
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -8417,7 +8417,7 @@ def analysis.desugar.push_u64_decimal_str_loop0
     (value, digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal_str]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7621:4-7624:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7575:4-7578:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_u64_decimal_str_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -8436,7 +8436,7 @@ def analysis.desugar.push_u64_decimal_str_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal_str]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7621:4-7624:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7575:4-7578:5 -/
 @[rust_loop]
 def analysis.desugar.push_u64_decimal_str_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -8449,7 +8449,7 @@ def analysis.desugar.push_u64_decimal_str_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7610:0-7625:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7564:0-7579:1 -/
 def analysis.desugar.push_u64_decimal_str
   (target : alloc.string.String) (value : Std.U64) :
   RustM alloc.string.String
@@ -8463,14 +8463,14 @@ def analysis.desugar.push_u64_decimal_str
     analysis.desugar.push_u64_decimal_str_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::desugar::format_u64_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7603:0-7607:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7557:0-7561:1 -/
 def analysis.desugar.format_u64_str
   (value : Std.U64) : RustM alloc.string.String := do
   let s ← alloc.string.String.new
   analysis.desugar.push_u64_decimal_str s value
 
 /-- [sail_plan_analyzer::analysis::desugar::format_i64_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7592:0-7601:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7546:0-7555:1 -/
 def analysis.desugar.format_i64_str
   (value : Std.I64) : RustM alloc.string.String := do
   let s ← alloc.string.String.new
@@ -8484,7 +8484,7 @@ def analysis.desugar.format_i64_str
     analysis.desugar.push_u64_decimal_str s i
 
 /-- [sail_plan_analyzer::analysis::desugar::format_desugar_literal_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7570:0-7589:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7524:0-7543:1 -/
 def analysis.desugar.format_desugar_literal_name
   (graph : sail_plan_core.graph.PlanGraph)
   (tv : sail_plan_core.graph.value.TypedValue) :
@@ -8578,7 +8578,7 @@ def analysis.desugar.format_desugar_literal_name
       alloc.string.String residual
 
 /-- [sail_plan_analyzer::analysis::desugar::append_desugar_arg_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7719:0-7741:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7673:0-7695:1 -/
 def analysis.desugar.append_desugar_arg_name
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) (out : alloc.string.String)
@@ -8672,7 +8672,7 @@ def analysis.desugar.append_desugar_arg_name
       ok (false, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_desugar_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7710:4-7715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7664:4-7669:5 -/
 @[rust_loop_body]
 def analysis.desugar.append_desugar_call_args_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8699,7 +8699,7 @@ def analysis.desugar.append_desugar_call_args_loop.body
   else ok (done (ok1, out))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_desugar_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7710:4-7715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7664:4-7669:5 -/
 @[rust_loop]
 def analysis.desugar.append_desugar_call_args_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8713,7 +8713,7 @@ def analysis.desugar.append_desugar_call_args_loop
     (out, ok1, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_desugar_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7703:0-7717:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7657:0-7671:1 -/
 @[reducible]
 def analysis.desugar.append_desugar_call_args
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8725,7 +8725,7 @@ def analysis.desugar.append_desugar_call_args
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_desugar_call_prefix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7669:0-7681:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7623:0-7635:1 -/
 def analysis.desugar.build_desugar_call_prefix
   (fn_name : Str) (is_distinct : Bool) : RustM alloc.string.String := do
   if is_distinct
@@ -8745,7 +8745,7 @@ def analysis.desugar.build_desugar_call_prefix
     alloc.string.String.push_str out (toStr "(")
 
 /-- [sail_plan_analyzer::analysis::desugar::is_desugar_call_distinct]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7658:0-7666:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7612:0-7620:1 -/
 def analysis.desugar.is_desugar_call_distinct
   (call : sail_plan_core.graph.expression.FunctionCall) : RustM Bool := do
   if call.is_distinct
@@ -8757,7 +8757,7 @@ def analysis.desugar.is_desugar_call_distinct
     | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::format_desugar_call_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7684:0-7701:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7638:0-7655:1 -/
 def analysis.desugar.format_desugar_call_name
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -8795,7 +8795,7 @@ def analysis.desugar.format_desugar_call_name
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::derive_expression_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7627:0-7656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7581:0-7610:1 -/
 def analysis.desugar.derive_expression_name
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) (position : Std.Usize) :
@@ -8936,7 +8936,7 @@ def analysis.desugar.derive_expression_name
         position
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_id_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4771:4-4781:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4725:4-4735:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_unpivot_id_items_loop.body
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -8980,7 +8980,7 @@ def analysis.desugar.append_unpivot_id_items_loop.body
       ok (done (r1, graph1, proj_items, out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_id_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4771:4-4781:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4725:4-4735:1 -/
 @[rust_loop]
 def analysis.desugar.append_unpivot_id_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -9000,7 +9000,7 @@ def analysis.desugar.append_unpivot_id_items_loop
     (iter, graph, proj_items, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_unpivot_id_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4765:0-4781:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4719:0-4735:1 -/
 def analysis.desugar.append_unpivot_id_items
   (graph : sail_plan_core.graph.PlanGraph)
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -9019,7 +9019,7 @@ def analysis.desugar.append_unpivot_id_items
   analysis.desugar.append_unpivot_id_items_loop iter graph proj_items out_names
 
 /-- [sail_plan_analyzer::analysis::desugar::build_unpivot_projection]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8358:4-8360:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8312:4-8314:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_unpivot_projection_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -9037,7 +9037,7 @@ def analysis.desugar.build_unpivot_projection_loop.body
     ok (cont (iter1, gen_col_names1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_unpivot_projection]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8358:4-8360:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8312:4-8314:5 -/
 @[rust_loop]
 def analysis.desugar.build_unpivot_projection_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -9050,7 +9050,7 @@ def analysis.desugar.build_unpivot_projection_loop
     (iter, gen_col_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_unpivot_projection]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8346:0-8401:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8300:0-8355:1 -/
 def analysis.desugar.build_unpivot_projection
   (graph : sail_plan_core.graph.PlanGraph)
   (mapped_input : sail_plan_core.graph.id.RelationId)
@@ -9305,7 +9305,7 @@ def analysis.desugar.build_unpivot_projection
     ok (r2, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop0.body
@@ -9328,7 +9328,7 @@ def
     ok (cont (iter1, stack_args1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop0
@@ -9343,7 +9343,7 @@ def
     (iter, stack_args)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop1.body
@@ -9366,7 +9366,7 @@ def
     ok (cont (iter1, stack_args1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop1
@@ -9381,7 +9381,7 @@ def
     (iter, stack_args)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop2.body
@@ -9404,7 +9404,7 @@ def
     ok (cont (iter1, stack_args1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3359:8-3364:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3313:8-3318:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value_loop2
@@ -9419,7 +9419,7 @@ def
     (iter, stack_args)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_single_unpivot_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3330:4-3366:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3284:4-3320:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9621,7 +9621,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.append_single_unpivot_value
       ok (r1, graph1, stack_args)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_unpivot_stack_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3324:8-3328:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3278:8-3282:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.append_unpivot_stack_args_loop.body
@@ -9661,7 +9661,7 @@ def
       ok (done (r1, graph1, stack_args1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_unpivot_stack_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3324:8-3328:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3278:8-3282:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.append_unpivot_stack_args_loop
   (iter : core.slice.iter.Iter
@@ -9683,7 +9683,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.append_unpivot_stack_args_loop
     (iter, graph, stack_args)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::append_unpivot_stack_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3315:4-3328:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3269:4-3282:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.append_unpivot_stack_args
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9703,7 +9703,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.append_unpivot_stack_args
     iter self graph utf8_type input_scope origin stack_args
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_unpivot_stack_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3279:4-3313:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3233:4-3267:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.build_unpivot_stack_call
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9809,7 +9809,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_unpivot_stack_call
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_unpivot]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3242:4-3277:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3196:4-3231:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_unpivot
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9912,7 +9912,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_unpivot
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_symbol]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4117:4-4123:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4071:4-4077:1 -/
 @[rust_loop_body]
 def analysis.desugar.contains_symbol_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9935,7 +9935,7 @@ def analysis.desugar.contains_symbol_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_symbol]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4117:4-4123:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4071:4-4077:1 -/
 @[rust_loop]
 def analysis.desugar.contains_symbol_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -9949,7 +9949,7 @@ def analysis.desugar.contains_symbol_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4111:0-4123:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4065:0-4077:1 -/
 def analysis.desugar.contains_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (list : Slice sail_plan_core.graph.id.SymbolId)
@@ -9962,7 +9962,7 @@ def analysis.desugar.contains_symbol
   analysis.desugar.contains_symbol_loop iter graph target case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_pivot_grouping_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5784:4-5791:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5738:4-5745:1 -/
 @[rust_loop_body]
 def analysis.desugar.infer_pivot_grouping_columns_loop.body
   (used : Slice sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -10006,7 +10006,7 @@ def analysis.desugar.infer_pivot_grouping_columns_loop.body
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_pivot_grouping_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5784:4-5791:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5738:4-5745:1 -/
 @[rust_loop]
 def analysis.desugar.infer_pivot_grouping_columns_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -10025,7 +10025,7 @@ def analysis.desugar.infer_pivot_grouping_columns_loop
     (iter, graph, grouping)
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_pivot_grouping_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5776:0-5791:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5730:0-5745:1 -/
 def analysis.desugar.infer_pivot_grouping_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (input_cols : Slice analysis.desugar.ScopedColumn)
@@ -10045,7 +10045,7 @@ def analysis.desugar.infer_pivot_grouping_columns
     case_sensitive origin grouping
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5710:4-5712:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5664:4-5666:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10064,7 +10064,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5710:4-5712:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5664:4-5666:5 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10078,7 +10078,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop0
     (iter, stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5713:4-5715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5667:4-5669:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10097,7 +10097,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5713:4-5715:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5667:4-5669:5 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10111,7 +10111,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop1
     (iter, stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5744:16-5747:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5698:16-5701:17 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop0.body
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -10134,7 +10134,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop0.body
     ok (cont (iter1, stack2))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5744:16-5747:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5698:16-5701:17 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop0
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -10149,7 +10149,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop0
     (iter, stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5766:16-5768:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5720:16-5722:17 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10168,7 +10168,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5766:16-5768:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5720:16-5722:17 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10182,7 +10182,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop1
     (iter, stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5753:16-5755:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5707:16-5709:17 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop2.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -10201,7 +10201,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop2.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 5:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5753:16-5755:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5707:16-5709:17 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop2_loop2
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -10215,7 +10215,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2_loop2
     (iter, stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5716:4-5772:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5670:4-5726:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_pivot_referenced_columns_loop2.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10350,7 +10350,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2.body
         ok (cont (stack1, used))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5716:4-5772:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5670:4-5726:5 -/
 @[rust_loop]
 def analysis.desugar.collect_pivot_referenced_columns_loop2
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -10365,7 +10365,7 @@ def analysis.desugar.collect_pivot_referenced_columns_loop2
     (stack, used)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_pivot_referenced_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5703:0-5774:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5657:0-5728:1 -/
 def analysis.desugar.collect_pivot_referenced_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (pivot_cols : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10391,7 +10391,7 @@ def analysis.desugar.collect_pivot_referenced_columns
   analysis.desugar.collect_pivot_referenced_columns_loop2 stack2 graph used
 
 /-- [sail_plan_analyzer::analysis::desugar::build_pivot_row_present_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5460:0-5503:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5414:0-5457:1 -/
 def analysis.desugar.build_pivot_row_present_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (cond : sail_plan_core.graph.id.ExpressionId)
@@ -10513,7 +10513,7 @@ def analysis.desugar.build_pivot_row_present_expr
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_typed_value_nan]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5334:0-5356:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5288:0-5310:1 -/
 def analysis.desugar.is_typed_value_nan
   (graph : sail_plan_core.graph.PlanGraph)
   (tv : sail_plan_core.graph.value.TypedValue) :
@@ -10573,7 +10573,7 @@ def analysis.desugar.is_typed_value_nan
       | sail_plan_core.graph.value.Value.Map _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::build_resolved_pivot_pair_pred]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5358:0-5406:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5312:0-5360:1 -/
 def analysis.desugar.build_resolved_pivot_pair_pred
   (graph : sail_plan_core.graph.PlanGraph)
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -10670,7 +10670,7 @@ def analysis.desugar.build_resolved_pivot_pair_pred
         ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_resolved_pivot_condition]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5439:4-5458:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5393:4-5412:1 -/
 @[rust_loop_body]
 def analysis.desugar.extend_resolved_pivot_condition_loop.body
   (pivot_cols : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10720,7 +10720,7 @@ def analysis.desugar.extend_resolved_pivot_condition_loop.body
   else ok (done (core.result.Result.Ok cond, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_resolved_pivot_condition]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5439:4-5458:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5393:4-5412:1 -/
 @[rust_loop]
 def analysis.desugar.extend_resolved_pivot_condition_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10739,7 +10739,7 @@ def analysis.desugar.extend_resolved_pivot_condition_loop
     (graph, cond, j)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_resolved_pivot_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5430:0-5458:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5384:0-5412:1 -/
 @[reducible]
 def analysis.desugar.extend_resolved_pivot_condition
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10754,7 +10754,7 @@ def analysis.desugar.extend_resolved_pivot_condition
     values uses_pivot_first origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_resolved_pivot_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5408:0-5428:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5362:0-5382:1 -/
 def analysis.desugar.build_resolved_pivot_condition
   (graph : sail_plan_core.graph.PlanGraph)
   (pivot_cols : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10803,7 +10803,7 @@ def analysis.desugar.build_resolved_pivot_condition
         ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_literal_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5667:0-5672:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5621:0-5626:1 -/
 def analysis.desugar.is_literal_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -10861,7 +10861,7 @@ def analysis.desugar.is_literal_expr
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::is_aggregate_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7743:0-7763:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7697:0-7717:1 -/
 def analysis.desugar.is_aggregate_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -10955,7 +10955,7 @@ def analysis.desugar.is_aggregate_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_pivot_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5657:4-5665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5611:4-5619:1 -/
 @[rust_loop_body]
 def analysis.desugar.remap_pivot_call_args_loop.body
   (args : Slice sail_plan_core.graph.expression.CallArgument)
@@ -10991,7 +10991,7 @@ def analysis.desugar.remap_pivot_call_args_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_pivot_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5657:4-5665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5611:4-5619:1 -/
 @[rust_loop]
 def analysis.desugar.remap_pivot_call_args_loop
   (args : Slice sail_plan_core.graph.expression.CallArgument)
@@ -11009,7 +11009,7 @@ def analysis.desugar.remap_pivot_call_args_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::remap_pivot_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5650:0-5665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5604:0-5619:1 -/
 def analysis.desugar.remap_pivot_call_args
   (args : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -11024,7 +11024,7 @@ def analysis.desugar.remap_pivot_call_args
   analysis.desugar.remap_pivot_call_args_loop args mapped origin out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::is_first_or_last_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5566:0-5580:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5520:0-5534:1 -/
 def analysis.desugar.is_first_or_last_call
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -11061,7 +11061,7 @@ def analysis.desugar.is_first_or_last_call
   | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::PivotFilterRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5588:4-5647:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5542:4-5601:5
     Visibility: public -/
 def
   analysis.desugar.PivotFilterRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -11897,7 +11897,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::PivotFilterRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5587:0-5648:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5541:0-5602:1 -/
 @[reducible]
 def
   analysis.desugar.PivotFilterRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -11908,7 +11908,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::inject_pivot_filter_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5674:0-5701:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5628:0-5655:1 -/
 def analysis.desugar.inject_pivot_filter_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_expr : sail_plan_core.graph.id.ExpressionId)
@@ -11958,7 +11958,7 @@ def analysis.desugar.inject_pivot_filter_expr
     ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_pivot_agg_name_text]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5532:0-5545:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5486:0-5499:1 -/
 def analysis.desugar.resolve_pivot_agg_name_text
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_names : Slice sail_plan_core.graph.id.SymbolId) (agg_idx : Std.Usize)
@@ -11977,7 +11977,7 @@ def analysis.desugar.resolve_pivot_agg_name_text
     ok (core.result.Result.Ok s1)
 
 /-- [sail_plan_analyzer::analysis::desugar::format_resolved_pivot_col_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5547:0-5564:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5501:0-5518:1 -/
 def analysis.desugar.format_resolved_pivot_col_name
   (graph : sail_plan_core.graph.PlanGraph)
   (value_alias : sail_plan_core.graph.id.SymbolId)
@@ -12019,7 +12019,7 @@ def analysis.desugar.format_resolved_pivot_col_name
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_pivot_row_present]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5505:0-5530:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5459:0-5484:1 -/
 def analysis.desugar.wrap_pivot_row_present
   (graph : sail_plan_core.graph.PlanGraph)
   (filtered : sail_plan_core.graph.id.ExpressionId)
@@ -12074,7 +12074,7 @@ def analysis.desugar.wrap_pivot_row_present
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_alias_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5206:0-5212:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5160:0-5166:1 -/
 def analysis.desugar.unwrap_alias_once
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -12156,7 +12156,7 @@ def analysis.desugar.unwrap_alias_once
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_top_alias_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5218:4-5224:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5172:4-5178:5 -/
 @[rust_loop_body]
 def analysis.desugar.strip_top_alias_expr_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (max_hops : Std.Usize)
@@ -12178,7 +12178,7 @@ def analysis.desugar.strip_top_alias_expr_loop.body
   else ok (done expr_id)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_top_alias_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5218:4-5224:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5172:4-5178:5 -/
 @[rust_loop]
 def analysis.desugar.strip_top_alias_expr_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12193,7 +12193,7 @@ def analysis.desugar.strip_top_alias_expr_loop
     (expr_id, visited, done1)
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_top_alias_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5214:0-5226:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5168:0-5180:1 -/
 def analysis.desugar.strip_top_alias_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -12205,7 +12205,7 @@ def analysis.desugar.strip_top_alias_expr
     false
 
 /-- [sail_plan_analyzer::analysis::desugar::append_resolved_pivot_aggs_for_value]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5314:4-5332:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5268:4-5286:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_resolved_pivot_aggs_for_value_loop.body
   (value_alias : sail_plan_core.graph.id.SymbolId)
@@ -12280,7 +12280,7 @@ def analysis.desugar.append_resolved_pivot_aggs_for_value_loop.body
       out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_resolved_pivot_aggs_for_value]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5314:4-5332:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5268:4-5286:1 -/
 @[rust_loop]
 def analysis.desugar.append_resolved_pivot_aggs_for_value_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12310,7 +12310,7 @@ def analysis.desugar.append_resolved_pivot_aggs_for_value_loop
     (graph, out_aggs, out_agg_aliases, out_names, agg_idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_resolved_pivot_aggs_for_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5299:0-5332:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5253:0-5286:1 -/
 def analysis.desugar.append_resolved_pivot_aggs_for_value
   (graph : sail_plan_core.graph.PlanGraph)
   (value_alias : sail_plan_core.graph.id.SymbolId)
@@ -12335,7 +12335,7 @@ def analysis.desugar.append_resolved_pivot_aggs_for_value
     out_agg_aliases out_names (i = 1#usize) 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_one_resolved_pivot_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5258:0-5296:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5212:0-5250:1 -/
 def analysis.desugar.build_one_resolved_pivot_value
   (graph : sail_plan_core.graph.PlanGraph)
   (value : sail_plan_core.graph.relation.surface.ResolvedPivotValue)
@@ -12389,7 +12389,7 @@ def analysis.desugar.build_one_resolved_pivot_value
     ok (r1, graph1, out_aggs, out_agg_aliases, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_resolved_pivot_aggregates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5239:4-5255:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5193:4-5209:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_resolved_pivot_aggregates_loop.body
   (resolved : sail_plan_core.graph.relation.surface.ResolvedPivotData)
@@ -12440,7 +12440,7 @@ def analysis.desugar.build_resolved_pivot_aggregates_loop.body
       out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_resolved_pivot_aggregates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5239:4-5255:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5193:4-5209:1 -/
 @[rust_loop]
 def analysis.desugar.build_resolved_pivot_aggregates_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12467,7 +12467,7 @@ def analysis.desugar.build_resolved_pivot_aggregates_loop
     (graph, out_aggs, out_agg_aliases, out_names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_resolved_pivot_aggregates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5228:0-5255:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5182:0-5209:1 -/
 @[reducible]
 def analysis.desugar.build_resolved_pivot_aggregates
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12489,7 +12489,7 @@ def analysis.desugar.build_resolved_pivot_aggregates
     pivot_cols agg_exprs origin out_aggs out_agg_aliases out_names 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::maybe_wrap_pivot_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5187:0-5204:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5141:0-5158:1 -/
 def analysis.desugar.maybe_wrap_pivot_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -12509,7 +12509,7 @@ def analysis.desugar.maybe_wrap_pivot_alias
     sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::append_aliased_pivot_aggs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5174:4-5185:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5128:4-5139:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_aliased_pivot_aggs_loop.body
   (pivot_aggs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -12549,7 +12549,7 @@ def analysis.desugar.append_aliased_pivot_aggs_loop.body
   else ok (done (core.result.Result.Ok (), graph, items))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_aliased_pivot_aggs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5174:4-5185:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5128:4-5139:1 -/
 @[rust_loop]
 def analysis.desugar.append_aliased_pivot_aggs_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12569,7 +12569,7 @@ def analysis.desugar.append_aliased_pivot_aggs_loop
     (graph, items, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_aliased_pivot_aggs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5166:0-5185:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5120:0-5139:1 -/
 @[reducible]
 def analysis.desugar.append_aliased_pivot_aggs
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12585,7 +12585,7 @@ def analysis.desugar.append_aliased_pivot_aggs
     pivot_aliases origin items 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_expr_ids]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5160:4-5163:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5114:4-5117:5 -/
 @[rust_loop_body]
 def analysis.desugar.extend_expr_ids_loop.body
   (src : Slice sail_plan_core.graph.id.ExpressionId)
@@ -12603,7 +12603,7 @@ def analysis.desugar.extend_expr_ids_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_expr_ids]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5160:4-5163:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5114:4-5117:5 -/
 @[rust_loop]
 def analysis.desugar.extend_expr_ids_loop
   (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -12615,7 +12615,7 @@ def analysis.desugar.extend_expr_ids_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_expr_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5158:0-5164:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5112:0-5118:1 -/
 @[reducible]
 def analysis.desugar.extend_expr_ids
   (out : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -12625,7 +12625,7 @@ def analysis.desugar.extend_expr_ids
   analysis.desugar.extend_expr_ids_loop out src 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_pivot_aggregate_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5145:0-5156:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5099:0-5110:1 -/
 def analysis.desugar.build_pivot_aggregate_items
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -12657,7 +12657,7 @@ def analysis.desugar.build_pivot_aggregate_items
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_grouping_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5138:4-5141:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5092:4-5095:5 -/
 @[rust_loop_body]
 def analysis.desugar.unwrap_grouping_aliases_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12677,7 +12677,7 @@ def analysis.desugar.unwrap_grouping_aliases_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_grouping_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5138:4-5141:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5092:4-5095:5 -/
 @[rust_loop]
 def analysis.desugar.unwrap_grouping_aliases_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12691,7 +12691,7 @@ def analysis.desugar.unwrap_grouping_aliases_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_grouping_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5135:0-5143:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5089:0-5097:1 -/
 def analysis.desugar.unwrap_grouping_aliases
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -12703,7 +12703,7 @@ def analysis.desugar.unwrap_grouping_aliases
   analysis.desugar.unwrap_grouping_aliases_loop graph grouping out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::and_pivot_match_pair]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5074:0-5097:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5028:0-5051:1 -/
 def analysis.desugar.and_pivot_match_pair
   (graph : sail_plan_core.graph.PlanGraph)
   (cond : sail_plan_core.graph.id.ExpressionId)
@@ -12736,7 +12736,7 @@ def analysis.desugar.and_pivot_match_pair
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_pivot_match_condition]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5068:4-5072:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5022:4-5026:1 -/
 @[rust_loop_body]
 def analysis.desugar.extend_pivot_match_condition_loop.body
   (pivot_cols : Slice sail_plan_core.graph.id.ExpressionId)
@@ -12772,7 +12772,7 @@ def analysis.desugar.extend_pivot_match_condition_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_pivot_match_condition]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5068:4-5072:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5022:4-5026:1 -/
 @[rust_loop]
 def analysis.desugar.extend_pivot_match_condition_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -12791,7 +12791,7 @@ def analysis.desugar.extend_pivot_match_condition_loop
     (iter, graph, cond)
 
 /-- [sail_plan_analyzer::analysis::desugar::extend_pivot_match_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5061:0-5072:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5015:0-5026:1 -/
 def analysis.desugar.extend_pivot_match_condition
   (graph : sail_plan_core.graph.PlanGraph)
   (cond : sail_plan_core.graph.id.ExpressionId)
@@ -12806,7 +12806,7 @@ def analysis.desugar.extend_pivot_match_condition
     { start := 0#usize, «end» := i } graph cond pivot_cols val_exprs origin
 
 /-- [sail_plan_analyzer::analysis::desugar::build_pivot_match_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5041:0-5059:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4995:0-5013:1 -/
 def analysis.desugar.build_pivot_match_condition
   (graph : sail_plan_core.graph.PlanGraph)
   (pivot_cols : Slice sail_plan_core.graph.id.ExpressionId)
@@ -12859,7 +12859,7 @@ def analysis.desugar.build_pivot_match_condition
         ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12218:4-12221:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12172:4-12175:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_u64_decimal_loop0.body
   (n : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -12876,7 +12876,7 @@ def analysis.desugar.push_u64_decimal_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12218:4-12221:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12172:4-12175:5 -/
 @[rust_loop]
 def analysis.desugar.push_u64_decimal_loop0
   (n : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -12888,7 +12888,7 @@ def analysis.desugar.push_u64_decimal_loop0
     (n, digits)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12223:4-12226:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12177:4-12180:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_u64_decimal_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (out : alloc.string.String)
@@ -12907,7 +12907,7 @@ def analysis.desugar.push_u64_decimal_loop1.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12223:4-12226:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12177:4-12180:5 -/
 @[rust_loop]
 def analysis.desugar.push_u64_decimal_loop1
   (out : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -12920,7 +12920,7 @@ def analysis.desugar.push_u64_decimal_loop1
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_u64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12212:0-12227:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12166:0-12181:1 -/
 def analysis.desugar.push_u64_decimal
   (out : alloc.string.String) (n : Std.U64) : RustM alloc.string.String := do
   if n = 0#u64
@@ -12932,7 +12932,7 @@ def analysis.desugar.push_u64_decimal
     analysis.desugar.push_u64_decimal_loop1 out digits1 i
 
 /-- [sail_plan_analyzer::analysis::desugar::push_i64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12201:0-12209:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12155:0-12163:1 -/
 def analysis.desugar.push_i64_decimal
   (out : alloc.string.String) (n : Std.I64) : RustM alloc.string.String := do
   if n < 0#i64
@@ -12946,7 +12946,7 @@ def analysis.desugar.push_i64_decimal
     analysis.desugar.push_u64_decimal out i
 
 /-- [sail_plan_analyzer::analysis::desugar::append_pivot_literal_text]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12167:0-12198:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12121:0-12152:1 -/
 def analysis.desugar.append_pivot_literal_text
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) (out : alloc.string.String)
@@ -13059,7 +13059,7 @@ def analysis.desugar.append_pivot_literal_text
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok out
 
 /-- [sail_plan_analyzer::analysis::desugar::format_pivot_value_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12149:4-12154:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12103:4-12108:5 -/
 @[rust_loop_body]
 def analysis.desugar.format_pivot_value_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13085,7 +13085,7 @@ def analysis.desugar.format_pivot_value_name_loop.body
     ok (cont (iter1, out2))
 
 /-- [sail_plan_analyzer::analysis::desugar::format_pivot_value_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12149:4-12154:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12103:4-12108:5 -/
 @[rust_loop]
 def analysis.desugar.format_pivot_value_name_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -13099,7 +13099,7 @@ def analysis.desugar.format_pivot_value_name_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::format_pivot_value_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12140:0-12165:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12094:0-12119:1 -/
 def analysis.desugar.format_pivot_value_name
   (graph : sail_plan_core.graph.PlanGraph)
   (val_exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13158,7 +13158,7 @@ def analysis.desugar.format_pivot_value_name
     else sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
 
 /-- [sail_plan_analyzer::analysis::desugar::apply_pivot_filter_to_agg]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5099:0-5133:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5053:0-5087:1 -/
 def analysis.desugar.apply_pivot_filter_to_agg
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_expr : sail_plan_core.graph.id.ExpressionId)
@@ -13299,7 +13299,7 @@ def analysis.desugar.apply_pivot_filter_to_agg
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_filtered_pivot_aggs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4745:4-4763:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4699:4-4717:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_filtered_pivot_aggs_loop.body
   (agg_exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13378,7 +13378,7 @@ def analysis.desugar.append_filtered_pivot_aggs_loop.body
       ok (done (r1, graph1, out_aggs, out_agg_aliases, out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_filtered_pivot_aggs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4745:4-4763:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4699:4-4717:1 -/
 @[rust_loop]
 def analysis.desugar.append_filtered_pivot_aggs_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -13406,7 +13406,7 @@ def analysis.desugar.append_filtered_pivot_aggs_loop
     (iter, graph, «alias», out_aggs, out_agg_aliases, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_filtered_pivot_aggs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4734:0-4763:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4688:0-4717:1 -/
 def analysis.desugar.append_filtered_pivot_aggs
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13433,7 +13433,7 @@ def analysis.desugar.append_filtered_pivot_aggs
     val_exprs cond «alias» origin out_aggs out_agg_aliases out_names
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_single_pivot_value_aggs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3215:4-3240:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3169:4-3194:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.build_single_pivot_value_aggs
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13481,7 +13481,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_single_pivot_value_aggs
     ok (r1, graph1, out_aggs, out_agg_aliases, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_pivot_aggregates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3198:8-3212:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3152:8-3166:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.build_pivot_aggregates_loop.body
@@ -13531,7 +13531,7 @@ def
       ok (done (r1, graph1, out_aggs1, out_agg_aliases1, out_names1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_pivot_aggregates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3198:8-3212:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3152:8-3166:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.build_pivot_aggregates_loop
   (iter : core.slice.iter.Iter
@@ -13560,7 +13560,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_pivot_aggregates_loop
     (iter, graph, out_aggs, out_agg_aliases, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_pivot_aggregates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3186:4-3212:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3140:4-3166:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.build_pivot_aggregates
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13587,7 +13587,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_pivot_aggregates
     out_names
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_set_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13329:4-13337:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13283:4-13291:1 -/
 @[rust_loop_body]
 def analysis.desugar.has_any_grouping_set_expr_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13665,7 +13665,7 @@ def analysis.desugar.has_any_grouping_set_expr_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_set_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13329:4-13337:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13283:4-13291:1 -/
 @[rust_loop]
 def analysis.desugar.has_any_grouping_set_expr_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -13678,7 +13678,7 @@ def analysis.desugar.has_any_grouping_set_expr_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_set_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13328:0-13337:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13282:0-13291:1 -/
 def analysis.desugar.has_any_grouping_set_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -13690,7 +13690,7 @@ def analysis.desugar.has_any_grouping_set_expr
   analysis.desugar.has_any_grouping_set_expr_loop iter graph
 
 /-- [sail_plan_analyzer::analysis::desugar::flatten_desugar_grouping]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11543:4-11546:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11497:4-11500:5 -/
 @[rust_loop_body]
 def analysis.desugar.flatten_desugar_grouping_loop.body
   (pairs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -13711,7 +13711,7 @@ def analysis.desugar.flatten_desugar_grouping_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::flatten_desugar_grouping]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11543:4-11546:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11497:4-11500:5 -/
 @[rust_loop]
 def analysis.desugar.flatten_desugar_grouping_loop
   (pairs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -13724,7 +13724,7 @@ def analysis.desugar.flatten_desugar_grouping_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::flatten_desugar_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11531:0-11548:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11485:0-11502:1 -/
 def analysis.desugar.flatten_desugar_grouping
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13741,7 +13741,7 @@ def analysis.desugar.flatten_desugar_grouping
   analysis.desugar.flatten_desugar_grouping_loop pairs out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_exprs_equal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11566:0-11573:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11520:0-11527:1 -/
 def analysis.desugar.desugar_exprs_equal
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -13752,7 +13752,7 @@ def analysis.desugar.desugar_exprs_equal
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_window_generator]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10872:4-10877:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10826:4-10831:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_matching_window_generator_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13782,7 +13782,7 @@ def analysis.desugar.find_matching_window_generator_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_window_generator]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10872:4-10877:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10826:4-10831:5 -/
 @[rust_loop]
 def analysis.desugar.find_matching_window_generator_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13800,7 +13800,7 @@ def analysis.desugar.find_matching_window_generator_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_window_generator]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10864:0-10879:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10818:0-10833:1 -/
 @[reducible]
 def analysis.desugar.find_matching_window_generator
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13813,7 +13813,7 @@ def analysis.desugar.find_matching_window_generator
     case_sensitive core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_window_gen_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10854:0-10862:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10808:0-10816:1 -/
 def analysis.desugar.intern_window_gen_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -13831,7 +13831,7 @@ def analysis.desugar.intern_window_gen_column_name
     sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
 
 /-- [sail_plan_analyzer::analysis::desugar::is_window_generator_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10841:0-10852:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10795:0-10806:1 -/
 def analysis.desugar.is_window_generator_call
   (_graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -13859,7 +13859,7 @@ def analysis.desugar.is_window_generator_call
       | sail_plan_core.graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractWindowGeneratorsRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10887:4-10920:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10841:4-10874:5
     Visibility: public -/
 def
   analysis.desugar.ExtractWindowGeneratorsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -14086,7 +14086,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractWindowGeneratorsRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10886:0-10921:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10840:0-10875:1 -/
 @[reducible]
 def
   analysis.desugar.ExtractWindowGeneratorsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -14097,7 +14097,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_window_generators]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10929:4-10933:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10883:4-10887:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_expr_list_window_generators_loop.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -14135,7 +14135,7 @@ def analysis.desugar.rewrite_expr_list_window_generators_loop.body
       ok (done (r1, graph1, rewriter1))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_window_generators]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10929:4-10933:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10883:4-10887:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_expr_list_window_generators_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -14154,7 +14154,7 @@ def analysis.desugar.rewrite_expr_list_window_generators_loop
     (iter, graph, rewriter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_window_generators]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10923:0-10933:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10877:0-10887:1 -/
 def analysis.desugar.rewrite_expr_list_window_generators
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -14174,7 +14174,7 @@ def analysis.desugar.rewrite_expr_list_window_generators
     out
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_window_generators_from_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10956:10-10967:11 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10910:10-10921:11 -/
 @[rust_loop_body]
 def analysis.desugar.extract_window_generators_from_aggregate_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -14236,7 +14236,7 @@ def analysis.desugar.extract_window_generators_from_aggregate_loop.body
       rewriter.windows), graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_window_generators_from_aggregate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10956:10-10967:11 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10910:10-10921:11 -/
 @[rust_loop]
 def analysis.desugar.extract_window_generators_from_aggregate_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -14260,7 +14260,7 @@ def analysis.desugar.extract_window_generators_from_aggregate_loop
     (graph, input, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_window_generators_from_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10936:0-10971:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10890:0-10925:1 -/
 def analysis.desugar.extract_window_generators_from_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -14313,7 +14313,7 @@ def analysis.desugar.extract_window_generators_from_aggregate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_partition_op_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12113:0-12133:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12067:0-12087:1 -/
 def analysis.desugar.wrap_partition_op_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -14338,7 +14338,7 @@ def analysis.desugar.wrap_partition_op_relation
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_partition_op_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12048:4-12052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12002:4-12006:1 -/
 @[rust_loop_body]
 def analysis.desugar.wrap_partition_op_list_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -14372,7 +14372,7 @@ def analysis.desugar.wrap_partition_op_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_partition_op_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12048:4-12052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12002:4-12006:1 -/
 @[rust_loop]
 def analysis.desugar.wrap_partition_op_list_loop
   (iter : alloc.vec.into_iter.IntoIter (analysis.desugar.PartitionOpKind ×
@@ -14389,7 +14389,7 @@ def analysis.desugar.wrap_partition_op_list_loop
     (iter, graph, input)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_partition_op_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12042:0-12052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11996:0-12006:1 -/
 def analysis.desugar.wrap_partition_op_list
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -14405,7 +14405,7 @@ def analysis.desugar.wrap_partition_op_list
   analysis.desugar.wrap_partition_op_list_loop iter graph input origin
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_partition_op_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10732:0-10736:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10686:0-10690:1 -/
 def analysis.desugar.intern_partition_op_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -14419,7 +14419,7 @@ def analysis.desugar.intern_partition_op_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
 
 /-- [sail_plan_analyzer::analysis::desugar::classify_partition_op_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10715:0-10730:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10669:0-10684:1 -/
 def analysis.desugar.classify_partition_op_call
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -14462,7 +14462,7 @@ def analysis.desugar.classify_partition_op_call
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::PartitionOpKind}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10621:22-10621:31
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10575:22-10575:31
     Visibility: public -/
 def analysis.desugar.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
   (self : analysis.desugar.PartitionOpKind)
@@ -14474,7 +14474,7 @@ def analysis.desugar.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind.eq
   ok (self1 = other1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_existing_partition_op]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10633:4-10640:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10587:4-10594:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_existing_partition_op_loop.body
   (ops : Slice (analysis.desugar.PartitionOpKind ×
@@ -14497,7 +14497,7 @@ def analysis.desugar.find_existing_partition_op_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_existing_partition_op]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10633:4-10640:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10587:4-10594:1 -/
 @[rust_loop]
 def analysis.desugar.find_existing_partition_op_loop
   (ops : Slice (analysis.desugar.PartitionOpKind ×
@@ -14511,7 +14511,7 @@ def analysis.desugar.find_existing_partition_op_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::find_existing_partition_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10628:0-10640:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10582:0-10594:1 -/
 @[reducible]
 def analysis.desugar.find_existing_partition_op
   (ops : Slice (analysis.desugar.PartitionOpKind ×
@@ -14522,7 +14522,7 @@ def analysis.desugar.find_existing_partition_op
   analysis.desugar.find_existing_partition_op_loop ops kind 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractPartitionOpsRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10648:4-10673:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10602:4-10627:5
     Visibility: public -/
 def
   analysis.desugar.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -14763,7 +14763,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractPartitionOpsRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10647:0-10674:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10601:0-10628:1 -/
 @[reducible]
 def
   analysis.desugar.ExtractPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -14774,7 +14774,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_partition_ops]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10810:4-10814:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10764:4-10768:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_expr_list_partition_ops_loop.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -14812,7 +14812,7 @@ def analysis.desugar.rewrite_expr_list_partition_ops_loop.body
       ok (done (r1, graph1, rewriter1))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_partition_ops]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10810:4-10814:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10764:4-10768:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_expr_list_partition_ops_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -14831,7 +14831,7 @@ def analysis.desugar.rewrite_expr_list_partition_ops_loop
     (iter, graph, rewriter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_expr_list_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10804:0-10814:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10758:0-10768:1 -/
 def analysis.desugar.rewrite_expr_list_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -14850,7 +14850,7 @@ def analysis.desugar.rewrite_expr_list_partition_ops
   analysis.desugar.rewrite_expr_list_partition_ops_loop iter graph rewriter out
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10823:0-10839:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10777:0-10793:1 -/
 def analysis.desugar.extract_partition_ops_from_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -14921,7 +14921,7 @@ def analysis.desugar.extract_partition_ops_from_aggregate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_passthrough_scoped_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9088:0-9103:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9042:0-9057:1 -/
 def analysis.desugar.extract_passthrough_scoped_column
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -15023,7 +15023,7 @@ def analysis.desugar.extract_passthrough_scoped_column
       analysis.desugar.ScopedColumn residual
 
 /-- [sail_plan_analyzer::analysis::desugar::build_grouping_scoped_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13339:0-13356:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13293:0-13310:1 -/
 def analysis.desugar.build_grouping_scoped_column
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -15049,7 +15049,7 @@ def analysis.desugar.build_grouping_scoped_column
         }
 
 /-- [sail_plan_analyzer::analysis::desugar::build_aggregate_output_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13368:4-13382:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13322:4-13336:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_aggregate_output_scope_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15082,7 +15082,7 @@ def analysis.desugar.build_aggregate_output_scope_loop0.body
   else ok (done columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_aggregate_output_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13368:4-13382:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13322:4-13336:5 -/
 @[rust_loop]
 def analysis.desugar.build_aggregate_output_scope_loop0
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15099,7 +15099,7 @@ def analysis.desugar.build_aggregate_output_scope_loop0
     (columns, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_aggregate_output_scope]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13383:4-13385:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13337:4-13339:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_aggregate_output_scope_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -15118,7 +15118,7 @@ def analysis.desugar.build_aggregate_output_scope_loop1.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_aggregate_output_scope]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13383:4-13385:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13337:4-13339:5 -/
 @[rust_loop]
 def analysis.desugar.build_aggregate_output_scope_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -15131,7 +15131,7 @@ def analysis.desugar.build_aggregate_output_scope_loop1
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_aggregate_output_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13358:0-13390:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13312:0-13344:1 -/
 def analysis.desugar.build_aggregate_output_scope
   (graph : sail_plan_core.graph.PlanGraph)
   (flat_grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -15155,7 +15155,7 @@ def analysis.desugar.build_aggregate_output_scope
   ok { columns := columns2, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_derived_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7399:4-7403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7353:4-7357:1 -/
 @[rust_loop_body]
 def analysis.desugar.collect_derived_names_loop.body
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -15192,7 +15192,7 @@ def analysis.desugar.collect_derived_names_loop.body
       ok (done (r1, graph1, names))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_derived_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7399:4-7403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7353:4-7357:1 -/
 @[rust_loop]
 def analysis.desugar.collect_derived_names_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -15209,7 +15209,7 @@ def analysis.desugar.collect_derived_names_loop
     (iter, graph, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_derived_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7394:0-7403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7348:0-7357:1 -/
 def analysis.desugar.collect_derived_names
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -15226,7 +15226,7 @@ def analysis.desugar.collect_derived_names
   analysis.desugar.collect_derived_names_loop iter graph names
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_aggregate_bare]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8146:0-8183:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8100:0-8137:1 -/
 def analysis.desugar.desugar_aggregate_bare
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -15288,7 +15288,7 @@ def analysis.desugar.desugar_aggregate_bare
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8136:4-8141:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8090:4-8095:5 -/
 @[rust_loop_body]
 def analysis.desugar.has_any_grouping_alias_loop.body
   (aliases : Slice (core.option.Option sail_plan_core.graph.id.SymbolId))
@@ -15311,7 +15311,7 @@ def analysis.desugar.has_any_grouping_alias_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8136:4-8141:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8090:4-8095:5 -/
 @[rust_loop]
 def analysis.desugar.has_any_grouping_alias_loop
   (aliases : Slice (core.option.Option sail_plan_core.graph.id.SymbolId))
@@ -15324,7 +15324,7 @@ def analysis.desugar.has_any_grouping_alias_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_any_grouping_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8133:0-8143:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8087:0-8097:1 -/
 @[reducible]
 def analysis.desugar.has_any_grouping_alias
   (aliases : Slice (core.option.Option sail_plan_core.graph.id.SymbolId)) :
@@ -15333,7 +15333,7 @@ def analysis.desugar.has_any_grouping_alias
   analysis.desugar.has_any_grouping_alias_loop aliases false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_single_expr_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8111:0-8117:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8065:0-8071:1 -/
 def analysis.desugar.extract_single_expr_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -15415,7 +15415,7 @@ def analysis.desugar.extract_single_expr_alias
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_grouping_explicit_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8125:4-8129:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8079:4-8083:5 -/
 @[rust_loop_body]
 def analysis.desugar.extract_grouping_explicit_aliases_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15437,7 +15437,7 @@ def analysis.desugar.extract_grouping_explicit_aliases_loop.body
   else ok (done aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_grouping_explicit_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8125:4-8129:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8079:4-8083:5 -/
 @[rust_loop]
 def analysis.desugar.extract_grouping_explicit_aliases_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15453,7 +15453,7 @@ def analysis.desugar.extract_grouping_explicit_aliases_loop
     (aliases, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_grouping_explicit_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8119:0-8131:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8073:0-8085:1 -/
 def analysis.desugar.extract_grouping_explicit_aliases
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -15467,7 +15467,7 @@ def analysis.desugar.extract_grouping_explicit_aliases
     aliases 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::all_bare_aggregate_calls]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7766:4-7772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7720:4-7726:1 -/
 @[rust_loop_body]
 def analysis.desugar.all_bare_aggregate_calls_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15486,7 +15486,7 @@ def analysis.desugar.all_bare_aggregate_calls_loop.body
     else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::all_bare_aggregate_calls]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7766:4-7772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7720:4-7726:1 -/
 @[rust_loop]
 def analysis.desugar.all_bare_aggregate_calls_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -15499,7 +15499,7 @@ def analysis.desugar.all_bare_aggregate_calls_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::all_bare_aggregate_calls]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7765:0-7772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7719:0-7726:1 -/
 def analysis.desugar.all_bare_aggregate_calls
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -15511,7 +15511,7 @@ def analysis.desugar.all_bare_aggregate_calls
   analysis.desugar.all_bare_aggregate_calls_loop iter graph
 
 /-- [sail_plan_analyzer::analysis::desugar::step_top_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7441:0-7463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7395:0-7417:1 -/
 def analysis.desugar.step_top_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -15618,7 +15618,7 @@ def analysis.desugar.step_top_alias
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7413:4-7438:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7367:4-7392:5 -/
 @[rust_loop_body]
 def analysis.desugar.unwrap_top_alias_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15685,7 +15685,7 @@ def analysis.desugar.unwrap_top_alias_loop.body
         ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7413:4-7438:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7367:4-7392:5 -/
 @[rust_loop]
 def analysis.desugar.unwrap_top_alias_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15705,7 +15705,7 @@ def analysis.desugar.unwrap_top_alias_loop
     (current, «alias», metadata, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7405:0-7439:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7359:0-7393:1 -/
 def analysis.desugar.unwrap_top_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (start : sail_plan_core.graph.id.ExpressionId) :
@@ -15721,7 +15721,7 @@ def analysis.desugar.unwrap_top_alias
     core.option.Option.None visited
 
 /-- [sail_plan_analyzer::analysis::desugar::select_item_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4351:0-4358:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4305:0-4312:1 -/
 def analysis.desugar.select_item_expr
   (item : sail_plan_core.graph.expression.SelectItem) :
   RustM (core.option.Option (sail_plan_core.graph.id.ExpressionId ×
@@ -15737,7 +15737,7 @@ def analysis.desugar.select_item_expr
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::append_expanded_aggregate_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4369:4-4383:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4323:4-4337:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_expanded_aggregate_items_loop.body
   (expanded_items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -15800,7 +15800,7 @@ def analysis.desugar.append_expanded_aggregate_items_loop.body
       out_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_expanded_aggregate_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4369:4-4383:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4323:4-4337:1 -/
 @[rust_loop]
 def analysis.desugar.append_expanded_aggregate_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15824,7 +15824,7 @@ def analysis.desugar.append_expanded_aggregate_items_loop
     (graph, out_exprs, out_aliases, out_names, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_expanded_aggregate_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4360:0-4383:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4314:0-4337:1 -/
 @[reducible]
 def analysis.desugar.append_expanded_aggregate_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15844,7 +15844,7 @@ def analysis.desugar.append_expanded_aggregate_items
     expanded_names out_exprs out_aliases out_names 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_struct_wildcard]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7548:4-7567:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7502:4-7521:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_struct_wildcard_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -15901,7 +15901,7 @@ def analysis.desugar.expand_struct_wildcard_loop.body
       ok (done (r1, graph1, items, output_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_struct_wildcard]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7548:4-7567:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7502:4-7521:1 -/
 @[rust_loop]
 def analysis.desugar.expand_struct_wildcard_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -15923,7 +15923,7 @@ def analysis.desugar.expand_struct_wildcard_loop
     (iter, graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_struct_wildcard]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7533:0-7567:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7487:0-7521:1 -/
 def analysis.desugar.expand_struct_wildcard
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -15951,7 +15951,7 @@ def analysis.desugar.expand_struct_wildcard
       origin items output_names
 
 /-- [sail_plan_analyzer::analysis::desugar::ascii_lower_byte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4240:0-4242:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4194:0-4196:1 -/
 def analysis.desugar.ascii_lower_byte (b : Std.U8) : RustM Std.U8 := do
   if b >= 65#u8
   then if b <= 90#u8
@@ -15960,7 +15960,7 @@ def analysis.desugar.ascii_lower_byte (b : Std.U8) : RustM Std.U8 := do
   else ok b
 
 /-- [sail_plan_analyzer::analysis::desugar::wildcard_like_match_bounded]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4209:0-4237:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4163:0-4191:1 -/
 def analysis.desugar.wildcard_like_match_bounded
   (text : Slice Std.U8) (pattern : Slice Std.U8) (ti : Std.Usize)
   (pi : Std.Usize) (fuel : Std.U32) :
@@ -16016,14 +16016,14 @@ def analysis.desugar.wildcard_like_match_bounded
 partial_fixpoint
 
 /-- [sail_plan_analyzer::analysis::desugar::wildcard_like_match]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4205:0-4207:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4159:0-4161:1 -/
 def analysis.desugar.wildcard_like_match
   (text : Slice Std.U8) (pattern : Slice Std.U8) : RustM Bool := do
   analysis.desugar.wildcard_like_match_bounded text pattern 0#usize 0#usize
     64#u32
 
 /-- [sail_plan_analyzer::analysis::desugar::matches_ilike_pattern]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4186:0-4195:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4140:0-4149:1 -/
 def analysis.desugar.matches_ilike_pattern
   (graph : sail_plan_core.graph.PlanGraph)
   (col_name : sail_plan_core.graph.id.SymbolId)
@@ -16054,7 +16054,7 @@ def analysis.desugar.matches_ilike_pattern
       Bool (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::find_column_replace]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4175:4-4184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4129:4-4138:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_column_replace_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16079,7 +16079,7 @@ def analysis.desugar.find_column_replace_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_column_replace]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4175:4-4184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4129:4-4138:1 -/
 @[rust_loop]
 def analysis.desugar.find_column_replace_loop
   (iter : core.slice.iter.Iter
@@ -16094,7 +16094,7 @@ def analysis.desugar.find_column_replace_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::find_column_replace]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4168:0-4184:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4122:0-4138:1 -/
 def analysis.desugar.find_column_replace
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -16116,7 +16116,7 @@ def analysis.desugar.find_column_replace
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::find_symbol_rename]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4160:4-4166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4114:4-4120:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_symbol_rename_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16142,7 +16142,7 @@ def analysis.desugar.find_symbol_rename_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_symbol_rename]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4160:4-4166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4114:4-4120:1 -/
 @[rust_loop]
 def analysis.desugar.find_symbol_rename_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.SymbolId ×
@@ -16156,7 +16156,7 @@ def analysis.desugar.find_symbol_rename_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::find_symbol_rename]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4154:0-4166:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4108:0-4120:1 -/
 def analysis.desugar.find_symbol_rename
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -16170,7 +16170,7 @@ def analysis.desugar.find_symbol_rename
   analysis.desugar.find_symbol_rename_loop iter graph «name» case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::find_column_rename]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4144:0-4152:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4098:0-4106:1 -/
 def analysis.desugar.find_column_rename
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -16189,7 +16189,7 @@ def analysis.desugar.find_column_rename
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::is_column_excluded]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4125:0-4142:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4079:0-4096:1 -/
 def analysis.desugar.is_column_excluded
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -16225,7 +16225,7 @@ def analysis.desugar.is_column_excluded
         else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::expand_wildcard]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2169:8-2234:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2123:8-2188:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -16492,7 +16492,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard_loop.body
     else ok (cont (iter1, graph, items, output_names, matched_any))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::expand_wildcard]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2169:8-2234:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2123:8-2188:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -16521,7 +16521,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard_loop
     (iter, graph, items, output_names, matched_any)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::expand_wildcard]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2157:4-2234:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2111:4-2188:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16549,7 +16549,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.expand_wildcard
     input_scope.transparent_parent origin items output_names false
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3398:8-3435:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3352:8-3389:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_list_loop.body
@@ -16736,7 +16736,7 @@ def
       ok (done (r1, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3398:8-3435:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3352:8-3389:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_list_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -16761,7 +16761,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_list_loop
     (iter, graph, out_exprs, out_aliases, out_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3381:4-3435:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3335:4-3389:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_list
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16791,7 +16791,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_list
     self graph scope origin out_exprs out_aliases out_names
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_mixed_aggregate_output_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13393:0-13444:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13347:0-13398:1 -/
 def analysis.desugar.resolve_mixed_aggregate_output_column
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize)
   (with_grouping_expressions : Bool)
@@ -17063,7 +17063,7 @@ def analysis.desugar.resolve_mixed_aggregate_output_column
         analysis.desugar.ScopedColumn.plain out_name
 
 /-- [sail_plan_analyzer::analysis::desugar::build_mixed_aggregate_output_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13458:4-13471:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13412:4-13425:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_mixed_aggregate_output_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (with_grouping_expressions : Bool)
@@ -17091,7 +17091,7 @@ def analysis.desugar.build_mixed_aggregate_output_scope_loop.body
   else ok (done columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_mixed_aggregate_output_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13458:4-13471:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13412:4-13425:5 -/
 @[rust_loop]
 def analysis.desugar.build_mixed_aggregate_output_scope_loop
   (graph : sail_plan_core.graph.PlanGraph) (with_grouping_expressions : Bool)
@@ -17112,7 +17112,7 @@ def analysis.desugar.build_mixed_aggregate_output_scope_loop
     (columns, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_mixed_aggregate_output_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13446:0-13476:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13400:0-13430:1 -/
 def analysis.desugar.build_mixed_aggregate_output_scope
   (graph : sail_plan_core.graph.PlanGraph) (with_grouping_expressions : Bool)
   (flat_grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -17132,7 +17132,7 @@ def analysis.desugar.build_mixed_aggregate_output_scope
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_grouping_index]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11557:4-11564:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11511:4-11518:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_matching_grouping_index_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -17154,7 +17154,7 @@ def analysis.desugar.find_matching_grouping_index_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_grouping_index]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11557:4-11564:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11511:4-11518:1 -/
 @[rust_loop]
 def analysis.desugar.find_matching_grouping_index_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -17169,7 +17169,7 @@ def analysis.desugar.find_matching_grouping_index_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_grouping_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11550:0-11564:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11504:0-11518:1 -/
 @[reducible]
 def analysis.desugar.find_matching_grouping_index
   (graph : sail_plan_core.graph.PlanGraph)
@@ -17181,7 +17181,7 @@ def analysis.desugar.find_matching_grouping_index
     candidate case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceGroupingExprRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11581:4-11595:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11535:4-11549:5
     Visibility: public -/
 def
   analysis.desugar.ReplaceGroupingExprRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -17222,7 +17222,7 @@ def
       ok (r1, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceGroupingExprRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11580:0-11596:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11534:0-11550:1 -/
 @[reducible]
 def
   analysis.desugar.ReplaceGroupingExprRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -17233,7 +17233,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_grouping_exprs_with_indexed_cols]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11598:0-11613:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11552:0-11567:1 -/
 def analysis.desugar.replace_grouping_exprs_with_indexed_cols
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -17253,7 +17253,7 @@ def analysis.desugar.replace_grouping_exprs_with_indexed_cols
     ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_agg_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8046:0-8050:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8000:0-8004:1 -/
 def analysis.desugar.intern_agg_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -17266,7 +17266,7 @@ def analysis.desugar.intern_agg_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_expression_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8007:4-8014:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7961:4-7968:1 -/
 @[rust_loop_body]
 def analysis.desugar.contains_expression_id_loop.body
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -17284,7 +17284,7 @@ def analysis.desugar.contains_expression_id_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_expression_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8007:4-8014:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7961:4-7968:1 -/
 @[rust_loop]
 def analysis.desugar.contains_expression_id_loop
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -17297,7 +17297,7 @@ def analysis.desugar.contains_expression_id_loop
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_expression_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8005:0-8014:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7959:0-7968:1 -/
 @[reducible]
 def analysis.desugar.contains_expression_id
   (ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -17307,7 +17307,7 @@ def analysis.desugar.contains_expression_id
   analysis.desugar.contains_expression_id_loop ids target 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractAggregateRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8060:4-8084:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8014:4-8038:5
     Visibility: public -/
 def
   analysis.desugar.ExtractAggregateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -17721,7 +17721,7 @@ def
         ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractAggregateRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8059:0-8085:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8013:0-8039:1 -/
 @[reducible]
 def
   analysis.desugar.ExtractAggregateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -17732,7 +17732,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectWindowFunctionIdsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7986:4-7996:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7940:4-7950:5
     Visibility: public -/
 def
   analysis.desugar.CollectWindowFunctionIdsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -17847,7 +17847,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectWindowFunctionIdsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7985:0-7997:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7939:0-7951:1 -/
 @[reducible]
 def
   analysis.desugar.CollectWindowFunctionIdsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -17858,7 +17858,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_window_function_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7999:0-8003:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7953:0-7957:1 -/
 def analysis.desugar.collect_window_function_ids
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -17872,7 +17872,7 @@ def analysis.desugar.collect_window_function_ids
   ok visitor.result
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_aggregates_with_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8102:4-8104:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8056:4-8058:5 -/
 @[rust_loop_body]
 def analysis.desugar.replace_aggregates_with_columns_loop0.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -17891,7 +17891,7 @@ def analysis.desugar.replace_aggregates_with_columns_loop0.body
     ok (cont (iter1, pure_aggs1))
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_aggregates_with_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8102:4-8104:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8056:4-8058:5 -/
 @[rust_loop]
 def analysis.desugar.replace_aggregates_with_columns_loop0
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -17905,7 +17905,7 @@ def analysis.desugar.replace_aggregates_with_columns_loop0
     (iter, pure_aggs)
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_aggregates_with_columns]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8105:4-8107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8059:4-8061:5 -/
 @[rust_loop_body]
 def analysis.desugar.replace_aggregates_with_columns_loop1.body
   (iter : alloc.vec.into_iter.IntoIter (core.option.Option
@@ -17926,7 +17926,7 @@ def analysis.desugar.replace_aggregates_with_columns_loop1.body
     ok (cont (iter1, pure_aliases1))
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_aggregates_with_columns]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8105:4-8107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8059:4-8061:5 -/
 @[rust_loop]
 def analysis.desugar.replace_aggregates_with_columns_loop1
   (iter : alloc.vec.into_iter.IntoIter (core.option.Option
@@ -17942,7 +17942,7 @@ def analysis.desugar.replace_aggregates_with_columns_loop1
     (iter, pure_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_aggregates_with_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8087:0-8109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8041:0-8063:1 -/
 def analysis.desugar.replace_aggregates_with_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -17987,7 +17987,7 @@ def analysis.desugar.replace_aggregates_with_columns
     ok (r1, graph1, pure_aggs, pure_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsAggregateVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8022:4-8033:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7976:4-7987:5
     Visibility: public -/
 def
   analysis.desugar.ContainsAggregateVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -18016,7 +18016,7 @@ def
         sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsAggregateVisitor<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8021:0-8034:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7975:0-7988:1 -/
 @[reducible]
 def
   analysis.desugar.ContainsAggregateVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -18027,7 +18027,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_contains_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8036:0-8044:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7990:0-7998:1 -/
 def analysis.desugar.expression_contains_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -18042,7 +18042,7 @@ def analysis.desugar.expression_contains_aggregate
   ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_mixed_aggregate_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8451:4-8492:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8405:4-8446:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_mixed_aggregate_items_loop.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -18194,7 +18194,7 @@ def analysis.desugar.extract_mixed_aggregate_items_loop.body
       proj_items, output_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_mixed_aggregate_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8451:4-8492:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8405:4-8446:1 -/
 @[rust_loop]
 def analysis.desugar.extract_mixed_aggregate_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18225,7 +18225,7 @@ def analysis.desugar.extract_mixed_aggregate_items_loop
     (graph, pure_aggs, pure_aliases, proj_items, output_names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_mixed_aggregate_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8437:0-8492:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8391:0-8446:1 -/
 @[reducible]
 def analysis.desugar.extract_mixed_aggregate_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18252,7 +18252,7 @@ def analysis.desugar.extract_mixed_aggregate_items
     pure_aliases proj_items output_names 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_project_partition_ops]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12010:4-12040:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11964:4-11994:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_project_partition_ops_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -18341,7 +18341,7 @@ def analysis.desugar.rewrite_project_partition_ops_loop.body
       ok (cont (iter1, graph, rewriter, out_items1, idx1))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_project_partition_ops]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12010:4-12040:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11964:4-11994:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_project_partition_ops_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -18362,7 +18362,7 @@ def analysis.desugar.rewrite_project_partition_ops_loop
     (iter, graph, rewriter, out_items, idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_project_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12003:0-12040:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11957:0-11994:1 -/
 def analysis.desugar.rewrite_project_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
@@ -18382,7 +18382,7 @@ def analysis.desugar.rewrite_project_partition_ops
     out_items 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11987:0-12000:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11941:0-11954:1 -/
 def analysis.desugar.extract_partition_ops_from_project
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -18423,7 +18423,7 @@ def analysis.desugar.extract_partition_ops_from_project
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_staged_input_file_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7014:4-7020:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6968:4-6974:5 -/
 @[rust_loop_body]
 def analysis.desugar.append_staged_input_file_items_loop.body
   (iter : alloc.vec.into_iter.IntoIter (sail_plan_core.graph.id.ExpressionId ×
@@ -18447,7 +18447,7 @@ def analysis.desugar.append_staged_input_file_items_loop.body
     ok (cont (iter1, stage_items1))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_staged_input_file_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7014:4-7020:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6968:4-6974:5 -/
 @[rust_loop]
 def analysis.desugar.append_staged_input_file_items_loop
   (iter : alloc.vec.into_iter.IntoIter (sail_plan_core.graph.id.ExpressionId ×
@@ -18462,7 +18462,7 @@ def analysis.desugar.append_staged_input_file_items_loop
     (iter, stage_items)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_staged_input_file_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7010:0-7021:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6964:0-6975:1 -/
 def analysis.desugar.append_staged_input_file_items
   (stage_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (staged : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -18475,7 +18475,7 @@ def analysis.desugar.append_staged_input_file_items
   analysis.desugar.append_staged_input_file_items_loop iter stage_items
 
 /-- [sail_plan_analyzer::analysis::desugar::build_staged_passthrough_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6998:4-7008:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6952:4-6962:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_staged_passthrough_items_loop.body
   (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
@@ -18516,7 +18516,7 @@ def analysis.desugar.build_staged_passthrough_items_loop.body
   else ok (done (core.result.Result.Ok stage_items, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_staged_passthrough_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6998:4-7008:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6952:4-6962:1 -/
 @[rust_loop]
 def analysis.desugar.build_staged_passthrough_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18535,7 +18535,7 @@ def analysis.desugar.build_staged_passthrough_items_loop
     (graph, stage_items, c)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_staged_passthrough_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6990:0-7008:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6944:0-6962:1 -/
 def analysis.desugar.build_staged_passthrough_items
   (graph : sail_plan_core.graph.PlanGraph)
   (input_scope : analysis.desugar.ScopeInfo) (extra_cap : Std.Usize)
@@ -18552,7 +18552,7 @@ def analysis.desugar.build_staged_passthrough_items
     input_scope.columns origin stage_items 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_win_input_file_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6844:0-6848:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6798:0-6802:1 -/
 def analysis.desugar.intern_win_input_file_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -18565,7 +18565,7 @@ def analysis.desugar.intern_win_input_file_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_call_name_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6754:0-6772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6708:0-6726:1 -/
 def analysis.desugar.extract_call_name_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (func : sail_plan_core.graph.deferred.Deferred
@@ -18593,7 +18593,7 @@ def analysis.desugar.extract_call_name_symbol
     | core.option.Option.Some f => ok (core.option.Option.Some f.key.name)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_zero_arg_input_file_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6774:0-6793:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6728:0-6747:1 -/
 def analysis.desugar.is_zero_arg_input_file_call
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -18679,7 +18679,7 @@ def analysis.desugar.is_zero_arg_input_file_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::StageInputFileRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6826:4-6841:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6780:4-6795:5
     Visibility: public -/
 def
   analysis.desugar.StageInputFileRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -18719,7 +18719,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::StageInputFileRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6825:0-6842:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6779:0-6796:1 -/
 @[reducible]
 def
   analysis.desugar.StageInputFileRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -18730,7 +18730,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsInputFileVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6800:4-6811:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6754:4-6765:5
     Visibility: public -/
 def
   analysis.desugar.ContainsInputFileVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -18752,7 +18752,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsInputFileVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6799:0-6812:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6753:0-6766:1 -/
 @[reducible]
 def
   analysis.desugar.ContainsInputFileVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -18763,7 +18763,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_contains_input_file_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6814:0-6818:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6768:0-6772:1 -/
 def analysis.desugar.expression_contains_input_file_call
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -18776,7 +18776,7 @@ def analysis.desugar.expression_contains_input_file_call
   ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_window_free_input_file_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6902:0-6928:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6856:0-6882:1 -/
 def analysis.desugar.rewrite_window_free_input_file_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) (has_win : Bool)
@@ -18822,7 +18822,7 @@ def analysis.desugar.rewrite_window_free_input_file_item
       ok (core.result.Result.Ok (), graph, item, rewriter)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_all_window_free_input_file_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6978:4-6988:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6932:4-6942:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_all_window_free_input_file_items_loop.body
   (item_has_window : Slice Bool) (graph : sail_plan_core.graph.PlanGraph)
@@ -18863,7 +18863,7 @@ def analysis.desugar.rewrite_all_window_free_input_file_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, items, rewriter))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_all_window_free_input_file_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6978:4-6988:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6932:4-6942:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_all_window_free_input_file_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18882,7 +18882,7 @@ def analysis.desugar.rewrite_all_window_free_input_file_items_loop
     (graph, items, rewriter, idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_all_window_free_input_file_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6971:0-6988:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6925:0-6942:1 -/
 @[reducible]
 def analysis.desugar.rewrite_all_window_free_input_file_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18898,7 +18898,7 @@ def analysis.desugar.rewrite_all_window_free_input_file_items
     item_has_window rewriter 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::select_item_has_window_free_input_file]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6886:0-6900:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6840:0-6854:1 -/
 def analysis.desugar.select_item_has_window_free_input_file
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) (has_win : Bool) :
@@ -18914,7 +18914,7 @@ def analysis.desugar.select_item_has_window_free_input_file
     | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::any_window_free_input_file]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6962:4-6967:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6916:4-6921:5 -/
 @[rust_loop_body]
 def analysis.desugar.any_window_free_input_file_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18944,7 +18944,7 @@ def analysis.desugar.any_window_free_input_file_loop.body
   else ok (done needed)
 
 /-- [sail_plan_analyzer::analysis::desugar::any_window_free_input_file]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6962:4-6967:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6916:4-6921:5 -/
 @[rust_loop]
 def analysis.desugar.any_window_free_input_file_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18958,7 +18958,7 @@ def analysis.desugar.any_window_free_input_file_loop
     (needed, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::any_window_free_input_file]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6955:0-6969:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6909:0-6923:1 -/
 @[reducible]
 def analysis.desugar.any_window_free_input_file
   (graph : sail_plan_core.graph.PlanGraph)
@@ -18970,7 +18970,7 @@ def analysis.desugar.any_window_free_input_file
     false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::stage_input_file_for_window_siblings]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7023:0-7052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6977:0-7006:1 -/
 def analysis.desugar.stage_input_file_for_window_siblings
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -19032,7 +19032,7 @@ def analysis.desugar.stage_input_file_for_window_siblings
   else ok (core.result.Result.Ok input, graph, items)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsWindowVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7283:4-7294:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7237:4-7248:5
     Visibility: public -/
 def
   analysis.desugar.ContainsWindowVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -19099,7 +19099,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsWindowVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7282:0-7295:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7236:0-7249:1 -/
 @[reducible]
 def
   analysis.desugar.ContainsWindowVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -19110,7 +19110,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_contains_window]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7297:0-7301:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7251:0-7255:1 -/
 def analysis.desugar.expression_contains_window
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -19123,7 +19123,7 @@ def analysis.desugar.expression_contains_window
   ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_in_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6744:4-6751:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6698:4-6705:1 -/
 @[rust_loop_body]
 def analysis.desugar.symbol_in_slice_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -19146,7 +19146,7 @@ def analysis.desugar.symbol_in_slice_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_in_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6744:4-6751:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6698:4-6705:1 -/
 @[rust_loop]
 def analysis.desugar.symbol_in_slice_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -19161,7 +19161,7 @@ def analysis.desugar.symbol_in_slice_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_in_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6737:0-6751:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6691:0-6705:1 -/
 @[reducible]
 def analysis.desugar.symbol_in_slice
   (graph : sail_plan_core.graph.PlanGraph)
@@ -19173,7 +19173,7 @@ def analysis.desugar.symbol_in_slice
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ReferencesAnySymbolVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6701:4-6716:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6655:4-6670:5
     Visibility: public -/
 def
   analysis.desugar.ReferencesAnySymbolVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -19316,7 +19316,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ReferencesAnySymbolVisitor<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6700:0-6717:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6654:0-6671:1 -/
 @[reducible]
 def
   analysis.desugar.ReferencesAnySymbolVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -19327,7 +19327,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_references_any_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6719:0-6735:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6673:0-6689:1 -/
 def analysis.desugar.expression_references_any_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -19345,7 +19345,7 @@ def analysis.desugar.expression_references_any_symbol
     ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::classify_select_item_window_dep]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6677:0-6692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6631:0-6646:1 -/
 def analysis.desugar.classify_select_item_window_dep
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -19370,7 +19370,7 @@ def analysis.desugar.classify_select_item_window_dep
     ok (false, core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_window_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7349:0-7353:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7303:0-7307:1 -/
 def analysis.desugar.intern_window_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -19383,7 +19383,7 @@ def analysis.desugar.intern_window_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractWindowRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7309:4-7329:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7263:4-7283:5
     Visibility: public -/
 def
   analysis.desugar.ExtractWindowRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -19580,7 +19580,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractWindowRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7308:0-7330:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7262:0-7284:1 -/
 @[reducible]
 def
   analysis.desugar.ExtractWindowRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -19591,7 +19591,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_windows_with_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7343:4-7345:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7297:4-7299:5 -/
 @[rust_loop_body]
 def analysis.desugar.replace_windows_with_columns_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -19612,7 +19612,7 @@ def analysis.desugar.replace_windows_with_columns_loop.body
     ok (cont (iter1, window_items1))
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_windows_with_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7343:4-7345:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7297:4-7299:5 -/
 @[rust_loop]
 def analysis.desugar.replace_windows_with_columns_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -19628,7 +19628,7 @@ def analysis.desugar.replace_windows_with_columns_loop
     (iter, window_items)
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_windows_with_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7332:0-7347:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7286:0-7301:1 -/
 def analysis.desugar.replace_windows_with_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -19662,7 +19662,7 @@ def analysis.desugar.replace_windows_with_columns
     ok (r1, graph1, window_items)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_windows_from_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6592:0-6622:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6546:0-6576:1 -/
 def analysis.desugar.extract_windows_from_select_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -19701,7 +19701,7 @@ def analysis.desugar.extract_windows_from_select_item
     ok (core.result.Result.Ok item, graph, window_items)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_windows_from_project]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6637:4-6675:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6591:4-6629:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_windows_from_project_loop.body
   (input : sail_plan_core.graph.id.RelationId)
@@ -19827,7 +19827,7 @@ def analysis.desugar.extract_windows_from_project_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_windows_from_project]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6637:4-6675:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6591:4-6629:1 -/
 @[rust_loop]
 def analysis.desugar.extract_windows_from_project_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -19855,7 +19855,7 @@ def analysis.desugar.extract_windows_from_project_loop
       win_dep_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_windows_from_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6624:0-6675:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6578:0-6629:1 -/
 def analysis.desugar.extract_windows_from_project
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -19881,7 +19881,7 @@ def analysis.desugar.extract_windows_from_project
     rewritten_items item_has_window win_dep_aliases
 
 /-- [sail_plan_analyzer::analysis::desugar::list_element_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6344:0-6351:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6298:0-6305:1 -/
 def analysis.desugar.list_element_data_type
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option sail_plan_core.graph.id.DataTypeId)
@@ -19954,7 +19954,7 @@ def analysis.desugar.list_element_data_type
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::inline_struct_field_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6353:0-6361:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6307:0-6315:1 -/
 def analysis.desugar.inline_struct_field_names
   (graph : sail_plan_core.graph.PlanGraph)
   (dt : core.option.Option sail_plan_core.graph.id.DataTypeId) :
@@ -20003,7 +20003,7 @@ def analysis.desugar.inline_struct_field_names
       (alloc.vec.Vec sail_plan_core.graph.id.SymbolId) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::is_map_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6329:0-6334:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6283:0-6288:1 -/
 def analysis.desugar.is_map_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (dt : core.option.Option sail_plan_core.graph.id.DataTypeId) :
@@ -20055,7 +20055,7 @@ def analysis.desugar.is_map_data_type
       | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_output_shape]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5978:0-5998:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5932:0-5952:1 -/
 def analysis.desugar.generator_output_shape
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -20149,7 +20149,7 @@ def analysis.desugar.generator_output_shape
       ok sail_plan_core.graph.expression.GeneratorOutputShape.None
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_function_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6316:0-6327:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6270:0-6281:1 -/
 def analysis.desugar.generator_function_kind
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -20169,7 +20169,7 @@ def analysis.desugar.generator_function_kind
   | sail_plan_core.graph.expression.GeneratorOutputShape.JsonTuple => ok 0#u8
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_scope_column_data_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6170:4-6179:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6124:4-6133:5 -/
 @[rust_loop_body]
 def analysis.desugar.lookup_scope_column_data_type_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20204,7 +20204,7 @@ def analysis.desugar.lookup_scope_column_data_type_loop0.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_scope_column_data_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6170:4-6179:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6124:4-6133:5 -/
 @[rust_loop]
 def analysis.desugar.lookup_scope_column_data_type_loop0
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20221,7 +20221,7 @@ def analysis.desugar.lookup_scope_column_data_type_loop0
     (found, matched, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_scope_column_data_type]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6170:4-6179:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6124:4-6133:5 -/
 @[rust_loop_body]
 def analysis.desugar.lookup_scope_column_data_type_loop1.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20256,7 +20256,7 @@ def analysis.desugar.lookup_scope_column_data_type_loop1.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_scope_column_data_type]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6170:4-6179:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6124:4-6133:5 -/
 @[rust_loop]
 def analysis.desugar.lookup_scope_column_data_type_loop1
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20273,7 +20273,7 @@ def analysis.desugar.lookup_scope_column_data_type_loop1
     (found, matched, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::lookup_scope_column_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6156:0-6181:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6110:0-6135:1 -/
 def analysis.desugar.lookup_scope_column_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (u : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -20299,7 +20299,7 @@ def analysis.desugar.lookup_scope_column_data_type
         0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6222:16-6225:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6176:16-6179:17 -/
 @[rust_loop_body]
 def analysis.desugar.expr_is_map_producing_loop0_loop0.body
   (case : sail_plan_core.graph.expression.CaseExpression)
@@ -20323,7 +20323,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop0.body
   else ok (done (stack, case.else_expr))
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6222:16-6225:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6176:16-6179:17 -/
 @[rust_loop]
 def analysis.desugar.expr_is_map_producing_loop0_loop0
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -20337,7 +20337,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop0
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6239:24-6242:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6193:24-6196:25 -/
 @[rust_loop_body]
 def analysis.desugar.expr_is_map_producing_loop0_loop1.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -20359,7 +20359,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6239:24-6242:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6193:24-6196:25 -/
 @[rust_loop]
 def analysis.desugar.expr_is_map_producing_loop0_loop1
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -20373,7 +20373,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop1
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6222:16-6225:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6176:16-6179:17 -/
 @[rust_loop_body]
 def analysis.desugar.expr_is_map_producing_loop0_loop2.body
   (case : sail_plan_core.graph.expression.CaseExpression)
@@ -20397,7 +20397,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop2.body
   else ok (done (stack, case.else_expr))
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6222:16-6225:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6176:16-6179:17 -/
 @[rust_loop]
 def analysis.desugar.expr_is_map_producing_loop0_loop2
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -20411,7 +20411,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop2
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6239:24-6242:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6193:24-6196:25 -/
 @[rust_loop_body]
 def analysis.desugar.expr_is_map_producing_loop0_loop3.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -20433,7 +20433,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop3.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6239:24-6242:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6193:24-6196:25 -/
 @[rust_loop]
 def analysis.desugar.expr_is_map_producing_loop0_loop3
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -20447,7 +20447,7 @@ def analysis.desugar.expr_is_map_producing_loop0_loop3
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6191:4-6250:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6145:4-6204:1 -/
 @[rust_loop_body]
 def analysis.desugar.expr_is_map_producing_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20827,7 +20827,7 @@ def analysis.desugar.expr_is_map_producing_loop0.body
                 ok (cont (stack1, visited1))
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6191:4-6250:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6145:4-6204:1 -/
 @[rust_loop]
 def analysis.desugar.expr_is_map_producing_loop0
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -20843,7 +20843,7 @@ def analysis.desugar.expr_is_map_producing_loop0
     (stack, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::expr_is_map_producing]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6183:0-6250:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6137:0-6204:1 -/
 def analysis.desugar.expr_is_map_producing
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -20861,7 +20861,7 @@ def analysis.desugar.expr_is_map_producing
     case_sensitive visited
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_arg_is_map]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6252:0-6273:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6206:0-6227:1 -/
 def analysis.desugar.generator_arg_is_map
   (graph : sail_plan_core.graph.PlanGraph)
   (gen_expr : sail_plan_core.graph.id.ExpressionId)
@@ -20931,7 +20931,7 @@ def analysis.desugar.generator_arg_is_map
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_arg_data_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6143:4-6152:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6097:4-6106:5 -/
 @[rust_loop_body]
 def analysis.desugar.generator_arg_data_type_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20966,7 +20966,7 @@ def analysis.desugar.generator_arg_data_type_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_arg_data_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6143:4-6152:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6097:4-6106:5 -/
 @[rust_loop]
 def analysis.desugar.generator_arg_data_type_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -20983,7 +20983,7 @@ def analysis.desugar.generator_arg_data_type_loop
     (found, matched, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_arg_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6123:0-6154:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6077:0-6108:1 -/
 def analysis.desugar.generator_arg_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (gen_expr : sail_plan_core.graph.id.ExpressionId)
@@ -21162,7 +21162,7 @@ def analysis.desugar.generator_arg_data_type
       sail_plan_core.graph.id.DataTypeId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_generator_output_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6275:0-6314:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6229:0-6268:1 -/
 def analysis.desugar.infer_generator_output_names
   (graph : sail_plan_core.graph.PlanGraph)
   (gen_expr : sail_plan_core.graph.id.ExpressionId)
@@ -21538,7 +21538,7 @@ def analysis.desugar.infer_generator_output_names
             ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_generator_col_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12657:0-12672:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12611:0-12626:1 -/
 def analysis.desugar.resolve_generator_col_names
   (graph : sail_plan_core.graph.PlanGraph)
   (multi_alias : core.option.Option (alloc.vec.Vec
@@ -21564,7 +21564,7 @@ def analysis.desugar.resolve_generator_col_names
   | core.option.Option.Some names => ok (core.result.Result.Ok names, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_single_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11972:0-11985:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11926:0-11939:1 -/
 def analysis.desugar.extract_partition_ops_from_single_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -21606,7 +21606,7 @@ def analysis.desugar.extract_partition_ops_from_single_expr
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_gen_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6097:0-6107:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6051:0-6061:1 -/
 def analysis.desugar.intern_gen_column_name
   (graph : sail_plan_core.graph.PlanGraph) (gen_idx : Std.Usize)
   (col_idx : Std.Usize) :
@@ -21622,7 +21622,7 @@ def analysis.desugar.intern_gen_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name3
 
 /-- [sail_plan_analyzer::analysis::desugar::is_outer_generator_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5952:0-5963:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5906:0-5917:1 -/
 def analysis.desugar.is_outer_generator_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -21689,7 +21689,7 @@ def analysis.desugar.is_outer_generator_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::is_generator_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5939:0-5950:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5893:0-5904:1 -/
 def analysis.desugar.is_generator_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -21756,7 +21756,7 @@ def analysis.desugar.is_generator_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractNestedGeneratorRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6370:4-6402:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6324:4-6356:5
     Visibility: public -/
 def
   analysis.desugar.ExtractNestedGeneratorRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -21860,7 +21860,7 @@ def
     ok (r1, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ExtractNestedGeneratorRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6369:0-6403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6323:0-6357:1 -/
 @[reducible]
 def
   analysis.desugar.ExtractNestedGeneratorRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -21871,7 +21871,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_nested_generators]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12640:0-12655:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12594:0-12609:1 -/
 def analysis.desugar.rewrite_nested_generators
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -21900,7 +21900,7 @@ def analysis.desugar.rewrite_nested_generators
     ok (r1, graph1, gen_counter)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_generated_alias_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6579:4-6590:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6533:4-6544:1 -/
 @[rust_loop_body]
 def analysis.desugar.push_generated_alias_items_loop.body
   (internal_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -21946,7 +21946,7 @@ def analysis.desugar.push_generated_alias_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, final_items, final_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::push_generated_alias_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6579:4-6590:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6533:4-6544:1 -/
 @[rust_loop]
 def analysis.desugar.push_generated_alias_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -21968,7 +21968,7 @@ def analysis.desugar.push_generated_alias_items_loop
     (graph, final_items, final_names, j)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_generated_alias_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6570:0-6590:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6524:0-6544:1 -/
 @[reducible]
 def analysis.desugar.push_generated_alias_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -21986,7 +21986,7 @@ def analysis.desugar.push_generated_alias_items
     col_names origin final_items final_names 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_gen_column_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6116:4-6121:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6070:4-6075:1 -/
 @[rust_loop_body]
 def analysis.desugar.intern_gen_column_names_loop.body
   (gen_idx : Std.Usize) (count : Std.Usize)
@@ -22015,7 +22015,7 @@ def analysis.desugar.intern_gen_column_names_loop.body
   else ok (done (core.result.Result.Ok out, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_gen_column_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6116:4-6121:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6070:4-6075:1 -/
 @[rust_loop]
 def analysis.desugar.intern_gen_column_names_loop
   (graph : sail_plan_core.graph.PlanGraph) (gen_idx : Std.Usize)
@@ -22031,7 +22031,7 @@ def analysis.desugar.intern_gen_column_names_loop
     (graph, out, c)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_gen_column_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6109:0-6121:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6063:0-6075:1 -/
 def analysis.desugar.intern_gen_column_names
   (graph : sail_plan_core.graph.PlanGraph) (gen_idx : Std.Usize)
   (count : Std.Usize) :
@@ -22043,7 +22043,7 @@ def analysis.desugar.intern_gen_column_names
   analysis.desugar.intern_gen_column_names_loop graph gen_idx count out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsGeneratorVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6076:4-6087:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6030:4-6041:5
     Visibility: public -/
 def
   analysis.desugar.ContainsGeneratorVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -22065,7 +22065,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::ContainsGeneratorVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6075:0-6088:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6029:0-6042:1 -/
 @[reducible]
 def
   analysis.desugar.ContainsGeneratorVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -22076,7 +22076,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_contains_generator]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6090:0-6094:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6044:0-6048:1 -/
 def analysis.desugar.expression_contains_generator
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -22089,7 +22089,7 @@ def analysis.desugar.expression_contains_generator
   ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_single_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6492:0-6568:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6446:0-6522:1 -/
 def analysis.desugar.extract_generators_from_single_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -22258,7 +22258,7 @@ def analysis.desugar.extract_generators_from_single_item
       final_names1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_items_loop]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6461:4-6489:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6415:4-6443:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_generators_from_items_loop_loop.body
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -22353,7 +22353,7 @@ def analysis.desugar.extract_generators_from_items_loop_loop.body
       final_items, final_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_items_loop]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6461:4-6489:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6415:4-6443:1 -/
 @[rust_loop]
 def analysis.desugar.extract_generators_from_items_loop_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22381,7 +22381,7 @@ def analysis.desugar.extract_generators_from_items_loop_loop
     (graph, current_input, gen_counter, final_items, final_names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_items_loop]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6447:0-6489:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6401:0-6443:1 -/
 @[reducible]
 def analysis.desugar.extract_generators_from_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22405,7 +22405,7 @@ def analysis.desugar.extract_generators_from_items_loop
     gen_counter final_items final_names 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_project]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6416:4-6422:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6370:4-6376:5 -/
 @[rust_loop_body]
 def analysis.desugar.extract_generators_from_project_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22431,7 +22431,7 @@ def analysis.desugar.extract_generators_from_project_loop.body
       ok (cont (iter1, any_gen))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_project]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6416:4-6422:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6370:4-6376:5 -/
 @[rust_loop]
 def analysis.desugar.extract_generators_from_project_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
@@ -22445,7 +22445,7 @@ def analysis.desugar.extract_generators_from_project_loop
     (iter, any_gen)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_generators_from_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6405:0-6444:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6359:0-6398:1 -/
 def analysis.desugar.extract_generators_from_project
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -22492,13 +22492,13 @@ def analysis.desugar.extract_generators_from_project
   else ok (core.result.Result.Ok (input, items, output_names), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::empty]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 468:4-473:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 422:4-427:5 -/
 def analysis.desugar.ScopeInfo.empty : RustM analysis.desugar.ScopeInfo := do
   let v ← alloc.vec.Vec.new analysis.desugar.ScopedColumn
   ok { columns := v, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::finish_mixed_aggregate_projection]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8185:0-8216:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8139:0-8170:1 -/
 def analysis.desugar.finish_mixed_aggregate_projection
   (graph : sail_plan_core.graph.PlanGraph)
   (filtered : sail_plan_core.graph.id.RelationId)
@@ -22563,7 +22563,7 @@ def analysis.desugar.finish_mixed_aggregate_projection
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_grouping_passthrough_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8413:4-8434:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8367:4-8388:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_grouping_passthrough_items_loop.body
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -22641,7 +22641,7 @@ def analysis.desugar.append_grouping_passthrough_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, proj_items, output_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_grouping_passthrough_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8413:4-8434:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8367:4-8388:1 -/
 @[rust_loop]
 def analysis.desugar.append_grouping_passthrough_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22664,7 +22664,7 @@ def analysis.desugar.append_grouping_passthrough_items_loop
     (graph, proj_items, output_names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_grouping_passthrough_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8403:0-8434:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8357:0-8388:1 -/
 def analysis.desugar.append_grouping_passthrough_items
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -22684,7 +22684,7 @@ def analysis.desugar.append_grouping_passthrough_items
     grouping_aliases origin proj_items output_names (i = i1) 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_append_grouping_passthrough]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1357:4-1377:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1311:4-1331:5 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.maybe_append_grouping_passthrough
   (graph : sail_plan_core.graph.PlanGraph) (with_grouping_expressions : Bool)
@@ -22717,7 +22717,7 @@ def
   else ok (core.result.Result.Ok (), graph, proj_items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10750:4-10754:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10704:4-10708:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_partition_ops_from_expr_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -22755,7 +22755,7 @@ def analysis.desugar.extract_partition_ops_from_expr_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10750:4-10754:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10704:4-10708:1 -/
 @[rust_loop]
 def analysis.desugar.extract_partition_ops_from_expr_loop
   (iter : alloc.vec.into_iter.IntoIter (analysis.desugar.PartitionOpKind ×
@@ -22774,7 +22774,7 @@ def analysis.desugar.extract_partition_ops_from_expr_loop
     (iter, graph, input)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10738:0-10754:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10692:0-10708:1 -/
 def analysis.desugar.extract_partition_ops_from_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -22809,7 +22809,7 @@ def analysis.desugar.extract_partition_ops_from_expr
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_optional_having_filter]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1338:4-1355:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1292:4-1309:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.apply_optional_having_filter
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_id : sail_plan_core.graph.id.RelationId)
@@ -22840,7 +22840,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.apply_optional_having_filter
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_desugar_unqualified_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11042:0-11051:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10996:0-11005:1 -/
 def analysis.desugar.extract_desugar_unqualified_col
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -22939,7 +22939,7 @@ def analysis.desugar.extract_desugar_unqualified_col
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::flat_grouping_has_unqualified_col]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11292:4-11299:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11246:4-11253:5 -/
 @[rust_loop_body]
 def analysis.desugar.flat_grouping_has_unqualified_col_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22973,7 +22973,7 @@ def analysis.desugar.flat_grouping_has_unqualified_col_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::flat_grouping_has_unqualified_col]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11292:4-11299:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11246:4-11253:5 -/
 @[rust_loop]
 def analysis.desugar.flat_grouping_has_unqualified_col_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -22989,7 +22989,7 @@ def analysis.desugar.flat_grouping_has_unqualified_col_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::flat_grouping_has_unqualified_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11284:0-11301:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11238:0-11255:1 -/
 @[reducible]
 def analysis.desugar.flat_grouping_has_unqualified_col
   (graph : sail_plan_core.graph.PlanGraph)
@@ -23001,7 +23001,7 @@ def analysis.desugar.flat_grouping_has_unqualified_col
     «name» case_sensitive false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::explicit_alias_matches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11073:0-11083:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11027:0-11037:1 -/
 def analysis.desugar.explicit_alias_matches
   (graph : sail_plan_core.graph.PlanGraph)
   (slot : core.option.Option sail_plan_core.graph.id.SymbolId)
@@ -23016,7 +23016,7 @@ def analysis.desugar.explicit_alias_matches
       case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::find_explicit_alias_index]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11093:4-11098:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11047:4-11052:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_explicit_alias_index_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -23045,7 +23045,7 @@ def analysis.desugar.find_explicit_alias_index_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_explicit_alias_index]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11093:4-11098:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11047:4-11052:5 -/
 @[rust_loop]
 def analysis.desugar.find_explicit_alias_index_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -23061,7 +23061,7 @@ def analysis.desugar.find_explicit_alias_index_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_explicit_alias_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11085:0-11100:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11039:0-11054:1 -/
 @[reducible]
 def analysis.desugar.find_explicit_alias_index
   (graph : sail_plan_core.graph.PlanGraph)
@@ -23074,7 +23074,7 @@ def analysis.desugar.find_explicit_alias_index
     «name» case_sensitive core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_unqualified_col]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11061:4-11069:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11015:4-11023:5 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_unqualified_col_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -23104,7 +23104,7 @@ def analysis.desugar.scope_has_unqualified_col_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_unqualified_col]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11061:4-11069:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11015:4-11023:5 -/
 @[rust_loop]
 def analysis.desugar.scope_has_unqualified_col_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -23118,7 +23118,7 @@ def analysis.desugar.scope_has_unqualified_col_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_unqualified_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11053:0-11071:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11007:0-11025:1 -/
 @[reducible]
 def analysis.desugar.scope_has_unqualified_col
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -23129,7 +23129,7 @@ def analysis.desugar.scope_has_unqualified_col
     case_sensitive false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_having_alias_target]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11303:0-11327:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11257:0-11281:1 -/
 def analysis.desugar.resolve_having_alias_target
   (graph : sail_plan_core.graph.PlanGraph)
   (col_sym : sail_plan_core.graph.id.SymbolId)
@@ -23173,7 +23173,7 @@ def analysis.desugar.resolve_having_alias_target
         sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::SubstituteHavingAliasesRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11338:4-11366:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11292:4-11320:5
     Visibility: public -/
 def
   analysis.desugar.SubstituteHavingAliasesRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -23400,7 +23400,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::SubstituteHavingAliasesRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11337:0-11367:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11291:0-11321:1 -/
 @[reducible]
 def
   analysis.desugar.SubstituteHavingAliasesRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -23411,7 +23411,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::substitute_having_select_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11369:0-11386:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11323:0-11340:1 -/
 def analysis.desugar.substitute_having_select_aliases
   (graph : sail_plan_core.graph.PlanGraph)
   (having : sail_plan_core.graph.id.ExpressionId)
@@ -23437,7 +23437,7 @@ def analysis.desugar.substitute_having_select_aliases
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceExistingWindowGenRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10979:4-11008:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10933:4-10962:5
     Visibility: public -/
 def
   analysis.desugar.ReplaceExistingWindowGenRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -23647,7 +23647,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceExistingWindowGenRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10978:0-11009:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10932:0-10963:1 -/
 @[reducible]
 def
   analysis.desugar.ReplaceExistingWindowGenRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -23658,7 +23658,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_having_window_generators]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11011:0-11025:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10965:0-10979:1 -/
 def analysis.desugar.rewrite_having_window_generators
   (graph : sail_plan_core.graph.PlanGraph)
   (having : sail_plan_core.graph.id.ExpressionId)
@@ -23678,7 +23678,7 @@ def analysis.desugar.rewrite_having_window_generators
     ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceExistingPartitionOpsRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10681:4-10700:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10635:4-10654:5
     Visibility: public -/
 def
   analysis.desugar.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -23885,7 +23885,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceExistingPartitionOpsRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10680:0-10701:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10634:0-10655:1 -/
 @[reducible]
 def
   analysis.desugar.ReplaceExistingPartitionOpsRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -23896,7 +23896,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::replace_existing_partition_ops]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10703:0-10713:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10657:0-10667:1 -/
 def analysis.desugar.replace_existing_partition_ops
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -23916,7 +23916,7 @@ def analysis.desugar.replace_existing_partition_ops
     ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_having]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1286:4-1336:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1240:4-1290:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_having
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24027,7 +24027,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_having
       ok (r1, graph1, pure_aggs, pure_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_mixed]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1457:4-1557:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1411:4-1511:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_mixed
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24184,7 +24184,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_mixed
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_desugar_positive_ordinal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11027:0-11040:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10981:0-10994:1 -/
 def analysis.desugar.extract_desugar_positive_ordinal
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -24351,7 +24351,7 @@ def analysis.desugar.extract_desugar_positive_ordinal
       Std.Usize residual
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_atom]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11109:0-11144:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11063:0-11098:1 -/
 def analysis.desugar.expand_grouping_atom
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -24497,7 +24497,7 @@ def analysis.desugar.expand_grouping_atom
     else ok expr_id
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_atom_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11156:4-11166:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11110:4-11120:5 -/
 @[rust_loop_body]
 def analysis.desugar.expand_grouping_atom_list_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24523,7 +24523,7 @@ def analysis.desugar.expand_grouping_atom_list_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_atom_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11156:4-11166:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11110:4-11120:5 -/
 @[rust_loop]
 def analysis.desugar.expand_grouping_atom_list_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24541,7 +24541,7 @@ def analysis.desugar.expand_grouping_atom_list_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_atom_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11146:0-11168:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11100:0-11122:1 -/
 def analysis.desugar.expand_grouping_atom_list
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.id.ExpressionId)
@@ -24558,7 +24558,7 @@ def analysis.desugar.expand_grouping_atom_list
     explicit_aliases input_scope opts out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_sets_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11180:4-11190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11134:4-11144:5 -/
 @[rust_loop_body]
 def analysis.desugar.expand_grouping_sets_list_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24587,7 +24587,7 @@ def analysis.desugar.expand_grouping_sets_list_loop.body
   else ok (done new_sets)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_sets_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11180:4-11190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11134:4-11144:5 -/
 @[rust_loop]
 def analysis.desugar.expand_grouping_sets_list_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24607,7 +24607,7 @@ def analysis.desugar.expand_grouping_sets_list_loop
     (new_sets, s)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_sets_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11170:0-11192:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11124:0-11146:1 -/
 def analysis.desugar.expand_grouping_sets_list
   (graph : sail_plan_core.graph.PlanGraph)
   (sets : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -24625,7 +24625,7 @@ def analysis.desugar.expand_grouping_sets_list
     explicit_aliases input_scope opts new_sets 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_single_grouping_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11194:0-11255:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11148:0-11209:1 -/
 def analysis.desugar.expand_single_grouping_entry
   (graph : sail_plan_core.graph.PlanGraph)
   (g : sail_plan_core.graph.id.ExpressionId)
@@ -24681,7 +24681,7 @@ def analysis.desugar.expand_single_grouping_entry
       sail_plan_core.graph.builder.PlanGraph.add_expression graph e
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_ordinals_and_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11268:4-11282:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11222:4-11236:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_grouping_ordinals_and_aliases_loop.body
   (grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -24722,7 +24722,7 @@ def analysis.desugar.expand_grouping_ordinals_and_aliases_loop.body
   else ok (done (core.result.Result.Ok out, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_ordinals_and_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11268:4-11282:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11222:4-11236:1 -/
 @[rust_loop]
 def analysis.desugar.expand_grouping_ordinals_and_aliases_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -24744,7 +24744,7 @@ def analysis.desugar.expand_grouping_ordinals_and_aliases_loop
     (graph, out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_grouping_ordinals_and_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11257:0-11282:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11211:0-11236:1 -/
 def analysis.desugar.expand_grouping_ordinals_and_aliases
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -24764,7 +24764,7 @@ def analysis.desugar.expand_grouping_ordinals_and_aliases
     aggregates explicit_aliases input_scope opts origin out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::push_optional_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7943:0-7947:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7897:0-7901:1 -/
 def analysis.desugar.push_optional_alias
   («alias» : core.option.Option sail_plan_core.graph.id.SymbolId)
   (out : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
@@ -24775,7 +24775,7 @@ def analysis.desugar.push_optional_alias
   | core.option.Option.Some sym => alloc.vec.Vec.push out sym
 
 /-- [sail_plan_analyzer::analysis::desugar::first_qualifier_or_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7866:0-7872:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7820:0-7826:1 -/
 def analysis.desugar.first_qualifier_or_name
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
   («name» : sail_plan_core.graph.id.SymbolId) :
@@ -24787,7 +24787,7 @@ def analysis.desugar.first_qualifier_or_name
   else Slice.index_usize qualifier 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_list_contains]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7858:4-7862:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7812:4-7816:5 -/
 @[rust_loop_body]
 def analysis.desugar.symbol_list_contains_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -24810,7 +24810,7 @@ def analysis.desugar.symbol_list_contains_loop.body
     else ok (cont (iter1, found))
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_list_contains]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7858:4-7862:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7812:4-7816:5 -/
 @[rust_loop]
 def analysis.desugar.symbol_list_contains_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -24825,7 +24825,7 @@ def analysis.desugar.symbol_list_contains_loop
     (iter, found)
 
 /-- [sail_plan_analyzer::analysis::desugar::symbol_list_contains]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7851:0-7864:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7805:0-7818:1 -/
 def analysis.desugar.symbol_list_contains
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (list : Slice sail_plan_core.graph.id.SymbolId)
@@ -24839,7 +24839,7 @@ def analysis.desugar.symbol_list_contains
     case_sensitive false
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7843:4-7847:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7797:4-7801:5 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_column_name_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -24861,7 +24861,7 @@ def analysis.desugar.scope_has_column_name_loop.body
     else ok (cont (iter1, found))
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7843:4-7847:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7797:4-7801:5 -/
 @[rust_loop]
 def analysis.desugar.scope_has_column_name_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -24876,7 +24876,7 @@ def analysis.desugar.scope_has_column_name_loop
     (iter, found)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7836:0-7849:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7790:0-7803:1 -/
 def analysis.desugar.scope_has_column_name
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (input_scope : analysis.desugar.ScopeInfo)
@@ -24890,7 +24890,7 @@ def analysis.desugar.scope_has_column_name
     case_sensitive false
 
 /-- [sail_plan_analyzer::analysis::desugar::unresolved_matches_alias_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7874:0-7894:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7828:0-7848:1 -/
 def analysis.desugar.unresolved_matches_alias_list
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression)
@@ -24963,7 +24963,7 @@ def analysis.desugar.unresolved_matches_alias_list
   | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_references_alias_list::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::expression_references_alias_list::AliasRefVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7913:8-7931:9
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7867:8-7885:9
     Visibility: public -/
 def
   analysis.desugar.expression_references_alias_list.AliasRefVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -24988,7 +24988,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::expression_references_alias_list::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::expression_references_alias_list::AliasRefVisitor<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7912:4-7932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7866:4-7886:5 -/
 @[reducible]
 def
   analysis.desugar.expression_references_alias_list.AliasRefVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -24999,7 +24999,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::expression_references_alias_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7896:0-7941:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7850:0-7895:1 -/
 def analysis.desugar.expression_references_alias_list
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -25018,7 +25018,7 @@ def analysis.desugar.expression_references_alias_list
     ok visitor.found
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_non_aggregate_grouping_exprs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7959:4-7977:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7913:4-7931:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_non_aggregate_grouping_exprs_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -25068,7 +25068,7 @@ def analysis.desugar.collect_non_aggregate_grouping_exprs_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_non_aggregate_grouping_exprs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7959:4-7977:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7913:4-7931:5 -/
 @[rust_loop]
 def analysis.desugar.collect_non_aggregate_grouping_exprs_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -25089,7 +25089,7 @@ def analysis.desugar.collect_non_aggregate_grouping_exprs_loop
     (out, agg_derived_aliases, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_non_aggregate_grouping_exprs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7949:0-7979:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7903:0-7933:1 -/
 def analysis.desugar.collect_non_aggregate_grouping_exprs
   (graph : sail_plan_core.graph.PlanGraph)
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -25105,7 +25105,7 @@ def analysis.desugar.collect_non_aggregate_grouping_exprs
     explicit_aliases input_scope case_sensitive out agg_derived_aliases 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::has_matching_scope_or_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7794:4-7798:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7748:4-7752:5 -/
 @[rust_loop_body]
 def analysis.desugar.has_matching_scope_or_alias_loop0.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -25127,7 +25127,7 @@ def analysis.desugar.has_matching_scope_or_alias_loop0.body
     else ok (cont (iter1, found))
 
 /-- [sail_plan_analyzer::analysis::desugar::has_matching_scope_or_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7794:4-7798:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7748:4-7752:5 -/
 @[rust_loop]
 def analysis.desugar.has_matching_scope_or_alias_loop0
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -25143,7 +25143,7 @@ def analysis.desugar.has_matching_scope_or_alias_loop0
     (iter, found)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_matching_scope_or_alias]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7800:8-7806:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7754:8-7760:9 -/
 @[rust_loop_body]
 def analysis.desugar.has_matching_scope_or_alias_loop1.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -25169,7 +25169,7 @@ def analysis.desugar.has_matching_scope_or_alias_loop1.body
       else ok (cont (iter1, found))
 
 /-- [sail_plan_analyzer::analysis::desugar::has_matching_scope_or_alias]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7800:8-7806:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7754:8-7760:9 -/
 @[rust_loop]
 def analysis.desugar.has_matching_scope_or_alias_loop1
   (iter : core.slice.iter.Iter (core.option.Option
@@ -25186,7 +25186,7 @@ def analysis.desugar.has_matching_scope_or_alias_loop1
     (iter, found)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_matching_scope_or_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7785:0-7809:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7739:0-7763:1 -/
 def analysis.desugar.has_matching_scope_or_alias
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (input_scope : analysis.desugar.ScopeInfo)
@@ -25212,7 +25212,7 @@ def analysis.desugar.has_matching_scope_or_alias
   else ok found
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_bare_unresolved_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7774:0-7783:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7728:0-7737:1 -/
 def analysis.desugar.extract_bare_unresolved_name
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -25311,7 +25311,7 @@ def analysis.desugar.extract_bare_unresolved_name
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::is_group_by_all_keyword]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7811:0-7834:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7765:0-7788:1 -/
 def analysis.desugar.is_group_by_all_keyword
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -25349,7 +25349,7 @@ def analysis.desugar.is_group_by_all_keyword
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1242:4-1283:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1196:4-1237:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_grouping
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -25405,7 +25405,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate_grouping
       } origin
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1379:4-1454:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1333:4-1408:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -25566,7 +25566,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_aggregate
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_pivot]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3106:4-3183:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3060:4-3137:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_pivot
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -25870,7 +25870,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_pivot
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_replace_case]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5012:4-5039:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4966:4-4993:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_replace_case_loop.body
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -25954,7 +25954,7 @@ def analysis.desugar.build_replace_case_loop.body
       ok (done (r2, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_replace_case]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5012:4-5039:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4966:4-4993:1 -/
 @[rust_loop]
 def analysis.desugar.build_replace_case_loop
   (iter : core.slice.iter.Iter
@@ -25974,7 +25974,7 @@ def analysis.desugar.build_replace_case_loop
     (iter, graph, when_then)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_replace_case]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5005:0-5039:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4959:0-4993:1 -/
 def analysis.desugar.build_replace_case
   (graph : sail_plan_core.graph.PlanGraph)
   (col_expr : sail_plan_core.graph.id.ExpressionId)
@@ -25993,7 +25993,7 @@ def analysis.desugar.build_replace_case
   analysis.desugar.build_replace_case_loop iter graph col_expr origin when_then
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_replace]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3080:8-3104:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3034:8-3058:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace_loop.body
   (mapped_input : sail_plan_core.graph.id.RelationId)
@@ -26086,7 +26086,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_replace]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3080:8-3104:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3034:8-3058:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -26110,7 +26110,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace_loop
     (iter, self, graph, items, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_replace]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3066:4-3104:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3020:4-3058:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -26142,7 +26142,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_replace
       graph mapped_input columns replacements origin items names
 
 /-- [sail_plan_analyzer::analysis::desugar::add_not_null_count_term]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4971:0-5003:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4925:0-4957:1 -/
 def analysis.desugar.add_not_null_count_term
   (graph : sail_plan_core.graph.PlanGraph)
   (sum : sail_plan_core.graph.id.ExpressionId)
@@ -26209,7 +26209,7 @@ def analysis.desugar.add_not_null_count_term
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::accumulate_not_null_count]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4965:4-4969:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4919:4-4923:1 -/
 @[rust_loop_body]
 def analysis.desugar.accumulate_not_null_count_loop.body
   (zero_lit : sail_plan_core.graph.id.ExpressionId)
@@ -26243,7 +26243,7 @@ def analysis.desugar.accumulate_not_null_count_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::accumulate_not_null_count]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4965:4-4969:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4919:4-4923:1 -/
 @[rust_loop]
 def analysis.desugar.accumulate_not_null_count_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -26262,7 +26262,7 @@ def analysis.desugar.accumulate_not_null_count_loop
     (iter, graph, sum)
 
 /-- [sail_plan_analyzer::analysis::desugar::accumulate_not_null_count]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4957:0-4969:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4911:0-4923:1 -/
 def analysis.desugar.accumulate_not_null_count
   (graph : sail_plan_core.graph.PlanGraph)
   (cols : Slice sail_plan_core.graph.id.SymbolId)
@@ -26279,7 +26279,7 @@ def analysis.desugar.accumulate_not_null_count
     origin zero_lit
 
 /-- [sail_plan_analyzer::analysis::desugar::build_count_not_null_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4915:0-4955:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4869:0-4909:1 -/
 def analysis.desugar.build_count_not_null_predicate
   (graph : sail_plan_core.graph.PlanGraph)
   (cols : Slice sail_plan_core.graph.id.SymbolId) (threshold : Std.U32)
@@ -26410,7 +26410,7 @@ def analysis.desugar.build_count_not_null_predicate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_all_not_null_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4845:0-4859:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4799:0-4813:1 -/
 def analysis.desugar.build_all_not_null_predicate
   (graph : sail_plan_core.graph.PlanGraph)
   (cols : Slice sail_plan_core.graph.id.SymbolId)
@@ -26452,7 +26452,7 @@ def analysis.desugar.build_all_not_null_predicate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop_na]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3037:12-3039:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2991:12-2993:13 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop0.body
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -26470,7 +26470,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop0.body
     ok (cont (iter1, target_cols1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop_na]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3037:12-3039:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2991:12-2993:13 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop0
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -26484,7 +26484,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop0
     (iter, target_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop_na]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3041:12-3043:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2995:12-2997:13 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -26502,7 +26502,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop1.body
     ok (cont (iter1, target_cols1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop_na]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3041:12-3043:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2995:12-2997:13 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -26516,7 +26516,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na_loop1
     (iter, target_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop_na]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3026:4-3064:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2980:4-3018:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -26786,7 +26786,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop_na
             ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_fill_value]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4830:4-4843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4784:4-4797:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_fill_value_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -26825,7 +26825,7 @@ def analysis.desugar.find_fill_value_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_fill_value]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4830:4-4843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4784:4-4797:1 -/
 @[rust_loop]
 def analysis.desugar.find_fill_value_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -26841,7 +26841,7 @@ def analysis.desugar.find_fill_value_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::find_fill_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4817:0-4843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4771:0-4797:1 -/
 def analysis.desugar.find_fill_value
   (graph : sail_plan_core.graph.PlanGraph)
   (col_name : sail_plan_core.graph.id.SymbolId)
@@ -26867,7 +26867,7 @@ def analysis.desugar.find_fill_value
       case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_fill_na_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2983:4-3024:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2937:4-2978:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_item
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -26941,7 +26941,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_item
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_fill_na_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2967:8-2981:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2921:8-2935:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -26988,7 +26988,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_fill_na_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2967:8-2981:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2921:8-2935:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -27014,7 +27014,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items_loop
     (iter, graph, items, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::build_fill_na_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2956:4-2981:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2910:4-2935:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27040,7 +27040,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.build_fill_na_items
     input_scope.transparent_parent origin items names
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_fill_na]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2931:4-2954:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2885:4-2908:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_fill_na
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27107,7 +27107,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_fill_na
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_to_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2898:8-2929:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2852:8-2883:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema_loop.body
   (mapped_input : sail_plan_core.graph.id.RelationId)
@@ -27196,7 +27196,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_to_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2898:8-2929:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2852:8-2883:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -27216,7 +27216,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema_loop
     (iter, graph, items, names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_to_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2889:4-2929:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2843:4-2883:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27238,7 +27238,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_schema
     graph mapped_input origin items names
 
 /-- [sail_plan_analyzer::analysis::desugar::can_batch_with_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7062:4-7086:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7016:4-7040:1 -/
 @[rust_loop_body]
 def analysis.desugar.can_batch_with_columns_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27292,7 +27292,7 @@ def analysis.desugar.can_batch_with_columns_loop.body
   else ok (done (core.result.Result.Ok ok1))
 
 /-- [sail_plan_analyzer::analysis::desugar::can_batch_with_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7062:4-7086:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7016:4-7040:1 -/
 @[rust_loop]
 def analysis.desugar.can_batch_with_columns_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27309,7 +27309,7 @@ def analysis.desugar.can_batch_with_columns_loop
     (seen_names, i, ok1)
 
 /-- [sail_plan_analyzer::analysis::desugar::can_batch_with_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7054:0-7086:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 7008:0-7040:1 -/
 def analysis.desugar.can_batch_with_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (aliases : Slice sail_plan_core.graph.id.ExpressionId)
@@ -27323,7 +27323,7 @@ def analysis.desugar.can_batch_with_columns
     seen_names 0#usize true
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_agg_from_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8557:0-8597:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8511:0-8551:1 -/
 def analysis.desugar.extract_global_agg_from_select_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) (position : Std.Usize)
@@ -27388,7 +27388,7 @@ def analysis.desugar.extract_global_agg_from_select_item
     ok (core.result.Result.Ok item, graph, pure_aggs, pure_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_agg_items_loop]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8548:4-8555:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8502:4-8509:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_global_agg_items_loop_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -27437,7 +27437,7 @@ def analysis.desugar.extract_global_agg_items_loop_loop.body
       ok (done (r1, graph1, pure_aggs1, pure_aliases1, rewritten_items))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_agg_items_loop]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8548:4-8555:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8502:4-8509:1 -/
 @[rust_loop]
 def analysis.desugar.extract_global_agg_items_loop_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -27461,7 +27461,7 @@ def analysis.desugar.extract_global_agg_items_loop_loop
     (iter, graph, pure_aggs, pure_aliases, rewritten_items, idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_agg_items_loop]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8539:0-8555:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8493:0-8509:1 -/
 def analysis.desugar.extract_global_agg_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
@@ -27483,7 +27483,7 @@ def analysis.desugar.extract_global_agg_items_loop
     pure_aliases rewritten_items origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_aggregates_from_project]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8501:4-8507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8455:4-8461:5 -/
 @[rust_loop_body]
 def analysis.desugar.extract_global_aggregates_from_project_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -27509,7 +27509,7 @@ def analysis.desugar.extract_global_aggregates_from_project_loop.body
       ok (cont (iter1, has_agg))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_aggregates_from_project]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8501:4-8507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8455:4-8461:5 -/
 @[rust_loop]
 def analysis.desugar.extract_global_aggregates_from_project_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
@@ -27523,7 +27523,7 @@ def analysis.desugar.extract_global_aggregates_from_project_loop
     (iter, has_agg)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_global_aggregates_from_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8494:0-8536:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8448:0-8490:1 -/
 def analysis.desugar.extract_global_aggregates_from_project
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -27590,7 +27590,7 @@ def analysis.desugar.extract_global_aggregates_from_project
   else ok (core.result.Result.Ok (input, items), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_with_column_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5803:0-5813:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5757:0-5767:1 -/
 def analysis.desugar.resolve_with_column_entry
   («name» : sail_plan_core.graph.id.SymbolId) (index : Std.Usize)
   (next_cols : Slice analysis.desugar.ScopedColumn) :
@@ -27609,7 +27609,7 @@ def analysis.desugar.resolve_with_column_entry
   else analysis.desugar.ScopedColumn.plain «name»
 
 /-- [sail_plan_analyzer::analysis::desugar::build_final_with_column_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5821:4-5824:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5775:4-5778:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_final_with_column_scope_loop.body
   (final_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -27629,7 +27629,7 @@ def analysis.desugar.build_final_with_column_scope_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_final_with_column_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5821:4-5824:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5775:4-5778:5 -/
 @[rust_loop]
 def analysis.desugar.build_final_with_column_scope_loop
   (final_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -27643,7 +27643,7 @@ def analysis.desugar.build_final_with_column_scope_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_final_with_column_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5815:0-5826:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5769:0-5780:1 -/
 def analysis.desugar.build_final_with_column_scope
   (final_names : Slice sail_plan_core.graph.id.SymbolId)
   (next_cols : Slice analysis.desugar.ScopedColumn) :
@@ -27655,7 +27655,7 @@ def analysis.desugar.build_final_with_column_scope
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_scoped_column_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5796:4-5799:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5750:4-5753:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_scoped_column_names_loop.body
   (cols : Slice analysis.desugar.ScopedColumn)
@@ -27673,7 +27673,7 @@ def analysis.desugar.collect_scoped_column_names_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_scoped_column_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5796:4-5799:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5750:4-5753:5 -/
 @[rust_loop]
 def analysis.desugar.collect_scoped_column_names_loop
   (cols : Slice analysis.desugar.ScopedColumn)
@@ -27686,7 +27686,7 @@ def analysis.desugar.collect_scoped_column_names_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_scoped_column_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5793:0-5801:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5747:0-5755:1 -/
 def analysis.desugar.collect_scoped_column_names
   (cols : Slice analysis.desugar.ScopedColumn) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -27696,7 +27696,7 @@ def analysis.desugar.collect_scoped_column_names
   analysis.desugar.collect_scoped_column_names_loop cols out 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::push_with_column_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4668:0-4701:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4622:0-4655:1 -/
 def analysis.desugar.push_with_column_item
   (graph : sail_plan_core.graph.PlanGraph)
   (col : analysis.desugar.ScopedColumn) (col_index : Std.Usize)
@@ -27776,7 +27776,7 @@ def analysis.desugar.push_with_column_item
         ok (r1, graph1, items, next_cols, replaced)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_column_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4715:4-4731:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4669:4-4685:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_with_column_items_loop.body
   (col_name : sail_plan_core.graph.id.SymbolId)
@@ -27821,7 +27821,7 @@ def analysis.desugar.build_with_column_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_column_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4715:4-4731:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4669:4-4685:1 -/
 @[rust_loop]
 def analysis.desugar.build_with_column_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -27844,7 +27844,7 @@ def analysis.desugar.build_with_column_items_loop
     (iter, graph, items, next_cols, replaced)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_column_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4703:0-4731:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4657:0-4685:1 -/
 def analysis.desugar.build_with_column_items
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -27873,7 +27873,7 @@ def analysis.desugar.build_with_column_items
     meta_opt case_sensitive origin items next_cols false
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_single_with_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2821:4-2887:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2775:4-2841:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.apply_single_with_column
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28035,7 +28035,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.apply_single_with_column
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_initial_with_column_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6939:4-6953:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6893:4-6907:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_initial_with_column_items_loop.body
   (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
@@ -28084,7 +28084,7 @@ def analysis.desugar.build_initial_with_column_items_loop.body
   else ok (done (core.result.Result.Ok (items, next_cols), graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_initial_with_column_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6939:4-6953:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6893:4-6907:1 -/
 @[rust_loop]
 def analysis.desugar.build_initial_with_column_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28104,7 +28104,7 @@ def analysis.desugar.build_initial_with_column_items_loop
     (graph, items, next_cols, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_initial_with_column_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6930:0-6953:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6884:0-6907:1 -/
 def analysis.desugar.build_initial_with_column_items
   (graph : sail_plan_core.graph.PlanGraph)
   (input_scope : analysis.desugar.ScopeInfo) (extra_cap : Std.Usize)
@@ -28125,7 +28125,7 @@ def analysis.desugar.build_initial_with_column_items
     input_scope.columns origin items next_cols 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::apply_batched_with_column_entry]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6861:4-6875:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6815:4-6829:5 -/
 @[rust_loop_body]
 def analysis.desugar.apply_batched_with_column_entry_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28181,7 +28181,7 @@ def analysis.desugar.apply_batched_with_column_entry_loop.body
   else ok (done (items, next_cols, replaced))
 
 /-- [sail_plan_analyzer::analysis::desugar::apply_batched_with_column_entry]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6861:4-6875:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6815:4-6829:5 -/
 @[rust_loop]
 def analysis.desugar.apply_batched_with_column_entry_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28202,7 +28202,7 @@ def analysis.desugar.apply_batched_with_column_entry_loop
     (items, next_cols, replaced, j)
 
 /-- [sail_plan_analyzer::analysis::desugar::apply_batched_with_column_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6850:0-6884:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6804:0-6838:1 -/
 def analysis.desugar.apply_batched_with_column_entry
   (graph : sail_plan_core.graph.PlanGraph)
   (col_name : sail_plan_core.graph.id.SymbolId)
@@ -28229,7 +28229,7 @@ def analysis.desugar.apply_batched_with_column_entry
     ok (items2, next_cols2)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_batched_with_column_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2801:8-2819:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2755:8-2773:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.apply_batched_with_column_aliases_loop.body
@@ -28288,7 +28288,7 @@ def
   else ok (done (core.result.Result.Ok (), graph, items, next_cols))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_batched_with_column_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2801:8-2819:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2755:8-2773:5 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.apply_batched_with_column_aliases_loop
@@ -28311,7 +28311,7 @@ def
     (graph, items, next_cols, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_batched_with_column_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2791:4-2819:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2745:4-2773:5 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanRelationRewriter.apply_batched_with_column_aliases
@@ -28331,7 +28331,7 @@ def
     self graph aliases input_scope origin items next_cols 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::apply_batched_with_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2733:4-2789:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2687:4-2743:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.apply_batched_with_columns
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28460,7 +28460,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.apply_batched_with_columns
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2724:8-2731:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2678:8-2685:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop0.body
@@ -28510,7 +28510,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2724:8-2731:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2678:8-2685:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId) 
@@ -28533,7 +28533,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop0
     (iter, graph, current, current_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2724:8-2731:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2678:8-2685:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop1.body
@@ -28572,7 +28572,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2724:8-2731:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2678:8-2685:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -28592,7 +28592,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_loop1
     (iter, graph, current, current_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2705:4-2731:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2659:4-2685:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28642,7 +28642,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns
       iter self graph origin mapped_input current_scope
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_table_sample]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2667:4-2703:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2621:4-2657:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_table_sample
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28729,7 +28729,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_table_sample
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_passthrough_items_by_index]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8810:4-8820:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8764:4-8774:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_passthrough_items_by_index_loop.body
   (columns : Slice analysis.desugar.ScopedColumn) (count : Std.Usize)
@@ -28770,7 +28770,7 @@ def analysis.desugar.build_passthrough_items_by_index_loop.body
   else ok (done (core.result.Result.Ok items, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_passthrough_items_by_index]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8810:4-8820:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8764:4-8774:1 -/
 @[rust_loop]
 def analysis.desugar.build_passthrough_items_by_index_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28789,7 +28789,7 @@ def analysis.desugar.build_passthrough_items_by_index_loop
     (graph, items, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_passthrough_items_by_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8802:0-8820:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8756:0-8774:1 -/
 def analysis.desugar.build_passthrough_items_by_index
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn) (count : Std.Usize)
@@ -28805,7 +28805,7 @@ def analysis.desugar.build_passthrough_items_by_index
     origin items 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::trim_generate_partition_op_cols]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10785:4-10802:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10739:4-10756:1 -/
 @[rust_loop_body]
 def analysis.desugar.trim_generate_partition_op_cols_loop.body
   (generated : sail_plan_core.graph.id.RelationId)
@@ -28851,7 +28851,7 @@ def analysis.desugar.trim_generate_partition_op_cols_loop.body
     ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::trim_generate_partition_op_cols]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10785:4-10802:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10739:4-10756:1 -/
 @[rust_loop]
 def analysis.desugar.trim_generate_partition_op_cols_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -28870,7 +28870,7 @@ def analysis.desugar.trim_generate_partition_op_cols_loop
     (graph, restore_items, offset)
 
 /-- [sail_plan_analyzer::analysis::desugar::trim_generate_partition_op_cols]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10772:0-10802:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10726:0-10756:1 -/
 def analysis.desugar.trim_generate_partition_op_cols
   (graph : sail_plan_core.graph.PlanGraph)
   (generated : sail_plan_core.graph.id.RelationId)
@@ -28899,7 +28899,7 @@ def analysis.desugar.trim_generate_partition_op_cols
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_lateral_view_scope_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8286:4-8296:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8240:4-8250:5 -/
 @[rust_loop_body]
 def analysis.desugar.append_lateral_view_scope_columns_loop.body
   (qual_vec : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -28931,7 +28931,7 @@ def analysis.desugar.append_lateral_view_scope_columns_loop.body
     ok (cont (iter1, { out_scope with columns := v2 }))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_lateral_view_scope_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8286:4-8296:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8240:4-8250:5 -/
 @[rust_loop]
 def analysis.desugar.append_lateral_view_scope_columns_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -28946,7 +28946,7 @@ def analysis.desugar.append_lateral_view_scope_columns_loop
     (iter, out_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_lateral_view_scope_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8276:0-8298:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8230:0-8252:1 -/
 def analysis.desugar.append_lateral_view_scope_columns
   (input_scope : analysis.desugar.ScopeInfo)
   (qualifier : core.option.Option sail_plan_core.graph.id.SymbolId)
@@ -28972,7 +28972,7 @@ def analysis.desugar.append_lateral_view_scope_columns
     qual_vec
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_json_tuple_column_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6020:4-6027:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5974:4-5981:1 -/
 @[rust_loop_body]
 def analysis.desugar.intern_json_tuple_column_names_loop.body
   (count : Std.Usize) (graph : sail_plan_core.graph.PlanGraph)
@@ -29005,7 +29005,7 @@ def analysis.desugar.intern_json_tuple_column_names_loop.body
   else ok (done (core.result.Result.Ok names, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_json_tuple_column_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6020:4-6027:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5974:4-5981:1 -/
 @[rust_loop]
 def analysis.desugar.intern_json_tuple_column_names_loop
   (graph : sail_plan_core.graph.PlanGraph) (count : Std.Usize)
@@ -29020,7 +29020,7 @@ def analysis.desugar.intern_json_tuple_column_names_loop
     (graph, names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_json_tuple_column_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6014:0-6027:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5968:0-5981:1 -/
 def analysis.desugar.intern_json_tuple_column_names
   (graph : sail_plan_core.graph.PlanGraph) (count : Std.Usize) :
   RustM ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -29032,7 +29032,7 @@ def analysis.desugar.intern_json_tuple_column_names
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::json_tuple_field_count]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6000:0-6012:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5954:0-5966:1 -/
 def analysis.desugar.json_tuple_field_count
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -29098,7 +29098,7 @@ def analysis.desugar.json_tuple_field_count
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok 1#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::generator_column_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5965:0-5976:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5919:0-5930:1 -/
 def analysis.desugar.generator_column_kind
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -29118,7 +29118,7 @@ def analysis.desugar.generator_column_kind
   | sail_plan_core.graph.expression.GeneratorOutputShape.JsonTuple => ok 4#u8
 
 /-- [sail_plan_analyzer::analysis::desugar::default_generator_column_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6029:0-6058:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5983:0-6012:1 -/
 def analysis.desugar.default_generator_column_names
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -29238,7 +29238,7 @@ def analysis.desugar.default_generator_column_names
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_lateral_view_col_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8265:0-8274:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8219:0-8228:1 -/
 def analysis.desugar.resolve_lateral_view_col_names
   (graph : sail_plan_core.graph.PlanGraph)
   (gen_expr : sail_plan_core.graph.id.ExpressionId)
@@ -29257,7 +29257,7 @@ def analysis.desugar.resolve_lateral_view_col_names
     else ok (core.result.Result.Ok cols, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::finish_lateral_view_generate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8300:0-8344:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8254:0-8298:1 -/
 def analysis.desugar.finish_lateral_view_generate
   (graph : sail_plan_core.graph.PlanGraph)
   (mapped_input : sail_plan_core.graph.id.RelationId)
@@ -29358,7 +29358,7 @@ def analysis.desugar.finish_lateral_view_generate
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_call_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3516:8-3523:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3470:8-3477:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -29394,7 +29394,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_call_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3516:8-3523:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3470:8-3477:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -29412,7 +29412,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_call_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3509:4-3523:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3463:4-3477:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -29432,7 +29432,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_call_args
     graph scope out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::resolve_lateral_view_input]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2643:4-2665:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2597:4-2619:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.resolve_lateral_view_input
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -29488,7 +29488,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.resolve_lateral_view_input
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_lateral_view]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2602:4-2641:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2556:4-2595:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_lateral_view
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -29578,7 +29578,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_lateral_view
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_indexed_column_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12708:4-12714:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12662:4-12668:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_visible_indexed_column_expr_list_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -29619,7 +29619,7 @@ def analysis.desugar.build_visible_indexed_column_expr_list_loop.body
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_indexed_column_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12708:4-12714:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12662:4-12668:1 -/
 @[rust_loop]
 def analysis.desugar.build_visible_indexed_column_expr_list_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -29637,7 +29637,7 @@ def analysis.desugar.build_visible_indexed_column_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_indexed_column_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12702:0-12714:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12656:0-12668:1 -/
 def analysis.desugar.build_visible_indexed_column_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -29656,7 +29656,7 @@ def analysis.desugar.build_visible_indexed_column_expr_list
     origin out
 
 /-- [sail_plan_analyzer::analysis::desugar::count_visible_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12694:4-12698:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12648:4-12652:5 -/
 @[rust_loop_body]
 def analysis.desugar.count_visible_columns_loop.body
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -29676,7 +29676,7 @@ def analysis.desugar.count_visible_columns_loop.body
          ok (cont (iter1, count1))
 
 /-- [sail_plan_analyzer::analysis::desugar::count_visible_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12694:4-12698:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12648:4-12652:5 -/
 @[rust_loop]
 def analysis.desugar.count_visible_columns_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -29689,7 +29689,7 @@ def analysis.desugar.count_visible_columns_loop
     (iter, count)
 
 /-- [sail_plan_analyzer::analysis::desugar::count_visible_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12692:0-12700:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12646:0-12654:1 -/
 def analysis.desugar.count_visible_columns
   (columns : Slice analysis.desugar.ScopedColumn) : RustM Std.Usize := do
   let iter ←
@@ -29698,7 +29698,7 @@ def analysis.desugar.count_visible_columns
   analysis.desugar.count_visible_columns_loop iter 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12675:4-12681:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12629:4-12635:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_hidden_columns_loop.body
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn) :
@@ -29715,7 +29715,7 @@ def analysis.desugar.scope_has_hidden_columns_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12675:4-12681:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12629:4-12635:1 -/
 @[rust_loop]
 def analysis.desugar.scope_has_hidden_columns_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn) :
@@ -29726,7 +29726,7 @@ def analysis.desugar.scope_has_hidden_columns_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12674:0-12681:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12628:0-12635:1 -/
 def analysis.desugar.scope_has_hidden_columns
   (scope : analysis.desugar.ScopeInfo) : RustM Bool := do
   let iter ←
@@ -29735,7 +29735,7 @@ def analysis.desugar.scope_has_hidden_columns
   analysis.desugar.scope_has_hidden_columns_loop iter
 
 /-- [sail_plan_analyzer::analysis::desugar::build_column_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4030:4-4034:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3984:4-3988:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_column_expr_list_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -29768,7 +29768,7 @@ def analysis.desugar.build_column_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_column_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4030:4-4034:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3984:4-3988:1 -/
 @[rust_loop]
 def analysis.desugar.build_column_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -29786,7 +29786,7 @@ def analysis.desugar.build_column_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_column_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4024:0-4034:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3978:0-3988:1 -/
 def analysis.desugar.build_column_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (names : Slice sail_plan_core.graph.id.SymbolId)
@@ -29804,7 +29804,7 @@ def analysis.desugar.build_column_expr_list
   analysis.desugar.build_column_expr_list_loop iter graph origin out
 
 /-- [sail_plan_analyzer::analysis::desugar::build_indexed_column_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4018:4-4022:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3972:4-3976:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_indexed_column_expr_list_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -29841,7 +29841,7 @@ def analysis.desugar.build_indexed_column_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_indexed_column_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4018:4-4022:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3972:4-3976:1 -/
 @[rust_loop]
 def analysis.desugar.build_indexed_column_expr_list_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -29859,7 +29859,7 @@ def analysis.desugar.build_indexed_column_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_indexed_column_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4012:0-4022:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3966:0-3976:1 -/
 def analysis.desugar.build_indexed_column_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -29879,7 +29879,7 @@ def analysis.desugar.build_indexed_column_expr_list
   analysis.desugar.build_indexed_column_expr_list_loop iter graph origin out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_deduplicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2544:4-2599:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2498:4-2553:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_deduplicate
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -30262,7 +30262,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_deduplicate
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_drop_column_expr_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4807:4-4813:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4761:4-4767:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_drop_column_expr_names_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -30359,7 +30359,7 @@ def analysis.desugar.collect_drop_column_expr_names_loop.body
         ok (cont (iter1, drop_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_drop_column_expr_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4807:4-4813:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4761:4-4767:5 -/
 @[rust_loop]
 def analysis.desugar.collect_drop_column_expr_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -30374,7 +30374,7 @@ def analysis.desugar.collect_drop_column_expr_names_loop
     (iter, drop_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_drop_column_expr_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4802:0-4814:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4756:0-4768:1 -/
 def analysis.desugar.collect_drop_column_expr_names
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -30387,7 +30387,7 @@ def analysis.desugar.collect_drop_column_expr_names
   analysis.desugar.collect_drop_column_expr_names_loop iter graph drop_names
 
 /-- [sail_plan_analyzer::analysis::desugar::build_drop_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4653:4-4665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4607:4-4619:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_drop_items_loop.body
   (drop_names : Slice sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -30466,7 +30466,7 @@ def analysis.desugar.build_drop_items_loop.body
           ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_drop_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4653:4-4665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4607:4-4619:1 -/
 @[rust_loop]
 def analysis.desugar.build_drop_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -30487,7 +30487,7 @@ def analysis.desugar.build_drop_items_loop
     (iter, graph, items, out_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_drop_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4644:0-4665:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4598:0-4619:1 -/
 def analysis.desugar.build_drop_items
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -30509,7 +30509,7 @@ def analysis.desugar.build_drop_items
     origin items out_cols
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_drop]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2509:4-2542:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2463:4-2496:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -30586,7 +30586,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_drop
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_columns_renamed_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4615:4-4642:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4569:4-4596:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_with_columns_renamed_items_loop.body
   (renames : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -30663,7 +30663,7 @@ def analysis.desugar.build_with_columns_renamed_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_columns_renamed_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4615:4-4642:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4569:4-4596:1 -/
 @[rust_loop]
 def analysis.desugar.build_with_columns_renamed_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -30685,7 +30685,7 @@ def analysis.desugar.build_with_columns_renamed_items_loop
     (iter, graph, items, out_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_with_columns_renamed_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4606:0-4642:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4560:0-4596:1 -/
 def analysis.desugar.build_with_columns_renamed_items
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -30710,7 +30710,7 @@ def analysis.desugar.build_with_columns_renamed_items
     case_sensitive origin items out_cols
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_with_columns_renamed]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2476:4-2507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2430:4-2461:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_renamed
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -30784,7 +30784,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_with_columns_renamed
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_to_df_preserving_hidden_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12725:4-12748:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12679:4-12702:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_to_df_preserving_hidden_items_loop.body
   (new_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -30859,7 +30859,7 @@ def analysis.desugar.build_to_df_preserving_hidden_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_to_df_preserving_hidden_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12725:4-12748:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12679:4-12702:1 -/
 @[rust_loop]
 def analysis.desugar.build_to_df_preserving_hidden_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -30881,7 +30881,7 @@ def analysis.desugar.build_to_df_preserving_hidden_items_loop
     (iter, graph, items, cols, next_name)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_to_df_preserving_hidden_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12716:0-12748:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12670:0-12702:1 -/
 def analysis.desugar.build_to_df_preserving_hidden_items
   (graph : sail_plan_core.graph.PlanGraph)
   (old_columns : Slice analysis.desugar.ScopedColumn)
@@ -30905,7 +30905,7 @@ def analysis.desugar.build_to_df_preserving_hidden_items
     new_names origin items cols 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_rename_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4043:4-4052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3997:4-4006:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_rename_projection_items_loop.body
   (new_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -30947,7 +30947,7 @@ def analysis.desugar.build_rename_projection_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_rename_projection_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4043:4-4052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3997:4-4006:1 -/
 @[rust_loop]
 def analysis.desugar.build_rename_projection_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -30966,7 +30966,7 @@ def analysis.desugar.build_rename_projection_items_loop
     (iter, graph, items)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_rename_projection_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4036:0-4052:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3990:0-4006:1 -/
 def analysis.desugar.build_rename_projection_items
   (graph : sail_plan_core.graph.PlanGraph)
   (old_columns : Slice analysis.desugar.ScopedColumn)
@@ -30988,7 +30988,7 @@ def analysis.desugar.build_rename_projection_items
     origin items
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_transparent_parent]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 523:4-526:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 477:4-480:5 -/
 def analysis.desugar.ScopeInfo.with_transparent_parent
   (self : analysis.desugar.ScopeInfo)
   (parent : sail_plan_core.graph.id.RelationId) :
@@ -30997,7 +30997,7 @@ def analysis.desugar.ScopeInfo.with_transparent_parent
   ok { self with transparent_parent := (core.option.Option.Some parent) }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::renamed_preserving_types]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 508:8-516:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 462:8-470:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.renamed_preserving_types_loop.body
   (self : analysis.desugar.ScopeInfo)
@@ -31033,7 +31033,7 @@ def analysis.desugar.ScopeInfo.renamed_preserving_types_loop.body
   else ok (done columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::renamed_preserving_types]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 508:8-516:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 462:8-470:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.renamed_preserving_types_loop
   (self : analysis.desugar.ScopeInfo)
@@ -31048,7 +31048,7 @@ def analysis.desugar.ScopeInfo.renamed_preserving_types_loop
     (columns, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::renamed_preserving_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 505:4-521:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 459:4-475:5 -/
 def analysis.desugar.ScopeInfo.renamed_preserving_types
   (self : analysis.desugar.ScopeInfo)
   (new_names : Slice sail_plan_core.graph.id.SymbolId) :
@@ -31062,7 +31062,7 @@ def analysis.desugar.ScopeInfo.renamed_preserving_types
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_to_df]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2424:4-2474:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2378:4-2428:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_df
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -31182,7 +31182,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_to_df
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_surface_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2259:4-2422:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2213:4-2376:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_surface_op
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -31484,7 +31484,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_surface_op
       input column_names all_columns_as_keys mapped origin
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12684:4-12690:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12638:4-12644:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_hidden_metadata_loop.body
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn) :
@@ -31500,7 +31500,7 @@ def analysis.desugar.scope_has_hidden_metadata_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12684:4-12690:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12638:4-12644:1 -/
 @[rust_loop]
 def analysis.desugar.scope_has_hidden_metadata_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn) :
@@ -31511,7 +31511,7 @@ def analysis.desugar.scope_has_hidden_metadata_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_hidden_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12683:0-12690:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12637:0-12644:1 -/
 def analysis.desugar.scope_has_hidden_metadata
   (scope : analysis.desugar.ScopeInfo) : RustM Bool := do
   let iter ←
@@ -31520,7 +31520,7 @@ def analysis.desugar.scope_has_hidden_metadata
   analysis.desugar.scope_has_hidden_metadata_loop iter
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_expr_call_name_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8979:0-8985:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8933:0-8939:1 -/
 def analysis.desugar.extract_expr_call_name_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31602,7 +31602,7 @@ def analysis.desugar.extract_expr_call_name_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::classify_struct_constructor]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9010:0-9020:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8964:0-8974:1 -/
 def analysis.desugar.classify_struct_constructor
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31634,7 +31634,7 @@ def analysis.desugar.classify_struct_constructor
       Bool residual
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_function_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8999:0-9008:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8953:0-8962:1 -/
 def analysis.desugar.extract_function_call_arguments
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31721,7 +31721,7 @@ def analysis.desugar.extract_function_call_arguments
       (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_literal_or_cast_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8987:0-8997:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8941:0-8951:1 -/
 def analysis.desugar.extract_literal_or_cast_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31803,7 +31803,7 @@ def analysis.desugar.extract_literal_or_cast_data_type
       sail_plan_core.graph.id.DataTypeId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::build_placeholder_struct_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8973:4-8975:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8927:4-8929:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_placeholder_struct_type_loop.body
   (null_type : sail_plan_core.graph.id.DataTypeId)
@@ -31823,7 +31823,7 @@ def analysis.desugar.build_placeholder_struct_type_loop.body
     ok (cont (iter1, fields1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_placeholder_struct_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8973:4-8975:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8927:4-8929:5 -/
 @[rust_loop]
 def analysis.desugar.build_placeholder_struct_type_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -31838,7 +31838,7 @@ def analysis.desugar.build_placeholder_struct_type_loop
     (iter, fields)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_placeholder_struct_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8967:0-8977:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8921:0-8931:1 -/
 def analysis.desugar.build_placeholder_struct_type
   (graph : sail_plan_core.graph.PlanGraph)
   (field_names : Slice sail_plan_core.graph.id.SymbolId) :
@@ -31869,7 +31869,7 @@ def analysis.desugar.build_placeholder_struct_type
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_named_struct_field_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8957:4-8963:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8911:4-8917:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_named_struct_field_names_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -31901,7 +31901,7 @@ def analysis.desugar.collect_named_struct_field_names_loop.body
   else ok (done (names, ok1))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_named_struct_field_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8957:4-8963:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8911:4-8917:5 -/
 @[rust_loop]
 def analysis.desugar.collect_named_struct_field_names_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -31917,7 +31917,7 @@ def analysis.desugar.collect_named_struct_field_names_loop
     (names, i, ok1)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_named_struct_field_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8947:0-8965:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8901:0-8919:1 -/
 def analysis.desugar.collect_named_struct_field_names
   (graph : sail_plan_core.graph.PlanGraph)
   (args : Slice sail_plan_core.graph.expression.CallArgument) :
@@ -31943,7 +31943,7 @@ def analysis.desugar.collect_named_struct_field_names
       else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_struct_arg_field_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8921:0-8930:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8875:0-8884:1 -/
 def analysis.desugar.resolve_struct_arg_field_name
   (graph : sail_plan_core.graph.PlanGraph)
   (arg : sail_plan_core.graph.expression.CallArgument) (index : Std.Usize) :
@@ -31956,7 +31956,7 @@ def analysis.desugar.resolve_struct_arg_field_name
   | core.option.Option.Some sym => ok (core.result.Result.Ok sym, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_struct_call_field_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8938:4-8944:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8892:4-8898:1 -/
 @[rust_loop_body]
 def analysis.desugar.collect_struct_call_field_names_loop.body
   (args : Slice sail_plan_core.graph.expression.CallArgument)
@@ -31988,7 +31988,7 @@ def analysis.desugar.collect_struct_call_field_names_loop.body
   else ok (done (core.result.Result.Ok names, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_struct_call_field_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8938:4-8944:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8892:4-8898:1 -/
 @[rust_loop]
 def analysis.desugar.collect_struct_call_field_names_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -32004,7 +32004,7 @@ def analysis.desugar.collect_struct_call_field_names_loop
     (graph, names, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_struct_call_field_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8932:0-8944:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8886:0-8898:1 -/
 def analysis.desugar.collect_struct_call_field_names
   (graph : sail_plan_core.graph.PlanGraph)
   (args : Slice sail_plan_core.graph.expression.CallArgument) :
@@ -32017,7 +32017,7 @@ def analysis.desugar.collect_struct_call_field_names
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_expression_ready_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8913:0-8919:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8867:0-8873:1 -/
 def analysis.desugar.extract_expression_ready_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -32034,7 +32034,7 @@ def analysis.desugar.extract_expression_ready_data_type
       sail_plan_core.graph.id.DataTypeId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_direct_struct_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9022:0-9051:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8976:0-9005:1 -/
 def analysis.desugar.infer_direct_struct_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -32117,7 +32117,7 @@ def analysis.desugar.infer_direct_struct_data_type
   | core.option.Option.Some _ => ok (core.result.Result.Ok o, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::infer_struct_shape_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9053:0-9086:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9007:0-9040:1 -/
 def analysis.desugar.infer_struct_shape_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -32310,7 +32310,7 @@ def analysis.desugar.infer_struct_shape_data_type
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_placeholder_map_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8835:0-8846:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8789:0-8800:1 -/
 def analysis.desugar.build_placeholder_map_type
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM ((core.result.Result sail_plan_core.graph.id.DataTypeId
@@ -32370,7 +32370,7 @@ def analysis.desugar.build_placeholder_map_type
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_project_output_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8856:4-8911:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8810:4-8865:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_project_output_scope_loop.body
   (output_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -32561,7 +32561,7 @@ def analysis.desugar.build_project_output_scope_loop.body
     else ok (cont (iter1, graph, columns))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_project_output_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8856:4-8911:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8810:4-8865:1 -/
 @[rust_loop]
 def analysis.desugar.build_project_output_scope_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -32580,7 +32580,7 @@ def analysis.desugar.build_project_output_scope_loop
     (iter, graph, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_project_output_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8848:0-8911:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8802:0-8865:1 -/
 def analysis.desugar.build_project_output_scope
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -32600,7 +32600,7 @@ def analysis.desugar.build_project_output_scope
     input_scope case_sensitive columns
 
 /-- [sail_plan_analyzer::analysis::desugar::push_item_multi_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12925:4-12932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12879:4-12886:5 -/
 @[rust_loop_body]
 def analysis.desugar.push_item_multi_aliases_loop.body
   (multi_alias : core.option.Option (alloc.vec.Vec
@@ -32628,7 +32628,7 @@ def analysis.desugar.push_item_multi_aliases_loop.body
   else ok (done item_multi_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_item_multi_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12925:4-12932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12879:4-12886:5 -/
 @[rust_loop]
 def analysis.desugar.push_item_multi_aliases_loop
   (item_multi_aliases : alloc.vec.Vec (core.option.Option (alloc.vec.Vec
@@ -32645,7 +32645,7 @@ def analysis.desugar.push_item_multi_aliases_loop
     (item_multi_aliases, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::push_item_multi_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12919:0-12933:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12873:0-12887:1 -/
 @[reducible]
 def analysis.desugar.push_item_multi_aliases
   (item_multi_aliases : alloc.vec.Vec (core.option.Option (alloc.vec.Vec
@@ -32659,7 +32659,7 @@ def analysis.desugar.push_item_multi_aliases
     added 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_item_explicit_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12888:0-12903:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12842:0-12857:1 -/
 def analysis.desugar.extract_item_explicit_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) :
@@ -32753,7 +32753,7 @@ def analysis.desugar.extract_item_explicit_alias
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::shadow_hidden_metadata_by_aliases]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12870:4-12881:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12824:4-12835:5 -/
 @[rust_loop_body]
 def analysis.desugar.shadow_hidden_metadata_by_aliases_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -32797,7 +32797,7 @@ def analysis.desugar.shadow_hidden_metadata_by_aliases_loop.body
       ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::shadow_hidden_metadata_by_aliases]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12870:4-12881:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12824:4-12835:5 -/
 @[rust_loop]
 def analysis.desugar.shadow_hidden_metadata_by_aliases_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -32813,7 +32813,7 @@ def analysis.desugar.shadow_hidden_metadata_by_aliases_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::shadow_hidden_metadata_by_aliases]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12863:0-12886:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12817:0-12840:1 -/
 def analysis.desugar.shadow_hidden_metadata_by_aliases
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (aliases : Slice sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool) :
@@ -32830,7 +32830,7 @@ def analysis.desugar.shadow_hidden_metadata_by_aliases
   ok { scope with columns := columns1 }
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_item_multi_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6060:0-6069:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 6014:0-6023:1 -/
 def analysis.desugar.extract_item_multi_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem) :
@@ -32926,7 +32926,7 @@ def analysis.desugar.extract_item_multi_alias
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_single_regex_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4572:0-4604:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4526:0-4558:1 -/
 def analysis.desugar.expand_single_regex_column
   (graph : sail_plan_core.graph.PlanGraph) (pattern_text : Str)
   (plan_id : core.option.Option Std.I64) (col : analysis.desugar.ScopedColumn)
@@ -33028,7 +33028,7 @@ def analysis.desugar.expand_single_regex_column
       else ok (core.result.Result.Ok (), graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_regex_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4555:4-4569:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4509:4-4523:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_regex_columns_loop.body
   (pattern_text : Str) (plan_id : core.option.Option Std.I64)
@@ -33070,7 +33070,7 @@ def analysis.desugar.expand_regex_columns_loop.body
       ok (done (r1, graph1, items1, output_names1))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_regex_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4555:4-4569:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4509:4-4523:1 -/
 @[rust_loop]
 def analysis.desugar.expand_regex_columns_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -33091,7 +33091,7 @@ def analysis.desugar.expand_regex_columns_loop
     (iter, graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_regex_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4545:0-4569:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4499:0-4523:1 -/
 def analysis.desugar.expand_regex_columns
   (graph : sail_plan_core.graph.PlanGraph) (pattern_text : Str)
   (plan_id : core.option.Option Std.I64)
@@ -33113,7 +33113,7 @@ def analysis.desugar.expand_regex_columns
     case_sensitive origin items output_names
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::expand_regex_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2236:4-2257:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2190:4-2211:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.expand_regex_item
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33146,7 +33146,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.expand_regex_item
     ok (r1, graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_extract_value_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8687:0-8692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8641:0-8646:1 -/
 def analysis.desugar.is_extract_value_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -33214,7 +33214,7 @@ def analysis.desugar.is_extract_value_expr
     else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_dotted_unresolved_leaf]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8675:0-8685:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8629:0-8639:1 -/
 def analysis.desugar.extract_dotted_unresolved_leaf
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -33305,7 +33305,7 @@ def analysis.desugar.extract_dotted_unresolved_leaf
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_select_expression_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2044:4-2088:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1998:4-2042:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_select_expression_item
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33404,7 +33404,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_select_expression_item
     ok (r1, graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2090:4-2154:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2044:4-2108:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_select_item
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33450,7 +33450,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_select_item
       pattern plan_id input_scope origin items output_names
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project_item_step]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2001:4-2041:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1955:4-1995:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_item_step
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33526,7 +33526,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_item_step
       output_names1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1930:8-1998:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1884:8-1952:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -33676,7 +33676,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1930:8-1998:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1884:8-1952:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -33705,7 +33705,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_loop
     (iter, graph, desugared, item_multi_aliases, output_names, prior_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1917:4-1998:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1871:4-1952:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_project
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33735,7 +33735,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_project
     has_hidden_meta output_names
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_grp_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11680:4-11692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11634:4-11646:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_sort_grp_project_items_loop.body
   (flat_grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -33786,7 +33786,7 @@ def analysis.desugar.append_sort_grp_project_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, proj))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_grp_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11680:4-11692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11634:4-11646:1 -/
 @[rust_loop]
 def analysis.desugar.append_sort_grp_project_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33805,7 +33805,7 @@ def analysis.desugar.append_sort_grp_project_items_loop
     (graph, proj, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_grp_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11672:0-11692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11626:0-11646:1 -/
 @[reducible]
 def analysis.desugar.append_sort_grp_project_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33821,7 +33821,7 @@ def analysis.desugar.append_sort_grp_project_items
     added_groups origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11512:4-11523:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11466:4-11477:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_sort_agg_project_items_loop.body
   (new_aliases : Slice sail_plan_core.graph.id.SymbolId)
@@ -33857,7 +33857,7 @@ def analysis.desugar.append_sort_agg_project_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, proj))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11512:4-11523:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11466:4-11477:1 -/
 @[rust_loop]
 def analysis.desugar.append_sort_agg_project_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33875,7 +33875,7 @@ def analysis.desugar.append_sort_agg_project_items_loop
     (graph, proj, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11505:0-11523:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11459:0-11477:1 -/
 @[reducible]
 def analysis.desugar.append_sort_agg_project_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -33890,7 +33890,7 @@ def analysis.desugar.append_sort_agg_project_items
     origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_sort_optional_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11845:0-11861:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11799:0-11815:1 -/
 def analysis.desugar.wrap_sort_optional_project
   (graph : sail_plan_core.graph.PlanGraph)
   (cur_id : sail_plan_core.graph.id.RelationId)
@@ -33939,7 +33939,7 @@ def analysis.desugar.wrap_sort_optional_project
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_sort_optional_window]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11833:0-11843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11787:0-11797:1 -/
 def analysis.desugar.wrap_sort_optional_window
   (graph : sail_plan_core.graph.PlanGraph)
   (cur_id : sail_plan_core.graph.id.RelationId)
@@ -33960,7 +33960,7 @@ def analysis.desugar.wrap_sort_optional_window
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
 
 /-- [sail_plan_analyzer::analysis::desugar::wrap_sort_optional_filter]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11821:0-11831:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11775:0-11785:1 -/
 def analysis.desugar.wrap_sort_optional_filter
   (graph : sail_plan_core.graph.PlanGraph)
   (cur_id : sail_plan_core.graph.id.RelationId)
@@ -33980,7 +33980,7 @@ def analysis.desugar.wrap_sort_optional_filter
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_to_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11493:4-11502:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11447:4-11456:5 -/
 @[rust_loop_body]
 def analysis.desugar.append_sort_agg_to_aggregate_loop.body
   (new_aliases : Slice sail_plan_core.graph.id.SymbolId)
@@ -34011,7 +34011,7 @@ def analysis.desugar.append_sort_agg_to_aggregate_loop.body
       i2))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_to_aggregate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11493:4-11502:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11447:4-11456:5 -/
 @[rust_loop]
 def analysis.desugar.append_sort_agg_to_aggregate_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -34026,7 +34026,7 @@ def analysis.desugar.append_sort_agg_to_aggregate_loop
     (iter, agg, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_sort_agg_to_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11487:0-11503:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11441:0-11457:1 -/
 def analysis.desugar.append_sort_agg_to_aggregate
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
   (new_aggs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -34040,7 +34040,7 @@ def analysis.desugar.append_sort_agg_to_aggregate
     0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::rebuild_sort_aggregate_base]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11806:0-11819:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11760:0-11773:1 -/
 def analysis.desugar.rebuild_sort_aggregate_base
   (graph : sail_plan_core.graph.PlanGraph)
   (agg_id : sail_plan_core.graph.id.RelationId)
@@ -34063,7 +34063,7 @@ def analysis.desugar.rebuild_sort_aggregate_base
     sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph r
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_sort_grp_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11525:0-11529:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11479:0-11483:1 -/
 def analysis.desugar.intern_sort_grp_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -34076,7 +34076,7 @@ def analysis.desugar.intern_sort_grp_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::find_or_add_sort_grp]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11661:4-11670:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11615:4-11624:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_or_add_sort_grp_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34113,7 +34113,7 @@ def analysis.desugar.find_or_add_sort_grp_loop.body
       ok (done (r1, graph1, added_groups))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_or_add_sort_grp]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11661:4-11670:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11615:4-11624:1 -/
 @[rust_loop]
 def analysis.desugar.find_or_add_sort_grp_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34129,7 +34129,7 @@ def analysis.desugar.find_or_add_sort_grp_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::find_or_add_sort_grp]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11655:0-11670:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11609:0-11624:1 -/
 @[reducible]
 def analysis.desugar.find_or_add_sort_grp
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34142,7 +34142,7 @@ def analysis.desugar.find_or_add_sort_grp
   analysis.desugar.find_or_add_sort_grp_loop graph added_groups g_idx 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::unresolved_col_resolves_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8786:8-8796:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8740:8-8750:9 -/
 @[rust_loop_body]
 def analysis.desugar.unresolved_col_resolves_in_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -34183,7 +34183,7 @@ def analysis.desugar.unresolved_col_resolves_in_scope_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::unresolved_col_resolves_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8786:8-8796:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8740:8-8750:9 -/
 @[rust_loop]
 def analysis.desugar.unresolved_col_resolves_in_scope_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -34199,7 +34199,7 @@ def analysis.desugar.unresolved_col_resolves_in_scope_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::unresolved_col_resolves_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8773:0-8800:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8727:0-8754:1 -/
 def analysis.desugar.unresolved_col_resolves_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   (unresolved : sail_plan_core.graph.expression.UnresolvedColumn)
@@ -34224,7 +34224,7 @@ def analysis.desugar.unresolved_col_resolves_in_scope
         unresolved.plan_id case_sensitive root_name false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ReplaceSortGroupingExprRewriter<'_0>}::is_resolved_in_work_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11623:4-11629:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11577:4-11583:5 -/
 def analysis.desugar.ReplaceSortGroupingExprRewriter.is_resolved_in_work_scope
   (self : analysis.desugar.ReplaceSortGroupingExprRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34240,7 +34240,7 @@ def analysis.desugar.ReplaceSortGroupingExprRewriter.is_resolved_in_work_scope
       self.case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceSortGroupingExprRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11633:4-11652:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11587:4-11606:5
     Visibility: public -/
 def
   analysis.desugar.ReplaceSortGroupingExprRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -34290,7 +34290,7 @@ def
         ok (r1, { self with added_groups := v }, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::ReplaceSortGroupingExprRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11632:0-11653:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11586:0-11607:1 -/
 @[reducible]
 def
   analysis.desugar.ReplaceSortGroupingExprRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -34301,7 +34301,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_orders_with_grouping]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11710:4-11721:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11664:4-11675:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_sort_orders_with_grouping_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -34344,7 +34344,7 @@ def analysis.desugar.rewrite_sort_orders_with_grouping_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_orders_with_grouping]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11710:4-11721:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11664:4-11675:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_sort_orders_with_grouping_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -34364,7 +34364,7 @@ def analysis.desugar.rewrite_sort_orders_with_grouping_loop
     (iter, graph, rewriter, out_orders)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_orders_with_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11696:0-11721:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11650:0-11675:1 -/
 def analysis.desugar.rewrite_sort_orders_with_grouping
   (graph : sail_plan_core.graph.PlanGraph)
   (orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
@@ -34386,7 +34386,7 @@ def analysis.desugar.rewrite_sort_orders_with_grouping
     { flat_grouping, work_scope, case_sensitive, added_groups := v } out_orders
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_orders_grouping_if_projected]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11791:0-11804:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11745:0-11758:1 -/
 def analysis.desugar.rewrite_sort_orders_grouping_if_projected
   (graph : sail_plan_core.graph.PlanGraph) (has_project : Bool)
   (orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
@@ -34413,7 +34413,7 @@ def analysis.desugar.rewrite_sort_orders_grouping_if_projected
     ok (core.result.Result.Ok (orders, v), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::RenameUnresolvedColRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11939:4-11959:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11893:4-11913:5
     Visibility: public -/
 def
   analysis.desugar.RenameUnresolvedColRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -34625,7 +34625,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::RenameUnresolvedColRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11938:0-11960:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11892:0-11914:1 -/
 @[reducible]
 def
   analysis.desugar.RenameUnresolvedColRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -34636,7 +34636,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::rename_unresolved_col_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11962:0-11970:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11916:0-11924:1 -/
 def analysis.desugar.rename_unresolved_col_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -34652,7 +34652,7 @@ def analysis.desugar.rename_unresolved_col_symbol
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_sort_agg_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11414:0-11418:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11368:0-11372:1 -/
 def analysis.desugar.intern_sort_agg_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -34665,7 +34665,7 @@ def analysis.desugar.intern_sort_agg_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph name1
 
 /-- [sail_plan_analyzer::analysis::desugar::rename_sort_sub_aggs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11440:4-11449:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11394:4-11403:1 -/
 @[rust_loop_body]
 def analysis.desugar.rename_sort_sub_aggs_loop.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -34729,7 +34729,7 @@ def analysis.desugar.rename_sort_sub_aggs_loop.body
       ok (done (r1, graph1, new_aggs, new_aliases))
 
 /-- [sail_plan_analyzer::analysis::desugar::rename_sort_sub_aggs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11440:4-11449:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11394:4-11403:1 -/
 @[rust_loop]
 def analysis.desugar.rename_sort_sub_aggs_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -34750,7 +34750,7 @@ def analysis.desugar.rename_sort_sub_aggs_loop
     (iter, graph, expr, new_aggs, new_aliases, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::rename_sort_sub_aggs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11432:0-11449:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11386:0-11403:1 -/
 def analysis.desugar.rename_sort_sub_aggs
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -34769,7 +34769,7 @@ def analysis.desugar.rename_sort_sub_aggs
     new_aliases 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_order_aggs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11459:4-11484:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11413:4-11438:1 -/
 @[rust_loop_body]
 def analysis.desugar.rewrite_sort_order_aggs_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -34836,7 +34836,7 @@ def analysis.desugar.rewrite_sort_order_aggs_loop.body
       ok (cont (iter1, graph, new_aggs, new_aliases, out_orders1))
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_order_aggs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11459:4-11484:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11413:4-11438:1 -/
 @[rust_loop]
 def analysis.desugar.rewrite_sort_order_aggs_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -34859,7 +34859,7 @@ def analysis.desugar.rewrite_sort_order_aggs_loop
     (iter, graph, new_aggs, new_aliases, out_orders)
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_order_aggs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11451:0-11484:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11405:0-11438:1 -/
 def analysis.desugar.rewrite_sort_order_aggs
   (graph : sail_plan_core.graph.PlanGraph)
   (orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
@@ -34882,7 +34882,7 @@ def analysis.desugar.rewrite_sort_order_aggs
     origin out_orders
 
 /-- [sail_plan_analyzer::analysis::desugar::orders_contain_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11422:4-11429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11376:4-11383:1 -/
 @[rust_loop_body]
 def analysis.desugar.orders_contain_aggregate_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34903,7 +34903,7 @@ def analysis.desugar.orders_contain_aggregate_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::orders_contain_aggregate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11422:4-11429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11376:4-11383:1 -/
 @[rust_loop]
 def analysis.desugar.orders_contain_aggregate_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34917,7 +34917,7 @@ def analysis.desugar.orders_contain_aggregate_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::orders_contain_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11420:0-11429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11374:0-11383:1 -/
 @[reducible]
 def analysis.desugar.orders_contain_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34927,7 +34927,7 @@ def analysis.desugar.orders_contain_aggregate
   analysis.desugar.orders_contain_aggregate_loop graph orders 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::rewrite_sort_orders_aggs_if_present]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11775:0-11787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11729:0-11741:1 -/
 def analysis.desugar.rewrite_sort_orders_aggs_if_present
   (graph : sail_plan_core.graph.PlanGraph)
   (orders : alloc.vec.Vec sail_plan_core.graph.expression.SortOrderExpr)
@@ -34949,7 +34949,7 @@ def analysis.desugar.rewrite_sort_orders_aggs_if_present
   else ok (core.result.Result.Ok orders, graph, new_aggs, new_aliases)
 
 /-- [sail_plan_analyzer::analysis::desugar::flatten_agg_grouping_if_visible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11763:0-11773:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11717:0-11727:1 -/
 def analysis.desugar.flatten_agg_grouping_if_visible
   (graph : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -34963,7 +34963,7 @@ def analysis.desugar.flatten_agg_grouping_if_visible
   else alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_aggregate_stack]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11730:0-11761:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11684:0-11715:1 -/
 def analysis.desugar.unwrap_aggregate_stack
   (graph : sail_plan_core.graph.PlanGraph)
   (work_input : sail_plan_core.graph.id.RelationId) :
@@ -35260,7 +35260,7 @@ def analysis.desugar.unwrap_aggregate_stack
     else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_sort_over_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11863:0-11931:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11817:0-11885:1 -/
 def analysis.desugar.resolve_sort_over_aggregate
   (graph : sail_plan_core.graph.PlanGraph)
   (work_input : sail_plan_core.graph.id.RelationId)
@@ -35464,7 +35464,7 @@ def analysis.desugar.resolve_sort_over_aggregate
         ok (core.result.Result.Ok (work_input, orders, 0#usize), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11399:4-11412:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11353:4-11366:1 -/
 @[rust_loop_body]
 def analysis.desugar.extract_partition_ops_from_sort_orders_loop.body
   (input : sail_plan_core.graph.id.RelationId)
@@ -35521,7 +35521,7 @@ def analysis.desugar.extract_partition_ops_from_sort_orders_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11399:4-11412:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11353:4-11366:1 -/
 @[rust_loop]
 def analysis.desugar.extract_partition_ops_from_sort_orders_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -35542,7 +35542,7 @@ def analysis.desugar.extract_partition_ops_from_sort_orders_loop
     (iter, graph, rewriter, out_orders)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11388:0-11412:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11342:0-11366:1 -/
 def analysis.desugar.extract_partition_ops_from_sort_orders
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -35565,7 +35565,7 @@ def analysis.desugar.extract_partition_ops_from_sort_orders
     origin { ops := v, reuse_existing := false } out_orders
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_mapped_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12062:4-12068:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12016:4-12022:1 -/
 @[rust_loop_body]
 def analysis.desugar.collect_mapped_chain_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -35597,7 +35597,7 @@ def analysis.desugar.collect_mapped_chain_loop.body
   else ok (done (core.result.Result.Ok chain_mapped))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_mapped_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12062:4-12068:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12016:4-12022:1 -/
 @[rust_loop]
 def analysis.desugar.collect_mapped_chain_loop
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -35614,7 +35614,7 @@ def analysis.desugar.collect_mapped_chain_loop
     (chain_mapped, d)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_mapped_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12054:0-12068:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12008:0-12022:1 -/
 def analysis.desugar.collect_mapped_chain
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (chain_pre : Slice sail_plan_core.graph.id.RelationId)
@@ -35629,7 +35629,7 @@ def analysis.desugar.collect_mapped_chain
     chain_mapped 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::copy_opt_usize]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12070:0-12072:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12024:0-12026:1 -/
 def analysis.desugar.copy_opt_usize
   (slice : Slice (core.option.Option Std.Usize)) (idx : Std.Usize) :
   RustM (core.option.Option Std.Usize)
@@ -35640,7 +35640,7 @@ def analysis.desugar.copy_opt_usize
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::intern_recovered_column_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10204:0-10208:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10158:0-10162:1 -/
 def analysis.desugar.intern_recovered_column_name
   (graph : sail_plan_core.graph.PlanGraph) (index : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
@@ -35654,7 +35654,7 @@ def analysis.desugar.intern_recovered_column_name
   sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
 
 /-- [sail_plan_analyzer::analysis::desugar::append_recovered_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12087:4-12103:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12041:4-12057:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_recovered_project_items_loop.body
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -35713,7 +35713,7 @@ def analysis.desugar.append_recovered_project_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, proj, cur_positions))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_recovered_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12087:4-12103:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12041:4-12057:1 -/
 @[rust_loop]
 def analysis.desugar.append_recovered_project_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -35734,7 +35734,7 @@ def analysis.desugar.append_recovered_project_items_loop
     (graph, proj, cur_positions, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_recovered_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12074:0-12103:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12028:0-12057:1 -/
 def analysis.desugar.append_recovered_project_items
   (graph : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -35755,7 +35755,7 @@ def analysis.desugar.append_recovered_project_items
     cur_positions origin limit 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::rebuild_single_transparent_step]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10116:0-10202:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10070:0-10156:1 -/
 def analysis.desugar.rebuild_single_transparent_step
   (graph : sail_plan_core.graph.PlanGraph)
   (step_rel : sail_plan_core.graph.id.RelationId)
@@ -36051,7 +36051,7 @@ def analysis.desugar.rebuild_single_transparent_step
     ok (r1, graph, cur_positions)
 
 /-- [sail_plan_analyzer::analysis::desugar::activate_recoveries_at_depth]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10063:4-10068:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10017:4-10022:5 -/
 @[rust_loop_body]
 def analysis.desugar.activate_recoveries_at_depth_loop.body
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36085,7 +36085,7 @@ def analysis.desugar.activate_recoveries_at_depth_loop.body
   else ok (done cur_positions)
 
 /-- [sail_plan_analyzer::analysis::desugar::activate_recoveries_at_depth]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10063:4-10068:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10017:4-10022:5 -/
 @[rust_loop]
 def analysis.desugar.activate_recoveries_at_depth_loop
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36100,7 +36100,7 @@ def analysis.desugar.activate_recoveries_at_depth_loop
     (cur_positions, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::activate_recoveries_at_depth]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10056:0-10069:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10010:0-10023:1 -/
 @[reducible]
 def analysis.desugar.activate_recoveries_at_depth
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36112,7 +36112,7 @@ def analysis.desugar.activate_recoveries_at_depth
     depth cur_positions 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::find_kth_project_from_bottom]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9983:4-9993:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9937:4-9947:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_kth_project_from_bottom_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36196,7 +36196,7 @@ def analysis.desugar.find_kth_project_from_bottom_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_kth_project_from_bottom]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9983:4-9993:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9937:4-9947:5 -/
 @[rust_loop]
 def analysis.desugar.find_kth_project_from_bottom_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36211,7 +36211,7 @@ def analysis.desugar.find_kth_project_from_bottom_loop
     (seen, found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_kth_project_from_bottom]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9972:0-9995:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9926:0-9949:1 -/
 def analysis.desugar.find_kth_project_from_bottom
   (graph : sail_plan_core.graph.PlanGraph)
   (chain : Slice sail_plan_core.graph.id.RelationId) (target_k : Std.Usize) :
@@ -36229,7 +36229,7 @@ def analysis.desugar.find_kth_project_from_bottom
         0#usize core.option.Option.None i1
 
 /-- [sail_plan_analyzer::analysis::desugar::count_projects_above_leaf]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9961:4-9968:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9915:4-9922:5 -/
 @[rust_loop_body]
 def analysis.desugar.count_projects_above_leaf_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36308,7 +36308,7 @@ def analysis.desugar.count_projects_above_leaf_loop.body
   else ok (done count)
 
 /-- [sail_plan_analyzer::analysis::desugar::count_projects_above_leaf]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9961:4-9968:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9915:4-9922:5 -/
 @[rust_loop]
 def analysis.desugar.count_projects_above_leaf_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36322,7 +36322,7 @@ def analysis.desugar.count_projects_above_leaf_loop
     (count, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::count_projects_above_leaf]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9958:0-9970:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9912:0-9924:1 -/
 @[reducible]
 def analysis.desugar.count_projects_above_leaf
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36332,7 +36332,7 @@ def analysis.desugar.count_projects_above_leaf
   analysis.desugar.count_projects_above_leaf_loop graph chain 0#usize from_idx
 
 /-- [sail_plan_analyzer::analysis::desugar::find_relation_in_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9949:4-9954:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9903:4-9908:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_relation_in_chain_loop.body
   (chain : Slice sail_plan_core.graph.id.RelationId)
@@ -36360,7 +36360,7 @@ def analysis.desugar.find_relation_in_chain_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_relation_in_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9949:4-9954:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9903:4-9908:5 -/
 @[rust_loop]
 def analysis.desugar.find_relation_in_chain_loop
   (chain : Slice sail_plan_core.graph.id.RelationId)
@@ -36374,7 +36374,7 @@ def analysis.desugar.find_relation_in_chain_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_relation_in_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9946:0-9956:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9900:0-9910:1 -/
 @[reducible]
 def analysis.desugar.find_relation_in_chain
   (chain : Slice sail_plan_core.graph.id.RelationId)
@@ -36385,7 +36385,7 @@ def analysis.desugar.find_relation_in_chain
     core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::map_single_recovery_depth]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9997:0-10014:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9951:0-9968:1 -/
 def analysis.desugar.map_single_recovery_depth
   (graph : sail_plan_core.graph.PlanGraph)
   (chain_mapped : Slice sail_plan_core.graph.id.RelationId)
@@ -36408,7 +36408,7 @@ def analysis.desugar.map_single_recovery_depth
     | core.option.Option.Some _ => ok o
 
 /-- [sail_plan_analyzer::analysis::desugar::map_recoveries_to_actual_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10025:4-10031:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9979:4-9985:5 -/
 @[rust_loop_body]
 def analysis.desugar.map_recoveries_to_actual_chain_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36441,7 +36441,7 @@ def analysis.desugar.map_recoveries_to_actual_chain_loop.body
   else ok (done (mapped_depths, ok1))
 
 /-- [sail_plan_analyzer::analysis::desugar::map_recoveries_to_actual_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10025:4-10031:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9979:4-9985:5 -/
 @[rust_loop]
 def analysis.desugar.map_recoveries_to_actual_chain_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36458,7 +36458,7 @@ def analysis.desugar.map_recoveries_to_actual_chain_loop
     (mapped_depths, ok1, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::map_recoveries_to_actual_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10016:0-10033:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9970:0-9987:1 -/
 def analysis.desugar.map_recoveries_to_actual_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (chain_mapped : Slice sail_plan_core.graph.id.RelationId)
@@ -36476,7 +36476,7 @@ def analysis.desugar.map_recoveries_to_actual_chain
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::unary_transparent_input]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9893:0-9915:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9847:0-9869:1 -/
 def analysis.desugar.unary_transparent_input
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -36565,7 +36565,7 @@ def analysis.desugar.unary_transparent_input
       sail_plan_core.graph.id.RelationId residual
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_actual_post_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9927:4-9942:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9881:4-9896:5 -/
 @[rust_loop_body]
 def analysis.desugar.collect_actual_post_chain_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36617,7 +36617,7 @@ def analysis.desugar.collect_actual_post_chain_loop.body
               ok (cont (chain1, next, visited1, reached, stuck))
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_actual_post_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9927:4-9942:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9881:4-9896:5 -/
 @[rust_loop]
 def analysis.desugar.collect_actual_post_chain_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36634,7 +36634,7 @@ def analysis.desugar.collect_actual_post_chain_loop
     (chain, cur, visited, reached, stuck)
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_actual_post_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9917:0-9944:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9871:0-9898:1 -/
 def analysis.desugar.collect_actual_post_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (start : sail_plan_core.graph.id.RelationId)
@@ -36653,7 +36653,7 @@ def analysis.desugar.collect_actual_post_chain
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::select_recovery_work_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10049:4-10052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10003:4-10006:5 -/
 @[rust_loop_body]
 def analysis.desugar.select_recovery_work_chain_loop0.body
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36671,7 +36671,7 @@ def analysis.desugar.select_recovery_work_chain_loop0.body
   else ok (done depths)
 
 /-- [sail_plan_analyzer::analysis::desugar::select_recovery_work_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10049:4-10052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10003:4-10006:5 -/
 @[rust_loop]
 def analysis.desugar.select_recovery_work_chain_loop0
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36685,7 +36685,7 @@ def analysis.desugar.select_recovery_work_chain_loop0
     (depths, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::select_recovery_work_chain]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10049:4-10052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10003:4-10006:5 -/
 @[rust_loop_body]
 def analysis.desugar.select_recovery_work_chain_loop1.body
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36703,7 +36703,7 @@ def analysis.desugar.select_recovery_work_chain_loop1.body
   else ok (done depths)
 
 /-- [sail_plan_analyzer::analysis::desugar::select_recovery_work_chain]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10049:4-10052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10003:4-10006:5 -/
 @[rust_loop]
 def analysis.desugar.select_recovery_work_chain_loop1
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36717,7 +36717,7 @@ def analysis.desugar.select_recovery_work_chain_loop1
     (depths, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::select_recovery_work_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10035:0-10054:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9989:0-10008:1 -/
 def analysis.desugar.select_recovery_work_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (chain_mapped : Slice sail_plan_core.graph.id.RelationId)
@@ -36760,7 +36760,7 @@ def analysis.desugar.select_recovery_work_chain
     | core.option.Option.Some depths => ok (actual, depths)
 
 /-- [sail_plan_analyzer::analysis::desugar::rebuild_transparent_chain_with_recoveries]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10088:4-10114:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10042:4-10068:1 -/
 @[rust_loop_body]
 def analysis.desugar.rebuild_transparent_chain_with_recoveries_loop.body
   (recoveries : Slice analysis.desugar.RecoveredColumn)
@@ -36832,7 +36832,7 @@ def analysis.desugar.rebuild_transparent_chain_with_recoveries_loop.body
     ok (done (core.result.Result.Ok (core.option.Option.Some current), graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::rebuild_transparent_chain_with_recoveries]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10088:4-10114:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10042:4-10068:1 -/
 @[rust_loop]
 def analysis.desugar.rebuild_transparent_chain_with_recoveries_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36855,7 +36855,7 @@ def analysis.desugar.rebuild_transparent_chain_with_recoveries_loop
     (graph, current, cur_positions, d)
 
 /-- [sail_plan_analyzer::analysis::desugar::rebuild_transparent_chain_with_recoveries]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10071:0-10114:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10025:0-10068:1 -/
 def analysis.desugar.rebuild_transparent_chain_with_recoveries
   (graph : sail_plan_core.graph.PlanGraph)
   (chain_mapped : Slice sail_plan_core.graph.id.RelationId)
@@ -36886,7 +36886,7 @@ def analysis.desugar.rebuild_transparent_chain_with_recoveries
     recoveries origin work_chain start_depths current cur_positions1 leaf_idx
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectRawUnresolvedColumnsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9865:4-9881:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9819:4-9835:5
     Visibility: public -/
 def
   analysis.desugar.CollectRawUnresolvedColumnsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -37013,7 +37013,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectRawUnresolvedColumnsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9864:0-9882:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9818:0-9836:1 -/
 @[reducible]
 def
   analysis.desugar.CollectRawUnresolvedColumnsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -37024,7 +37024,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_raw_unresolved_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9884:0-9891:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9838:0-9845:1 -/
 def analysis.desugar.collect_raw_unresolved_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -37038,7 +37038,7 @@ def analysis.desugar.collect_raw_unresolved_columns
   ok visitor.out
 
 /-- [sail_plan_analyzer::analysis::desugar::has_recovery]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9852:4-9858:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9806:4-9812:1 -/
 @[rust_loop_body]
 def analysis.desugar.has_recovery_loop.body
   (depth : Std.Usize) (source_index : Std.Usize)
@@ -37059,7 +37059,7 @@ def analysis.desugar.has_recovery_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_recovery]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9852:4-9858:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9806:4-9812:1 -/
 @[rust_loop]
 def analysis.desugar.has_recovery_loop
   (iter : core.slice.iter.Iter analysis.desugar.RecoveredColumn)
@@ -37072,7 +37072,7 @@ def analysis.desugar.has_recovery_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::has_recovery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9851:0-9858:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9805:0-9812:1 -/
 def analysis.desugar.has_recovery
   (recoveries : Slice analysis.desugar.RecoveredColumn) (depth : Std.Usize)
   (source_index : Std.Usize) :
@@ -37084,7 +37084,7 @@ def analysis.desugar.has_recovery
   analysis.desugar.has_recovery_loop iter depth source_index
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_qualified_root_and_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9631:0-9648:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9585:0-9602:1 -/
 def analysis.desugar.extract_qualified_root_and_field
   (u : sail_plan_core.graph.expression.UnresolvedColumn) :
   RustM (core.option.Option (sail_plan_core.graph.expression.UnresolvedColumn
@@ -37131,7 +37131,7 @@ def analysis.desugar.extract_qualified_root_and_field
            }, u.name))
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectExtractFieldRefsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9655:4-9682:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9609:4-9636:5
     Visibility: public -/
 def
   analysis.desugar.CollectExtractFieldRefsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -37386,7 +37386,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectExtractFieldRefsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9654:0-9683:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9608:0-9637:1 -/
 @[reducible]
 def
   analysis.desugar.CollectExtractFieldRefsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -37397,7 +37397,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_extract_field_refs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9685:0-9692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9639:0-9646:1 -/
 def analysis.desugar.collect_extract_field_refs
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -37414,7 +37414,7 @@ def analysis.desugar.collect_extract_field_refs
   ok visitor.out
 
 /-- [sail_plan_analyzer::analysis::desugar::has_extract_path_for_column]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9620:4-9629:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9574:4-9583:1 -/
 @[rust_loop_body]
 def analysis.desugar.has_extract_path_for_column_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -37453,7 +37453,7 @@ def analysis.desugar.has_extract_path_for_column_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_extract_path_for_column]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9620:4-9629:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9574:4-9583:1 -/
 @[rust_loop]
 def analysis.desugar.has_extract_path_for_column_loop
   (iter : core.slice.iter.Iter
@@ -37469,7 +37469,7 @@ def analysis.desugar.has_extract_path_for_column_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::has_extract_path_for_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9614:0-9629:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9568:0-9583:1 -/
 def analysis.desugar.has_extract_path_for_column
   (graph : sail_plan_core.graph.PlanGraph)
   (extract_paths : Slice (sail_plan_core.graph.expression.UnresolvedColumn ×
@@ -37484,7 +37484,7 @@ def analysis.desugar.has_extract_path_for_column
   analysis.desugar.has_extract_path_for_column_loop iter graph u case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_extract_path_chain]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9566:16-9569:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9520:16-9523:17 -/
 @[rust_loop_body]
 def analysis.desugar.unwrap_extract_path_chain_loop0_loop0.body
   (rev_path : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -37504,7 +37504,7 @@ def analysis.desugar.unwrap_extract_path_chain_loop0_loop0.body
   else ok (done path)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_extract_path_chain]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9566:16-9569:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9520:16-9523:17 -/
 @[rust_loop]
 def analysis.desugar.unwrap_extract_path_chain_loop0_loop0
   (rev_path : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -37518,7 +37518,7 @@ def analysis.desugar.unwrap_extract_path_chain_loop0_loop0
     (path, k)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_extract_path_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9544:4-9574:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9498:4-9528:5 -/
 @[rust_loop_body]
 def analysis.desugar.unwrap_extract_path_chain_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -37657,7 +37657,7 @@ def analysis.desugar.unwrap_extract_path_chain_loop0.body
         ok (done o1)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_extract_path_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9544:4-9574:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9498:4-9528:5 -/
 @[rust_loop]
 def analysis.desugar.unwrap_extract_path_chain_loop0
   (graph : sail_plan_core.graph.PlanGraph)
@@ -37673,7 +37673,7 @@ def analysis.desugar.unwrap_extract_path_chain_loop0
     (rev_path, cur, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_extract_path_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9537:0-9575:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9491:0-9529:1 -/
 def analysis.desugar.unwrap_extract_path_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -37688,7 +37688,7 @@ def analysis.desugar.unwrap_extract_path_chain
     visited
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectExtractFieldPathsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9582:4-9602:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9536:4-9556:5
     Visibility: public -/
 def
   analysis.desugar.CollectExtractFieldPathsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -37810,7 +37810,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::desugar::CollectExtractFieldPathsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9581:0-9603:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9535:0-9557:1 -/
 @[reducible]
 def
   analysis.desugar.CollectExtractFieldPathsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -37821,7 +37821,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::collect_extract_field_paths]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9605:0-9612:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9559:0-9566:1 -/
 def analysis.desugar.collect_extract_field_paths
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -37838,7 +37838,7 @@ def analysis.desugar.collect_extract_field_paths
   ok visitor.out
 
 /-- [sail_plan_analyzer::analysis::desugar::is_zero_arg_literal_function_col]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9520:0-9535:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9474:0-9489:1 -/
 def analysis.desugar.is_zero_arg_literal_function_col
   (graph : sail_plan_core.graph.PlanGraph)
   (u : sail_plan_core.graph.expression.UnresolvedColumn) :
@@ -37901,7 +37901,7 @@ def analysis.desugar.is_zero_arg_literal_function_col
   else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::find_column_or_struct_root_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9775:0-9849:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9729:0-9803:1 -/
 def analysis.desugar.find_column_or_struct_root_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (sc : analysis.desugar.ScopeInfo)
   (u : sail_plan_core.graph.expression.UnresolvedColumn) (depth : Std.Usize)
@@ -38489,7 +38489,7 @@ def analysis.desugar.find_column_or_struct_root_in_scope
         else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_column_in_ancestors]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9361:8-9369:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9315:8-9323:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_column_in_ancestors_loop.body
@@ -38532,7 +38532,7 @@ def
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_column_in_ancestors]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9361:8-9369:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9315:8-9323:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.find_column_in_ancestors_loop
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -38551,7 +38551,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.find_column_in_ancestors_loop
     (found, d)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_column_in_ancestors]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9353:4-9371:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9307:4-9325:5 -/
 @[reducible]
 def analysis.desugar.DesugarPlanRelationRewriter.find_column_in_ancestors
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -38565,7 +38565,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.find_column_in_ancestors
     self graph chain_pre u core.option.Option.None 1#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_struct_field_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9445:4-9449:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9399:4-9403:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_matching_struct_field_type_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -38590,7 +38590,7 @@ def analysis.desugar.find_matching_struct_field_type_loop.body
     else ok (cont (iter1, next_dt))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_struct_field_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9445:4-9449:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9399:4-9403:5 -/
 @[rust_loop]
 def analysis.desugar.find_matching_struct_field_type_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -38606,7 +38606,7 @@ def analysis.desugar.find_matching_struct_field_type_loop
     (iter, next_dt)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_matching_struct_field_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9438:0-9451:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9392:0-9405:1 -/
 def analysis.desugar.find_matching_struct_field_type
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -38620,7 +38620,7 @@ def analysis.desugar.find_matching_struct_field_type
     case_sensitive core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::step_struct_field_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9453:0-9493:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9407:0-9447:1 -/
 def analysis.desugar.step_struct_field_path
   (graph : sail_plan_core.graph.PlanGraph)
   (cur_dt : core.option.Option sail_plan_core.graph.id.DataTypeId)
@@ -38815,7 +38815,7 @@ def analysis.desugar.step_struct_field_path
                     ok (analysis.desugar.StructFieldStep.Next next_dt)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_struct_field_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9505:4-9516:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9459:4-9470:5 -/
 @[rust_loop_body]
 def analysis.desugar.match_struct_field_path_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -38847,7 +38847,7 @@ def analysis.desugar.match_struct_field_path_loop.body
   else ok (done result)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_struct_field_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9505:4-9516:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9459:4-9470:5 -/
 @[rust_loop]
 def analysis.desugar.match_struct_field_path_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -38864,7 +38864,7 @@ def analysis.desugar.match_struct_field_path_loop
     (cur_dt, result, done1, step)
 
 /-- [sail_plan_analyzer::analysis::desugar::match_struct_field_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9495:0-9518:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9449:0-9472:1 -/
 @[reducible]
 def analysis.desugar.match_struct_field_path
   (graph : sail_plan_core.graph.PlanGraph)
@@ -38876,7 +38876,7 @@ def analysis.desugar.match_struct_field_path
     data_type analysis.desugar.StructFieldMatch.Unique false 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_path_column_in_ancestors]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9296:8-9316:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9250:8-9270:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_path_column_in_ancestors_loop.body
@@ -38950,7 +38950,7 @@ def
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_path_column_in_ancestors]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9296:8-9316:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9250:8-9270:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_path_column_in_ancestors_loop
@@ -38971,7 +38971,7 @@ def
     (found, d)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_path_column_in_ancestors]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9287:4-9318:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9241:4-9272:5 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_path_column_in_ancestors
@@ -38987,7 +38987,7 @@ def
     self graph chain_pre u path core.option.Option.None 1#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_column_in_ancestors]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9329:8-9349:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9283:8-9303:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_column_in_ancestors_loop.body
@@ -39061,7 +39061,7 @@ def
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_column_in_ancestors]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9329:8-9349:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9283:8-9303:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_column_in_ancestors_loop
@@ -39082,7 +39082,7 @@ def
     (found, d)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::find_extract_column_in_ancestors]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9320:4-9351:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9274:4-9305:5 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanRelationRewriter.find_extract_column_in_ancestors
@@ -39098,7 +39098,7 @@ def
     self graph chain_pre u field_sym core.option.Option.None 1#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::collect_shadowed_extract_recoveries]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9244:8-9284:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9198:8-9238:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.collect_shadowed_extract_recoveries_loop.body
@@ -39194,7 +39194,7 @@ def
       else ok (cont (iter2, input_scope1, recoveries))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::collect_shadowed_extract_recoveries]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9244:8-9284:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9198:8-9238:9 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.collect_shadowed_extract_recoveries_loop
@@ -39215,7 +39215,7 @@ def
     (iter, input_scope, recoveries)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::collect_shadowed_extract_recoveries]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9236:4-9285:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9190:4-9239:5 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.collect_shadowed_extract_recoveries
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -39234,7 +39234,7 @@ def
     iter self graph input_scope chain_pre recoveries
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9131:8-9147:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9085:8-9101:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop0.body
@@ -39297,7 +39297,7 @@ def
       else ok (cont (core.option.Option.None, chain_pre1, visited))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9131:8-9147:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9085:8-9101:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop0
   (cur : core.option.Option sail_plan_core.graph.id.RelationId)
@@ -39313,7 +39313,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop0
     (cur, chain_pre, visited)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9154:8-9174:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9108:8-9128:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop1.body
@@ -39385,7 +39385,7 @@ def
               ok (cont (iter1, recoveries1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9154:8-9174:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9108:8-9128:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop1
   (iter : core.slice.iter.Iter
@@ -39409,7 +39409,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop1
     (iter, recoveries)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9175:8-9198:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9129:8-9152:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop2.body
@@ -39485,7 +39485,7 @@ def
                 ok (cont (iter1, recoveries1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9175:8-9198:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9129:8-9152:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop2
   (iter : core.slice.iter.Iter
@@ -39511,7 +39511,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop2
     (iter, recoveries)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9213:8-9217:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9167:8-9171:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop3.body
@@ -39530,7 +39530,7 @@ def
     else ok (cont (iter1, max_depth))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9213:8-9217:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9167:8-9171:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop3
   (iter : core.slice.iter.Iter analysis.desugar.RecoveredColumn)
@@ -39544,7 +39544,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop3
     (iter, max_depth)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9230:8-9232:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9184:8-9186:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop4.body
@@ -39563,7 +39563,7 @@ def
     ok (cont (iter1, { extended_scope with columns := v }))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9230:8-9232:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9184:8-9186:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop4
   (iter : core.slice.iter.Iter analysis.desugar.RecoveredColumn)
@@ -39577,7 +39577,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs_loop4
     (iter, extended_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::recover_missing_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9113:4-9234:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 9067:4-9188:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -39707,7 +39707,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.recover_missing_inputs
           ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort_orders_with_recovered]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3461:8-3476:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3415:8-3430:5 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_orders_with_recovered_loop.body
@@ -39745,7 +39745,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort_orders_with_recovered]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3461:8-3476:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3415:8-3430:5 -/
 @[rust_loop]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_orders_with_recovered_loop
@@ -39765,7 +39765,7 @@ def
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort_orders_with_recovered]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3453:4-3476:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3407:4-3430:5 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_orders_with_recovered
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -39787,7 +39787,7 @@ def
     iter self graph scope recovered_start out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1854:8-1856:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1808:8-1810:9 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -39806,7 +39806,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_loop.body
     ok (cont (iter1, raw_exprs1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1854:8-1856:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1808:8-1810:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -39820,7 +39820,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort_loop
     (iter, raw_exprs)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_sort]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1844:4-1916:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1798:4-1870:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -40079,7 +40079,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_sort
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_windows_from_filter_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12236:0-12259:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12190:0-12213:1 -/
 def analysis.desugar.extract_windows_from_filter_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -40133,7 +40133,7 @@ def analysis.desugar.extract_windows_from_filter_expr
   else ok (core.result.Result.Ok (input, expr, 0#usize), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_filter]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1782:4-1842:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1736:4-1796:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_filter
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -40383,7 +40383,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_filter
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::extract_partition_ops_from_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10756:0-10770:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10710:0-10724:1 -/
 def analysis.desugar.extract_partition_ops_from_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -40425,7 +40425,7 @@ def analysis.desugar.extract_partition_ops_from_expr_list
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_repartition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1737:4-1780:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1691:4-1734:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_repartition
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -40680,7 +40680,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_repartition
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_generate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1701:8-1711:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1655:8-1665:9 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate_loop.body
   (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -40712,7 +40712,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate_loop.body
     ok (cont (iter1, { out_scope with columns := v2 }))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_generate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1701:8-1711:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1655:8-1665:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -40727,7 +40727,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate_loop
     (iter, out_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_generate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1684:4-1735:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1638:4-1689:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -40861,7 +40861,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_generate
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::filter_visible_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12810:4-12814:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12764:4-12768:5 -/
 @[rust_loop_body]
 def analysis.desugar.filter_visible_scope_loop.body
   (iter : alloc.vec.into_iter.IntoIter analysis.desugar.ScopedColumn)
@@ -40884,7 +40884,7 @@ def analysis.desugar.filter_visible_scope_loop.body
       ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::filter_visible_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12810:4-12814:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12764:4-12768:5 -/
 @[rust_loop]
 def analysis.desugar.filter_visible_scope_loop
   (iter : alloc.vec.into_iter.IntoIter analysis.desugar.ScopedColumn)
@@ -40897,7 +40897,7 @@ def analysis.desugar.filter_visible_scope_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::filter_visible_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12808:0-12819:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12762:0-12773:1 -/
 def analysis.desugar.filter_visible_scope
   (scope : analysis.desugar.ScopeInfo) : RustM analysis.desugar.ScopeInfo := do
   let columns ← alloc.vec.Vec.new analysis.desugar.ScopedColumn
@@ -40908,7 +40908,7 @@ def analysis.desugar.filter_visible_scope
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12795:4-12806:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12749:4-12760:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_visible_projection_items_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -40952,7 +40952,7 @@ def analysis.desugar.build_visible_projection_items_loop.body
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_projection_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12795:4-12806:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12749:4-12760:1 -/
 @[rust_loop]
 def analysis.desugar.build_visible_projection_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -40970,7 +40970,7 @@ def analysis.desugar.build_visible_projection_items_loop
     (iter, graph, items)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_projection_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12789:0-12806:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12743:0-12760:1 -/
 def analysis.desugar.build_visible_projection_items
   (graph : sail_plan_core.graph.PlanGraph)
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -40988,7 +40988,7 @@ def analysis.desugar.build_visible_projection_items
   analysis.desugar.build_visible_projection_items_loop iter graph origin items
 
 /-- [sail_plan_analyzer::analysis::desugar::strip_hidden_columns_from_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12821:0-12836:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12775:0-12790:1 -/
 def analysis.desugar.strip_hidden_columns_from_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.id.RelationId)
@@ -41033,7 +41033,7 @@ def analysis.desugar.strip_hidden_columns_from_relation
   else ok (core.result.Result.Ok (rel, scope), graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5889:4-5895:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5843:4-5849:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_contains_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41055,7 +41055,7 @@ def analysis.desugar.scope_contains_name_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5889:4-5895:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5843:4-5849:1 -/
 @[rust_loop]
 def analysis.desugar.scope_contains_name_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -41069,7 +41069,7 @@ def analysis.desugar.scope_contains_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5883:0-5895:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5837:0-5849:1 -/
 def analysis.desugar.scope_contains_name
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool) :
@@ -41081,7 +41081,7 @@ def analysis.desugar.scope_contains_name
   analysis.desugar.scope_contains_name_loop iter graph «name» case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::merge_set_op_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5931:4-5935:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5885:4-5889:5 -/
 @[rust_loop_body]
 def analysis.desugar.merge_set_op_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
@@ -41105,7 +41105,7 @@ def analysis.desugar.merge_set_op_scope_loop.body
       ok (cont (iter1, { out with columns := v }))
 
 /-- [sail_plan_analyzer::analysis::desugar::merge_set_op_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5931:4-5935:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5885:4-5889:5 -/
 @[rust_loop]
 def analysis.desugar.merge_set_op_scope_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -41119,7 +41119,7 @@ def analysis.desugar.merge_set_op_scope_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::merge_set_op_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5924:0-5937:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5878:0-5891:1 -/
 def analysis.desugar.merge_set_op_scope
   (graph : sail_plan_core.graph.PlanGraph) (left : analysis.desugar.ScopeInfo)
   (right : analysis.desugar.ScopeInfo) (case_sensitive : Bool) :
@@ -41132,7 +41132,7 @@ def analysis.desugar.merge_set_op_scope
   analysis.desugar.merge_set_op_scope_loop iter graph case_sensitive out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_set_operation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1649:4-1682:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1603:4-1636:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_set_operation
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41255,7 +41255,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_set_operation
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_distinct]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1610:4-1647:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1564:4-1601:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_distinct
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41454,7 +41454,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_distinct
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_limit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1580:4-1608:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1534:4-1562:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_limit
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41637,7 +41637,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_limit
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3444:8-3451:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3398:8-3405:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -41673,7 +41673,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3444:8-3451:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3398:8-3405:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
@@ -41691,7 +41691,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3437:4-3451:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3391:4-3405:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41712,7 +41712,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_items
     self graph scope out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_relation]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1570:8-1572:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1524:8-1526:9 -/
 @[rust_loop_body]
 def
   analysis.desugar.DesugarPlanRelationRewriter.desugar_window_relation_loop.body
@@ -41732,7 +41732,7 @@ def
     ok (cont (iter1, { out_scope with columns := v }))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_relation]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1570:8-1572:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1524:8-1526:9 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_relation_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
@@ -41746,7 +41746,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_relation_loop
     (iter, out_scope)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_window_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1559:4-1578:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1513:4-1532:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_relation
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -41821,7 +41821,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_window_relation
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::column_origin_matches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8609:0-8614:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8563:0-8568:1 -/
 def analysis.desugar.column_origin_matches
   (origin : core.option.Option (sail_plan_core.graph.id.RelationId × Std.U32))
   (target : (sail_plan_core.graph.id.RelationId × Std.U32)) :
@@ -41837,7 +41837,7 @@ def analysis.desugar.column_origin_matches
     else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_origin_index]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8629:4-8635:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8583:4-8589:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_first_origin_index_loop.body
   (target : (sail_plan_core.graph.id.RelationId × Std.U32))
@@ -41860,7 +41860,7 @@ def analysis.desugar.find_first_origin_index_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_origin_index]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8629:4-8635:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8583:4-8589:1 -/
 @[rust_loop]
 def analysis.desugar.find_first_origin_index_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -41874,7 +41874,7 @@ def analysis.desugar.find_first_origin_index_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_origin_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8628:0-8635:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8582:0-8589:1 -/
 def analysis.desugar.find_first_origin_index
   (columns : Slice analysis.desugar.ScopedColumn)
   (target : (sail_plan_core.graph.id.RelationId × Std.U32)) :
@@ -41888,7 +41888,7 @@ def analysis.desugar.find_first_origin_index
   analysis.desugar.find_first_origin_index_loop iter target
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_origin]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8619:4-8624:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8573:4-8578:5 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_origin_loop.body
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -41912,7 +41912,7 @@ def analysis.desugar.scope_has_origin_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_origin]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8619:4-8624:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8573:4-8578:5 -/
 @[rust_loop]
 def analysis.desugar.scope_has_origin_loop
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -41926,7 +41926,7 @@ def analysis.desugar.scope_has_origin_loop
     (i, found)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_origin]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8616:0-8626:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 8570:0-8580:1 -/
 @[reducible]
 def analysis.desugar.scope_has_origin
   (columns : Slice analysis.desugar.ScopedColumn)
@@ -41936,7 +41936,7 @@ def analysis.desugar.scope_has_origin
   analysis.desugar.scope_has_origin_loop columns target 0#usize false
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::concat_for_join]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 577:8-579:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 531:8-533:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.concat_for_join_loop0.body
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -41955,7 +41955,7 @@ def analysis.desugar.ScopeInfo.concat_for_join_loop0.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::concat_for_join]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 577:8-579:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 531:8-533:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.concat_for_join_loop0
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -41968,7 +41968,7 @@ def analysis.desugar.ScopeInfo.concat_for_join_loop0
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::concat_for_join]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 581:8-591:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 535:8-545:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.concat_for_join_loop1.body
   (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
@@ -42009,7 +42009,7 @@ def analysis.desugar.ScopeInfo.concat_for_join_loop1.body
   else ok (done columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::concat_for_join]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 581:8-591:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 535:8-545:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.concat_for_join_loop1
   (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
@@ -42025,7 +42025,7 @@ def analysis.desugar.ScopeInfo.concat_for_join_loop1
     (columns, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::concat_for_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 575:4-596:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 529:4-550:5 -/
 def analysis.desugar.ScopeInfo.concat_for_join
   (self : analysis.desugar.ScopeInfo) (other : analysis.desugar.ScopeInfo)
   (join_rel_id : sail_plan_core.graph.id.RelationId) :
@@ -42046,7 +42046,7 @@ def analysis.desugar.ScopeInfo.concat_for_join
   ok { columns := columns2, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_lateral_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1213:4-1240:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1167:4-1194:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_lateral_join
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -42167,7 +42167,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_lateral_join
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5875:4-5881:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5829:4-5835:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_contains_visible_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -42193,7 +42193,7 @@ def analysis.desugar.scope_contains_visible_name_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5875:4-5881:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5829:4-5835:1 -/
 @[rust_loop]
 def analysis.desugar.scope_contains_visible_name_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -42207,7 +42207,7 @@ def analysis.desugar.scope_contains_visible_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5869:0-5881:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5823:0-5835:1 -/
 def analysis.desugar.scope_contains_visible_name
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool) :
@@ -42220,7 +42220,7 @@ def analysis.desugar.scope_contains_visible_name
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::desugar::find_natural_join_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5860:4-5865:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5814:4-5819:5 -/
 @[rust_loop_body]
 def analysis.desugar.find_natural_join_names_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (right : analysis.desugar.ScopeInfo)
@@ -42250,7 +42250,7 @@ def analysis.desugar.find_natural_join_names_loop.body
       else ok (cont (iter1, common))
 
 /-- [sail_plan_analyzer::analysis::desugar::find_natural_join_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5860:4-5865:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5814:4-5819:5 -/
 @[rust_loop]
 def analysis.desugar.find_natural_join_names_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -42265,7 +42265,7 @@ def analysis.desugar.find_natural_join_names_loop
     (iter, common)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_natural_join_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5853:0-5867:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5807:0-5821:1 -/
 def analysis.desugar.find_natural_join_names
   (graph : sail_plan_core.graph.PlanGraph) (left : analysis.desugar.ScopeInfo)
   (right : analysis.desugar.ScopeInfo) (case_sensitive : Bool) :
@@ -42279,7 +42279,7 @@ def analysis.desugar.find_natural_join_names
     common
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5905:4-5907:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5859:4-5861:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_using_join_scope_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -42298,7 +42298,7 @@ def analysis.desugar.build_using_join_scope_loop0.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5905:4-5907:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5859:4-5861:5 -/
 @[rust_loop]
 def analysis.desugar.build_using_join_scope_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -42311,7 +42311,7 @@ def analysis.desugar.build_using_join_scope_loop0
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5908:4-5912:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5862:4-5866:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_using_join_scope_loop1.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -42339,7 +42339,7 @@ def analysis.desugar.build_using_join_scope_loop1.body
       ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5908:4-5912:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5862:4-5866:5 -/
 @[rust_loop]
 def analysis.desugar.build_using_join_scope_loop1
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -42356,7 +42356,7 @@ def analysis.desugar.build_using_join_scope_loop1
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5913:4-5917:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5867:4-5871:5 -/
 @[rust_loop_body]
 def analysis.desugar.build_using_join_scope_loop2.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -42384,7 +42384,7 @@ def analysis.desugar.build_using_join_scope_loop2.body
       ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5913:4-5917:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5867:4-5871:5 -/
 @[rust_loop]
 def analysis.desugar.build_using_join_scope_loop2
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -42401,7 +42401,7 @@ def analysis.desugar.build_using_join_scope_loop2
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_join_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5897:0-5922:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5851:0-5876:1 -/
 def analysis.desugar.build_using_join_scope
   (graph : sail_plan_core.graph.PlanGraph) (left : analysis.desugar.ScopeInfo)
   (right : analysis.desugar.ScopeInfo)
@@ -42429,7 +42429,7 @@ def analysis.desugar.build_using_join_scope
   ok { columns := columns3, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::compute_join_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5828:0-5851:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5782:0-5805:1 -/
 def analysis.desugar.compute_join_scope
   (graph : sail_plan_core.graph.PlanGraph)
   (join_rel_id : sail_plan_core.graph.id.RelationId)
@@ -42561,7 +42561,7 @@ def analysis.desugar.compute_join_scope
     analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone right
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3499:8-3507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3453:8-3461:5 -/
 @[rust_loop_body]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys_loop.body
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -42611,7 +42611,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3499:8-3507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3453:8-3461:5 -/
 @[rust_loop]
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -42631,7 +42631,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3491:4-3507:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3445:4-3461:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -42653,7 +42653,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_join_keys
     graph left_scope right_scope out
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_usize]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13257:4-13263:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13211:4-13217:1 -/
 @[rust_loop_body]
 def analysis.desugar.contains_usize_loop.body
   (target : Std.Usize) (iter : core.slice.iter.Iter Std.Usize) :
@@ -42669,7 +42669,7 @@ def analysis.desugar.contains_usize_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_usize]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13257:4-13263:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13211:4-13217:1 -/
 @[rust_loop]
 def analysis.desugar.contains_usize_loop
   (iter : core.slice.iter.Iter Std.Usize) (target : Std.Usize) :
@@ -42680,7 +42680,7 @@ def analysis.desugar.contains_usize_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_usize]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13256:0-13263:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13210:0-13217:1 -/
 def analysis.desugar.contains_usize
   (slice : Slice Std.Usize) (target : Std.Usize) : RustM Bool := do
   let iter ←
@@ -42689,7 +42689,7 @@ def analysis.desugar.contains_usize
   analysis.desugar.contains_usize_loop iter target
 
 /-- [sail_plan_analyzer::analysis::desugar::append_single_using_side_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13266:0-13297:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13220:0-13251:1 -/
 def analysis.desugar.append_single_using_side_item
   (graph : sail_plan_core.graph.PlanGraph)
   (col : analysis.desugar.ScopedColumn) (col_index : Std.Usize)
@@ -42747,7 +42747,7 @@ def analysis.desugar.append_single_using_side_item
       ok (r1, graph1, proj_items, out_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_side_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13311:4-13326:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13265:4-13280:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_using_side_items_loop.body
   (index_offset : Std.Usize)
@@ -42791,7 +42791,7 @@ def analysis.desugar.append_using_side_items_loop.body
       ok (done (r1, graph1, proj_items1, out_cols1))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_side_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13311:4-13326:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13265:4-13280:1 -/
 @[rust_loop]
 def analysis.desugar.append_using_side_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -42815,7 +42815,7 @@ def analysis.desugar.append_using_side_items_loop
     (iter, graph, proj_items, out_cols)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_side_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13300:0-13326:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13254:0-13280:1 -/
 def analysis.desugar.append_using_side_items
   (graph : sail_plan_core.graph.PlanGraph)
   (side_cols : Slice analysis.desugar.ScopedColumn) (index_offset : Std.Usize)
@@ -42838,7 +42838,7 @@ def analysis.desugar.append_using_side_items
     using_names key_indices case_sensitive origin proj_items out_cols
 
 /-- [sail_plan_analyzer::analysis::desugar::build_single_using_merged_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13142:0-13216:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13096:0-13170:1 -/
 def analysis.desugar.build_single_using_merged_key
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.join.JoinKind)
@@ -43101,7 +43101,7 @@ def analysis.desugar.build_single_using_merged_key
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_merged_key_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13234:4-13254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13188:4-13208:1 -/
 @[rust_loop_body]
 def analysis.desugar.append_using_merged_key_items_loop.body
   (kind : sail_plan_core.graph.relation.join.JoinKind)
@@ -43155,7 +43155,7 @@ def analysis.desugar.append_using_merged_key_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, proj_items, out_cols))
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_merged_key_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13234:4-13254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13188:4-13208:1 -/
 @[rust_loop]
 def analysis.desugar.append_using_merged_key_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43181,7 +43181,7 @@ def analysis.desugar.append_using_merged_key_items_loop
     (graph, proj_items, out_cols, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::append_using_merged_key_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13219:0-13254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13173:0-13208:1 -/
 @[reducible]
 def analysis.desugar.append_using_merged_key_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43204,7 +43204,7 @@ def analysis.desugar.append_using_merged_key_items
     left_len origin proj_items out_cols 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13124:4-13139:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13078:4-13093:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_using_equi_keys_loop.body
   (left_key_indices : Slice Std.Usize) (right_key_indices : Slice Std.Usize)
@@ -43265,7 +43265,7 @@ def analysis.desugar.build_using_equi_keys_loop.body
   else ok (done (core.result.Result.Ok equi_keys, graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13124:4-13139:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13078:4-13093:1 -/
 @[rust_loop]
 def analysis.desugar.build_using_equi_keys_loop
   (graph : sail_plan_core.graph.PlanGraph) (left_key_indices : Slice Std.Usize)
@@ -43286,7 +43286,7 @@ def analysis.desugar.build_using_equi_keys_loop
     (graph, equi_keys, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_using_equi_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13114:0-13139:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13068:0-13093:1 -/
 def analysis.desugar.build_using_equi_keys
   (graph : sail_plan_core.graph.PlanGraph) (left_key_indices : Slice Std.Usize)
   (right_key_indices : Slice Std.Usize)
@@ -43305,7 +43305,7 @@ def analysis.desugar.build_using_equi_keys
     right_key_indices left_scope right_scope origin equi_keys 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::scoped_columns_same_origin]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13029:4-13036:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12983:4-12990:1 -/
 @[rust_loop_body]
 def analysis.desugar.scoped_columns_same_origin_loop0.body
   (v : alloc.vec.Vec Std.I64) (v1 : alloc.vec.Vec Std.I64) (i : Std.Usize) :
@@ -43327,7 +43327,7 @@ def analysis.desugar.scoped_columns_same_origin_loop0.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::desugar::scoped_columns_same_origin]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13029:4-13036:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12983:4-12990:1 -/
 @[rust_loop]
 def analysis.desugar.scoped_columns_same_origin_loop0
   (v : alloc.vec.Vec Std.I64) (v1 : alloc.vec.Vec Std.I64) (i : Std.Usize) :
@@ -43338,7 +43338,7 @@ def analysis.desugar.scoped_columns_same_origin_loop0
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::scoped_columns_same_origin]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13029:4-13036:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12983:4-12990:1 -/
 @[rust_loop_body]
 def analysis.desugar.scoped_columns_same_origin_loop1.body
   (v : alloc.vec.Vec Std.I64) (v1 : alloc.vec.Vec Std.I64) (i : Std.Usize) :
@@ -43360,7 +43360,7 @@ def analysis.desugar.scoped_columns_same_origin_loop1.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::desugar::scoped_columns_same_origin]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13029:4-13036:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12983:4-12990:1 -/
 @[rust_loop]
 def analysis.desugar.scoped_columns_same_origin_loop1
   (v : alloc.vec.Vec Std.I64) (v1 : alloc.vec.Vec Std.I64) (i : Std.Usize) :
@@ -43371,7 +43371,7 @@ def analysis.desugar.scoped_columns_same_origin_loop1
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::scoped_columns_same_origin]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13006:0-13036:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12960:0-12990:1 -/
 def analysis.desugar.scoped_columns_same_origin
   (graph : sail_plan_core.graph.PlanGraph) (a : analysis.desugar.ScopedColumn)
   (b : analysis.desugar.ScopedColumn) (case_sensitive : Bool) :
@@ -43409,7 +43409,7 @@ def analysis.desugar.scoped_columns_same_origin
       else ok false
 
 /-- [sail_plan_analyzer::analysis::desugar::has_conflicting_using_key_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13064:4-13075:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13018:4-13029:1 -/
 @[rust_loop_body]
 def analysis.desugar.has_conflicting_using_key_in_scope_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43448,7 +43448,7 @@ def analysis.desugar.has_conflicting_using_key_in_scope_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::has_conflicting_using_key_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13064:4-13075:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13018:4-13029:1 -/
 @[rust_loop]
 def analysis.desugar.has_conflicting_using_key_in_scope_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43463,7 +43463,7 @@ def analysis.desugar.has_conflicting_using_key_in_scope_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::has_conflicting_using_key_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13055:0-13075:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13009:0-13029:1 -/
 def analysis.desugar.has_conflicting_using_key_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   («name» : sail_plan_core.graph.id.SymbolId) (first_idx : Std.Usize)
@@ -43479,7 +43479,7 @@ def analysis.desugar.has_conflicting_using_key_in_scope
     «name» case_sensitive first_col i
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_visible_using_key_index]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13045:4-13053:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12999:4-13007:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_first_visible_using_key_index_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -43510,7 +43510,7 @@ def analysis.desugar.find_first_visible_using_key_index_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_visible_using_key_index]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13045:4-13053:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12999:4-13007:1 -/
 @[rust_loop]
 def analysis.desugar.find_first_visible_using_key_index_loop
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -43524,7 +43524,7 @@ def analysis.desugar.find_first_visible_using_key_index_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::find_first_visible_using_key_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13038:0-13053:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12992:0-13007:1 -/
 @[reducible]
 def analysis.desugar.find_first_visible_using_key_index
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
@@ -43535,7 +43535,7 @@ def analysis.desugar.find_first_visible_using_key_index
     case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::find_using_key_index_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13077:0-13092:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13031:0-13046:1 -/
 def analysis.desugar.find_using_key_index_in_scope
   (graph : sail_plan_core.graph.PlanGraph) (scope : analysis.desugar.ScopeInfo)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -43560,7 +43560,7 @@ def analysis.desugar.find_using_key_index_in_scope
     else ok (core.result.Result.Ok first_idx)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_using_key_indices]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13104:4-13112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13058:4-13066:1 -/
 @[rust_loop_body]
 def analysis.desugar.resolve_using_key_indices_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43610,7 +43610,7 @@ def analysis.desugar.resolve_using_key_indices_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_using_key_indices]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13104:4-13112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13058:4-13066:1 -/
 @[rust_loop]
 def analysis.desugar.resolve_using_key_indices_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -43630,7 +43630,7 @@ def analysis.desugar.resolve_using_key_indices_loop
     (iter, left_indices, right_indices)
 
 /-- [sail_plan_analyzer::analysis::desugar::resolve_using_key_indices]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13094:0-13112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 13048:0-13066:1 -/
 def analysis.desugar.resolve_using_key_indices
   (graph : sail_plan_core.graph.PlanGraph)
   (using_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -43650,7 +43650,7 @@ def analysis.desugar.resolve_using_key_indices
     right_scope case_sensitive origin left_indices right_indices
 
 /-- [sail_plan_analyzer::analysis::desugar::dedup_symbol_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12998:4-13002:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12952:4-12956:5 -/
 @[rust_loop_body]
 def analysis.desugar.dedup_symbol_list_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
@@ -43673,7 +43673,7 @@ def analysis.desugar.dedup_symbol_list_loop.body
          ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::desugar::dedup_symbol_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12998:4-13002:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12952:4-12956:5 -/
 @[rust_loop]
 def analysis.desugar.dedup_symbol_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -43687,7 +43687,7 @@ def analysis.desugar.dedup_symbol_list_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::desugar::dedup_symbol_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12996:0-13004:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12950:0-12958:1 -/
 def analysis.desugar.dedup_symbol_list
   (graph : sail_plan_core.graph.PlanGraph)
   (names : Slice sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool) :
@@ -43700,7 +43700,7 @@ def analysis.desugar.dedup_symbol_list
   analysis.desugar.dedup_symbol_list_loop iter graph case_sensitive out
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_using_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1112:4-1211:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1066:4-1165:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_using_join
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -43861,7 +43861,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_using_join
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 1004:4-1109:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 958:4-1063:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_join
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44397,7 +44397,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_join
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::renamed_visible_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12775:4-12782:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12729:4-12736:5 -/
 @[rust_loop_body]
 def analysis.desugar.renamed_visible_scope_loop.body
   (new_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -44429,7 +44429,7 @@ def analysis.desugar.renamed_visible_scope_loop.body
       else ok (cont (iter1, columns, next_name))
 
 /-- [sail_plan_analyzer::analysis::desugar::renamed_visible_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12775:4-12782:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12729:4-12736:5 -/
 @[rust_loop]
 def analysis.desugar.renamed_visible_scope_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -44445,7 +44445,7 @@ def analysis.desugar.renamed_visible_scope_loop
     (iter, columns, next_name)
 
 /-- [sail_plan_analyzer::analysis::desugar::renamed_visible_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12772:0-12787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12726:0-12741:1 -/
 def analysis.desugar.renamed_visible_scope
   (input_scope : analysis.desugar.ScopeInfo)
   (new_names : Slice sail_plan_core.graph.id.SymbolId) :
@@ -44461,7 +44461,7 @@ def analysis.desugar.renamed_visible_scope
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_rename_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12758:4-12770:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12712:4-12724:1 -/
 @[rust_loop_body]
 def analysis.desugar.build_visible_rename_projection_items_loop.body
   (new_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -44515,7 +44515,7 @@ def analysis.desugar.build_visible_rename_projection_items_loop.body
       else ok (cont (iter1, graph, items, next_name))
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_rename_projection_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12758:4-12770:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12712:4-12724:1 -/
 @[rust_loop]
 def analysis.desugar.build_visible_rename_projection_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -44535,7 +44535,7 @@ def analysis.desugar.build_visible_rename_projection_items_loop
     (iter, graph, items, next_name)
 
 /-- [sail_plan_analyzer::analysis::desugar::build_visible_rename_projection_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12750:0-12770:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12704:0-12724:1 -/
 def analysis.desugar.build_visible_rename_projection_items
   (graph : sail_plan_core.graph.PlanGraph)
   (old_columns : Slice analysis.desugar.ScopedColumn)
@@ -44557,7 +44557,7 @@ def analysis.desugar.build_visible_rename_projection_items
     new_names origin items 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_qualifier]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 530:8-545:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 484:8-499:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.with_qualifier_loop.body
   (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -44589,7 +44589,7 @@ def analysis.desugar.ScopeInfo.with_qualifier_loop.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_qualifier]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 530:8-545:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 484:8-499:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.with_qualifier_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -44604,7 +44604,7 @@ def analysis.desugar.ScopeInfo.with_qualifier_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_qualifier]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 528:4-550:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 482:4-504:5 -/
 def analysis.desugar.ScopeInfo.with_qualifier
   (self : analysis.desugar.ScopeInfo)
   (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
@@ -44620,7 +44620,7 @@ def analysis.desugar.ScopeInfo.with_qualifier
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_subquery_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 967:4-1002:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 921:4-956:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.desugar_subquery_alias
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44706,7 +44706,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.desugar_subquery_alias
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::is_hidden_metadata_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 937:0-942:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 891:0-896:1 -/
 def analysis.desugar.is_hidden_metadata_key
   (graph : sail_plan_core.graph.PlanGraph)
   (key : sail_plan_core.graph.id.SymbolId) :
@@ -44720,7 +44720,7 @@ def analysis.desugar.is_hidden_metadata_key
     core.Str.Insts.CoreCmpPartialEqStr.eq s (toStr "__sail_hidden_metadata")
 
 /-- [sail_plan_analyzer::analysis::desugar::field_is_hidden_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 946:4-954:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 900:4-908:1 -/
 @[rust_loop_body]
 def analysis.desugar.field_is_hidden_metadata_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44742,7 +44742,7 @@ def analysis.desugar.field_is_hidden_metadata_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::field_is_hidden_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 946:4-954:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 900:4-908:1 -/
 @[rust_loop]
 def analysis.desugar.field_is_hidden_metadata_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44755,7 +44755,7 @@ def analysis.desugar.field_is_hidden_metadata_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::field_is_hidden_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 944:0-954:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 898:0-908:1 -/
 @[reducible]
 def analysis.desugar.field_is_hidden_metadata
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44765,7 +44765,7 @@ def analysis.desugar.field_is_hidden_metadata
   analysis.desugar.field_is_hidden_metadata_loop graph field 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_from_relation_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3949:4-3959:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3903:4-3913:5 -/
 @[rust_loop_body]
 def analysis.desugar.scope_from_relation_schema_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44798,7 +44798,7 @@ def analysis.desugar.scope_from_relation_schema_loop.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_from_relation_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3949:4-3959:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3903:4-3913:5 -/
 @[rust_loop]
 def analysis.desugar.scope_from_relation_schema_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -44813,7 +44813,7 @@ def analysis.desugar.scope_from_relation_schema_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_from_relation_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3944:0-3964:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 3898:0-3918:1 -/
 def analysis.desugar.scope_from_relation_schema
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema) :
@@ -44829,7 +44829,7 @@ def analysis.desugar.scope_from_relation_schema
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_from_deferred_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 956:0-964:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 910:0-918:1 -/
 def analysis.desugar.scope_from_deferred_schema
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.deferred.Deferred
@@ -44843,7 +44843,7 @@ def analysis.desugar.scope_from_deferred_schema
     analysis.desugar.scope_from_relation_schema graph schema1
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_plan_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 554:8-568:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 508:8-522:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.with_plan_id_loop.body
   (plan_id : Std.I64)
@@ -44881,7 +44881,7 @@ def analysis.desugar.ScopeInfo.with_plan_id_loop.body
     ok (cont (iter2, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_plan_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 554:8-568:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 508:8-522:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.with_plan_id_loop
   (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
@@ -44894,7 +44894,7 @@ def analysis.desugar.ScopeInfo.with_plan_id_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::with_plan_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 552:4-573:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 506:4-527:5 -/
 def analysis.desugar.ScopeInfo.with_plan_id
   (self : analysis.desugar.ScopeInfo) (plan_id : Std.I64) :
   RustM analysis.desugar.ScopeInfo
@@ -44909,7 +44909,7 @@ def analysis.desugar.ScopeInfo.with_plan_id
   ok { self with columns := columns1 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 477:8-487:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 431:8-441:9 -/
 @[rust_loop_body]
 def analysis.desugar.ScopeInfo.from_fields_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -44945,7 +44945,7 @@ def analysis.desugar.ScopeInfo.from_fields_loop.body
     ok (cont (iter1, columns1))
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 477:8-487:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 431:8-441:9 -/
 @[rust_loop]
 def analysis.desugar.ScopeInfo.from_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -44960,7 +44960,7 @@ def analysis.desugar.ScopeInfo.from_fields_loop
     (iter, columns)
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::ScopeInfo}::from_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 475:4-492:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 429:4-446:5 -/
 def analysis.desugar.ScopeInfo.from_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -44977,7 +44977,7 @@ def analysis.desugar.ScopeInfo.from_fields
   ok { columns := columns1, transparent_parent := core.option.Option.None }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 657:4-934:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 611:4-888:5 -/
 def analysis.desugar.DesugarPlanRelationRewriter.rewrite_relation
   (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -45870,7 +45870,7 @@ def analysis.desugar.DesugarPlanRelationRewriter.rewrite_relation
       ok (r1, self, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_relation_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12839:4-12845:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12793:4-12799:1 -/
 @[rust_loop_body]
 def analysis.desugar.contains_relation_id_loop.body
   (target : sail_plan_core.graph.id.RelationId)
@@ -45891,7 +45891,7 @@ def analysis.desugar.contains_relation_id_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_relation_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12839:4-12845:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12793:4-12799:1 -/
 @[rust_loop]
 def analysis.desugar.contains_relation_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -45903,7 +45903,7 @@ def analysis.desugar.contains_relation_id_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::desugar::contains_relation_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12838:0-12845:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12792:0-12799:1 -/
 def analysis.desugar.contains_relation_id
   (list : Slice sail_plan_core.graph.id.RelationId)
   (target : sail_plan_core.graph.id.RelationId) :
@@ -45915,7 +45915,7 @@ def analysis.desugar.contains_relation_id
   analysis.desugar.contains_relation_id_loop iter target
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopeInfo}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 461:9-461:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 415:9-415:14 -/
 @[reducible]
 impl_def analysis.desugar.ScopeInfo.Insts.CoreCloneClone : core.clone.Clone
   analysis.desugar.ScopeInfo := {
@@ -45925,7 +45925,7 @@ impl_def analysis.desugar.ScopeInfo.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{impl core::ops::function::FnOnce<(&'_0 core::option::Option<sail_plan_analyzer::analysis::desugar::ScopeInfo>,), core::option::Option<sail_plan_analyzer::analysis::desugar::ScopeInfo>> for sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 643:58-643:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 597:58-597:71 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.maybe_strip_root_hidden_columns.closure.Insts.CoreOpsFunctionFnOnceTupleShared0OptionScopeInfoOptionScopeInfo.call_once
   (c :
@@ -45937,7 +45937,7 @@ def
     analysis.desugar.ScopeInfo.Insts.CoreCloneClone tupled_args
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{impl core::ops::function::FnOnce<(&'_0 core::option::Option<sail_plan_analyzer::analysis::desugar::ScopeInfo>,), core::option::Option<sail_plan_analyzer::analysis::desugar::ScopeInfo>> for sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 643:58-643:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 597:58-597:71 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanRelationRewriter.maybe_strip_root_hidden_columns.closure.Insts.CoreOpsFunctionFnOnceTupleShared0OptionScopeInfoOptionScopeInfo
@@ -45950,7 +45950,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::maybe_strip_root_hidden_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 632:4-653:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 586:4-607:5 -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.maybe_strip_root_hidden_columns
   (self : analysis.desugar.DesugarPlanRelationRewriter)
@@ -46008,7 +46008,7 @@ def
   else ok (core.result.Result.Ok rewritten, self, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 610:4-628:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 564:4-582:5
     Visibility: public -/
 def
   analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -46088,7 +46088,7 @@ def
     ok (r1, self1, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 609:0-629:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 563:0-583:1 -/
 @[reducible]
 def
   analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -46098,286 +46098,32 @@ def
     analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 161:4-163:5 -/
-@[rust_loop_body]
-def analysis.desugar.combine_scopes_loop0.body
-  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (ControlFlow ((core.slice.iter.Iter analysis.desugar.ScopedColumn) ×
-    (alloc.vec.Vec analysis.desugar.ScopedColumn)) (alloc.vec.Vec
-    analysis.desugar.ScopedColumn))
+/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}::rewrite::{impl core::ops::function::FnOnce<(u32,), usize> for sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}::rewrite::{closure}<'_0, '_1, '_2>}::call_once]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 298:25-298:67 -/
+def
+  analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure.Insts.CoreOpsFunctionFnOnceTupleU32Usize.call_once
+  (c :
+  analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure)
+  (tupled_args : Std.U32) :
+  RustM Std.Usize
   := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done columns)
-  | core.option.Option.Some col =>
-    let sc ← analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone col
-    let columns1 ← alloc.vec.Vec.push columns sc
-    ok (cont (iter1, columns1))
+  let i ← c + tupled_args
+  ok (UScalar.cast .Usize i)
 
-/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 161:4-163:5 -/
-@[rust_loop]
-def analysis.desugar.combine_scopes_loop0
-  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
-  := do
-  loop
-    (fun (iter1, columns1) => analysis.desugar.combine_scopes_loop0.body iter1
-      columns1)
-    (iter, columns)
-
-/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 164:4-166:5 -/
-@[rust_loop_body]
-def analysis.desugar.combine_scopes_loop1.body
-  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (ControlFlow ((core.slice.iter.Iter analysis.desugar.ScopedColumn) ×
-    (alloc.vec.Vec analysis.desugar.ScopedColumn)) (alloc.vec.Vec
-    analysis.desugar.ScopedColumn))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done columns)
-  | core.option.Option.Some col =>
-    let sc ← analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone col
-    let columns1 ← alloc.vec.Vec.push columns sc
-    ok (cont (iter1, columns1))
-
-/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 164:4-166:5 -/
-@[rust_loop]
-def analysis.desugar.combine_scopes_loop1
-  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
-  := do
-  loop
-    (fun (iter1, columns1) => analysis.desugar.combine_scopes_loop1.body iter1
-      columns1)
-    (iter, columns)
-
-/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 159:0-171:1 -/
-def analysis.desugar.combine_scopes
-  (target : analysis.desugar.ScopeInfo) (source : analysis.desugar.ScopeInfo) :
-  RustM analysis.desugar.ScopeInfo
-  := do
-  let i ← alloc.vec.Vec.len target.columns
-  let i1 ← alloc.vec.Vec.len source.columns
-  let i2 ← i + i1
-  let columns ← alloc.vec.Vec.with_capacity analysis.desugar.ScopedColumn i2
-  let iter ←
-    alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      target.columns
-  let columns1 ← analysis.desugar.combine_scopes_loop0 iter columns
-  let iter1 ←
-    alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      source.columns
-  let columns2 ← analysis.desugar.combine_scopes_loop1 iter1 columns1
-  ok { columns := columns2, transparent_parent := core.option.Option.None }
-
-/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_relation_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 101:4-111:5 -/
-@[rust_loop_body]
-def analysis.desugar.scope_info_from_relation_schema_loop.body
-  (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.data_type.Attribute) × (alloc.vec.Vec
-    analysis.desugar.ScopedColumn)) (alloc.vec.Vec
-    analysis.desugar.ScopedColumn))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done columns)
-  | core.option.Option.Some attr =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
-    let v1 ← alloc.vec.Vec.new Std.I64
-    let columns1 ←
-      alloc.vec.Vec.push columns
-        ({
-           «name» := attr.field.name,
-           qualifier := v,
-           plan_ids := v1,
-           data_type := (core.option.Option.Some attr.field.data_type),
-           hidden_metadata := false,
-           hidden_using_key := false,
-           origin := core.option.Option.None
-         } : analysis.desugar.ScopedColumn)
-    ok (cont (iter1, columns1))
-
-/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_relation_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 101:4-111:5 -/
-@[rust_loop]
-def analysis.desugar.scope_info_from_relation_schema_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
-  (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
-  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
-  := do
-  loop
-    (fun (iter1, columns1) =>
-      analysis.desugar.scope_info_from_relation_schema_loop.body qualifier
-      iter1 columns1)
-    (iter, columns)
-
-/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_relation_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 96:0-116:1 -/
-def analysis.desugar.scope_info_from_relation_schema
-  (schema : sail_plan_core.graph.data_type.RelationSchema)
-  (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
-  RustM analysis.desugar.ScopeInfo
-  := do
-  let i ← alloc.vec.Vec.len schema.attributes
-  let columns ← alloc.vec.Vec.with_capacity analysis.desugar.ScopedColumn i
-  let iter ←
-    alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      schema.attributes
-  let columns1 ←
-    analysis.desugar.scope_info_from_relation_schema_loop iter qualifier
-      columns
-  ok { columns := columns1, transparent_parent := core.option.Option.None }
-
-/-- [sail_plan_analyzer::analysis::desugar::build_target_and_input_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 329:0-350:1 -/
-def analysis.desugar.build_target_and_input_scope
-  (graph : sail_plan_core.graph.PlanGraph)
-  (command_id : sail_plan_core.graph.id.CommandId)
-  (target_alias : core.option.Option sail_plan_core.graph.id.SymbolId)
-  (default_target : analysis.desugar.ScopeInfo)
-  (source_scope : core.option.Option analysis.desugar.ScopeInfo) :
-  RustM analysis.desugar.ScopeInfo
-  := do
-  let target_scope ←
-    match target_alias with
-    | core.option.Option.None =>
-      analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone default_target
-    | core.option.Option.Some «alias» =>
-      do
-      let o ←
-        sail_plan_core.graph.access.PlanGraph.command_expression_target_schema
-          graph command_id
-      match o with
-      | core.option.Option.None =>
-        analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone default_target
-      | core.option.Option.Some schema =>
-        let y ←
-          lift (Std.Array.to_slice (Array.make 1#usize [ «alias» ] : Array
-            sail_plan_core.graph.id.SymbolId 1#usize))
-        let ret ← alloc.slice.Slice.into_vec y
-        analysis.desugar.scope_info_from_relation_schema schema ret
-  match source_scope with
-  | core.option.Option.None => ok target_scope
-  | core.option.Option.Some src =>
-    analysis.desugar.combine_scopes target_scope src
-
-/-- [sail_plan_analyzer::analysis::desugar::set_unresolved_column_index]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 285:0-291:1 -/
-def analysis.desugar.set_unresolved_column_index
-  (graph : sail_plan_core.graph.PlanGraph)
-  (expr_id : sail_plan_core.graph.id.ExpressionId) (slot_idx : Std.Usize) :
-  RustM sail_plan_core.graph.PlanGraph
-  := do
-  let (o, expression_mut_back) ←
-    sail_plan_core.graph.access.PlanGraph.expression_mut graph expr_id
-  match o with
-  | core.option.Option.None => ok (expression_mut_back core.option.Option.None)
-  | core.option.Option.Some expr_mut =>
-    match expr_mut.kind with
-    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Column cr =>
-      match cr with
-      | sail_plan_core.graph.expression.ColumnReference.Unresolved u =>
-        ok (expression_mut_back (core.option.Option.Some
-          {
-            expr_mut
-              with
-              kind :=
-                (sail_plan_core.graph.expression.ExpressionKind.Column
-                  (sail_plan_core.graph.expression.ColumnReference.Unresolved
-                  { u with resolved_index := (core.option.Option.Some slot_idx)
-                  }))
-          }))
-      | sail_plan_core.graph.expression.ColumnReference.Resolved _ =>
-        ok (expression_mut_back o)
-      | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
-        ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
-      ok (expression_mut_back o)
-    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-      ok (expression_mut_back o)
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}::rewrite::{impl core::ops::function::FnOnce<(u32,), usize> for sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}::rewrite::{closure}<'_0, '_1, '_2>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 298:25-298:67 -/
+@[reducible]
+def
+  analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure.Insts.CoreOpsFunctionFnOnceTupleU32Usize
+  : core.ops.function.FnOnce
+  analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure
+  Std.U32 Std.Usize := {
+  call_once :=
+    analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure.Insts.CoreOpsFunctionFnOnceTupleU32Usize.call_once
+}
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_column]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 221:4-231:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 224:4-234:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_contains_visible_column_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46411,7 +46157,7 @@ def analysis.desugar.scope_contains_visible_column_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_column]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 221:4-231:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 224:4-234:1 -/
 @[rust_loop]
 def analysis.desugar.scope_contains_visible_column_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46426,7 +46172,7 @@ def analysis.desugar.scope_contains_visible_column_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_contains_visible_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 214:0-231:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 217:0-234:1 -/
 @[reducible]
 def analysis.desugar.scope_contains_visible_column
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46438,7 +46184,7 @@ def analysis.desugar.scope_contains_visible_column
     case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_column_index_in_scope]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 199:4-212:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 202:4-215:1 -/
 @[rust_loop_body]
 def analysis.desugar.find_unique_column_index_in_scope_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46480,7 +46226,7 @@ def analysis.desugar.find_unique_column_index_in_scope_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_column_index_in_scope]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 199:4-212:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 202:4-215:1 -/
 @[rust_loop]
 def analysis.desugar.find_unique_column_index_in_scope_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46496,7 +46242,7 @@ def analysis.desugar.find_unique_column_index_in_scope_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::find_unique_column_index_in_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 191:0-212:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 194:0-215:1 -/
 @[reducible]
 def analysis.desugar.find_unique_column_index_in_scope
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -46507,223 +46253,274 @@ def analysis.desugar.find_unique_column_index_in_scope
   analysis.desugar.find_unique_column_index_in_scope_loop symbols scope
     «name» case_sensitive core.option.Option.None 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::inspect_spark_connect_merge_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 233:0-283:1 -/
-def analysis.desugar.inspect_spark_connect_merge_expr
+/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}::rewrite]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 264:4-314:5
+    Visibility: public -/
+def
+  analysis.desugar.MergeUnqualifiedDisambiguator.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+  (self : analysis.desugar.MergeUnqualifiedDisambiguator)
   (graph : sail_plan_core.graph.PlanGraph)
-  (expr_id : sail_plan_core.graph.id.ExpressionId)
-  (target_scope : analysis.desugar.ScopeInfo)
-  (source_scope : analysis.desugar.ScopeInfo) (target_len : Std.U32)
-  (case_sensitive : Bool)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
-  RustM ((core.option.Option Std.Usize) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId))
+  (id : sail_plan_core.graph.id.ExpressionId)
+  (expression : sail_plan_core.graph.expression.Expression)
+  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) ×
+    analysis.desugar.MergeUnqualifiedDisambiguator ×
+    sail_plan_core.graph.PlanGraph)
   := do
-  let o ← sail_plan_core.graph.access.PlanGraph.expression graph expr_id
-  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val.kind with
-    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Column cr =>
-      match cr with
-      | sail_plan_core.graph.expression.ColumnReference.Unresolved u =>
-        let b ← alloc.vec.Vec.is_empty u.qualifier
-        if b
+  match expression.kind with
+  | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Column cr =>
+    match cr with
+    | sail_plan_core.graph.expression.ColumnReference.Unresolved u =>
+      let b ← alloc.vec.Vec.is_empty u.qualifier
+      if b
+      then
+        let b1 ← core.option.Option.is_none u.plan_id
+        if b1
         then
-          let b1 ← core.option.Option.is_none u.plan_id
-          if b1
+          if u.is_metadata_column
           then
-            if u.is_metadata_column
+            let (r, graph1) ←
+              sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+                graph expression.kind mapped expression.origin
+            ok (r, self, graph1)
+          else
+            let b2 ← core.option.Option.is_none u.resolved_index
+            if b2
             then
-              let stack1 ←
-                sail_plan_core.graph.expression.Expression.push_children val
-                  stack
-              ok (core.option.Option.None, stack1)
-            else
-              let b2 ← core.option.Option.is_none u.resolved_index
-              if b2
-              then
-                let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-                let o1 ←
-                  analysis.desugar.find_unique_column_index_in_scope st
-                    target_scope u.name case_sensitive
-                match o1 with
+              let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+              let o ←
+                analysis.desugar.find_unique_column_index_in_scope st
+                  self.target_scope u.name self.case_sensitive
+              let slot_opt ←
+                match o with
                 | core.option.Option.None =>
+                  do
                   let b3 ←
                     analysis.desugar.scope_contains_visible_column st
-                      target_scope u.name case_sensitive
+                      self.target_scope u.name self.case_sensitive
                   if b3
-                  then ok (core.option.Option.None, stack)
+                  then ok core.option.Option.None
                   else
-                    let o2 ←
+                    let o1 ←
                       analysis.desugar.find_unique_column_index_in_scope st
-                        source_scope u.name case_sensitive
-                    match o2 with
-                    | core.option.Option.None =>
-                      ok (core.option.Option.None, stack)
-                    | core.option.Option.Some s_idx =>
-                      let i ← target_len + s_idx
-                      let i1 ← lift (UScalar.cast .Usize i)
-                      ok (core.option.Option.Some i1, stack)
+                        self.source_scope u.name self.case_sensitive
+                    core.option.Option.map
+                      analysis.desugar.ExpressionRewriterMergeUnqualifiedDisambiguator.rewrite.closure.Insts.CoreOpsFunctionFnOnceTupleU32Usize
+                      o1 self.target_len
                 | core.option.Option.Some t_idx =>
+                  do
                   let i ← lift (UScalar.cast .Usize t_idx)
-                  ok (core.option.Option.Some i, stack)
-              else
-                let stack1 ←
-                  sail_plan_core.graph.expression.Expression.push_children val
-                    stack
-                ok (core.option.Option.None, stack1)
-          else
-            let stack1 ←
-              sail_plan_core.graph.expression.Expression.push_children val
-                stack
-            ok (core.option.Option.None, stack1)
+                  ok (core.option.Option.Some i)
+              match slot_opt with
+              | core.option.Option.None =>
+                ok (core.result.Result.Ok id, self, graph)
+              | core.option.Option.Some _ =>
+                let e ←
+                  sail_plan_core.graph.expression.Expression.new
+                    (sail_plan_core.graph.expression.ExpressionKind.Column
+                    (sail_plan_core.graph.expression.ColumnReference.Unresolved
+                    { u with resolved_index := slot_opt })) expression.origin
+                let (r, graph1) ←
+                  sail_plan_core.graph.builder.PlanGraph.add_expression graph e
+                ok (r, self, graph1)
+            else
+              let (r, graph1) ←
+                sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+                  graph expression.kind mapped expression.origin
+              ok (r, self, graph1)
         else
-          let stack1 ←
-            sail_plan_core.graph.expression.Expression.push_children val stack
-          ok (core.option.Option.None, stack1)
-      | sail_plan_core.graph.expression.ColumnReference.Resolved _ =>
-        let stack1 ←
-          sail_plan_core.graph.expression.Expression.push_children val stack
-        ok (core.option.Option.None, stack1)
-      | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
-        let stack1 ←
-          sail_plan_core.graph.expression.Expression.push_children val stack
-        ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-      ok (core.option.Option.None, stack)
-    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-      let stack1 ←
-        sail_plan_core.graph.expression.Expression.push_children val stack
-      ok (core.option.Option.None, stack1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let o1 ←
-      core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-        Std.Usize residual
-    ok (o1, stack)
+          let (r, graph1) ←
+            sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+              graph expression.kind mapped expression.origin
+          ok (r, self, graph1)
+      else
+        let (r, graph1) ←
+          sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+            graph expression.kind mapped expression.origin
+        ok (r, self, graph1)
+    | sail_plan_core.graph.expression.ColumnReference.Resolved _ =>
+      let (r, graph1) ←
+        sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+          graph expression.kind mapped expression.origin
+      ok (r, self, graph1)
+    | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
+      let (r, graph1) ←
+        sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+          graph expression.kind mapped expression.origin
+      ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+    ok (core.result.Result.Ok id, self, graph)
+  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+        mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+    let (r, graph1) ←
+      sail_plan_analyzer.analysis.helpers.rebuild_expression_with_mapped_children
+        graph expression.kind mapped expression.origin
+    ok (r, self, graph1)
+
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::MergeUnqualifiedDisambiguator<'_0>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 263:0-315:1 -/
+@[reducible]
+def
+  analysis.desugar.MergeUnqualifiedDisambiguator.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  : sail_plan_core.rewrite.expression.ExpressionRewriter
+  analysis.desugar.MergeUnqualifiedDisambiguator := {
+  rewrite :=
+    analysis.desugar.MergeUnqualifiedDisambiguator.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
+}
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_any_plan_ids]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 182:4-189:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 185:4-192:1 -/
 @[rust_loop_body]
 def analysis.desugar.scope_has_any_plan_ids_loop.body
   (scope : analysis.desugar.ScopeInfo) (i : Std.Usize) :
@@ -46744,7 +46541,7 @@ def analysis.desugar.scope_has_any_plan_ids_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_any_plan_ids]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 182:4-189:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 185:4-192:1 -/
 @[rust_loop]
 def analysis.desugar.scope_has_any_plan_ids_loop
   (scope : analysis.desugar.ScopeInfo) (i : Std.Usize) : RustM Bool := do
@@ -46753,160 +46550,456 @@ def analysis.desugar.scope_has_any_plan_ids_loop
     i
 
 /-- [sail_plan_analyzer::analysis::desugar::scope_has_any_plan_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 180:0-189:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 183:0-192:1 -/
 @[reducible]
 def analysis.desugar.scope_has_any_plan_ids
   (scope : analysis.desugar.ScopeInfo) : RustM Bool := do
   analysis.desugar.scope_has_any_plan_ids_loop scope 0#usize
 
-/-- [sail_plan_analyzer::analysis::desugar::disambiguate_spark_connect_merge_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 310:4-326:5 -/
-@[rust_loop_body]
-def analysis.desugar.disambiguate_spark_connect_merge_columns_loop.body
-  (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
-  (o : core.option.Option sail_plan_core.graph.id.RelationId)
-  (source_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool)
-  (target_len : Std.U32)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (graph : sail_plan_core.graph.PlanGraph) (visited : alloc.vec.Vec Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec Bool))
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (o1, stack1) ← alloc.vec.Vec.pop stack
-  match o1 with
-  | core.option.Option.None => ok (done graph)
-  | core.option.Option.Some expr_id =>
-    let idx ← lift (UScalar.cast .Usize expr_id)
-    let i ← alloc.vec.Vec.len visited
-    if idx < i
-    then
-      let b ←
-        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
-      if b
-      then ok (cont (stack1, graph, visited))
-      else
-        let (_, index_mut_back) ←
-          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
-            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
-        let (o2, stack2) ←
-          analysis.desugar.inspect_spark_connect_merge_expr graph expr_id
-            { columns := v, transparent_parent := o } source_scope target_len
-            case_sensitive stack1
-        match o2 with
-        | core.option.Option.None =>
-          let visited1 := index_mut_back true
-          ok (cont (stack2, graph, visited1))
-        | core.option.Option.Some slot_idx =>
-          let graph1 ←
-            analysis.desugar.set_unresolved_column_index graph expr_id slot_idx
-          let visited1 := index_mut_back true
-          ok (cont (stack2, graph1, visited1))
-    else ok (cont (stack1, graph, visited))
-
-/-- [sail_plan_analyzer::analysis::desugar::disambiguate_spark_connect_merge_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 310:4-326:5 -/
-@[rust_loop]
-def analysis.desugar.disambiguate_spark_connect_merge_columns_loop
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (v : alloc.vec.Vec analysis.desugar.ScopedColumn)
-  (o : core.option.Option sail_plan_core.graph.id.RelationId)
-  (source_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool)
-  (visited : alloc.vec.Vec Bool) (target_len : Std.U32) :
-  RustM sail_plan_core.graph.PlanGraph
-  := do
-  loop
-    (fun (stack1, graph1, visited1) =>
-      analysis.desugar.disambiguate_spark_connect_merge_columns_loop.body v o
-      source_scope case_sensitive target_len stack1 graph1 visited1)
-    (stack, graph, visited)
-
-/-- [sail_plan_analyzer::analysis::desugar::disambiguate_spark_connect_merge_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 293:0-327:1 -/
-def analysis.desugar.disambiguate_spark_connect_merge_columns
+/-- [sail_plan_analyzer::analysis::desugar::disambiguate_spark_connect_merge_columns_functional]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 236:0-254:1 -/
+def analysis.desugar.disambiguate_spark_connect_merge_columns_functional
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
   (target_scope : analysis.desugar.ScopeInfo)
-  (source_scope_opt : core.option.Option analysis.desugar.ScopeInfo)
-  (case_sensitive : Bool) :
-  RustM sail_plan_core.graph.PlanGraph
+  (source_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  match source_scope_opt with
-  | core.option.Option.None => ok graph
-  | core.option.Option.Some source_scope =>
-    let b ← analysis.desugar.scope_has_any_plan_ids target_scope
-    if b
-    then ok graph
-    else
-      let b1 ← analysis.desugar.scope_has_any_plan_ids source_scope
-      if b1
-      then
-        let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
-        let expr_count ← core.slice.Slice.len s
-        let visited ←
-          alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false expr_count
-        let y ←
-          lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
-            sail_plan_core.graph.id.ExpressionId 1#usize))
-        let ret ← alloc.slice.Slice.into_vec y
-        let i ← alloc.vec.Vec.len target_scope.columns
-        let target_len ← lift (UScalar.cast .U32 i)
-        analysis.desugar.disambiguate_spark_connect_merge_columns_loop ret
-          graph target_scope.columns target_scope.transparent_parent
-          source_scope case_sensitive visited target_len
-      else ok graph
+  let b ← analysis.desugar.scope_has_any_plan_ids target_scope
+  if b
+  then ok (core.result.Result.Ok root, graph)
+  else
+    let b1 ← analysis.desugar.scope_has_any_plan_ids source_scope
+    if b1
+    then
+      let i ← alloc.vec.Vec.len target_scope.columns
+      let target_len ← lift (UScalar.cast .U32 i)
+      let (r, graph1, _) ←
+        sail_plan_core.rewrite.expression.rewrite_expression
+          analysis.desugar.MergeUnqualifiedDisambiguator.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+          graph root false
+          { target_scope, source_scope, target_len, case_sensitive }
+      ok (r, graph1)
+    else ok (core.result.Result.Ok root, graph)
+
+/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 167:4-169:5 -/
+@[rust_loop_body]
+def analysis.desugar.combine_scopes_loop0.body
+  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
+  RustM (ControlFlow ((core.slice.iter.Iter analysis.desugar.ScopedColumn) ×
+    (alloc.vec.Vec analysis.desugar.ScopedColumn)) (alloc.vec.Vec
+    analysis.desugar.ScopedColumn))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done columns)
+  | core.option.Option.Some col =>
+    let sc ← analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone col
+    let columns1 ← alloc.vec.Vec.push columns sc
+    ok (cont (iter1, columns1))
+
+/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 167:4-169:5 -/
+@[rust_loop]
+def analysis.desugar.combine_scopes_loop0
+  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
+  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
+  := do
+  loop
+    (fun (iter1, columns1) => analysis.desugar.combine_scopes_loop0.body iter1
+      columns1)
+    (iter, columns)
+
+/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop body 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 170:4-172:5 -/
+@[rust_loop_body]
+def analysis.desugar.combine_scopes_loop1.body
+  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
+  RustM (ControlFlow ((core.slice.iter.Iter analysis.desugar.ScopedColumn) ×
+    (alloc.vec.Vec analysis.desugar.ScopedColumn)) (alloc.vec.Vec
+    analysis.desugar.ScopedColumn))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done columns)
+  | core.option.Option.Some col =>
+    let sc ← analysis.desugar.ScopedColumn.Insts.CoreCloneClone.clone col
+    let columns1 ← alloc.vec.Vec.push columns sc
+    ok (cont (iter1, columns1))
+
+/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]: loop 1:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 170:4-172:5 -/
+@[rust_loop]
+def analysis.desugar.combine_scopes_loop1
+  (iter : core.slice.iter.Iter analysis.desugar.ScopedColumn)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) :
+  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
+  := do
+  loop
+    (fun (iter1, columns1) => analysis.desugar.combine_scopes_loop1.body iter1
+      columns1)
+    (iter, columns)
+
+/-- [sail_plan_analyzer::analysis::desugar::combine_scopes]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 165:0-177:1 -/
+def analysis.desugar.combine_scopes
+  (target : analysis.desugar.ScopeInfo) (source : analysis.desugar.ScopeInfo) :
+  RustM analysis.desugar.ScopeInfo
+  := do
+  let i ← alloc.vec.Vec.len target.columns
+  let i1 ← alloc.vec.Vec.len source.columns
+  let i2 ← i + i1
+  let columns ← alloc.vec.Vec.with_capacity analysis.desugar.ScopedColumn i2
+  let iter ←
+    alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      target.columns
+  let columns1 ← analysis.desugar.combine_scopes_loop0 iter columns
+  let iter1 ←
+    alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      source.columns
+  let columns2 ← analysis.desugar.combine_scopes_loop1 iter1 columns1
+  ok { columns := columns2, transparent_parent := core.option.Option.None }
+
+/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_schema_binding]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 105:4-117:5 -/
+@[rust_loop_body]
+def analysis.desugar.scope_info_from_schema_binding_loop.body
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
+  (plan_ids : alloc.vec.Vec Std.I64)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec analysis.desugar.ScopedColumn) ×
+    Std.Usize) (alloc.vec.Vec analysis.desugar.ScopedColumn))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let attr ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.data_type.Attribute) v i
+    let v1 ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone qualifier
+    let v2 ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone core.I64.Insts.CoreCloneClone
+        plan_ids
+    let columns1 ←
+      alloc.vec.Vec.push columns
+        ({
+           «name» := attr.field.name,
+           qualifier := v1,
+           plan_ids := v2,
+           data_type := (core.option.Option.Some attr.field.data_type),
+           hidden_metadata := false,
+           hidden_using_key := false,
+           origin := core.option.Option.None
+         } : analysis.desugar.ScopedColumn)
+    let i2 ← i + 1#usize
+    ok (cont (columns1, i2))
+  else ok (done columns)
+
+/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_schema_binding]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 105:4-117:5 -/
+@[rust_loop]
+def analysis.desugar.scope_info_from_schema_binding_loop
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
+  (plan_ids : alloc.vec.Vec Std.I64)
+  (columns : alloc.vec.Vec analysis.desugar.ScopedColumn) (i : Std.Usize) :
+  RustM (alloc.vec.Vec analysis.desugar.ScopedColumn)
+  := do
+  loop
+    (fun (columns1, i1) =>
+      analysis.desugar.scope_info_from_schema_binding_loop.body v qualifier
+      plan_ids columns1 i1)
+    (columns, i)
+
+/-- [sail_plan_analyzer::analysis::desugar::scope_info_from_schema_binding]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 91:0-122:1 -/
+def analysis.desugar.scope_info_from_schema_binding
+  (binding : sail_plan_core.graph.command.scope.SchemaBinding)
+  (alias_override : core.option.Option sail_plan_core.graph.id.SymbolId) :
+  RustM analysis.desugar.ScopeInfo
+  := do
+  let o ← core.option.Option.or alias_override binding.qualifier
+  let qualifier ←
+    match o with
+    | core.option.Option.None =>
+      alloc.vec.Vec.new sail_plan_core.graph.id.SymbolId
+    | core.option.Option.Some q =>
+      do
+      let y ←
+        lift (Std.Array.to_slice (Array.make 1#usize [ q ] : Array
+          sail_plan_core.graph.id.SymbolId 1#usize))
+      alloc.slice.Slice.into_vec y
+  let plan_ids ←
+    match binding.plan_id with
+    | core.option.Option.None => alloc.vec.Vec.new Std.I64
+    | core.option.Option.Some pid =>
+      do
+      let y ←
+        lift (Std.Array.to_slice (Array.make 1#usize [ pid ] : Array Std.I64
+          1#usize))
+      alloc.slice.Slice.into_vec y
+  let i ← alloc.vec.Vec.len binding.schema.attributes
+  let columns ← alloc.vec.Vec.with_capacity analysis.desugar.ScopedColumn i
+  let columns1 ←
+    analysis.desugar.scope_info_from_schema_binding_loop
+      binding.schema.attributes qualifier plan_ids columns 0#usize
+  ok { columns := columns1, transparent_parent := core.option.Option.None }
+
+/-- [sail_plan_analyzer::analysis::desugar::resolve_scope_input_info]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 124:0-147:1 -/
+def analysis.desugar.resolve_scope_input_info
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
+  (command_id : sail_plan_core.graph.id.CommandId)
+  (input : sail_plan_core.graph.command.scope.ScopeInput) :
+  RustM (core.result.Result analysis.desugar.ScopeInfo
+    sail_plan_core.error.PlanError)
+  := do
+  match input with
+  | sail_plan_core.graph.command.scope.ScopeInput.Relation rel_id =>
+    let o ← sail_plan_core.graph.origin.Origin.none
+    let r ← analysis.desugar.require_scope scopes rel_id o
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let si ← analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone val
+      ok (core.result.Result.Ok si)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        analysis.desugar.ScopeInfo (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  | sail_plan_core.graph.command.scope.ScopeInput.Schema index «alias» =>
+    let o ←
+      sail_plan_core.graph.access.PlanGraph.command_schema_binding graph
+        command_id index
+    match o with
+    | core.option.Option.None =>
+      let o1 ←
+        sail_plan_analyzer.analysis.command.scope.command_primary_input graph
+          command_id
+      match o1 with
+      | core.option.Option.None =>
+        let v ← alloc.vec.Vec.new analysis.desugar.ScopedColumn
+        ok (core.result.Result.Ok
+          { columns := v, transparent_parent := core.option.Option.None })
+      | core.option.Option.Some primary =>
+        let o2 ← sail_plan_core.graph.origin.Origin.none
+        let r ← analysis.desugar.require_scope scopes primary o2
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let si ← analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone val
+          ok (core.result.Result.Ok si)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            analysis.desugar.ScopeInfo (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+    | core.option.Option.Some binding =>
+      let si ←
+        analysis.desugar.scope_info_from_schema_binding binding «alias»
+      ok (core.result.Result.Ok si)
+
+/-- [sail_plan_analyzer::analysis::desugar::append_remaining_scopes]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 157:4-163:1 -/
+@[rust_loop_body]
+def analysis.desugar.append_remaining_scopes_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
+  (command_id : sail_plan_core.graph.id.CommandId)
+  (inputs : Slice sail_plan_core.graph.command.scope.ScopeInput)
+  (combined : analysis.desugar.ScopeInfo) (i : Std.Usize) :
+  RustM (ControlFlow (analysis.desugar.ScopeInfo × Std.Usize)
+    (core.result.Result analysis.desugar.ScopeInfo
+    sail_plan_core.error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len inputs
+  if i < i1
+  then
+    let si ← Slice.index_usize inputs i
+    let r ←
+      analysis.desugar.resolve_scope_input_info graph scopes command_id si
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let combined1 ← analysis.desugar.combine_scopes combined val
+      let i2 ← i + 1#usize
+      ok (cont (combined1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          analysis.desugar.ScopeInfo (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok combined))
+
+/-- [sail_plan_analyzer::analysis::desugar::append_remaining_scopes]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 157:4-163:1 -/
+@[rust_loop]
+def analysis.desugar.append_remaining_scopes_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
+  (command_id : sail_plan_core.graph.id.CommandId)
+  (inputs : Slice sail_plan_core.graph.command.scope.ScopeInput)
+  (combined : analysis.desugar.ScopeInfo) (i : Std.Usize) :
+  RustM (core.result.Result analysis.desugar.ScopeInfo
+    sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (combined1, i1) => analysis.desugar.append_remaining_scopes_loop.body
+      graph scopes command_id inputs combined1 i1)
+    (combined, i)
+
+/-- [sail_plan_analyzer::analysis::desugar::append_remaining_scopes]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 149:0-163:1 -/
+@[reducible]
+def analysis.desugar.append_remaining_scopes
+  (graph : sail_plan_core.graph.PlanGraph)
+  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
+  (command_id : sail_plan_core.graph.id.CommandId)
+  (inputs : Slice sail_plan_core.graph.command.scope.ScopeInput)
+  (combined : analysis.desugar.ScopeInfo) :
+  RustM (core.result.Result analysis.desugar.ScopeInfo
+    sail_plan_core.error.PlanError)
+  := do
+  analysis.desugar.append_remaining_scopes_loop graph scopes command_id inputs
+    combined 2#usize
 
 /-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarCommandExprRewriter<'_0>}::rewrite_for_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 353:4-407:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 318:4-361:5 -/
 def analysis.desugar.DesugarCommandExprRewriter.rewrite_for_scope
   (self : analysis.desugar.DesugarCommandExprRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId)
   (expr : sail_plan_core.graph.id.ExpressionId)
-  (scope : sail_plan_core.graph.command.CommandExprScope) :
+  (scope : sail_plan_core.graph.command.scope.ExpressionScope) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  match scope with
-  | sail_plan_core.graph.command.CommandExprScope.Scalar =>
+  let scopes ← alloc.vec.Vec.as_slice self.rel_rewriter.scopes
+  let b ← alloc.vec.Vec.is_empty scope.inputs
+  if b
+  then
     let v ← alloc.vec.Vec.new analysis.desugar.ScopedColumn
     analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
       self.rel_rewriter graph expr
       { columns := v, transparent_parent := core.option.Option.None }
-  | sail_plan_core.graph.command.CommandExprScope.Dml dml_scope =>
-    match dml_scope with
-    | sail_plan_core.graph.command.DmlExprScope.Target =>
-      analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-        self.rel_rewriter graph expr self.target_scope
-    | sail_plan_core.graph.command.DmlExprScope.Source =>
-      match self.source_scope with
-      | core.option.Option.None =>
+  else
+    let i ← alloc.vec.Vec.len scope.inputs
+    if i = 1#usize
+    then
+      let si ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.command.scope.ScopeInput) scope.inputs 0#usize
+      let r ←
+        analysis.desugar.resolve_scope_input_info graph scopes command_id si
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
         analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-          self.rel_rewriter graph expr self.target_scope
-      | core.option.Option.Some src =>
-        analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-          self.rel_rewriter graph expr src
-    | sail_plan_core.graph.command.DmlExprScope.TargetAndSource =>
-      let graph1 ←
-        analysis.desugar.disambiguate_spark_connect_merge_columns graph expr
-          self.target_scope self.source_scope self.rel_rewriter.case_sensitive
-      analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-        self.rel_rewriter graph1 expr self.combined_scope
-  | sail_plan_core.graph.command.CommandExprScope.TargetTable =>
-    analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-      self.rel_rewriter graph expr self.target_scope
-  | sail_plan_core.graph.command.CommandExprScope.TargetAndInput target_alias
-    =>
-    let combined ←
-      analysis.desugar.build_target_and_input_scope graph command_id
-        target_alias self.target_scope self.source_scope
-    analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
-      self.rel_rewriter graph expr combined
+          self.rel_rewriter graph expr val
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, graph)
+    else
+      let si ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          sail_plan_core.graph.command.scope.ScopeInput) scope.inputs 0#usize
+      let r ←
+        analysis.desugar.resolve_scope_input_info graph scopes command_id si
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let si1 ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            sail_plan_core.graph.command.scope.ScopeInput) scope.inputs 1#usize
+        let r1 ←
+          analysis.desugar.resolve_scope_input_info graph scopes command_id si1
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          if i = 2#usize
+          then
+            let (r2, graph1) ←
+              analysis.desugar.disambiguate_spark_connect_merge_columns_functional
+                graph expr val val1 self.rel_rewriter.case_sensitive
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let s ← alloc.vec.Vec.as_slice scope.inputs
+              let si2 ← analysis.desugar.combine_scopes val val1
+              let r3 ←
+                analysis.desugar.append_remaining_scopes graph1 scopes
+                  command_id s si2
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
+                  self.rel_rewriter graph1 val2 val3
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.ExpressionId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r4, graph1)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r3, graph1)
+          else
+            let s ← alloc.vec.Vec.as_slice scope.inputs
+            let si2 ← analysis.desugar.combine_scopes val val1
+            let r2 ←
+              analysis.desugar.append_remaining_scopes graph scopes command_id
+                s si2
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
+                self.rel_rewriter graph expr val2
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r3, graph)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::CommandExprRewriter for sail_plan_analyzer::analysis::desugar::DesugarCommandExprRewriter<'_0>}::rewrite_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 411:4-420:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 365:4-374:5
     Visibility: public -/
 def
   analysis.desugar.DesugarCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter.rewrite_expr
@@ -46914,8 +47007,8 @@ def
   (graph : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId)
   (expr : sail_plan_core.graph.id.ExpressionId)
-  (scope : sail_plan_core.graph.command.CommandExprScope)
-  (_allow_default : Bool) :
+  (scope : sail_plan_core.graph.command.scope.ExpressionScope)
+  (_context : sail_plan_core.graph.command.scope.ExpressionUseContext) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
     analysis.desugar.DesugarCommandExprRewriter ×
@@ -46927,7 +47020,7 @@ def
   ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::CommandExprRewriter for sail_plan_analyzer::analysis::desugar::DesugarCommandExprRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 410:0-421:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 364:0-375:1 -/
 @[reducible]
 def
   analysis.desugar.DesugarCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
@@ -46937,108 +47030,8 @@ def
     analysis.desugar.DesugarCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter.rewrite_expr
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::build_command_desugar_scopes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 118:0-157:1 -/
-def analysis.desugar.build_command_desugar_scopes
-  (graph : sail_plan_core.graph.PlanGraph)
-  (rewriter : analysis.desugar.DesugarPlanRelationRewriter)
-  (cmd_id : sail_plan_core.graph.id.CommandId) :
-  RustM (core.result.Result (analysis.desugar.ScopeInfo × (core.option.Option
-    analysis.desugar.ScopeInfo) × analysis.desugar.ScopeInfo)
-    sail_plan_core.error.PlanError)
-  := do
-  let o ← sail_plan_analyzer.analysis.dml.command_dml_relations graph cmd_id
-  match o with
-  | core.option.Option.None =>
-    let o1 ←
-      sail_plan_analyzer.analysis.dml.command_primary_input graph cmd_id
-    match o1 with
-    | core.option.Option.None =>
-      let o2 ←
-        sail_plan_core.graph.access.PlanGraph.command_expression_target_schema
-          graph cmd_id
-      let target_scope ←
-        match o2 with
-        | core.option.Option.None =>
-          do
-          let v ← alloc.vec.Vec.new analysis.desugar.ScopedColumn
-          ok ({ columns := v, transparent_parent := core.option.Option.None } :
-            analysis.desugar.ScopeInfo)
-        | core.option.Option.Some target_schema =>
-          do
-          let v ← alloc.vec.Vec.new sail_plan_core.graph.id.SymbolId
-          analysis.desugar.scope_info_from_relation_schema target_schema v
-      let combined_scope ←
-        analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone target_scope
-      ok (core.result.Result.Ok (target_scope, core.option.Option.None,
-        combined_scope))
-    | core.option.Option.Some inp =>
-      let s ← alloc.vec.Vec.as_slice rewriter.scopes
-      let o2 ← sail_plan_core.graph.origin.Origin.none
-      let r ← analysis.desugar.require_scope s inp o2
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let s1 ← analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone val
-        let o3 ←
-          sail_plan_core.graph.access.PlanGraph.command_expression_target_schema
-            graph cmd_id
-        let target_scope ←
-          match o3 with
-          | core.option.Option.None =>
-            analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone s1
-          | core.option.Option.Some target_schema =>
-            do
-            let v ← alloc.vec.Vec.new sail_plan_core.graph.id.SymbolId
-            analysis.desugar.scope_info_from_relation_schema target_schema v
-        let combined_scope ← analysis.desugar.combine_scopes target_scope s1
-        ok (core.result.Result.Ok (target_scope, core.option.Option.Some s1,
-          combined_scope))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (analysis.desugar.ScopeInfo × (core.option.Option
-          analysis.desugar.ScopeInfo) × analysis.desugar.ScopeInfo)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-  | core.option.Option.Some p =>
-    let (orig_target, orig_source) := p
-    let s ← alloc.vec.Vec.as_slice rewriter.scopes
-    let o1 ← sail_plan_core.graph.origin.Origin.none
-    let r ← analysis.desugar.require_scope s orig_target o1
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let target_scope ←
-        analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone val
-      match orig_source with
-      | core.option.Option.None =>
-        let combined_scope ←
-          analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone target_scope
-        ok (core.result.Result.Ok (target_scope, core.option.Option.None,
-          combined_scope))
-      | core.option.Option.Some src =>
-        let r1 ← analysis.desugar.require_scope s src o1
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let src1 ←
-            analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone val1
-          let combined_scope ←
-            analysis.desugar.combine_scopes target_scope src1
-          ok (core.result.Result.Ok (target_scope, core.option.Option.Some
-            src1, combined_scope))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (analysis.desugar.ScopeInfo × (core.option.Option
-            analysis.desugar.ScopeInfo) × analysis.desugar.ScopeInfo)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (analysis.desugar.ScopeInfo × (core.option.Option
-        analysis.desugar.ScopeInfo) × analysis.desugar.ScopeInfo)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-
 /-- [sail_plan_analyzer::analysis::desugar::desugar_commands]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 80:4-94:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 80:4-89:1 -/
 @[rust_loop_body]
 def analysis.desugar.desugar_commands_loop.body
   (rewriter : analysis.desugar.DesugarPlanRelationRewriter)
@@ -47052,43 +47045,25 @@ def analysis.desugar.desugar_commands_loop.body
   if i < i1
   then
     let cmd_id ← Slice.index_usize cmd_ids i
-    let r ←
-      analysis.desugar.build_command_desugar_scopes graph rewriter cmd_id
+    let (r, graph1, _) ←
+      sail_plan_analyzer.analysis.command.rewrite_command_expressions
+        analysis.desugar.DesugarCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
+        graph cmd_id { rel_rewriter := rewriter }
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (target_scope, source_scope, combined_scope) := val
-      let (r1, graph1, _) ←
-        sail_plan_analyzer.analysis.dml.rewrite_command_expressions
-          analysis.desugar.DesugarCommandExprRewriter.Insts.Sail_plan_coreRewriteCommandExprRewriter
-          graph cmd_id
-          {
-            rel_rewriter := rewriter,
-            target_scope,
-            source_scope,
-            combined_scope
-          }
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue _ =>
-        let i2 ← i + 1#usize
-        ok (cont (graph1, i2))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-            residual
-        ok (done (r2, graph1))
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i2 ← i + 1#usize
+      ok (cont (graph1, i2))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
           residual
-      ok (done (r1, graph))
+      ok (done (r1, graph1))
   else ok (done (core.result.Result.Ok (), graph))
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_commands]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 80:4-94:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 80:4-89:1 -/
 @[rust_loop]
 def analysis.desugar.desugar_commands_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -47103,7 +47078,7 @@ def analysis.desugar.desugar_commands_loop
     (graph, i)
 
 /-- [sail_plan_analyzer::analysis::desugar::desugar_commands]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 74:0-94:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 74:0-89:1 -/
 @[reducible]
 def analysis.desugar.desugar_commands
   (graph : sail_plan_core.graph.PlanGraph)
@@ -47132,7 +47107,7 @@ def analysis.desugar.DesugarPlan.run
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let cmd_ids ←
-      sail_plan_analyzer.analysis.dml.reachable_commands_with_expressions
+      sail_plan_analyzer.analysis.command.reachable_commands_with_expressions
         graph1
     let pc ← sail_plan_core.graph.access.PlanGraph.context graph1
     let v ←
@@ -47254,7 +47229,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleProvidesMDesugared (M
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::RegexQuant}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4273:9-4273:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4227:9-4227:14
     Visibility: public -/
 def analysis.desugar.RegexQuant.Insts.CoreCloneClone.clone
   (self : analysis.desugar.RegexQuant) :
@@ -47263,7 +47238,7 @@ def analysis.desugar.RegexQuant.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::RegexQuant}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4273:9-4273:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4227:9-4227:14 -/
 @[reducible]
 impl_def analysis.desugar.RegexQuant.Insts.CoreCloneClone : core.clone.Clone
   analysis.desugar.RegexQuant := {
@@ -47273,7 +47248,7 @@ impl_def analysis.desugar.RegexQuant.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::PartitionOpKind}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10621:9-10621:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10575:9-10575:14
     Visibility: public -/
 def analysis.desugar.PartitionOpKind.Insts.CoreCloneClone.clone
   (self : analysis.desugar.PartitionOpKind) :
@@ -47282,7 +47257,7 @@ def analysis.desugar.PartitionOpKind.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::PartitionOpKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10621:9-10621:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10575:9-10575:14 -/
 @[reducible]
 impl_def analysis.desugar.PartitionOpKind.Insts.CoreCloneClone :
   core.clone.Clone analysis.desugar.PartitionOpKind := {
@@ -47292,7 +47267,7 @@ impl_def analysis.desugar.PartitionOpKind.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::desugar::PartitionOpKind> for sail_plan_analyzer::analysis::desugar::PartitionOpKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10621:22-10621:31 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10575:22-10575:31 -/
 @[reducible]
 impl_def analysis.desugar.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
   : core.cmp.PartialEq analysis.desugar.PartitionOpKind
@@ -47304,7 +47279,7 @@ impl_def analysis.desugar.PartitionOpKind.Insts.CoreCmpPartialEqPartitionOpKind
 }
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::GroupingExpandOptions}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11102:9-11102:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11056:9-11056:14
     Visibility: public -/
 def analysis.desugar.GroupingExpandOptions.Insts.CoreCloneClone.clone
   (self : analysis.desugar.GroupingExpandOptions) :
@@ -47313,7 +47288,7 @@ def analysis.desugar.GroupingExpandOptions.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::GroupingExpandOptions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11102:9-11102:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11056:9-11056:14 -/
 @[reducible]
 impl_def analysis.desugar.GroupingExpandOptions.Insts.CoreCloneClone :
   core.clone.Clone analysis.desugar.GroupingExpandOptions := {

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use alloc::vec::Vec;
+
+use crate::error::PlanResult;
+use crate::graph::PlanGraph;
+use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
+use crate::graph::command::write::target::TargetRelation;
+use crate::graph::command::{map_opt_expr, opt_expr_ok, opt_sym_ok};
+use crate::graph::id::{ExpressionId, RelationId, SymbolId};
+use crate::graph::origin::Origin;
+
+/// Row-level `DELETE FROM` command.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct Delete {
+    pub target: TargetRelation,
+    pub condition: Option<ExpressionId>,
+    pub condition_source: Option<SymbolId>,
+}
+
+impl Delete {
+    pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
+        out.push(self.target.relation);
+    }
+
+    pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        if let Some(cond) = self.condition {
+            let slot = out.len() as u32;
+            out.push(ScopedExpression {
+                expression: cond,
+                scope: ExpressionScope::relation(self.target.relation),
+                context: ExpressionUseContext::predicate(),
+                slot,
+            });
+        }
+    }
+
+    pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
+        if let Some(cond) = self.condition {
+            out.push(cond);
+        }
+    }
+
+    pub fn remap_ids(
+        &self,
+        relation_map: Option<&[Option<RelationId>]>,
+        expression_map: Option<&[Option<ExpressionId>]>,
+        origin: Origin,
+    ) -> PlanResult<Self> {
+        Ok(Self {
+            target: self.target.remap_relations(relation_map, origin)?,
+            condition: map_opt_expr(expression_map, self.condition, origin)?,
+            condition_source: self.condition_source,
+        })
+    }
+
+    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+        self.target.is_valid(graph)
+            && opt_expr_ok(graph, self.condition)
+            && opt_sym_ok(graph, self.condition_source)
+    }
+}
