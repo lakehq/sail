@@ -904,6 +904,7 @@ pub struct CatalogConfig {
 )]
 pub struct SystemCatalogConfig {
     pub store: SystemCatalogStore,
+    pub max_completed_jobs: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -932,6 +933,7 @@ mod system_catalog {
     #[serde(deny_unknown_fields)]
     pub struct SystemCatalog {
         pub store: Store,
+        pub max_completed_jobs: usize,
         pub disk: Disk,
     }
 
@@ -943,7 +945,10 @@ mod system_catalog {
                     path: value.disk.path,
                 },
             };
-            Self { store }
+            Self {
+                store,
+                max_completed_jobs: value.max_completed_jobs,
+            }
         }
     }
 
@@ -952,12 +957,14 @@ mod system_catalog {
             match value.store {
                 super::SystemCatalogStore::Memory => Self {
                     store: Store::Memory,
+                    max_completed_jobs: value.max_completed_jobs,
                     disk: Disk {
                         path: String::new(),
                     },
                 },
                 super::SystemCatalogStore::Disk { path } => Self {
                     store: Store::Disk,
+                    max_completed_jobs: value.max_completed_jobs,
                     disk: Disk { path },
                 },
             }

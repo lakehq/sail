@@ -3,7 +3,7 @@
 //! Actor-owned in-memory backend.
 
 use std::borrow::{Borrow, BorrowMut};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use crate::access::{
@@ -26,6 +26,8 @@ pub(crate) struct MemoryBackendState {
     options: BTreeMap<OptionPrimaryKey, OptionRow>,
     sessions: BTreeMap<SessionPrimaryKey, SessionRow>,
     jobs: BTreeMap<JobPrimaryKey, JobRow>,
+    max_completed_jobs: usize,
+    completed_jobs: VecDeque<JobPrimaryKey>,
     stages: BTreeMap<StagePrimaryKey, StageRow>,
     tasks: BTreeMap<TaskPrimaryKey, TaskRow>,
     workers: BTreeMap<WorkerPrimaryKey, WorkerRow>,
@@ -58,6 +60,17 @@ pub(crate) struct MemoryBackend {
     state: MemoryBackendState,
 }
 
+impl MemoryBackend {
+    pub(crate) fn new(max_completed_jobs: usize) -> Self {
+        Self {
+            state: MemoryBackendState {
+                max_completed_jobs,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 impl DirectStoreBackend for MemoryBackend {
     type Reader<'a> = MemoryReader<'a>;
     type Writer<'a> = MemoryWriter<'a>;
@@ -73,7 +86,7 @@ impl DirectStoreBackend for MemoryBackend {
     }
 }
 
-macro_rules! table {
+macro_rules! table_reader {
     ($marker:ty, $key:ty, $value:ty, $field:ident) => {
         impl<S> TableReader<$marker, !> for MemoryAccessor<S>
         where
@@ -97,7 +110,12 @@ macro_rules! table {
                 Ok(())
             }
         }
+    };
+}
 
+macro_rules! table {
+    ($marker:ty, $key:ty, $value:ty, $field:ident) => {
+        table_reader!($marker, $key, $value, $field);
         impl<S> TableWriter<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>,
@@ -112,7 +130,53 @@ macro_rules! table {
 
 table!(OptionTable, OptionPrimaryKey, OptionRow, options);
 table!(SessionTable, SessionPrimaryKey, SessionRow, sessions);
-table!(JobTable, JobPrimaryKey, JobRow, jobs);
+table_reader!(JobTable, JobPrimaryKey, JobRow, jobs);
+
+impl<S> TableWriter<JobTable, !> for MemoryAccessor<S>
+where
+    S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>,
+{
+    fn put(&mut self, key: JobPrimaryKey, value: JobRow) -> Result<(), !> {
+        let state = self.state.borrow_mut();
+        let completed = value.stopped_at.is_some();
+        let previous = state.jobs.insert(key.clone(), value);
+        if state.max_completed_jobs == 0
+            || !completed
+            || previous.is_some_and(|row| row.stopped_at.is_some())
+        {
+            return Ok(());
+        }
+        state.completed_jobs.push_back(key);
+        if state.completed_jobs.len() > state.max_completed_jobs
+            && let Some(oldest) = state.completed_jobs.pop_front()
+        {
+            state.jobs.remove(&oldest);
+            // The job is a prefix of both primary keys. Visit only this job's rows.
+            let stage = |stage| StagePrimaryKey {
+                session_id: oldest.session_id.clone(),
+                job_id: oldest.job_id,
+                stage,
+            };
+            let task = |n| TaskPrimaryKey {
+                session_id: oldest.session_id.clone(),
+                job_id: oldest.job_id,
+                stage: n,
+                partition: n,
+                attempt: n,
+            };
+            state
+                .stages
+                .extract_if(stage(0)..=stage(u64::MAX), |_, _| true)
+                .for_each(drop);
+            state
+                .tasks
+                .extract_if(task(0)..=task(u64::MAX), |_, _| true)
+                .for_each(drop);
+        }
+        Ok(())
+    }
+}
+
 table!(StageTable, StagePrimaryKey, StageRow, stages);
 table!(TaskTable, TaskPrimaryKey, TaskRow, tasks);
 table!(WorkerTable, WorkerPrimaryKey, WorkerRow, workers);
@@ -274,4 +338,103 @@ where
 impl<S> StoreWriter for MemoryAccessor<S> where
     S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::SystemEvent;
+    use crate::engine::write_event;
+
+    #[test]
+    fn completed_jobs_are_evicted_with_their_children_in_completion_order() {
+        for limit in [0, 1] {
+            let mut backend = MemoryBackend::new(limit);
+            let mut writer = backend.write();
+            let now = Utc::now();
+            for (name, job_id) in [("a", 1), ("a", 2), ("b", 1)] {
+                let session_id = name.to_string();
+                let Ok(()) = write_event(
+                    &mut writer,
+                    SystemEvent::JobCreated {
+                        session_id: session_id.clone(),
+                        job_id,
+                        status: "RUNNING".into(),
+                        created_at: now,
+                    },
+                );
+                let Ok(()) = write_event(
+                    &mut writer,
+                    SystemEvent::StageCreated {
+                        session_id: session_id.clone(),
+                        job_id,
+                        stage: 0,
+                        partitions: 1,
+                        inputs: vec![],
+                        group: String::new(),
+                        mode: String::new(),
+                        distribution: String::new(),
+                        placement: String::new(),
+                        status: "ACTIVE".into(),
+                        created_at: now,
+                    },
+                );
+                let Ok(()) = write_event(
+                    &mut writer,
+                    SystemEvent::TaskCreated {
+                        session_id,
+                        job_id,
+                        stage: 0,
+                        partition: 0,
+                        attempt: 0,
+                        status: "RUNNING".into(),
+                        created_at: now,
+                    },
+                );
+            }
+            for (name, status) in [("a", "SUCCEEDED"), ("a", "SUCCEEDED"), ("b", "FAILED")] {
+                let Ok(()) = write_event(
+                    &mut writer,
+                    SystemEvent::JobUpdated {
+                        session_id: name.into(),
+                        job_id: 1,
+                        status: status.into(),
+                        updated_at: now,
+                    },
+                );
+            }
+            let state = &backend.state;
+            let expected = if limit == 0 {
+                vec![("a", 1), ("a", 2), ("b", 1)]
+            } else {
+                vec![("a", 2), ("b", 1)]
+            };
+            assert_eq!(
+                state
+                    .jobs
+                    .keys()
+                    .map(|k| (k.session_id.as_str(), k.job_id))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                state
+                    .stages
+                    .keys()
+                    .map(|k| (k.session_id.as_str(), k.job_id))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                state
+                    .tasks
+                    .keys()
+                    .map(|k| (k.session_id.as_str(), k.job_id))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 }
