@@ -12,7 +12,6 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Separate distinct code blocks such as module declarations, `use` blocks, item definitions, and `impl` blocks with empty lines after formatting.
 - Always use `mod.rs` for directory modules rather than placing a <code><SyntaxText raw="<name>'.rs'" /></code> file alongside a <code><SyntaxText raw="<name>'/'" /></code> directory.
 - Start a feature module with <code><SyntaxText raw="<name>'/mod.rs'" /></code> when you expect it to grow into submodules, and keep leaf modules such as `error.rs` or `config.rs` as flat files.
-- Avoid adding empty placeholder files ahead of time, keeping stub modules only when they are already wired into an active interface or pipeline.
 - Split large files and large `impl` blocks across focused sibling submodules by responsibility (for example, separating accessors, builders, validation, and transformations), keeping `mod.rs` focused on core type definitions and module declarations.
 - Co-locate trait implementations with the supporting logic that implements them so readers do not need to jump between files to follow one behavior.
 - Organize items inside each file in top-down reading order: public types and constants first, primary inherent `impl` entry points next, then trait implementations, and finally private helpers in call order.
@@ -24,9 +23,10 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Avoid `pub use` re-exports in `lib.rs` so callers import types through explicit module paths.
   An intentional exception is a cohesive parent module (such as a core data model module) that re-exports the structs and enums of its submodules so downstream code can refer to that vocabulary through one module path.
 - Always use <code><SyntaxText raw="'crate::'<path>" /></code> for internal imports rather than <code><SyntaxText raw="'super::'<path>" /></code>.
+- Import names with `use` instead of writing qualified paths at use sites when there is no ambiguity.
 - Keep enum variants qualified at use sites instead of wildcard-importing them.
-- Do not rename imported external structs or enums with library-prefixed aliases (such as adding a crate abbreviation before `Schema` or `Expr`).
-  Keep original type names and qualify them by module path if two types share a name.
+- Do not rename imported external structs or enums with library-prefixed aliases (for example, avoid `use datafusion::arrow::datatypes::Schema as ArrowSchema` or `use datafusion_expr::Expr as DfExpr`).
+  Keep original type names and qualify them by module path (such as `datatypes::Schema` and `spec::Schema`, or `expr::Expr` and `spec::Expr`) when two types share a name.
 - Define string identifiers or constants shared across multiple crates in a common crate instead of duplicating literals.
 
 ## Naming Conventions
@@ -49,10 +49,8 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Give each crate that owns a domain boundary its own `#[derive(Debug, thiserror::Error)]` enum named <code><SyntaxText raw="<Domain>'Error'" /></code> paired with a result alias <code><SyntaxText raw="<Domain>'Result<T>'" /></code> in `src/error.rs` so errors from different layers can be imported together without colliding.
   See `crates/sail-common/src/error.rs` and `crates/sail-spark-connect/src/error.rs` for examples.
 - Use lowercase prefixes for internal error messages (such as `"missing argument: {0}"`, `"invalid argument: {0}"`, `"not supported: {0}"`, and `"internal error: {0}"`) and provide ergonomic `impl Into<String>` helper constructors such as `missing`, `invalid`, `unsupported`, `internal`, and `todo`.
-  Match the Spark error text for user-facing Spark errors.
 - Use `#[from]` to wrap external error types (`DataFusionError`, `ArrowError`, `std::io::Error`, and `tonic::Status`), and write manual `From` implementations across Sail crate boundaries to map or flatten variants rather than nesting error wrappers.
 - Return an explicit error such as `PlanError::todo` or `not_impl_err!` for unimplemented code paths rather than panicking.
-- Prefer helper traits such as `ItemTaker` (`one`, `two`, `three`, and `at_least_one` in `crates/sail-common-datafusion/src/utils/items.rs`) and `ProtoFieldExt::required` (in `crates/sail-spark-connect/src/error.rs`) instead of manual slice indexing or repetitive `Option` matching.
 
 ## Implementation Style
 
@@ -62,10 +60,9 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Rely on local type inference whenever the type is clear, annotating locals only when disambiguation is needed.
 - Return newly built collections by default, and use `&mut Vec<T>` output parameters only when appending into a shared buffer across iterations or traversal stacks.
 - Use `educe::Educe` when only selected fields need custom derive behavior rather than writing full manual trait implementations.
-- Annotate public <code><SyntaxText raw="<Name>'Options'" /></code> structs with `#[readonly::make]` so callers can read fields directly while mutations stay encapsulated in builder methods inside the defining module, as in `crates/sail-session/src/session_manager/actor/options.rs`.
-- Share immutable plans, expressions, schemas, and session extensions through `Arc<T>` or `Arc<dyn Trait>`.
+- Annotate public <code><SyntaxText raw="<Name>'Options'" /></code> structs with `#[readonly::make]` so callers can read fields directly while mutations stay encapsulated in builder methods inside the defining module.
 - Use `#[async_trait::async_trait]` only for object-safe (`dyn`) async traits such as `CatalogProvider`, `TableProvider`, and `DataSource`, and use native `impl Future<Output = ...> + Send` return types for non-`dyn` generic traits such as `Actor` and `Mailbox` in `crates/sail-common/src/actor.rs`.
-- Seal public traits that should not be implemented outside the defining crate with a private `Sealed` supertrait, as shown in `crates/sail-common/src/actor.rs`.
+- Seal public traits that should not be implemented outside the defining crate with a private `Sealed` supertrait.
 - Replace repetitive unit structs, uniform newtype wrappers, or Arrow primitive-type dispatch with a parameterized struct or a small module-local `macro_rules!` macro when doing so removes boilerplate cleanly.
 
 ## Domain-Specific Patterns
@@ -103,7 +100,7 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Use explicit `for` loops in extracted crates rather than iterator combinator chains, while non-extracted `std` crates can use iterator combinators (`map`, `filter`, `try_collect`) freely whenever they read better.
 - Keep Lean-compatible Rust patterns unadorned when they are already clean Rust, adding a brief comment only when a workaround would otherwise look surprising to a Rust reader.
 - Keep defensive `Result` checks for user errors, untrusted boundary inputs, and capacity limits, and keep internal invariant checks until panic-freedom proofs exist for that code.
-  If proved-unreachable checks are later simplified into panics, use only unformatted panics (`unreachable!()`, `.unwrap()`, or direct indexing) so formatting code is not pulled into extraction.
+  If proved-unreachable checks are later simplified into panics, use only unformatted panics (`unreachable!()` or direct indexing) so formatting code is not pulled into extraction.
 
 ## Testing
 

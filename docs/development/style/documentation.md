@@ -11,9 +11,8 @@ For environment setup, formatting, and build commands, see [Documentation](../do
 
 ## Page Structure
 
-- Keep section landing pages focused on a brief introduction and a `<PageList>` component, matching existing sections under `docs/development/`.
+- Keep section landing pages focused on a brief introduction and a `<PageList>` component.
 - Use `##` headings for general topics and reserve `###` subheadings for domain-specific sections.
-- Focus documentation on conventions and intent that are not already enforced by linters or project configuration, and avoid duplicating project structure or commands covered in other guides.
 - Reference representative source files in the repository instead of duplicating code samples when similar examples already exist in the codebase.
 
 ## Syntax Notation
@@ -24,7 +23,7 @@ For environment setup, formatting, and build commands, see [Documentation](../do
 - Pass a `raw` string to `SyntaxText` using `'text'` for terminal literals (doubling `'` to escape a literal single quote), `<name>` for non-terminals, `|` for alternatives, `[]` for optional parts, `()` for grouping, and `*` or `+` for repetition.
   See `docs/.vitepress/theme/components/SyntaxText.vue` for the complete token rules.
 
-## Sphinx Python Docstrings
+## Sphinx
 
 - Write docstrings for public Python classes, methods, and fixtures in Sphinx reST syntax using <code><SyntaxText raw="':param '<name>':'" /></code>, `:returns:`, `:yields:`, reST double backticks for literals such as `None`, and `:class:` or `:mod:` cross-references, since the Sphinx API reference uses `autodoc` and `autosummary` without Napoleon.
   See `python/pysail/spark/__init__.py` for an example.

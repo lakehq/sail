@@ -26,9 +26,8 @@ Follow the general prose guidelines in [Writing Style](./writing) when writing c
 ### Python
 
 - Suppress only the narrowest specific rule code using <code><SyntaxText raw="'# noqa: '<code>" /></code> rather than a bare `# noqa` when an inline lint suppression is unavoidable.
-- Group cohesive sections in longer Python runtime modules with lightweight banner comments when it aids navigation.
 - Keep internal helper docstrings concise, focusing on behavior and invariants without repeating parameter types already declared in annotations.
-  For public Python API docstrings rendered by Sphinx, see [Documentation](./documentation#sphinx-python-docstrings).
+  For public Python API docstrings rendered by Sphinx, see [Documentation](./documentation#sphinx).
 
 <script setup>
 import SyntaxText from "@theme/components/SyntaxText.vue";
