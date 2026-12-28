@@ -799,6 +799,42 @@ impl HmsCatalogProvider {
         self.get_table(database, &table_name_owned).await
     }
 
+    async fn list_partition_names(
+        &self,
+        database: &str,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Vec<String>> {
+        self.with_failover(|client| {
+            let database = database.to_owned();
+            async move {
+                let context = "Failed to list HMS partition names";
+                if partition_values.iter().all(Option::is_none) {
+                    partition_rpc_result(
+                        context,
+                        client
+                            .get_partition_names(database, table.to_string(), -1)
+                            .await,
+                    )
+                } else {
+                    // HMS uses empty strings as wildcards for unspecified columns.
+                    let values = partition_values
+                        .iter()
+                        .cloned()
+                        .map(Option::unwrap_or_default)
+                        .collect();
+                    partition_rpc_result(
+                        context,
+                        client
+                            .get_partition_names_ps(database, table.to_string(), values, -1)
+                            .await,
+                    )
+                }
+            }
+        })
+        .await
+    }
+
     pub(crate) async fn fetch_hms_table(
         &self,
         database: &Namespace,
@@ -1804,6 +1840,23 @@ impl CatalogProvider for HmsCatalogProvider {
         }
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let database = validate_namespace(database)?;
+        let names = self
+            .list_partition_names(&database, table, partition_values)
+            .await?;
+        names
+            .into_iter()
+            .map(|name| sail_catalog::hive_format::partition_values_from_name(&name))
+            .collect::<CatalogResult<_>>()
+            .map(Some)
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -1826,33 +1879,7 @@ impl CatalogProvider for HmsCatalogProvider {
         }
         let database = validate_namespace(database)?;
         let names = self
-            .with_failover(|client| {
-                let database = database.clone();
-                async move {
-                    let context = "Failed to list HMS partition names";
-                    if partition_values.iter().all(Option::is_none) {
-                        partition_rpc_result(
-                            context,
-                            client
-                                .get_partition_names(database, table.to_string(), -1)
-                                .await,
-                        )
-                    } else {
-                        // HMS uses empty strings as wildcards for unspecified columns.
-                        let values = partition_values
-                            .iter()
-                            .cloned()
-                            .map(Option::unwrap_or_default)
-                            .collect();
-                        partition_rpc_result(
-                            context,
-                            client
-                                .get_partition_names_ps(database, table.to_string(), values, -1)
-                                .await,
-                        )
-                    }
-                }
-            })
+            .list_partition_names(&database, table, partition_values)
             .await?;
         // HMS name listing has no cursor. Fetch full storage descriptors in bounded batches.
         const BATCH_SIZE: usize = 100;

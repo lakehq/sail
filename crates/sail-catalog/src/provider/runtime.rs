@@ -522,6 +522,23 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let database = database.clone();
+        let table = table.to_string();
+        let partition_values = partition_values.to_vec();
+        self.run_read("list_file_partition_values", move |inner| async move {
+            inner
+                .list_file_partition_values(&database, &table, &partition_values)
+                .await
+        })
+        .await
+    }
+
     async fn create_file_partitions(
         &self,
         database: &Namespace,

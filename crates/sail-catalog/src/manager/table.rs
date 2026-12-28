@@ -322,6 +322,17 @@ impl CatalogManager {
             .await
     }
 
+    pub async fn list_file_partition_values<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .list_file_partition_values(&database, &table, partition_values)
+            .await
+    }
+
     pub async fn create_file_partitions<T: AsRef<str>>(
         &self,
         table: &[T],

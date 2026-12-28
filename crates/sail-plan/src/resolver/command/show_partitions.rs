@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, StringArray};
@@ -15,7 +14,7 @@ use sail_common::utils::hive_partition::{
     DEFAULT_PARTITION_NAME, escape_path_name, get_partition_value_string,
 };
 use sail_common_datafusion::catalog::{
-    CatalogPartitionField, TableColumnStatus, TableKind, TableStatus, resolve_column_index,
+    CatalogPartitionField, TableColumnStatus, TableKind, resolve_column_index,
     resolve_storage_column_index,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
@@ -45,7 +44,7 @@ impl PlanResolver<'_> {
             [format, path] => {
                 let normalized = format.as_ref().to_ascii_lowercase();
                 registry.get_lake_source(&normalized).ok().map(|_| {
-                    let is_explicit_path = Path::new(path.as_ref()).is_absolute()
+                    let is_explicit_path = path.as_ref().contains(['/', '\\'])
                         || Url::parse(path.as_ref()).is_ok_and(|url| !url.cannot_be_a_base());
                     (normalized, is_explicit_path)
                 })
@@ -83,13 +82,20 @@ impl PlanResolver<'_> {
                         partition_by,
                         ..
                     } => {
-                        if is_delta_format(format) {
-                            // Keep a database named after a data source from becoming a path scan.
-                            let table = resolved.as_ref().map_or(table, |resolved| {
-                                spec::ObjectName::from(resolved.execution.catalog_table.clone())
+                        // Use the requested catalog identity even if a resource link
+                        // returned the target table's name in its metadata.
+                        let catalog_table =
+                            resolved.as_ref().map_or(reference.as_slice(), |table| {
+                                table.execution.catalog_table.as_slice()
                             });
+                        if is_delta_format(format) {
+                            // Qualify a database named after a data source to avoid a path scan.
                             return self
-                                .resolve_delta_show_partitions(table, partition, state)
+                                .resolve_delta_show_partitions(
+                                    catalog_table.to_vec().into(),
+                                    partition,
+                                    state,
+                                )
                                 .await;
                         }
                         if is_lakehouse_format(format) {
@@ -99,7 +105,7 @@ impl PlanResolver<'_> {
                         }
                         self.resolve_catalog_show_partitions(
                             &manager,
-                            status,
+                            catalog_table,
                             columns,
                             partition_by,
                             partition,
@@ -132,19 +138,12 @@ impl PlanResolver<'_> {
     async fn resolve_catalog_show_partitions(
         &self,
         manager: &CatalogManager,
-        status: &TableStatus,
+        catalog_table: &[String],
         columns: &[TableColumnStatus],
         partition_by: &[CatalogPartitionField],
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let catalog_table: Vec<String> = status
-            .catalog
-            .clone()
-            .into_iter()
-            .chain(status.database.clone())
-            .chain(std::iter::once(status.name.clone()))
-            .collect();
         let display_name = catalog_table.join(".");
         if partition_by.is_empty() {
             return Err(PlanError::analysis(format!(
@@ -208,7 +207,7 @@ impl PlanResolver<'_> {
         }
 
         let Some(partitions) = manager
-            .list_file_partitions(&catalog_table, &filter_values)
+            .list_file_partition_values(catalog_table, &filter_values)
             .await?
         else {
             return Err(PlanError::unsupported(
@@ -217,22 +216,22 @@ impl PlanResolver<'_> {
         };
 
         let mut rows = Vec::with_capacity(partitions.len());
-        for partition in partitions {
-            if partition.values.len() != partition_columns.len() {
+        for values in partitions {
+            if values.len() != partition_columns.len() {
                 return Err(PlanError::invalid(
                     "catalog partition value count does not match its columns",
                 ));
             }
             if !filter_values
                 .iter()
-                .zip(&partition.values)
+                .zip(&values)
                 .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
             {
                 continue;
             }
             let formatted = partition_columns
                 .iter()
-                .zip(&partition.values)
+                .zip(&values)
                 .map(|(col, val)| {
                     format!(
                         "{}={}",
@@ -320,13 +319,20 @@ fn normalize_partition_string(field: &Field, mut text: String) -> PlanResult<Str
     let Some(raw) = field.metadata().get(CHAR_VARCHAR_TYPE_STRING) else {
         return Ok(text);
     };
-    let Ok(spec::DataType::ConfiguredUtf8 { utf8_type }) = parse_data_type(raw) else {
-        return Ok(text);
-    };
-    let (length, pad) = match utf8_type {
-        spec::Utf8Type::Char { length } => (length as usize, true),
-        spec::Utf8Type::VarChar { length } => (length as usize, false),
-        spec::Utf8Type::Configured => return Ok(text),
+    // Bound padding by HiveChar and HiveVarchar limits before allocating.
+    let (length, pad) = match parse_data_type(raw) {
+        Ok(spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::Char { length },
+        }) if (1..=255).contains(&length) => (length as usize, true),
+        Ok(spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::VarChar { length },
+        }) if (1..=65_535).contains(&length) => (length as usize, false),
+        _ => {
+            return Err(PlanError::analysis(format!(
+                "Invalid Hive partition type {raw} for column {}",
+                field.name()
+            )));
+        }
     };
     let count = text.chars().count();
     if count > length {

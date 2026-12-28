@@ -726,6 +726,17 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        self.inner
+            .list_file_partition_values(database, table, partition_values)
+            .await
+    }
+
     async fn create_file_partitions(
         &self,
         database: &Namespace,

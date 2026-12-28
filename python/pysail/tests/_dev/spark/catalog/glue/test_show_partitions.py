@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import uuid
+from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING
 
 import boto3
@@ -11,6 +13,7 @@ import pytest
 from pyspark.errors import PySparkException
 from pyspark.sql.types import IntegerType, Row, StringType, StructField, StructType
 
+from pysail.testing._dev.containers.cloud_storage import read_request_body, serve_local_http
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
@@ -245,6 +248,70 @@ def test_show_partitions_hive_character_keys(spark: SparkSession, moto_endpoint:
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
+@pytest.mark.parametrize("key_type", ["char(0)", "char(256)", "varchar(65536)"])
+def test_show_partitions_invalid_character_width(spark, moto_endpoint, tmp_path, key_type):
+    glue = _glue_client(moto_endpoint)
+    name = f"show_width_{uuid.uuid4().hex[:8]}"
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "parquet"},
+            "StorageDescriptor": {"Location": str(tmp_path), "Columns": [{"Name": "id", "Type": "int"}]},
+            "PartitionKeys": [{"Name": "p", "Type": key_type}],
+        },
+    )
+    try:
+        with pytest.raises(PySparkException, match="Invalid Hive partition type"):
+            spark.sql(f"SHOW PARTITIONS test_db.{name} PARTITION (p='a')").collect()
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_show_partitions_uses_resource_link_name(tmp_path):
+    lookups = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(read_request_body(self))
+            target = self.headers.get("X-Amz-Target")
+            if target == "AWSGlue.GetTable":
+                # A resource link can return the target's name and database.
+                response = {
+                    "Table": {
+                        "Name": "events",
+                        "DatabaseName": "producer",
+                        "Parameters": {"classification": "parquet"},
+                        "StorageDescriptor": {"Location": str(tmp_path), "Columns": [{"Name": "id", "Type": "int"}]},
+                        "PartitionKeys": [{"Name": "p", "Type": "string"}],
+                    }
+                }
+            elif target in ("AWSGlue.GetPartitions", "AWSGlue.GetPartition"):
+                lookups.append((body["DatabaseName"], body["TableName"]))
+                partition = {"Values": ["x"]}
+                response = {"Partition": partition} if target == "AWSGlue.GetPartition" else {"Partitions": [partition]}
+            else:
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+
+    with serve_local_http(Handler) as endpoint:
+        envs = {
+            "SAIL_CATALOG__LIST": f'[{{name="sail", type="glue", region="us-east-1", endpoint_url="{endpoint}"}}]',
+            "AWS_ACCESS_KEY_ID": "testing",
+            "AWS_SECRET_ACCESS_KEY": "testing",
+        }
+        with isolated_spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
+            spark = sessions.create()
+            for spec in ("", " PARTITION (p='x')"):
+                assert spark.sql(f"SHOW PARTITIONS consumer.linked_events{spec}").collect() == [("p=x",)]
+    assert lookups == [("consumer", "linked_events")] * 2
+
+
 def test_show_partitions_database_named_delta(spark: SparkSession, tmp_path: Path) -> None:
     name = f"show_delta_{uuid.uuid4().hex[:8]}"
     spark.sql("CREATE DATABASE delta")
@@ -339,6 +406,7 @@ def test_unregistered_partition_read_logs_warning(moto_endpoint: str, tmp_path: 
         "AWS_REGION": "us-east-1",
         "AWS_ENDPOINT_URL": moto_endpoint,
         "AWS_ALLOW_HTTP": "true",
+        "RUST_LOG": "sail_plan::resolver::query::catalog_partition=warn",
     }
 
     with (

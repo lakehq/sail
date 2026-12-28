@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use arrow::datatypes::{DataType, Field};
 use chrono::Utc;
+use sail_catalog::data_type::hive::CHAR_VARCHAR_TYPE_STRING;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::hive_format::{HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::provider::{
@@ -1211,20 +1212,32 @@ pub(crate) fn replace_columns(
 fn replace_columns_with_partitions(
     table: &mut Table,
     updated: &arrow::datatypes::Schema,
-    partition_names: Vec<String>,
+    mut partition_names: Vec<String>,
 ) -> CatalogResult<()> {
     let mut columns = Vec::new();
     let mut partitions = Vec::new();
     for field in updated.fields() {
-        let column = create_field_schema(
+        let mut column = create_field_schema(
             field.name().clone(),
             field.data_type(),
             field.metadata().get("comment").cloned(),
         )?;
-        if partition_names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(field.name()))
+        // Arrow represents CHAR and VARCHAR as strings. Preserve their declared
+        // Hive types when an unrelated column change rewrites the schema.
+        if field.data_type().is_string()
+            && let Some(raw) = field.metadata().get(CHAR_VARCHAR_TYPE_STRING)
+            && hive_type_to_arrow(raw)? == DataType::Utf8
         {
+            column.r#type = Some(raw.clone());
+        }
+        if let Some(name) = partition_names
+            .iter_mut()
+            .find(|name| name.eq_ignore_ascii_case(field.name()))
+        {
+            // HMS compares stored key names exactly. Spark resolves partCol.*
+            // against the original case-sensitive JSON field names.
+            column.name = Some(name.clone());
+            name.clone_from(field.name());
             partitions.push(column);
         } else {
             columns.push(column);

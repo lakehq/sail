@@ -13,9 +13,11 @@ because their HMS metadata contracts are intentionally different.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
+from pyspark.errors import PySparkException
 
 from pysail.tests._dev.spark.catalog.hms.conftest import (
     _describe_column_comments,
@@ -139,6 +141,50 @@ def _set_hms_table_parameter(
         assert actual == value, f"expected raw HMS parameter {key}={value!r}, got {actual!r}"
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_show_partitions_character_schema(jvm_spark, spark, hms_s3_database, native):
+    name = "show_character_keys"
+    table = f"{hms_s3_database}.{name}"
+    jvm_spark.sql(
+        f"CREATE TABLE {table} (id INT, Code CHAR(3), v VARCHAR(4), p STRING) USING parquet PARTITIONED BY (Code, v, p)"
+    )
+    jvm_spark.sql(f"INSERT INTO {table} VALUES (1, 'x', 'ab', 'a/b=%2F'), (2, 'y', 'cd', NULL)")
+    show = f"SHOW PARTITIONS {table}"
+    expected = jvm_spark.sql(show).collect()
+    assert expected == [("Code=x  /v=ab/p=a%2Fb%3D%252F",), ("Code=y  /v=cd/p=__HIVE_DEFAULT_PARTITION__",)]
+
+    # Spark trusts the data source schema even when HMS has more specific key types.
+    fields = [
+        {"name": "id", "type": "integer"},
+        {"name": "Code", "type": "char(3)" if native else "string"},
+        {"name": "v", "type": "varchar(4)" if native else "string"},
+        {"name": "p", "type": "string"},
+    ]
+    schema = json.dumps({"type": "struct", "fields": fields})
+    _set_hms_table_parameter(jvm_spark, hms_s3_database, name, "spark.sql.sources.schema", schema)
+    jvm_spark.catalog.refreshTable(table)
+    for engine in (jvm_spark, spark):
+        assert engine.sql(show).collect() == expected
+        assert engine.sql(f"{show} PARTITION (p='a/b=%2F')").collect() == expected[:1]
+        assert engine.sql(f"{show} PARTITION (p=NULL)").collect() == expected[1:]
+        if native:
+            assert engine.sql(f"{show} PARTITION (Code='x')").collect() == expected[:1]
+            with pytest.raises(PySparkException, match="EXCEED_LIMIT_LENGTH"):
+                engine.sql(f"{show} PARTITION (v='abcde')").collect()
+        else:
+            assert engine.sql(f"{show} PARTITION (Code='x')").collect() == []
+            assert engine.sql(f"{show} PARTITION (v='abcde')").collect() == []
+
+    if native:
+        # An unrelated schema edit must preserve both the HMS keys and Spark metadata.
+        spark.sql(f"COMMENT ON COLUMN {table}.id IS 'identifier'")
+        jvm_spark.catalog.refreshTable(table)
+        for engine in (spark, jvm_spark):
+            assert engine.sql(f"{show} PARTITION (Code='x')").collect() == expected[:1]
+            with pytest.raises(PySparkException, match="EXCEED_LIMIT_LENGTH"):
+                engine.sql(f"{show} PARTITION (v='abcde')").collect()
 
 
 @pytest.mark.parametrize("fmt", _SAIL_WRITE_FORMATS)
