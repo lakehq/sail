@@ -25,14 +25,6 @@ You can use any AWS credential provider supported by the AWS SDK to authenticate
 The catalog option `endpoint_url` overrides the endpoint for both Glue and Lake Formation.
 If the services use separate endpoints, omit `endpoint_url` and set the [AWS SDK service-specific endpoints](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html) with `AWS_ENDPOINT_URL_GLUE` and `AWS_ENDPOINT_URL_LAKEFORMATION`.
 
-## Creating a file table from a query
-
-By default, Sail registers a new file table in Glue after publishing the data files for `CREATE TABLE ... AS SELECT` or `CREATE TABLE IF NOT EXISTS ... AS SELECT`.
-If the query fails before publication, you can retry with the same table name.
-
-With `vended_credentials=true`, Sail must register a new S3 table before requesting Lake Formation write credentials.
-A failed write can leave an empty table in this configuration.
-
 ## Lake Formation credentials
 
 Register the S3 location with Lake Formation using a [custom IAM role](https://docs.aws.amazon.com/lake-formation/latest/dg/initial-lf-config.html) that can access the table data.
