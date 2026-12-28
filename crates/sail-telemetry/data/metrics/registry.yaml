@@ -618,3 +618,22 @@
     - session.id
     - flight.statement.type
     - flight.statement.status
+
+- name: spark.active_executors
+  description: The number of Spark Connect operations with at least one attached response stream, including operations being prepared.
+  type: UpDownCounter
+  value_type: i64
+  attributes: []
+
+- name: spark.detached_executors
+  description: The number of Spark Connect operations retained for reattachment after the last response stream closed.
+  type: UpDownCounter
+  value_type: i64
+  attributes: []
+
+- name: spark.executor_buffer_bytes
+  description: The serialized size of Spark Connect response payloads held for replay, excluding response IDs and container overhead.
+  unit: byte
+  type: UpDownCounter
+  value_type: i64
+  attributes: []

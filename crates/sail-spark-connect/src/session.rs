@@ -13,6 +13,8 @@ use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
 use sail_plan::config::PlanConfig;
+use sail_telemetry::metrics::MetricRegistry;
+use sail_telemetry::telemetry::global_metrics;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
@@ -42,6 +44,7 @@ pub(crate) struct SparkSession {
     session_id: String,
     user_id: String,
     options: SparkSessionOptions,
+    metrics: Option<Arc<MetricRegistry>>,
     state: Mutex<SparkSessionState>,
 }
 
@@ -96,11 +99,19 @@ impl SparkSession {
         user_id: String,
         options: SparkSessionOptions,
     ) -> SparkResult<Self> {
+        let metrics = global_metrics().map(|metrics| metrics.registry);
+        if let Some(metrics) = &metrics {
+            // Publish a zero even for servers that never retain responses for replay.
+            metrics.spark_active_executors.adder(0).emit();
+            metrics.spark_detached_executors.adder(0).emit();
+            metrics.spark_executor_buffer_bytes.adder(0).emit();
+        }
         let extension = Self {
             server_session_id,
             session_id,
             user_id,
             options,
+            metrics,
             state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
@@ -251,14 +262,9 @@ impl SparkSession {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
         let attachment = ExecutorAttachment::new(self, &executor);
-        state.executors.insert(
-            id,
-            SessionExecutor {
-                executor,
-                attachments: 1,
-                expires_at: None,
-            },
-        );
+        state
+            .executors
+            .insert(id, SessionExecutor::new(executor, self.metrics.clone()));
         Ok(attachment)
     }
 
@@ -284,8 +290,7 @@ impl SparkSession {
                 "operation not reattachable: {id}"
             )));
         }
-        entry.attachments += 1;
-        entry.expires_at = None;
+        entry.reattach();
         Ok((
             Arc::clone(&entry.executor),
             ExecutorAttachment::new(self, &entry.executor),
@@ -315,7 +320,7 @@ impl SparkSession {
             return Ok(());
         }
         let deadline = Instant::now() + DETACHED_EXECUTOR_TIMEOUT;
-        entry.expires_at = Some(deadline);
+        entry.detach_until(deadline);
         if !state.cleanup_scheduled {
             state.cleanup_scheduled = true;
             runtime.spawn(Self::cleanup_executors(Arc::downgrade(self), deadline));
@@ -354,7 +359,10 @@ impl SparkSession {
 
     pub(crate) fn remove_executor(&self, id: &str) -> SparkResult<Option<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        Ok(state.executors.remove(id).map(|entry| entry.executor))
+        Ok(state
+            .executors
+            .remove(id)
+            .map(|entry| Arc::clone(&entry.executor)))
     }
 
     pub(crate) fn remove_executor_if_same(&self, executor: &Arc<Executor>) -> SparkResult<bool> {
@@ -377,7 +385,7 @@ impl SparkSession {
         Ok(state
             .executors
             .drain()
-            .map(|(_, entry)| entry.executor)
+            .map(|(_, entry)| Arc::clone(&entry.executor))
             .collect())
     }
 
@@ -386,7 +394,7 @@ impl SparkSession {
         Ok(state
             .executors
             .extract_if(|_, entry| entry.executor.metadata.tags.iter().any(|t| t == tag))
-            .map(|(_, entry)| entry.executor)
+            .map(|(_, entry)| Arc::clone(&entry.executor))
             .collect())
     }
 
@@ -489,6 +497,53 @@ struct SessionExecutor {
     executor: Arc<Executor>,
     attachments: usize,
     expires_at: Option<Instant>,
+    metrics: Option<Arc<MetricRegistry>>,
+}
+
+impl SessionExecutor {
+    fn new(executor: Arc<Executor>, metrics: Option<Arc<MetricRegistry>>) -> Self {
+        if let Some(metrics) = &metrics {
+            metrics.spark_active_executors.adder(1).emit();
+        }
+        Self {
+            executor,
+            attachments: 1,
+            expires_at: None,
+            metrics,
+        }
+    }
+
+    fn reattach(&mut self) {
+        self.attachments += 1;
+        // An overlapping RPC still counts as one active operation.
+        if self.expires_at.take().is_some()
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.spark_detached_executors.adder(-1).emit();
+            metrics.spark_active_executors.adder(1).emit();
+        }
+    }
+
+    fn detach_until(&mut self, deadline: Instant) {
+        self.expires_at = Some(deadline);
+        if let Some(metrics) = &self.metrics {
+            metrics.spark_active_executors.adder(-1).emit();
+            metrics.spark_detached_executors.adder(1).emit();
+        }
+    }
+}
+
+// Balance registrations on every removal path, including replacement and session shutdown.
+impl Drop for SessionExecutor {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.metrics {
+            if self.expires_at.is_some() {
+                metrics.spark_detached_executors.adder(-1).emit();
+            } else {
+                metrics.spark_active_executors.adder(-1).emit();
+            }
+        }
+    }
 }
 
 /// Keeps the operation available until the last response stream closes, including

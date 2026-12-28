@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import json
+import os
+import time
 import uuid
 
 import grpc
@@ -9,6 +13,7 @@ from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect import proto as pb
 from pyspark.sql.types import Row
 
+from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 
 
@@ -39,6 +44,12 @@ def test_execution_error_without_reattachment(remote, fail):
 
 @pytest.fixture
 def raw_execution(spark):
+    with _raw_execution(spark) as execution:
+        yield execution
+
+
+@contextlib.contextmanager
+def _raw_execution(spark):
     client = spark.client
     stub = client._stub  # noqa: SLF001
     request = client._execute_plan_request_with_metadata()  # noqa: SLF001
@@ -169,3 +180,56 @@ def test_non_reattachable_execution_is_removed_after_completion(spark, raw_execu
     responses = list(stub.ExecutePlan(request, metadata=metadata))
     assert any(response.HasField("arrow_batch") for response in responses)
     assert spark.interruptOperation(request.operation_id) == []
+
+
+def _wait_for_executor_metrics(spark, detached, buffered):
+    expected = {
+        "spark.active_executors": 0,
+        "spark.detached_executors": detached,
+        "spark.executor_buffer_bytes": buffered,
+    }
+    deadline = time.monotonic() + 20
+    while True:
+        rows = spark.sql("""
+            SELECT name, max_by(to_json(value), timestamp) AS sample
+            FROM system.telemetry.metrics
+            WHERE name LIKE 'spark.%'
+            GROUP BY name
+        """).collect()
+        actual = {row.name: json.loads(row.sample)["count"] for row in rows if row.name in expected}
+        if actual == expected or time.monotonic() >= deadline:
+            assert actual == expected
+            return
+        time.sleep(0.2)
+
+
+def test_executor_metrics_track_replay_and_release():
+    # Telemetry is initialized once per process. Isolate the server and its operation counts.
+    envs = {
+        "SAIL_TELEMETRY__EXPORTER__SYSTEM__SIGNALS": '["metrics"]',
+        "SAIL_TELEMETRY__METRICS_EXPORT_INTERVAL_SECS": "1",
+    }
+    with (
+        isolated_spark_connect_server(mode=os.environ.get("SAIL_MODE", "local"), envs=envs) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        # Reading metrics must not add replay buffers of its own.
+        spark.client.disable_reattachable_execute()
+        with _raw_execution(spark) as (stub, request, metadata):
+            request.plan.root.range.CopyFrom(pb.Range(start=0, end=3, step=1, num_partitions=1))
+            responses = list(stub.ExecutePlan(request, metadata=metadata))
+            assert responses[-1].HasField("result_complete")
+            size = sum(r.schema.ByteSize() + r.arrow_batch.ByteSize() for r in responses)
+            assert size > 0
+            _wait_for_executor_metrics(spark, detached=1, buffered=size)
+
+            reattach = pb.ReattachExecuteRequest(
+                session_id=request.session_id,
+                user_context=request.user_context,
+                operation_id=request.operation_id,
+                last_response_id=responses[-2].response_id,
+            )
+            assert list(stub.ReattachExecute(reattach, metadata=metadata)) == responses[-1:]
+            _wait_for_executor_metrics(spark, detached=1, buffered=0)
+        _wait_for_executor_metrics(spark, detached=0, buffered=0)
