@@ -10,6 +10,7 @@ use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterva
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
+use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
 
 use crate::error::PlanResult;
 use crate::function::common::ScalarFunctionInput;
@@ -358,7 +359,7 @@ fn cast_session_timestamps(
             if &target == data_type {
                 value
             } else {
-                cast(value, target)
+                cast_struct_positionally(value, data_type, &target, false)
             }
         })
         .collect()
@@ -462,7 +463,7 @@ pub(crate) fn cast_to_common_timestamp_type(
     match data_type {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
         _ if data_type == target => value,
-        _ => cast(value, target.clone()),
+        _ => cast_struct_positionally(value, data_type, target, false),
     }
 }
 
@@ -508,7 +509,7 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
         _ => DataType::List(field),
     };
     Ok((
-        cast(array, array_target),
+        cast_struct_positionally(array, &array_type, &array_target, false),
         cast_to_common_timestamp_type(element, &element_type, &element_target, session_timezone),
     ))
 }

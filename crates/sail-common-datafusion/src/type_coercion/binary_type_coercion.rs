@@ -684,7 +684,9 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
     }
 
     // If all the data_types is the same return first one
-    if data_types.iter().all(|t| t == &data_types[0]) {
+    if data_types.iter().all(|t| t == &data_types[0])
+        && !crate::metadata::data_type_contains_ree_time(&data_types[0])
+    {
         return Some(data_types[0].clone());
     }
 
@@ -744,7 +746,7 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
 /// Coerce `lhs_type` and `rhs_type` to a common type for [type_union_resolution]
 /// See [type_union_resolution] for more information.
 fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type == rhs_type {
+    if lhs_type == rhs_type && !crate::metadata::data_type_contains_ree_time(lhs_type) {
         return Some(lhs_type.clone());
     }
 
@@ -778,8 +780,11 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
             }
         }
         (DataType::RunEndEncoded(lhs_run, lhs_val), DataType::RunEndEncoded(rhs_run, rhs_val)) => {
-            let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
             let new_val = type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
+            if crate::metadata::data_type_contains_time(&new_val) {
+                return Some(new_val);
+            }
+            let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
             Some(DataType::RunEndEncoded(
                 Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
                 Arc::new(lhs_val.as_ref().clone().with_data_type(new_val)),
@@ -787,6 +792,9 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         }
         (DataType::RunEndEncoded(run, val), other) | (other, DataType::RunEndEncoded(run, val)) => {
             let new_val = type_union_resolution_coercion(val.data_type(), other)?;
+            if crate::metadata::data_type_contains_time(&new_val) {
+                return Some(new_val);
+            }
             Some(DataType::RunEndEncoded(
                 Arc::clone(run),
                 Arc::new(val.as_ref().clone().with_data_type(new_val)),
@@ -1029,7 +1037,8 @@ fn type_union_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type) && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -1095,7 +1104,8 @@ fn comparison_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type) && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
         // Physical equality does not imply agreement on nested logical types.
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
@@ -2350,6 +2360,10 @@ fn timeunit_coercion(lhs_unit: &TimeUnit, rhs_unit: &TimeUnit) -> TimeUnit {
 fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     match (lhs_type, rhs_type) {
         (DataType::Null, other_type) | (other_type, DataType::Null) => {
+            if crate::metadata::data_type_contains_ree_time(other_type) {
+                let unwrapped = crate::metadata::unwrap_time_encodings(other_type);
+                return can_cast_types(&DataType::Null, &unwrapped).then_some(unwrapped);
+            }
             if can_cast_types(&DataType::Null, other_type) {
                 Some(other_type.clone())
             } else {

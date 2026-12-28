@@ -227,6 +227,81 @@ pub fn data_type_contains_time(data_type: &DataType) -> bool {
     }
 }
 
+/// Returns `true` if `data_type` or any nested descendant contains a `RunEndEncoded`
+/// whose value type is or contains `Time32`/`Time64`.
+pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::RunEndEncoded(_, values) => data_type_contains_time(values.data_type()),
+        DataType::Dictionary(_, inner) => data_type_contains_ree_time(inner),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => data_type_contains_ree_time(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_ree_time(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_ree_time(f.data_type())),
+        _ => false,
+    }
+}
+
+fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
+    if !data_type_contains_time(field.data_type()) {
+        return Arc::clone(field);
+    }
+    let src_p = field_time_precision(field.as_ref());
+    let nullable =
+        field.is_nullable() || crate::data_type::unpacked_values_nullable(field.data_type());
+    let unwrapped_dt = unwrap_time_encodings(field.data_type());
+    let updated = field
+        .as_ref()
+        .clone()
+        .with_data_type(unwrapped_dt)
+        .with_nullable(nullable);
+    Arc::new(match src_p {
+        Some(p) => field_with_time_precision(updated, p),
+        None => updated,
+    })
+}
+
+/// Unwraps `Dictionary` and `RunEndEncoded` encodings around `Time32`/`Time64` values (including
+/// inside nested containers), stamping any inner `RunEndEncoded` `"SPARK::time::precision"`
+/// metadata onto the enclosing container [`Field`].
+pub fn unwrap_time_encodings(dt: &DataType) -> DataType {
+    if !data_type_contains_time(dt) {
+        return dt.clone();
+    }
+    match dt {
+        DataType::Dictionary(_, inner) => unwrap_time_encodings(inner.as_ref()),
+        DataType::RunEndEncoded(_, values) => unwrap_time_encodings(values.data_type()),
+        DataType::List(f) => DataType::List(unwrap_field_time_encodings(f)),
+        DataType::LargeList(f) => DataType::LargeList(unwrap_field_time_encodings(f)),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(unwrap_field_time_encodings(f), *n)
+        }
+        DataType::ListView(f) => DataType::ListView(unwrap_field_time_encodings(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(unwrap_field_time_encodings(f)),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(unwrap_field_time_encodings).collect())
+        }
+        DataType::Map(f, sorted) => DataType::Map(unwrap_field_time_encodings(f), *sorted),
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, unwrap_field_time_encodings(f)))
+                .unzip();
+            arrow::datatypes::UnionFields::try_new(type_ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| dt.clone())
+        }
+        other => other.clone(),
+    }
+}
+
 /// Returns `true` if `field` or any nested child field carries time precision metadata.
 pub fn contains_time_precision_metadata(field: &Field) -> bool {
     field_tree_any(field, &|f| {
@@ -339,6 +414,16 @@ pub fn field_has_type_metadata(field: &Field) -> bool {
     })
 }
 
+/// Effective outer nullability after casting `src_field` to `target_dt`, accounting for inner
+/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns.
+pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
+    src_field.is_nullable()
+        || (!matches!(
+            target_dt,
+            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+        ) && crate::data_type::unpacked_values_nullable(src_field.data_type()))
+}
+
 /// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)
 /// whose target `Field` preserves only [`TYPE_METADATA_KEYS`] from `target_field`.
 pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
@@ -371,6 +456,7 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
     let mut common_time: Option<DataType> = None;
     let mut saw_distinct_unit = false;
     let mut saw_encoded_time = false;
+    let mut saw_ree_time = false;
     let mut non_null_time_count = 0usize;
     for f in fields.iter().flatten() {
         let dt = crate::data_type::unwrap_dictionary_and_ree(f.data_type());
@@ -384,6 +470,9 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
         if f.data_type() != dt {
             saw_encoded_time = true;
         }
+        if data_type_contains_ree_time(f.data_type()) {
+            saw_ree_time = true;
+        }
         common_time = match common_time {
             None => Some(dt.clone()),
             Some(prev) => {
@@ -394,7 +483,8 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
             }
         };
     }
-    let needs_cast = saw_distinct_unit || (non_null_time_count > 1 && saw_encoded_time);
+    let needs_cast =
+        saw_distinct_unit || saw_ree_time || (non_null_time_count > 1 && saw_encoded_time);
     let (Some(target_dt), true) = (common_time, needs_cast) else {
         return arguments;
     };
@@ -411,10 +501,9 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
             let Some(src_p) = field_time_precision(src_field.as_ref()) else {
                 return arg;
             };
-            let target_field = field_with_time_precision(
-                Field::new("cast", target_dt.clone(), src_field.is_nullable()),
-                src_p,
-            );
+            let nullable = cast_output_nullable(src_field.as_ref(), &target_dt);
+            let target_field =
+                field_with_time_precision(Field::new("cast", target_dt.clone(), nullable), src_p);
             cast_with_type_metadata(arg, &target_field)
         })
         .collect()
@@ -429,10 +518,14 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
         return expr;
     }
     let casted = if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
+        let inner_explicit_nullable = matches!(
+            &expr,
+            Expr::Cast(inner) if !inner.field.name().is_empty() && inner.field.is_nullable()
+        );
         let field = Arc::new(field_with_type_metadata(
             "cast",
             target_field,
-            src_field.is_nullable(),
+            inner_explicit_nullable || cast_output_nullable(src_field, target_field.data_type()),
         ));
         match expr {
             Expr::Cast(inner)

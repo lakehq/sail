@@ -1377,3 +1377,165 @@ def test_encoded_dictionary_and_ree_time_in_array_functions(spark):
     assert row.union_d9_str == "[01:02:03.123456]"
     assert row.union_r6_ty == "array<time(8)>"
     assert row.union_r6_str == "[01:02:03.123456]"
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow Dictionary and RunEndEncoded TIME(p) unwrapping with NULL and same-unit REE columns",
+)
+def test_encoded_time_null_and_same_unit_ree_coercions(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    us_early = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 120_000  # 01:02:03.12
+    us_mid = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 456_000  # 01:02:03.456
+    us_late = (12 * 3600 + 34 * 60 + 56) * 1_000_000 + 789_123  # 12:34:56.789123
+
+    dt = pa.DictionaryArray.from_arrays(
+        pa.array([0, 0], type=pa.int32()),
+        pa.array([us_late], type=pa.time64("us")),
+    )
+    r_t2 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([us_early, None], type=pa.time64("us")),
+    )
+    r_t3 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2], type=pa.int32()),
+        pa.array([us_mid], type=pa.time64("us")),
+    )
+    r_t6 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2], type=pa.int32()),
+        pa.array([us_late], type=pa.time64("us")),
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("dt", dt.type),
+            pa.field("r_t2", r_t2.type, nullable=False, metadata={b"SPARK::time::precision": b"2"}),
+            pa.field("r_t3", r_t3.type, nullable=False, metadata={b"SPARK::time::precision": b"3"}),
+            pa.field("r_t6", r_t6.type, nullable=False),
+        ]
+    )
+    batch = pa.record_batch([pa.array([0, 1], type=pa.int32()), dt, r_t2, r_t3, r_t6], schema=schema)
+    df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+
+    rows = (
+        df.selectExpr(
+            "id",
+            "typeof(greatest(NULL, r_t6)) AS g_null_r6_ty",
+            "CAST(greatest(NULL, r_t6) AS STRING) AS g_null_r6_s",
+            "typeof(least(NULL, r_t2)) AS l_null_r2_ty",
+            "CAST(least(NULL, r_t2) AS STRING) AS l_null_r2_s",
+            "typeof(greatest(dt, NULL)) AS g_dt_null_ty",
+            "CAST(greatest(dt, NULL) AS STRING) AS g_dt_null_s",
+            "typeof(coalesce(NULL, r_t2)) AS c_null_r2_ty",
+            "CAST(coalesce(NULL, r_t2) AS STRING) AS c_null_r2_s",
+            "typeof(CASE WHEN id = 0 THEN r_t2 ELSE r_t3 END) AS case_r23_ty",
+            "CAST(CASE WHEN id = 0 THEN r_t2 ELSE r_t3 END AS STRING) AS case_r23_s",
+            "typeof(CASE WHEN id = 0 THEN r_t2 END) AS case_r2_ty",
+            "CAST(CASE WHEN id = 0 THEN r_t2 END AS STRING) AS case_r2_s",
+            "typeof(greatest(r_t2, r_t3)) AS g_r23_ty",
+            "CAST(greatest(r_t2, r_t3) AS STRING) AS g_r23_s",
+            "typeof(greatest(array(r_t6), array(r_t6))) AS g_arr_r6_ty",
+            "CAST(greatest(array(r_t6), array(r_t6)) AS STRING) AS g_arr_r6_s",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in rows] == [
+        (
+            0,
+            "time(6)",
+            "12:34:56.789123",
+            "time(2)",
+            "01:02:03.12",
+            "time(6)",
+            "12:34:56.789123",
+            "time(2)",
+            "01:02:03.12",
+            "time(3)",
+            "01:02:03.12",
+            "time(2)",
+            "01:02:03.12",
+            "time(3)",
+            "01:02:03.456",
+            "array<time(6)>",
+            "[12:34:56.789123]",
+        ),
+        (
+            1,
+            "time(6)",
+            "12:34:56.789123",
+            "time(2)",
+            None,
+            "time(6)",
+            "12:34:56.789123",
+            "time(2)",
+            None,
+            "time(3)",
+            "01:02:03.456",
+            "time(2)",
+            None,
+            "time(3)",
+            "01:02:03.456",
+            "array<time(6)>",
+            "[12:34:56.789123]",
+        ),
+    ]
+
+    unioned = (
+        df.where("id = 0")
+        .selectExpr("1 AS branch", "r_t2 AS t")
+        .unionAll(df.where("id = 0").selectExpr("2 AS branch", "r_t3 AS t"))
+        .selectExpr("branch", "typeof(t) AS ty", "CAST(t AS STRING) AS s")
+        .orderBy("branch")
+        .collect()
+    )
+    assert [(r.branch, r.ty, r.s) for r in unioned] == [
+        (1, "time(3)", "01:02:03.12"),
+        (2, "time(3)", "01:02:03.456"),
+    ]
+
+
+def test_duplicate_field_struct_session_cast_preserves_distinct_positions_with_metadata(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    pq_path = tmp_path / "dup_struct_meta"
+    try:
+        spark.sql("SET TIME ZONE 'America/New_York'").collect()
+        s_type = pa.struct(
+            [
+                pa.field("a", pa.timestamp("us", tz="UTC")),
+                pa.field("a", pa.int32()),
+            ]
+        )
+        s_arr = pa.StructArray.from_arrays(
+            [
+                pa.array([1_721_061_296_000_000], type=pa.timestamp("us", tz="UTC")),
+                pa.array([42], type=pa.int32()),
+            ],
+            fields=list(s_type),
+        )
+        pq.write_table(
+            pa.Table.from_arrays(
+                [s_arr],
+                schema=pa.schema([pa.field("s", s_type, metadata={b"comment": b"dup_struct_doc"})]),
+            ),
+            pq_path,
+        )
+        base = spark.read.parquet(str(pq_path))
+        other = spark.sql(
+            "SELECT CAST(struct(TIMESTAMP_NTZ '2024-07-15 12:34:56', 99) AS STRUCT<a: TIMESTAMP_NTZ, a: INT>) AS s"
+        )
+        rows = [
+            tuple(r)
+            for r in base.unionAll(other)
+            .selectExpr("typeof(s) AS ty", "CAST(s AS STRING) AS s_str")
+            .orderBy("s_str")
+            .collect()
+        ]
+        assert rows == [
+            ("struct<a:timestamp,a:int>", "{2024-07-15 12:34:56, 42}"),
+            ("struct<a:timestamp,a:int>", "{2024-07-15 12:34:56, 99}"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

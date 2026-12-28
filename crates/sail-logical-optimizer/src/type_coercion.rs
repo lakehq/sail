@@ -74,9 +74,10 @@ use itertools::Itertools as _;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
-    cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    contains_time_precision_metadata, field_time_precision, field_with_time_precision,
-    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
+    cast_output_nullable, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    contains_time_precision_metadata, data_type_contains_ree_time, field_time_precision,
+    field_with_time_precision, fields_have_same_logical_type, overlay_type_metadata,
+    sync_top_level_type_metadata, unwrap_time_encodings,
 };
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation, truncate_time_expr_if_needed,
@@ -86,6 +87,10 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
     type_union_coercion,
 };
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use sail_function::scalar::r#struct::struct_rename::{
+    all_nested_structs_aligned_and_unique, cast_struct_positionally,
+    cast_struct_positionally_to_field, unique_struct_field_names,
+};
 
 use crate::session_timestamp::convert_session_timestamp_casts;
 
@@ -1542,16 +1547,17 @@ fn cast_preserving_time_precision(
     schema: &DFSchema,
 ) -> Result<Expr> {
     let src_field = expr.to_field(schema).ok().map(|(_, f)| f);
+    let out_nullable = src_field
+        .as_ref()
+        .is_none_or(|f| cast_output_nullable(f.as_ref(), data_type));
     if is_time_data_type(data_type)
         && let Some(ref src_field) = src_field
         && src_field.data_type() != data_type
         && is_time_data_type(src_field.data_type())
         && let Some(src_p) = field_time_precision(src_field.as_ref())
     {
-        let target_field = field_with_time_precision(
-            Field::new("cast", data_type.clone(), src_field.is_nullable()),
-            src_p,
-        );
+        let target_field =
+            field_with_time_precision(Field::new("cast", data_type.clone(), out_nullable), src_p);
         let casted = Expr::Cast(Cast::new_from_field(
             Box::new(expr),
             Arc::new(target_field.clone()),
@@ -1570,8 +1576,8 @@ fn cast_preserving_time_precision(
     {
         let mut cleaned_meta = src_field.metadata().clone();
         cleaned_meta.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-        let target_field = Field::new("cast", data_type.clone(), src_field.is_nullable())
-            .with_metadata(cleaned_meta);
+        let target_field =
+            Field::new("cast", data_type.clone(), out_nullable).with_metadata(cleaned_meta);
         let casted = Expr::Cast(Cast::new_from_field(
             Box::new(expr),
             Arc::new(target_field.clone()),
@@ -1582,12 +1588,22 @@ fn cast_preserving_time_precision(
             &target_field,
         ));
     }
-    let casted = expr.cast_to(data_type, schema)?;
-    let target_field = Field::new(
-        "cast",
-        data_type.clone(),
-        src_field.as_ref().is_none_or(|f| f.is_nullable()),
-    );
+    let casted = if let Some(ref src_field) = src_field
+        && !all_nested_structs_aligned_and_unique(src_field.data_type(), data_type)
+    {
+        cast_struct_positionally(expr, src_field.data_type(), data_type, false)
+    } else if src_field
+        .as_ref()
+        .is_some_and(|f| !f.is_nullable() && out_nullable)
+    {
+        Expr::Cast(Cast::new_from_field(
+            Box::new(expr),
+            Arc::new(Field::new("cast", data_type.clone(), true)),
+        ))
+    } else {
+        expr.cast_to(data_type, schema)?
+    };
+    let target_field = Field::new("cast", data_type.clone(), out_nullable);
     Ok(truncate_time_expr_if_needed(
         casted,
         src_field.as_deref(),
@@ -1864,6 +1880,11 @@ pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -
         .try_fold(first_type.clone(), |common_type, data_type| {
             type_union_coercion(&common_type, data_type)
         })?;
+    let common_type = if data_type_contains_ree_time(&common_type) {
+        unwrap_time_encodings(&common_type)
+    } else {
+        common_type
+    };
     let sources = then_types.iter().chain(else_type).collect::<Vec<_>>();
     coerce_nested_type(common_type, &sources).ok()
 }
@@ -1895,7 +1916,11 @@ pub fn cast_case_result_value(
 /// Casts a value of a nested type to the type explicitly, unless it is a cast already.
 pub fn cast_nested_value(value: Expr, data_type: &DataType) -> Expr {
     if data_type.is_nested() && !matches!(value, Expr::Cast(_) | Expr::TryCast(_)) {
-        Expr::Cast(Cast::new(Box::new(value), data_type.clone()))
+        if unique_struct_field_names(data_type) != *data_type {
+            cast_struct_positionally(value, data_type, data_type, false)
+        } else {
+            Expr::Cast(Cast::new(Box::new(value), data_type.clone()))
+        }
     } else {
         value
     }
@@ -2012,6 +2037,11 @@ fn coerce_union_schema_with_names(
             branch_fields.push(plan_field.as_ref());
         }
 
+        union_nullable = union_nullable
+            || branch_fields
+                .iter()
+                .any(|f| cast_output_nullable(f, &union_datatype));
+
         let preserved = Field::new(name_field.name(), union_datatype, union_nullable)
             .with_metadata(union_field_map);
         let target = Field::new(
@@ -2055,34 +2085,41 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
         }
         other => (other, None, false),
     };
-    let casted = if !type_meta_differs && !dst_has_type_meta && !had_alias_metadata {
-        inner.cast_to(dst_field.data_type(), src_schema)?
-    } else {
-        let cast_meta = sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
-        let cast_field = Arc::new(
-            Field::new(
-                "cast",
-                dst_field.data_type().clone(),
-                src_field.is_nullable(),
-            )
-            .with_metadata(cast_meta),
-        );
-        Expr::Cast(Cast::new_from_field(Box::new(inner), cast_field))
-    };
+    let out_nullable = cast_output_nullable(src_field.as_ref(), dst_field.data_type());
+    let casted =
+        if !all_nested_structs_aligned_and_unique(src_field.data_type(), dst_field.data_type()) {
+            let cast_meta =
+                sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
+            let cast_field = Arc::new(
+                Field::new("cast", dst_field.data_type().clone(), out_nullable)
+                    .with_metadata(cast_meta),
+            );
+            cast_struct_positionally_to_field(inner, src_field.data_type(), cast_field, false)
+        } else if !type_meta_differs
+            && !dst_has_type_meta
+            && !had_alias_metadata
+            && src_field.is_nullable() == out_nullable
+        {
+            inner.cast_to(dst_field.data_type(), src_schema)?
+        } else {
+            let cast_meta =
+                sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
+            let cast_field = Arc::new(
+                Field::new("cast", dst_field.data_type().clone(), out_nullable)
+                    .with_metadata(cast_meta),
+            );
+            Expr::Cast(Cast::new_from_field(Box::new(inner), cast_field))
+        };
     let casted = if field_needs_time_truncation(Some(src_field.as_ref()), dst_field) {
         let truncated = truncate_time_expr_if_needed(casted, Some(src_field.as_ref()), dst_field);
         let cast_meta = sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
         let (_, trunc_field) = truncated.to_field(src_schema)?;
         if trunc_field.metadata() != &cast_meta {
             let cast_field = Arc::new(
-                Field::new(
-                    "cast",
-                    dst_field.data_type().clone(),
-                    src_field.is_nullable(),
-                )
-                .with_metadata(cast_meta),
+                Field::new("cast", dst_field.data_type().clone(), out_nullable)
+                    .with_metadata(cast_meta),
             );
-            Expr::Cast(Cast::new_from_field(Box::new(truncated), cast_field))
+            cast_struct_positionally_to_field(truncated, dst_field.data_type(), cast_field, false)
         } else {
             truncated
         }

@@ -92,10 +92,13 @@ fn replace_encoded_leaf_time_type(dt: &DataType, target_leaf: DataType) -> DataT
 }
 
 fn normalize_local_relation_field(field: &Field) -> Field {
-    if crate::schema::is_opaque_storage_field(field) {
-        return field.clone();
+    let nullable =
+        field.is_nullable() || crate::data_type::logical_values_nullable(field.data_type());
+    let field = field.clone().with_nullable(nullable);
+    if crate::schema::is_opaque_storage_field(&field) {
+        return field;
     }
-    let leaf = crate::data_type::unwrap_encoded_field(field);
+    let leaf = crate::data_type::unwrap_encoded_field(&field);
     let raw_p = leaf
         .metadata()
         .get(SPARK_TIME_PRECISION_METADATA_KEY)
@@ -105,7 +108,7 @@ fn normalize_local_relation_field(field: &Field) -> Field {
             let p = raw_p.filter(|&p| p <= 9).unwrap_or(6);
             let target_dt =
                 replace_encoded_leaf_time_type(field.data_type(), time_data_type_for_precision(p));
-            field_with_time_precision(field.clone().with_data_type(target_dt), p)
+            field_with_time_precision(field.with_data_type(target_dt), p)
         }
         DataType::Time64(TimeUnit::Microsecond)
         | DataType::Time32(TimeUnit::Millisecond | TimeUnit::Second) => {
@@ -113,14 +116,15 @@ fn normalize_local_relation_field(field: &Field) -> Field {
                 let p = raw_p.filter(|&p| p <= default_p).unwrap_or(default_p);
                 let target_dt =
                     replace_encoded_leaf_time_type(field.data_type(), leaf.data_type().clone());
-                field_with_time_precision(field.clone().with_data_type(target_dt), p)
+                field_with_time_precision(field.with_data_type(target_dt), p)
             } else {
-                field.clone()
+                field
             }
         }
-        _ => field
-            .clone()
-            .with_data_type(normalize_local_relation_data_type(field.data_type())),
+        _ => {
+            let normalized_dt = normalize_local_relation_data_type(field.data_type());
+            field.with_data_type(normalized_dt)
+        }
     }
 }
 

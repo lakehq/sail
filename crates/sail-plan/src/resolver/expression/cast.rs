@@ -3,7 +3,7 @@
 use std::ops::{Div, Mul};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
@@ -11,6 +11,7 @@ use sail_common::utils::datetime::time_unit_to_multiplier;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
+use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -24,7 +25,10 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_time, cast_timestamp_ntz_to_ltz,
 };
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{
+    StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
+    cast_struct_positionally, preserve_top_level_type_metadata, unique_struct_field_names,
+};
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 
@@ -193,7 +197,14 @@ impl PlanResolver<'_> {
             let unpacked_dt =
                 sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).clone();
             let unpacked_target = sail_common_datafusion::metadata::coerced_type_field(
-                &Field::new("cast", unpacked_dt.clone(), expr_field.is_nullable()),
+                &Field::new(
+                    "cast",
+                    unpacked_dt.clone(),
+                    sail_common_datafusion::metadata::cast_output_nullable(
+                        expr_field.as_ref(),
+                        &unpacked_dt,
+                    ),
+                ),
                 &[expr_field.as_ref()],
             )?;
             let unpacked_expr = sail_common_datafusion::metadata::cast_expr_to_field(
@@ -363,10 +374,7 @@ impl PlanResolver<'_> {
                 ToUtf8View::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
             )
             .call(spark_string_cast_arguments(expr, schema)?),
-            (from, to, _)
-                if needs_struct_field_rename(&from, &to)
-                    || unique_struct_field_names(&to) != to =>
-            {
+            (from, to, _) if !all_nested_structs_aligned_and_unique(&from, &to) => {
                 cast_struct_positionally(expr, &from, &to, is_try)
             }
             (DataType::Float32 | DataType::Float64, DataType::Decimal128(precision, scale), _) => {
@@ -444,14 +452,18 @@ impl PlanResolver<'_> {
                 )
                 .with_metadata(field_metadata),
             );
-            match expr {
-                expr::Expr::Cast(cast) => {
-                    expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
+            if unique_struct_field_names(current_field.data_type()) != *current_field.data_type() {
+                preserve_top_level_type_metadata(expr, field.metadata())
+            } else {
+                match expr {
+                    expr::Expr::Cast(cast) => {
+                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
+                    }
+                    expr::Expr::TryCast(cast) => {
+                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+                    }
+                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
                 }
-                expr::Expr::TryCast(cast) => {
-                    expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                }
-                expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
             }
         } else {
             expr
@@ -461,90 +473,6 @@ impl PlanResolver<'_> {
         } else {
             NamedExpr::new(name, expr)
         })
-    }
-}
-
-/// DataFusion's nested casts retrieve children by name, even when names repeat.
-/// Use unique names during conversion, then restore the requested SQL names.
-pub(in crate::resolver) fn cast_struct_positionally(
-    expr: expr::Expr,
-    from: &DataType,
-    to: &DataType,
-    is_try: bool,
-) -> expr::Expr {
-    let target = unique_struct_field_names(to);
-    let renamed_type = build_rename_target_type(from, &target);
-    let prepare_for_cast = &target != to && renamed_type != target;
-    let renamed = if &renamed_type != from || prepare_for_cast {
-        let arguments = if prepare_for_cast {
-            vec![expr, lit(true)]
-        } else {
-            vec![expr]
-        };
-        ScalarUDF::new_from_impl(StructRename::new(renamed_type.clone())).call(arguments)
-    } else {
-        expr
-    };
-    let converted = if renamed_type == target {
-        renamed
-    } else if is_try {
-        try_cast(renamed, target.clone())
-    } else {
-        cast(renamed, target.clone())
-    };
-    if &target != to {
-        ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted])
-    } else {
-        converted
-    }
-}
-
-fn unique_struct_field_names(data_type: &DataType) -> DataType {
-    let nested = |field: &Arc<Field>| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(unique_struct_field_names(field.data_type())),
-        )
-    };
-    match data_type {
-        DataType::Struct(fields) => {
-            let mut names = std::collections::HashSet::new();
-            let duplicate = fields.iter().any(|field| !names.insert(field.name()));
-            DataType::Struct(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let field = nested(field);
-                        if duplicate {
-                            Arc::new(
-                                field
-                                    .as_ref()
-                                    .clone()
-                                    .with_name(format!("__sail_cast_{index}")),
-                            )
-                        } else {
-                            field
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        DataType::List(field) => DataType::List(nested(field)),
-        DataType::LargeList(field) => DataType::LargeList(nested(field)),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nested(field), *size),
-        DataType::ListView(field) => DataType::ListView(nested(field)),
-        DataType::LargeListView(field) => DataType::LargeListView(nested(field)),
-        DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
-        DataType::Dictionary(key, val) => {
-            DataType::Dictionary(key.clone(), Box::new(unique_struct_field_names(val)))
-        }
-        DataType::RunEndEncoded(run_ends, values) => {
-            DataType::RunEndEncoded(Arc::clone(run_ends), nested(values))
-        }
-        _ => data_type.clone(),
     }
 }
 
@@ -578,120 +506,6 @@ fn spark_string_cast_arguments(
     Ok(arguments)
 }
 
-fn list_elem_field(data_type: &DataType) -> Option<&Arc<Field>> {
-    match data_type {
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f) => Some(f),
-        _ => None,
-    }
-}
-
-/// Returns true if the cast from `from` to `to` involves a Struct
-/// (possibly nested in a List/LargeList/FixedSizeList/ListView/LargeListView/Map
-/// or Dictionary/RunEndEncoded) whose field names don't match positionally at
-/// every nesting level.
-fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Dictionary(_, inner), to) => needs_struct_field_rename(inner, to),
-        (DataType::RunEndEncoded(_, field), to) => needs_struct_field_rename(field.data_type(), to),
-        (from, DataType::Dictionary(_, inner)) => needs_struct_field_rename(from, inner),
-        (from, DataType::RunEndEncoded(_, field)) => {
-            needs_struct_field_rename(from, field.data_type())
-        }
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b.iter()).any(|(fa, fb)| {
-                    fa.name() != fb.name()
-                        || needs_struct_field_rename(fa.data_type(), fb.data_type())
-                })
-        }
-        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) => {
-            sa == sb && needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        (from_list, to_list)
-            if let (Some(a), Some(b)) = (list_elem_field(from_list), list_elem_field(to_list)) =>
-        {
-            needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        (DataType::Map(a, _), DataType::Map(b, _)) => {
-            needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        _ => false,
-    }
-}
-
-/// Build a target type that has the names from `to` but the data types from
-/// `from`. The result is what `StructRename` produces; the subsequent
-/// regular CAST then handles any leaf-type or container-encoding conversion.
-fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
-    let rebuild_child = |src: &Arc<Field>, tgt: &Arc<Field>| {
-        Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )
-    };
-    match (from, to) {
-        (DataType::Dictionary(k, src_val), DataType::Dictionary(_, tgt_val)) => {
-            DataType::Dictionary(
-                k.clone(),
-                Box::new(build_rename_target_type(src_val, tgt_val)),
-            )
-        }
-        (DataType::Dictionary(k, src_val), tgt) => {
-            DataType::Dictionary(k.clone(), Box::new(build_rename_target_type(src_val, tgt)))
-        }
-        (DataType::RunEndEncoded(re, src_val), DataType::RunEndEncoded(_, tgt_val)) => {
-            DataType::RunEndEncoded(Arc::clone(re), rebuild_child(src_val, tgt_val))
-        }
-        (DataType::RunEndEncoded(re, src_val), tgt) => DataType::RunEndEncoded(
-            Arc::clone(re),
-            Arc::new(
-                src_val
-                    .as_ref()
-                    .clone()
-                    .with_data_type(build_rename_target_type(src_val.data_type(), tgt)),
-            ),
-        ),
-        (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
-            if src_fields.len() == tgt_fields.len() =>
-        {
-            let fields: Fields = src_fields
-                .iter()
-                .zip(tgt_fields.iter())
-                .map(|(src, tgt)| rebuild_child(src, tgt))
-                .collect();
-            DataType::Struct(fields)
-        }
-        (DataType::List(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
-            DataType::List(rebuild_child(src, tgt))
-        }
-        (DataType::LargeList(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
-            DataType::LargeList(rebuild_child(src, tgt))
-        }
-        (DataType::FixedSizeList(src, sa), to_list) if let Some(tgt) = list_elem_field(to_list) => {
-            DataType::FixedSizeList(rebuild_child(src, tgt), *sa)
-        }
-        (DataType::ListView(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
-            DataType::ListView(rebuild_child(src, tgt))
-        }
-        (DataType::LargeListView(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
-            DataType::LargeListView(rebuild_child(src, tgt))
-        }
-        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => {
-            DataType::Map(rebuild_child(src, tgt), *sorted)
-        }
-        // Leaves: keep the source data type unchanged.
-        _ => from.clone(),
-    }
-}
-
 fn day_time_field_to_microseconds(field: spec::IntervalFieldType) -> i64 {
     match field {
         spec::IntervalFieldType::Day => 86_400_000_000,
@@ -717,7 +531,8 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<FloatToDecimal>()
                     || function.func.inner().is::<TimeTruncate>()
-                    || function.func.inner().is::<StructRename>() =>
+                    || function.func.inner().is::<StructRename>()
+                    || function.func.inner().is::<PreserveTypeMetadataUdf>() =>
             {
                 function
                     .args

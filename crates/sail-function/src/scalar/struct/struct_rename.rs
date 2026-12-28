@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -14,10 +15,14 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
+use datafusion_expr::expr::{Cast, TryCast};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignature, Volatility, cast, lit, try_cast,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
+use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
 
 /// Returns whether two Arrow data types are compatible physical representations of
 /// UTF-8 string or binary data that can be converted without changing logical values.
@@ -434,6 +439,285 @@ fn has_hidden_children(arr: &ArrayRef) -> bool {
         }
         _ => false,
     }
+}
+
+/// Returns the element [`FieldRef`] for any Arrow list container variant.
+pub fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Some(field),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `from_fields` and `to_fields` share identical field names positionally
+/// and contain no duplicate field names.
+pub fn struct_names_aligned_and_unique(from_fields: &Fields, to_fields: &Fields) -> bool {
+    let mut seen = HashSet::with_capacity(from_fields.len());
+    from_fields
+        .iter()
+        .zip(to_fields.iter())
+        .all(|(f, t)| f.name() == t.name() && seen.insert(f.name().as_str()))
+}
+
+/// Returns `true` when every `Struct` pair at matching nesting positions has identical,
+/// unique field names (and neither side introduces a `Struct` where the other does not).
+pub fn all_nested_structs_aligned_and_unique(from: &DataType, to: &DataType) -> bool {
+    match (
+        unwrap_dictionary_and_ree(from),
+        unwrap_dictionary_and_ree(to),
+    ) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len()
+                && struct_names_aligned_and_unique(a, b)
+                && a.iter().zip(b.iter()).all(|(fa, fb)| {
+                    all_nested_structs_aligned_and_unique(fa.data_type(), fb.data_type())
+                })
+        }
+        (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
+        (from_list, to_list)
+            if let (Some(a), Some(b)) =
+                (list_element_field(from_list), list_element_field(to_list)) =>
+        {
+            all_nested_structs_aligned_and_unique(a.data_type(), b.data_type())
+        }
+        (DataType::Map(a, _), DataType::Map(b, _)) => {
+            all_nested_structs_aligned_and_unique(a.data_type(), b.data_type())
+        }
+        _ => true,
+    }
+}
+
+/// Replaces duplicate struct field names at any nesting level with temporary unique positional
+/// names so Arrow's name-based struct `cast` preserves every field independently.
+pub fn unique_struct_field_names(data_type: &DataType) -> DataType {
+    let nested = |field: &FieldRef| {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(unique_struct_field_names(field.data_type())),
+        )
+    };
+    match data_type {
+        DataType::Struct(fields) => {
+            let mut names = HashSet::with_capacity(fields.len());
+            let duplicate = fields
+                .iter()
+                .any(|field| !names.insert(field.name().as_str()));
+            DataType::Struct(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| {
+                        let field = nested(field);
+                        if duplicate {
+                            Arc::new(
+                                field
+                                    .as_ref()
+                                    .clone()
+                                    .with_name(format!("__sail_cast_{index}")),
+                            )
+                        } else {
+                            field
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        DataType::List(field) => DataType::List(nested(field)),
+        DataType::LargeList(field) => DataType::LargeList(nested(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nested(field), *size),
+        DataType::ListView(field) => DataType::ListView(nested(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(nested(field)),
+        DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
+        DataType::Dictionary(key, val) => {
+            DataType::Dictionary(key.clone(), Box::new(unique_struct_field_names(val)))
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), nested(values))
+        }
+        _ => data_type.clone(),
+    }
+}
+
+/// Builds a target type carrying the field names from `to` while retaining the physical leaf
+/// types, container encodings, child nullability, and child metadata from `from`.
+pub fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
+    let rebuild_child = |src: &FieldRef, tgt: &FieldRef| {
+        Arc::new(
+            Field::new(
+                tgt.name(),
+                build_rename_target_type(src.data_type(), tgt.data_type()),
+                src.is_nullable(),
+            )
+            .with_metadata(src.metadata().clone()),
+        )
+    };
+    match (from, to) {
+        (DataType::Dictionary(k, src_val), DataType::Dictionary(_, tgt_val)) => {
+            DataType::Dictionary(
+                k.clone(),
+                Box::new(build_rename_target_type(src_val, tgt_val)),
+            )
+        }
+        (DataType::Dictionary(k, src_val), tgt) => {
+            DataType::Dictionary(k.clone(), Box::new(build_rename_target_type(src_val, tgt)))
+        }
+        (DataType::RunEndEncoded(re, src_val), DataType::RunEndEncoded(_, tgt_val)) => {
+            DataType::RunEndEncoded(Arc::clone(re), rebuild_child(src_val, tgt_val))
+        }
+        (DataType::RunEndEncoded(re, src_val), tgt) => DataType::RunEndEncoded(
+            Arc::clone(re),
+            Arc::new(
+                src_val
+                    .as_ref()
+                    .clone()
+                    .with_data_type(build_rename_target_type(src_val.data_type(), tgt)),
+            ),
+        ),
+        (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
+            if src_fields.len() == tgt_fields.len() =>
+        {
+            DataType::Struct(
+                src_fields
+                    .iter()
+                    .zip(tgt_fields.iter())
+                    .map(|(src, tgt)| rebuild_child(src, tgt))
+                    .collect(),
+            )
+        }
+        (DataType::List(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
+            DataType::List(rebuild_child(src, tgt))
+        }
+        (DataType::LargeList(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
+            DataType::LargeList(rebuild_child(src, tgt))
+        }
+        (DataType::FixedSizeList(src, sa), to_list)
+            if let Some(tgt) = list_element_field(to_list) =>
+        {
+            DataType::FixedSizeList(rebuild_child(src, tgt), *sa)
+        }
+        (DataType::ListView(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
+            DataType::ListView(rebuild_child(src, tgt))
+        }
+        (DataType::LargeListView(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
+            DataType::LargeListView(rebuild_child(src, tgt))
+        }
+        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => {
+            DataType::Map(rebuild_child(src, tgt), *sorted)
+        }
+        _ => from.clone(),
+    }
+}
+
+fn emit_cast_field(expr: Expr, field: FieldRef, is_try: bool) -> Expr {
+    if is_try {
+        Expr::TryCast(TryCast::new_from_field(Box::new(expr), field))
+    } else {
+        Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+    }
+}
+
+/// Attaches top-level logical-type metadata keys from `metadata` via [`PreserveTypeMetadataUdf`]
+/// without invoking Arrow's name-based struct `cast`.
+pub fn preserve_top_level_type_metadata(expr: Expr, metadata: &arrow_schema::Metadata) -> Expr {
+    let top_meta: BTreeMap<String, String> = metadata
+        .iter()
+        .filter(|(k, _)| TYPE_METADATA_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if top_meta.is_empty() {
+        expr
+    } else {
+        ScalarUDF::new_from_impl(PreserveTypeMetadataUdf::new(top_meta)).call(vec![expr])
+    }
+}
+
+fn cast_struct_positionally_core(
+    expr: Expr,
+    from: &DataType,
+    to: &DataType,
+    target_field: Option<&FieldRef>,
+    is_try: bool,
+) -> Expr {
+    let unique_to = unique_struct_field_names(to);
+    let has_duplicate_names = &unique_to != to;
+    let renamed_type = build_rename_target_type(from, &unique_to);
+
+    if renamed_type == unique_to {
+        let renamed = if from != to {
+            ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![expr])
+        } else {
+            expr
+        };
+        return match target_field {
+            Some(tf) if !tf.metadata().is_empty() => {
+                if has_duplicate_names {
+                    preserve_top_level_type_metadata(renamed, tf.metadata())
+                } else {
+                    emit_cast_field(renamed, Arc::clone(tf), is_try)
+                }
+            }
+            _ => renamed,
+        };
+    }
+
+    let prepare_for_cast = has_duplicate_names && !from.is_null();
+    let renamed = if &renamed_type != from || prepare_for_cast {
+        let arguments = if prepare_for_cast {
+            vec![expr, lit(true)]
+        } else {
+            vec![expr]
+        };
+        ScalarUDF::new_from_impl(StructRename::new(renamed_type)).call(arguments)
+    } else {
+        expr
+    };
+
+    let converted = match (target_field, has_duplicate_names) {
+        (Some(tf), false) => emit_cast_field(renamed, Arc::clone(tf), is_try),
+        _ if is_try => try_cast(renamed, unique_to),
+        _ => cast(renamed, unique_to),
+    };
+
+    if has_duplicate_names {
+        let restored =
+            ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted]);
+        match target_field {
+            Some(tf) if !tf.metadata().is_empty() => {
+                preserve_top_level_type_metadata(restored, tf.metadata())
+            }
+            _ => restored,
+        }
+    } else {
+        converted
+    }
+}
+
+/// Casts `expr` from `from` to `to` positionally across nested `Struct` containers, using
+/// temporary unique field names during Arrow's name-based `cast` when `to` repeats field names.
+pub fn cast_struct_positionally(expr: Expr, from: &DataType, to: &DataType, is_try: bool) -> Expr {
+    cast_struct_positionally_core(expr, from, to, None, is_try)
+}
+
+/// Casts `expr` from `from` to `target_field` positionally, preserving top-level logical-type
+/// metadata via [`PreserveTypeMetadataUdf`] without re-invoking Arrow's name-based `cast` when
+/// `target_field` contains duplicate struct field names.
+pub fn cast_struct_positionally_to_field(
+    expr: Expr,
+    from: &DataType,
+    target_field: FieldRef,
+    is_try: bool,
+) -> Expr {
+    let to = target_field.data_type();
+    if all_nested_structs_aligned_and_unique(from, to) {
+        return emit_cast_field(expr, target_field, is_try);
+    }
+    cast_struct_positionally_core(expr, from, to, Some(&target_field), is_try)
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{StructRename, cast_struct_positionally};
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
@@ -61,7 +61,6 @@ use super::write::{TableInfo, WriteColumnMatch, WriteMode};
 use crate::config::{MapKeyDedupPolicy, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::state::PlanResolverState;
 
 mod checks;

@@ -176,12 +176,6 @@ impl HigherOrderUDFImpl for ArrayTransform {
             })?
             .into_array(list_values.len())?;
 
-        let field = if !field.is_nullable() && transformed_values.null_count() > 0 {
-            Arc::new(field.as_ref().clone().with_nullable(true))
-        } else {
-            field
-        };
-
         let transformed_list = match list_array.data_type() {
             DataType::List(_) => {
                 let list = list_array.as_list::<i32>();

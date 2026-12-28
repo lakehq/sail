@@ -28,7 +28,7 @@ use crate::data_type::unwrap_dictionary_and_ree;
 use crate::metadata::{
     TYPE_METADATA_KEYS, coerced_type_field, data_type_contains_time, field_has_type_metadata,
     field_time_precision, field_with_time_precision, fields_have_same_logical_type,
-    with_nested_nullability,
+    unwrap_time_encodings, with_nested_nullability,
 };
 use crate::type_coercion::binary_type_coercion::{comparison_coercion, try_type_union_resolution};
 
@@ -208,41 +208,6 @@ fn strip_columnar_metadata(value: ColumnarValue) -> Result<ColumnarValue> {
     }
     let stripped = strip_data_type_metadata(&dt);
     relabel_columnar_to_type(value, &stripped)
-}
-
-fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
-    if !data_type_contains_time(field.data_type()) {
-        return Arc::clone(field);
-    }
-    let src_p = field_time_precision(field.as_ref());
-    let unwrapped_dt = unwrap_time_encodings(field.data_type());
-    let updated = field.as_ref().clone().with_data_type(unwrapped_dt);
-    Arc::new(match src_p {
-        Some(p) => field_with_time_precision(updated, p),
-        None => updated,
-    })
-}
-
-fn unwrap_time_encodings(dt: &DataType) -> DataType {
-    if !data_type_contains_time(dt) {
-        return dt.clone();
-    }
-    match dt {
-        DataType::Dictionary(_, inner) => unwrap_time_encodings(inner.as_ref()),
-        DataType::RunEndEncoded(_, values) => unwrap_time_encodings(values.data_type()),
-        DataType::List(f) => DataType::List(unwrap_field_time_encodings(f)),
-        DataType::LargeList(f) => DataType::LargeList(unwrap_field_time_encodings(f)),
-        DataType::FixedSizeList(f, n) => {
-            DataType::FixedSizeList(unwrap_field_time_encodings(f), *n)
-        }
-        DataType::ListView(f) => DataType::ListView(unwrap_field_time_encodings(f)),
-        DataType::LargeListView(f) => DataType::LargeListView(unwrap_field_time_encodings(f)),
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(unwrap_field_time_encodings).collect())
-        }
-        DataType::Map(f, sorted) => DataType::Map(unwrap_field_time_encodings(f), *sorted),
-        other => other.clone(),
-    }
 }
 
 fn unify_resolved_candidate_types(candidates: &[DataType]) -> Option<DataType> {

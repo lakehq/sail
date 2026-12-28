@@ -15,7 +15,7 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerce_nested_type,
     coerced_type_field, data_type_contains_time, field_with_type_metadata,
-    fields_have_same_logical_type,
+    fields_have_same_logical_type, unwrap_time_encodings,
 };
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -749,9 +749,10 @@ fn coerce_greatest_least_values(
         if field.data_type().is_null() {
             continue;
         }
+        let candidate_dt = unwrap_time_encodings(field.data_type());
         common_dt = match common_dt {
-            None => Some(field.data_type().clone()),
-            Some(prev) => match comparison_coercion(&prev, field.data_type()) {
+            None => Some(candidate_dt),
+            Some(prev) => match comparison_coercion(&prev, &candidate_dt) {
                 Some(next) => Some(next),
                 None => return Ok(expr::Expr::ScalarFunction(function)),
             },
