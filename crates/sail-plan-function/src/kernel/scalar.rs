@@ -981,7 +981,10 @@ pub(crate) fn binary(left: BoundExpr, op: Operator, right: BoundExpr) -> BoundEx
         Err(e) => return BoundExpr::err(e),
     };
     let (l_target, r_target) =
-        binary_coercion_targets(lv.field.data_type(), op, rv.field.data_type(), tz);
+        match binary_coercion_targets(lv.field.data_type(), op, rv.field.data_type(), tz) {
+            Ok(targets) => targets,
+            Err(e) => return BoundExpr::err(e),
+        };
     let l_coerced = match coerce_bound_value_expr(&env, &lv, &l_target, "binary") {
         Ok(expr) => expr,
         Err(e) => return BoundExpr::err(e),
@@ -1277,8 +1280,10 @@ pub(crate) fn call_higher_order(
             }
         })
         .collect();
-    let coerced_fields =
-        value_fields_with_higher_order_udf(&raw_arg_fields, &udf).unwrap_or(raw_arg_fields);
+    let coerced_fields = match value_fields_with_higher_order_udf(&raw_arg_fields, &udf) {
+        Ok(fields) => fields,
+        Err(e) => return BoundExpr::err(PlanError::DataFusionError(e)),
+    };
 
     let mut progress_fields: Vec<ValueOrLambda<FieldRef, Option<FieldRef>>> =
         Vec::with_capacity(vals.len());
@@ -1291,11 +1296,14 @@ pub(crate) fn call_higher_order(
             let target_dt = match &coerced_fields[idx] {
                 ValueOrLambda::Value(f) | ValueOrLambda::Lambda(f) => f.data_type(),
             };
-            let phys =
-                cast_physical_if_needed(Arc::clone(&val.expr), val.field.data_type(), target_dt);
-            let actual_field = phys
-                .return_field(resolved_env.input_schema.as_ref())
-                .unwrap_or_else(|_| Arc::clone(&val.field));
+            let phys = match coerce_bound_value_expr(&env, val, target_dt, udf.name()) {
+                Ok(expr) => expr,
+                Err(e) => return BoundExpr::err(e),
+            };
+            let actual_field = match phys.return_field(resolved_env.input_schema.as_ref()) {
+                Ok(field) => field,
+                Err(e) => return BoundExpr::err(PlanError::DataFusionError(e)),
+            };
             progress_fields.push(ValueOrLambda::Value(actual_field));
             value_phys.push(Some(phys));
         }
@@ -1304,7 +1312,7 @@ pub(crate) fn call_higher_order(
     let param_lists = match udf.lambda_parameters(0, &progress_fields) {
         Ok(LambdaParametersProgress::Complete(lists)) => lists,
         Ok(LambdaParametersProgress::Partial(partial)) => partial.into_iter().flatten().collect(),
-        Err(_) => Vec::new(),
+        Err(e) => return BoundExpr::err(PlanError::DataFusionError(e)),
     };
 
     let mut has_placeholder_lambda = false;
@@ -1545,10 +1553,9 @@ fn binary_result_type(
     if !session_timezone.is_empty() {
         coercer = coercer.with_session_time_zone(Some(session_timezone));
     }
-    match coercer.get_result_type() {
-        Ok(dt) => Ok(dt),
-        Err(_) => Ok(left.clone()),
-    }
+    coercer
+        .get_result_type()
+        .map_err(PlanError::DataFusionError)
 }
 
 fn binary_coercion_targets(
@@ -1556,18 +1563,17 @@ fn binary_coercion_targets(
     op: Operator,
     right_dt: &ArrowDataType,
     session_timezone: &str,
-) -> (ArrowDataType, ArrowDataType) {
+) -> PlanResult<(ArrowDataType, ArrowDataType)> {
     if matches!(op, Operator::And | Operator::Or) {
-        return (ArrowDataType::Boolean, ArrowDataType::Boolean);
+        return Ok((ArrowDataType::Boolean, ArrowDataType::Boolean));
     }
     let mut coercer = BinaryTypeCoercer::new(left_dt, &op, right_dt);
     if !session_timezone.is_empty() {
         coercer = coercer.with_session_time_zone(Some(session_timezone));
     }
-    if let Ok((target_l, target_r)) = coercer.get_input_types() {
-        return (target_l, target_r);
-    }
-    (left_dt.clone(), right_dt.clone())
+    coercer
+        .get_input_types()
+        .map_err(PlanError::DataFusionError)
 }
 
 pub(crate) fn common_branch_type(
@@ -1584,7 +1590,15 @@ pub(crate) fn common_branch_type(
         acc = Some(match acc {
             None => dt.clone(),
             Some(prev) if prev == *dt => prev,
-            Some(prev) => comparison_coercion_with_session_timezone(&prev, dt, tz).unwrap_or(prev),
+            Some(prev) => match comparison_coercion_with_session_timezone(&prev, dt, tz) {
+                Some(common) => common,
+                None if same_data_type_ignoring_inner_field_flags(&prev, dt) => prev,
+                None => {
+                    return Err(PlanError::invalid(format!(
+                        "cannot coerce branch types {prev} and {dt} to a common type"
+                    )));
+                }
+            },
         });
     }
     Ok(acc.unwrap_or(ArrowDataType::Null))

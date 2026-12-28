@@ -106,8 +106,6 @@ pub fn exprs_equal_bound_display_key(
     exprs_equal(graph, left, right, ExprComparePolicy::BoundDisplayKey)
 }
 
-/// Returns `true` when evaluating `root` once and sharing the result preserves semantics
-/// (non-volatile, non-fallible, and containing no subqueries or windows).
 /// Returns `true` when `root` is deterministic and free of windows or subqueries, so repeated
 /// occurrences across grouping sets refer to the same grouping key slot. Volatile occurrences
 /// always return `false` and preserve distinct physical grouping slots and evaluations.

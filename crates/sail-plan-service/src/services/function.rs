@@ -1305,6 +1305,85 @@ fn simplify_dead_constant_branches(graph: &mut PlanGraph, root: ExpressionId) ->
             }
         };
     }
+    // For searched `CASE` where an earlier `WHEN` is non-literal, strip statically false/null
+    // arms and truncate after the first statically true arm so dead branches are never built or
+    // evaluated (matching `expression_is_foldable_constant`).
+    if let Some(ExpressionKind::Case(case)) = graph.expression(root).map(|e| &e.kind)
+        && case.operand.is_none()
+    {
+        let when_then = case.when_then.clone();
+        let orig_else = case.else_expr;
+        let mut live_arms = Vec::with_capacity(when_then.len());
+        let mut always_matched = false;
+        let mut pruned = false;
+        for &(when_id, then_id) in &when_then {
+            match literal_bool_state(graph, when_id) {
+                Some(Some(false)) | Some(None) => {
+                    pruned = true;
+                }
+                Some(Some(true)) => {
+                    live_arms.push((when_id, then_id));
+                    always_matched = true;
+                    if live_arms.len() < when_then.len() || orig_else.is_some() {
+                        pruned = true;
+                    }
+                    break;
+                }
+                None => {
+                    live_arms.push((when_id, then_id));
+                }
+            }
+        }
+        if pruned {
+            let new_else = if always_matched { None } else { orig_else };
+            if live_arms.is_empty() {
+                let root_field = graph
+                    .expression(root)
+                    .and_then(|e| e.field.as_ready().cloned());
+                return match new_else {
+                    Some(else_id) => {
+                        let simplified = simplify_dead_constant_branches(graph, else_id);
+                        let branch_ty = graph
+                            .expression(simplified)
+                            .and_then(|e| e.field.as_ready().map(|f| f.data_type));
+                        if let (Some(rf), Some(bt)) = (root_field, branch_ty)
+                            && rf.data_type != bt
+                            && let Some(node) = graph.expression_mut(root)
+                        {
+                            node.kind =
+                                ExpressionKind::Cast(sail_plan_core::graph::CastExpression {
+                                    expression: simplified,
+                                    target_type: rf.data_type,
+                                    naming: sail_plan_core::graph::CastNaming::Cast,
+                                    is_try: false,
+                                });
+                            return root;
+                        }
+                        simplified
+                    }
+                    None => {
+                        if let Some(field) = root_field {
+                            let data_type = field.data_type;
+                            if let Some(node) = graph.expression_mut(root) {
+                                node.kind =
+                                    ExpressionKind::Literal(sail_plan_core::graph::TypedValue {
+                                        data_type,
+                                        value: None,
+                                    });
+                            }
+                        }
+                        root
+                    }
+                };
+            }
+            if let Some(node) = graph.expression_mut(root)
+                && let ExpressionKind::Case(ref mut c) = node.kind
+            {
+                c.when_then = live_arms;
+                c.else_expr = new_else;
+            }
+        }
+    }
     let children: Vec<ExpressionId> = graph
         .expression(root)
         .map(|expr| {

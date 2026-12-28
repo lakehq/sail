@@ -3355,10 +3355,10 @@ async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_s
 #[tokio::test]
 async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> TestResult {
     use datafusion::physical_plan::execute_stream;
-    use datafusion_expr::{AggregateUDF, ScalarUDF, Volatility};
+    use datafusion_expr::{ScalarUDF, Volatility};
     use sail_plan_backend::datafusion::build_execution_plan;
     use sail_plan_backend::registry::{
-        BoundFunctionImplementation, FunctionBindInput, ReachableResources, ResourceRegistry,
+        BoundFunctionImplementation, ReachableResources, ResourceRegistry,
     };
     use sail_plan_engine::runtime::{
         FunctionBindArgumentDescriptor, FunctionBindLookupRequest, FunctionDiscoverLookupRequest,
@@ -3627,35 +3627,8 @@ async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> Tes
     assert!(lease1.bound_function(id1).is_some());
     assert!(lease1.bound_function(id2).is_none());
 
-    // Aggregate function handle pinning also rejects missing handles.
-    let dummy_udaf = AggregateUDF::from(datafusion::functions_aggregate::count::Count::new());
-    context.register_udaf(dummy_udaf);
-    let _ = FunctionBindInput {
-        session: &context,
-        name: &[],
-        argument_fields: Vec::new(),
-        argument_constants: Vec::new(),
-        argument_names: Vec::new(),
-        argument_aliases: Vec::new(),
-        argument_lambdas: Vec::new(),
-        order_by_fields: Vec::new(),
-        is_distinct: false,
-        is_user_defined: false,
-        is_internal: None,
-        ignore_nulls: None,
-        has_filter: false,
-        has_order_by: false,
-        is_window: false,
-        is_generator: false,
-        ansi_mode: false,
-        session_timezone: "UTC".to_string(),
-        operation_timestamp_microseconds: 0,
-        default_catalog: None,
-        default_database: None,
-        session_user_id: String::new(),
-        policy_options: Default::default(),
-    };
-
+    // Aggregate function handle pinning is covered end-to-end in
+    // `pinned_aggregate_missing_handle_and_two_signatures`.
     Ok(())
 }
 
@@ -3841,6 +3814,55 @@ async fn semantic_argument_types_coercions_and_strict_kernel_mismatches() -> Tes
         true,
     );
     assert!(registry.bind_function(&bad_win).is_err());
+
+    // Incompatible conditional branch types must propagate an error instead of falling back.
+    let invalid_if_names = vec!["if".to_string()];
+    let bad_if = make_bind_input(
+        &context,
+        &invalid_if_names,
+        vec![
+            Arc::new(arrow_schema::Field::new("cond", DataType::Boolean, false)),
+            Arc::new(arrow_schema::Field::new("t", DataType::Int32, false)),
+            Arc::new(arrow_schema::Field::new(
+                "f",
+                DataType::Struct(arrow_schema::Fields::empty()),
+                false,
+            )),
+        ],
+        vec![None, None, None],
+        false,
+        true,
+    );
+    assert!(
+        registry.bind_function(&bad_if).is_err(),
+        "incompatible IF branch types must fail binding"
+    );
+
+    // Invalid higher-order function input types must fail binding instead of falling back.
+    let invalid_hof_names = vec!["transform".to_string()];
+    let bad_hof = make_bind_input(
+        &context,
+        &invalid_hof_names,
+        vec![
+            Arc::new(arrow_schema::Field::new(
+                "not_array",
+                DataType::Int32,
+                false,
+            )),
+            Arc::new(arrow_schema::Field::new(
+                "not_lambda",
+                DataType::Int32,
+                false,
+            )),
+        ],
+        vec![None, None],
+        false,
+        true,
+    );
+    assert!(
+        registry.bind_function(&bad_hof).is_err(),
+        "invalid higher-order function inputs must fail binding"
+    );
 
     Ok(())
 }
@@ -4706,9 +4728,107 @@ async fn self_contained_command_requests_and_udtf_fragment_scaling() -> TestResu
 
 #[tokio::test]
 async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_commands() -> TestResult {
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use sail_common_datafusion::catalog::CatalogPartitionField;
+    use sail_common_datafusion::lakeprocedure::{
+        LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
+        LakeProcedureField, LakeProcedureParameter, LakeProcedurePlan, LakeProcedurePlanningTarget,
+        LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTarget, LakeProcedureValue,
+    };
+    use sail_common_datafusion::lakesource::LakeSource;
     use sail_plan_core::graph::CommandPartitionItem;
 
+    struct MockProbeLakeSource;
+
+    #[async_trait]
+    impl DataSource for MockProbeLakeSource {
+        fn name(&self) -> &str {
+            "probe_lake"
+        }
+
+        fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
+            Some(self)
+        }
+
+        async fn create_source(
+            &self,
+            _ctx: &dyn Session,
+            _info: SourceInfo,
+        ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+            plan_err!("probe source does not read tables")
+        }
+
+        async fn create_writer(
+            &self,
+            _ctx: &dyn Session,
+            _info: SinkInfo,
+        ) -> datafusion_common::Result<LogicalPlan> {
+            plan_err!("probe source does not write tables")
+        }
+    }
+
+    #[async_trait]
+    impl LakeProcedureProvider for MockProbeLakeSource {
+        fn resolve_procedure(&self, namespace: &[String], name: &str) -> LakeProcedureResolution {
+            if namespace.len() == 1
+                && namespace[0].eq_ignore_ascii_case("system")
+                && name.eq_ignore_ascii_case("probe_proc")
+            {
+                self.get_procedure(name)
+            } else {
+                LakeProcedureResolution::Unrecognized
+            }
+        }
+
+        fn get_procedure(&self, name: &str) -> LakeProcedureResolution {
+            if name.eq_ignore_ascii_case("probe_proc") {
+                LakeProcedureResolution::Supported(LakeProcedure {
+                    name: "probe_proc".to_string(),
+                    parameters: vec![LakeProcedureParameter::required(
+                        "val",
+                        LakeProcedureDataType::Int64,
+                    )],
+                    output: vec![LakeProcedureField::new("val", DataType::Int64, true)],
+                    access: LakeProcedureAccess::MetadataRead,
+                    target: LakeProcedureTarget::Catalog,
+                })
+            } else {
+                LakeProcedureResolution::Unrecognized
+            }
+        }
+
+        async fn plan_procedure(
+            &self,
+            _session: &dyn Session,
+            _target: LakeProcedurePlanningTarget,
+            call: &LakeProcedureCall,
+        ) -> datafusion_common::Result<LakeProcedurePlan> {
+            let value = match call.invocation.argument("val") {
+                Some(LakeProcedureValue::Int64(v)) => Some(*v),
+                _ => None,
+            };
+            let schema = call.invocation.procedure.schema();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![value]))],
+            )?;
+            let table = Arc::new(MemTable::try_new(schema, vec![vec![batch]])?);
+            let plan =
+                LogicalPlanBuilder::scan("probe_proc", provider_as_source(table), None)?.build()?;
+            Ok(LakeProcedurePlan::coordinator(plan))
+        }
+    }
+
+    impl LakeSource for MockProbeLakeSource {
+        fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
+            Some(self)
+        }
+    }
+
     let context = create_test_context()?;
+    context
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(MockProbeLakeSource))?;
     let counter = Arc::new(AtomicUsize::new(0));
     context.register_udf(ScalarUDF::from(CountingUdf::new(
         "probe_guard_udf",
@@ -4718,20 +4838,38 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
     )));
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
-    // 1. Procedure argument containing a user UDF must be rejected without invoking user code
-    //    during analysis, compilation, or EXPLAIN.
+    let build_proc_call_graph = |plan_ctx: PlanContext,
+                                 build_arg: &dyn Fn(&mut PlanGraph) -> TestResult<ExpressionId>|
+     -> TestResult<PlanGraph> {
+        let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+        let site = pe(graph.allocate_site_id())?;
+        let sys_sym = pe(graph.intern_symbol("system"))?;
+        let proc_sym = pe(graph.intern_symbol("probe_proc"))?;
+        let arg = build_arg(&mut graph)?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Procedure(ProcedureCommand::CallProcedure {
+                site,
+                procedure: vec![sys_sym, proc_sym],
+                arguments: vec![arg],
+                named_arguments: Vec::new(),
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        Ok(graph)
+    };
+
+    // 1. Registered procedure argument containing a user UDF reaches constant evaluation and is
+    //    rejected as non-foldable without invoking user code during analysis, compile, or EXPLAIN.
     for ansi_mode in [true, false] {
         let config = ServicePlanConfig {
             ansi_mode,
             ..ServicePlanConfig::default()
         };
-        let build_proc_graph = |plan_ctx: PlanContext| -> TestResult<PlanGraph> {
-            let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
-            let site = pe(graph.allocate_site_id())?;
-            let proc_sym = pe(graph.intern_symbol("test_proc"))?;
+        let make_udf_arg = |graph: &mut PlanGraph| -> TestResult<ExpressionId> {
             let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
-            let lit = add_int32_lit(&mut graph, 7, Origin::none())?;
-            let call = pe(graph.build_named_call(
+            let lit = add_int32_lit(graph, 7, Origin::none())?;
+            pe(graph.build_named_call(
                 vec![fn_sym],
                 vec![CallArgument {
                     name: None,
@@ -4744,40 +4882,231 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
                 None,
                 Vec::new(),
                 Origin::none(),
-            ))?;
-            let cmd = pe(graph.add_command(Command::new(
-                CommandKind::Procedure(ProcedureCommand::CallProcedure {
-                    site,
-                    procedure: vec![proc_sym],
-                    arguments: vec![call],
-                    named_arguments: Vec::new(),
-                }),
-                Origin::none(),
-            )))?;
-            pe(graph.set_command_root(cmd))?;
-            Ok(graph)
+            ))
         };
+
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
-        let graph = build_proc_graph(op.plan_context())?;
-        assert!(analyze(&mut op, graph).await.is_err());
+        let graph = build_proc_call_graph(op.plan_context(), &make_udf_arg)?;
+        let _ = analyze(&mut op, graph).await?;
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));
+        let graph_compile = build_proc_call_graph(op_compile.plan_context(), &make_udf_arg)?;
+        let err = compile(op_compile, graph_compile)
+            .await
+            .err()
+            .ok_or("expected user UDF procedure argument to fail compilation")?;
+        assert_eq!(
+            err.to_string(),
+            "invalid plan input: Procedure arguments must be foldable constants"
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
 
         let op_exp = new_native_op(&context, &config, Arc::clone(&kernels));
-        let graph_exp = build_proc_graph(op_exp.plan_context())?;
-        let _ = explain_graph_with_operation(
+        let graph_exp = build_proc_call_graph(op_exp.plan_context(), &make_udf_arg)?;
+        let exp_err = explain_graph_with_operation(
             op_exp,
             OriginMap::new(),
             graph_exp,
             ExplainModeCmd::Simple,
         )
-        .await;
+        .await
+        .err()
+        .ok_or("expected EXPLAIN of ineligible procedure argument to fail")?;
+        assert!(
+            exp_err.to_string().contains("foldable constants"),
+            "unexpected EXPLAIN error: {exp_err}"
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
-    // 2. Partition command (`SHOW PARTITIONS`) with a user UDF partition expression must not
-    //    invoke the UDF at plan time.
+    // 2. Eligible failing constant (`1 / 0`) in a procedure argument distinguishes evaluation
+    //    failure (ANSI=true) from unavailable non-foldable expressions and folds to NULL in
+    //    non-ANSI mode.
+    for ansi_mode in [true, false] {
+        let config = ServicePlanConfig {
+            ansi_mode,
+            ..ServicePlanConfig::default()
+        };
+        let make_div_zero_arg = |graph: &mut PlanGraph| -> TestResult<ExpressionId> {
+            let one = add_int32_lit(graph, 1, Origin::none())?;
+            let zero = add_int32_lit(graph, 0, Origin::none())?;
+            pe(graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Divide,
+                    left: one,
+                    right: zero,
+                },
+                Origin::none(),
+            )))
+        };
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let graph = build_proc_call_graph(op.plan_context(), &make_div_zero_arg)?;
+        let res = compile(op, graph).await;
+        if ansi_mode {
+            let err = res
+                .err()
+                .ok_or("expected eligible failing constant 1/0 to fail in ANSI mode")?;
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Procedure arguments must be foldable constants:")
+                    && msg.len()
+                        > "invalid plan input: Procedure arguments must be foldable constants: "
+                            .len(),
+                "expected evaluation error detail for eligible failing constant, got: {msg}"
+            );
+        } else {
+            let compiled = res?;
+            let built = build(&context, &compiled).await?;
+            let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+            assert!(batches[0].column(0).is_null(0));
+        }
+    }
+
+    // 3. Searched CASE with a non-literal earlier WHEN and dead `WHEN false` / post-`WHEN true`
+    //    arms containing a user UDF prunes the dead arms and folds cleanly without calling the UDF.
     {
-        let config = ServicePlanConfig::default();
+        let config = ServicePlanConfig {
+            ansi_mode: true,
+            ..ServicePlanConfig::default()
+        };
+        let make_searched_case_arg = |graph: &mut PlanGraph| -> TestResult<ExpressionId> {
+            let one = add_int32_lit(graph, 1, Origin::none())?;
+            let one_b = add_int32_lit(graph, 1, Origin::none())?;
+            let three = add_int32_lit(graph, 3, Origin::none())?;
+            let sum_two = pe(graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Add,
+                    left: one,
+                    right: one_b,
+                },
+                Origin::none(),
+            )))?;
+            let non_lit_false = pe(graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Equal,
+                    left: sum_two,
+                    right: three,
+                },
+                Origin::none(),
+            )))?;
+            let lit_false = add_bool_lit(graph, false, Origin::none())?;
+            let lit_true = add_bool_lit(graph, true, Origin::none())?;
+            let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
+            let udf_arg = add_int32_lit(graph, 1, Origin::none())?;
+            let udf_call_a = pe(graph.build_named_call(
+                vec![fn_sym],
+                vec![CallArgument {
+                    name: None,
+                    expression: udf_arg,
+                }],
+                false,
+                true,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let udf_call_b = pe(graph.build_named_call(
+                vec![fn_sym],
+                vec![CallArgument {
+                    name: None,
+                    expression: udf_arg,
+                }],
+                false,
+                true,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let ten = add_int32_lit(graph, 10, Origin::none())?;
+            let forty_two = add_int32_lit(graph, 42, Origin::none())?;
+            let ninety_nine = add_int32_lit(graph, 99, Origin::none())?;
+            pe(graph.add_expression(Expression::new(
+                ExpressionKind::Case(CaseExpression {
+                    operand: None,
+                    when_then: vec![
+                        (non_lit_false, ten),
+                        (lit_false, udf_call_a),
+                        (lit_true, forty_two),
+                        (non_lit_false, udf_call_b),
+                    ],
+                    else_expr: Some(ninety_nine),
+                }),
+                Origin::none(),
+            )))
+        };
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let graph = build_proc_call_graph(op.plan_context(), &make_searched_case_arg)?;
+        let compiled = compile(op, graph).await?;
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        let out_col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected Int64Array")?;
+        assert_eq!(out_col.value(0), 42);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    // 4. Partition command (`SHOW PARTITIONS`) on a real partitioned Delta catalog table reaches
+    //    partition constant evaluation and rejects a user UDF without invoking it, while surfacing
+    //    an evaluation error for an eligible failing constant (`1 / 0`) in ANSI mode.
+    {
+        let catalog_manager = context.extension::<CatalogManager>()?;
+        catalog_manager
+            .create_table(
+                &["part_tbl".to_string()],
+                CreateTableOptions {
+                    columns: vec![
+                        CreateTableColumnOptions {
+                            name: "id".to_string(),
+                            data_type: DataType::Int32,
+                            nullable: false,
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            metadata: Default::default(),
+                        },
+                        CreateTableColumnOptions {
+                            name: "p".to_string(),
+                            data_type: DataType::Int32,
+                            nullable: true,
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            metadata: Default::default(),
+                        },
+                    ],
+                    comment: None,
+                    constraints: Vec::new(),
+                    location: None,
+                    format: "delta".to_string(),
+                    partition_by: vec![CatalogPartitionField {
+                        column: "p".to_string(),
+                        transform: None,
+                    }],
+                    sort_by: Vec::new(),
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: Vec::new(),
+                    is_external: false,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
+
+        let config = ServicePlanConfig {
+            ansi_mode: true,
+            ..ServicePlanConfig::default()
+        };
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let site = pe(graph.allocate_site_id())?;
@@ -4811,11 +5140,59 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
             Origin::none(),
         )))?;
         pe(graph.set_command_root(cmd))?;
-        assert!(compile(op, graph).await.is_err());
+        let err = compile(op, graph)
+            .await
+            .err()
+            .ok_or("expected SHOW PARTITIONS with user UDF to fail")?;
+        assert!(
+            err.to_string()
+                .contains("SHOW PARTITIONS requires a foldable constant value"),
+            "unexpected SHOW PARTITIONS error: {err}"
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        // Eligible failing constant (`1 / 0`) in ANSI mode surfaces its evaluation error rather
+        // than the non-foldable rejection message.
+        let op_fail = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph_fail = PlanGraph::from_empty(op_fail.plan_context(), false, Origin::none());
+        let site_fail = pe(graph_fail.allocate_site_id())?;
+        let tbl_sym_fail = pe(graph_fail.intern_symbol("part_tbl"))?;
+        let col_sym_fail = pe(graph_fail.intern_symbol("p"))?;
+        let one = add_int32_lit(&mut graph_fail, 1, Origin::none())?;
+        let zero = add_int32_lit(&mut graph_fail, 0, Origin::none())?;
+        let div_zero = pe(graph_fail.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Divide,
+                left: one,
+                right: zero,
+            },
+            Origin::none(),
+        )))?;
+        let cmd_fail = pe(graph_fail.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::ShowPartitions {
+                site: site_fail,
+                table: vec![tbl_sym_fail],
+                partition: vec![CommandPartitionItem {
+                    column: col_sym_fail,
+                    value: Some(div_zero),
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph_fail.set_command_root(cmd_fail))?;
+        let fail_err = compile(op_fail, graph_fail)
+            .await
+            .err()
+            .ok_or("expected SHOW PARTITIONS with 1/0 to fail in ANSI mode")?;
+        assert!(
+            !fail_err
+                .to_string()
+                .contains("requires a foldable constant value"),
+            "expected evaluation failure rather than NotFoldable, got: {fail_err}"
+        );
     }
 
-    // 3. Lazy branches (`IF` and `COALESCE`) skip unreachable failing or UDF branches in both
+    // 5. Lazy branches (`IF` and `COALESCE`) skip unreachable failing or UDF branches in both
     //    ANSI and non-ANSI modes.
     for ansi_mode in [true, false] {
         let config = ServicePlanConfig {
@@ -6000,105 +6377,175 @@ async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResu
 }
 
 #[tokio::test]
-async fn dml_batched_merge_schema_evolution_scaling() -> TestResult {
+async fn dml_batched_scoped_expressions_scaling() -> TestResult {
+    use sail_plan_core::graph::{DmlExprScope, FragmentInputId, RelationSchema, ScopedDmlExpr};
+
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
-    let run_merge_compile = |num_extra_cols: usize| {
+    let run_batched_compile = |num_assignments: usize| {
         let context = context.clone();
         let config = config.clone();
         let kernels = Arc::clone(&kernels);
         async move {
-            let target_name = format!("merge_scale_target_{num_extra_cols}");
-            let source_name = format!("merge_scale_source_{num_extra_cols}");
-
-            let target_batch = RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int32, false),
-                    Field::new("base", DataType::Int32, true),
-                ])),
-                vec![
-                    Arc::new(Int32Array::from(vec![1])),
-                    Arc::new(Int32Array::from(vec![10])),
-                ],
-            )?;
-            register_mem_table(&context, &target_name, target_batch).await?;
-
-            let mut src_fields = vec![Field::new("id", DataType::Int32, false)];
-            let mut src_cols: Vec<Arc<dyn Array>> = vec![Arc::new(Int32Array::from(vec![1]))];
-            for i in 0..num_extra_cols {
-                src_fields.push(Field::new(format!("c_{i}"), DataType::Int32, true));
-                src_cols.push(Arc::new(Int32Array::from(vec![i as i32])));
-            }
-            let source_batch = RecordBatch::try_new(Arc::new(Schema::new(src_fields)), src_cols)?;
-            register_mem_table(&context, &source_name, source_batch).await?;
-
             let op = new_native_op(&context, &config, Arc::clone(&kernels));
             let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
-            let target_scan = add_named_scan(&mut graph, &[&target_name], Origin::none())?;
-            let source_scan = add_named_scan(&mut graph, &[&source_name], Origin::none())?;
-            let tbl_sym = pe(graph.intern_symbol(&target_name))?;
+            let i32_ty = pe(graph.add_data_type(GraphDataType::Int32))?;
+            let id_sym = pe(graph.intern_symbol("id"))?;
+            let base_sym = pe(graph.intern_symbol("base"))?;
             let t_alias = pe(graph.intern_symbol("t"))?;
             let s_alias = pe(graph.intern_symbol("s"))?;
-            let t_id = add_col(&mut graph, &["t"], "id", Origin::none())?;
-            let s_id = add_col(&mut graph, &["s"], "id", Origin::none())?;
-            let match_cond = pe(graph.add_expression(Expression::new(
-                ExpressionKind::Binary {
-                    operator: BinaryOperator::Equal,
-                    left: t_id,
-                    right: s_id,
-                },
+
+            let target_attrs = pe(graph.allocate_attributes(&[
+                GraphField::new(id_sym, i32_ty, false),
+                GraphField::new(base_sym, i32_ty, true),
+            ]))?;
+            let mut target_rel = Relation::new(
+                RelationKind::FragmentInput(FragmentInputId(0)),
+                Origin::none(),
+            );
+            target_rel.schema = Deferred::Ready(RelationSchema::new(target_attrs));
+            let target_id = pe(graph.add_relation_detached(target_rel))?;
+            let target_aliased = pe(graph.add_relation_detached(Relation::new(
+                RelationKind::SubqueryAlias(SubqueryAlias {
+                    input: target_id,
+                    alias: t_alias,
+                    qualifier: Vec::new(),
+                    columns: Vec::new(),
+                }),
                 Origin::none(),
             )))?;
 
-            let mut assignments = Vec::with_capacity(num_extra_cols);
-            for i in 0..num_extra_cols {
-                let col_name = format!("c_{i}");
-                let col_sym = pe(graph.intern_symbol(&col_name))?;
-                let src_ref = add_col(&mut graph, &["s"], &col_name, Origin::none())?;
-                assignments.push(DmlAssignment {
-                    target_column: vec![col_sym],
-                    value: src_ref,
+            let mut source_fields = vec![GraphField::new(id_sym, i32_ty, false)];
+            for i in 0..num_assignments {
+                let sym = pe(graph.intern_symbol(&format!("c_{i}")))?;
+                source_fields.push(GraphField::new(sym, i32_ty, true));
+            }
+            let source_attrs = pe(graph.allocate_attributes(&source_fields))?;
+            let mut source_rel = Relation::new(
+                RelationKind::FragmentInput(FragmentInputId(1)),
+                Origin::none(),
+            );
+            source_rel.schema = Deferred::Ready(RelationSchema::new(source_attrs));
+            let source_id = pe(graph.add_relation_detached(source_rel))?;
+            let source_aliased = pe(graph.add_relation_detached(Relation::new(
+                RelationKind::SubqueryAlias(SubqueryAlias {
+                    input: source_id,
+                    alias: s_alias,
+                    qualifier: Vec::new(),
+                    columns: Vec::new(),
+                }),
+                Origin::none(),
+            )))?;
+
+            let mut items = Vec::with_capacity(num_assignments + 2);
+            let t_base_only = add_col(&mut graph, &["t"], "base", Origin::none())?;
+            items.push(ScopedDmlExpr {
+                expression: t_base_only,
+                scope: DmlExprScope::Target,
+            });
+            let s_id_only = add_col(&mut graph, &["s"], "id", Origin::none())?;
+            items.push(ScopedDmlExpr {
+                expression: s_id_only,
+                scope: DmlExprScope::Source,
+            });
+            for i in 0..num_assignments {
+                let src_ref = add_col(&mut graph, &["s"], &format!("c_{i}"), Origin::none())?;
+                let tgt_ref = add_col(&mut graph, &["t"], "base", Origin::none())?;
+                let sum = pe(graph.add_expression(Expression::new(
+                    ExpressionKind::Binary {
+                        operator: BinaryOperator::Add,
+                        left: src_ref,
+                        right: tgt_ref,
+                    },
+                    Origin::none(),
+                )))?;
+                items.push(ScopedDmlExpr {
+                    expression: sum,
+                    scope: DmlExprScope::TargetAndSource,
                 });
             }
-            let site = pe(graph.allocate_site_id())?;
+
             let cmd = pe(graph.add_command(Command::new(
-                CommandKind::Dml(DmlCommand::Merge {
-                    site,
-                    target_table: vec![tbl_sym],
-                    target_alias: Some(t_alias),
-                    source_alias: Some(s_alias),
-                    target: target_scan,
-                    source: source_scan,
-                    match_condition: match_cond,
-                    match_condition_source: None,
-                    clauses: vec![MergeClause {
-                        kind: MergeClauseKind::Matched,
-                        condition: None,
-                        condition_source: None,
-                        action: MergeActionKind::UpdateSet(assignments),
-                    }],
-                    with_schema_evolution: true,
+                CommandKind::Dml(DmlCommand::ScopedExpressions {
+                    target: target_aliased,
+                    source: Some(source_aliased),
+                    items,
                 }),
                 Origin::none(),
             )))?;
             pe(graph.set_command_root(cmd))?;
 
             let mut metrics = PlanningMetrics::default();
-            let _ = compile_graph_with_operation_metrics(op, OriginMap::new(), graph, &mut metrics)
-                .await;
+            let compiled =
+                compile_graph_with_operation_metrics(op, OriginMap::new(), graph, &mut metrics)
+                    .await?;
+            let PlanRoot::Command(root_cmd) = compiled.graph().root() else {
+                return Err("expected command root".into());
+            };
+            let Some(CommandKind::Dml(DmlCommand::ScopedExpressions { items, .. })) =
+                compiled.graph().command(root_cmd).map(|c| &c.kind)
+            else {
+                return Err("expected ScopedExpressions command".into());
+            };
+            assert_eq!(items.len(), num_assignments + 2);
             Ok::<PlanningMetrics, Box<dyn std::error::Error>>(metrics)
         }
     };
 
-    let m2 = run_merge_compile(2).await?;
-    let m10 = run_merge_compile(10).await?;
-    // Schema-evolution assignment resolution is batched into a single scoped schedule, so
-    // source/discovery/binding request counts must remain constant as assignment count grows 5x.
-    assert_eq!(m2.source_requests, m10.source_requests);
+    let m2 = run_batched_compile(2).await?;
+    let m10 = run_batched_compile(10).await?;
+    // Parent-scoped `FragmentInput` batching compiles all target, source, and matched
+    // assignments in a single schedule with zero source lookups and constant request counts.
+    assert_eq!(m2.source_requests, 0);
+    assert_eq!(m10.source_requests, 0);
     assert_eq!(m2.discovery_requests, m10.discovery_requests);
     assert_eq!(m2.function_bind_requests, m10.function_bind_requests);
+
+    // Invalid cross-scope reference (`Target` referencing source-only `c_0`) must fail.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let i32_ty = pe(graph.add_data_type(GraphDataType::Int32))?;
+        let id_sym = pe(graph.intern_symbol("id"))?;
+        let c0_sym = pe(graph.intern_symbol("c_0"))?;
+
+        let target_attrs =
+            pe(graph.allocate_attributes(&[GraphField::new(id_sym, i32_ty, false)]))?;
+        let mut target_rel = Relation::new(
+            RelationKind::FragmentInput(FragmentInputId(0)),
+            Origin::none(),
+        );
+        target_rel.schema = Deferred::Ready(RelationSchema::new(target_attrs));
+        let target_id = pe(graph.add_relation_detached(target_rel))?;
+
+        let source_attrs = pe(graph.allocate_attributes(&[GraphField::new(c0_sym, i32_ty, true)]))?;
+        let mut source_rel = Relation::new(
+            RelationKind::FragmentInput(FragmentInputId(1)),
+            Origin::none(),
+        );
+        source_rel.schema = Deferred::Ready(RelationSchema::new(source_attrs));
+        let source_id = pe(graph.add_relation_detached(source_rel))?;
+
+        let bad_ref = add_col(&mut graph, &[], "c_0", Origin::none())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Dml(DmlCommand::ScopedExpressions {
+                target: target_id,
+                source: Some(source_id),
+                items: vec![ScopedDmlExpr {
+                    expression: bad_ref,
+                    scope: DmlExprScope::Target,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        assert!(
+            compile(op, graph).await.is_err(),
+            "Target-only scope must reject references to source-only columns"
+        );
+    }
 
     Ok(())
 }

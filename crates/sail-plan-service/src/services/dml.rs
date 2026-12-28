@@ -5702,20 +5702,47 @@ fn interval_family_matches(write_type: &DataType, target_type: &DataType) -> boo
 
 /// Disambiguates unqualified attributes without a `plan_id` directly inside the portable
 /// `PlanGraph` when resolving Spark Connect MERGE assignments against target + source schemas.
-fn disambiguate_merge_unqualified_columns_in_graph(
-    graph: &mut PlanGraph,
-    target_schema: &arrow_schema::Schema,
-    source_schema: &arrow_schema::Schema,
-    target_alias: &str,
+fn collect_reachable_expr_set(
+    graph: &PlanGraph,
+    roots: &[ExpressionId],
+) -> std::collections::HashSet<ExpressionId> {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack: Vec<ExpressionId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(expr) = graph.expression(id) {
+            expr.push_children(&mut stack);
+        }
+    }
+    visited
+}
+
+struct MergeDisambiguationCtx<'a> {
+    source_reachable: &'a std::collections::HashSet<ExpressionId>,
+    target_schema: &'a arrow_schema::Schema,
+    source_schema: &'a arrow_schema::Schema,
+    target_alias_sym: sail_plan_core::graph::SymbolId,
     source_plan_id: i64,
     case_sensitive: bool,
-) -> PlanServiceResult<()> {
+}
+
+fn clone_and_disambiguate_expr_tree(
+    graph: &mut PlanGraph,
+    id: ExpressionId,
+    ctx: &MergeDisambiguationCtx<'_>,
+    cache: &mut std::collections::HashMap<ExpressionId, ExpressionId>,
+) -> PlanServiceResult<ExpressionId> {
+    if let Some(&mapped) = cache.get(&id) {
+        return Ok(mapped);
+    }
     let field_count = |schema: &arrow_schema::Schema, name: &str| {
         schema
             .fields()
             .iter()
             .filter(|f| {
-                if case_sensitive {
+                if ctx.case_sensitive {
                     f.name() == name
                 } else {
                     f.name().eq_ignore_ascii_case(name)
@@ -5723,44 +5750,124 @@ fn disambiguate_merge_unqualified_columns_in_graph(
             })
             .count()
     };
-    let target_alias_sym = graph
-        .intern_symbol(target_alias)
-        .map_err(PlanBackendError::from)?;
-    let expr_count = graph.expressions().len();
-    for idx in 0..expr_count {
-        let id = sail_plan_core::graph::ExpressionId(idx as u32);
-        let action = match graph.expression(id).map(|e| &e.kind) {
-            Some(ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(u)))
-                if u.plan_id.is_none() && !u.is_metadata_column =>
-            {
-                let first_sym = u.qualifier.first().copied().unwrap_or(u.name);
-                if let Some(first_name) = graph.symbols().get(first_sym) {
-                    let in_target = field_count(target_schema, first_name);
-                    let in_source = field_count(source_schema, first_name);
-                    if in_target == 1 {
-                        Some(true)
-                    } else if in_target == 0 && in_source == 1 {
-                        Some(false)
-                    } else {
-                        None
-                    }
+    let children: Vec<ExpressionId> = graph
+        .expression(id)
+        .map(|e| {
+            let mut out = Vec::new();
+            e.push_children(&mut out);
+            out
+        })
+        .unwrap_or_default();
+    let mut remapped = Vec::with_capacity(children.len());
+    let mut child_changed = false;
+    for child in children {
+        let next = clone_and_disambiguate_expr_tree(graph, child, ctx, cache)?;
+        if next != child {
+            child_changed = true;
+        }
+        remapped.push((child, next));
+    }
+
+    let col_action = match graph.expression(id).map(|e| &e.kind) {
+        Some(ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(u)))
+            if u.plan_id.is_none() && !u.is_metadata_column =>
+        {
+            let first_sym = u.qualifier.first().copied().unwrap_or(u.name);
+            if let Some(first_name) = graph.symbols().get(first_sym) {
+                let in_target = field_count(ctx.target_schema, first_name);
+                let in_source = field_count(ctx.source_schema, first_name);
+                if in_target == 1 {
+                    Some(true)
+                } else if in_target == 0 && in_source == 1 {
+                    Some(false)
                 } else {
                     None
                 }
+            } else {
+                None
             }
-            _ => None,
-        };
-        if let Some(tag_target) = action
-            && let Some(expr) = graph.expression_mut(id)
+        }
+        _ => None,
+    };
+
+    let result_id = if col_action.is_none() && !child_changed {
+        id
+    } else if ctx.source_reachable.contains(&id) {
+        let mut cloned = graph.expression(id).cloned().ok_or_else(|| {
+            PlanServiceError::InvalidInput("missing MERGE expression".to_string())
+        })?;
+        if child_changed {
+            cloned.remap_children_from_pairs(&remapped);
+        }
+        if let Some(tag_target) = col_action
             && let ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(
                 ref mut u,
-            )) = expr.kind
+            )) = cloned.kind
         {
             if tag_target {
-                u.qualifier.insert(0, target_alias_sym);
+                u.qualifier.insert(0, ctx.target_alias_sym);
             } else {
-                u.plan_id = Some(source_plan_id);
+                u.plan_id = Some(ctx.source_plan_id);
             }
+        }
+        graph
+            .add_expression(cloned)
+            .map_err(PlanBackendError::from)?
+    } else {
+        if let Some(expr) = graph.expression_mut(id) {
+            if child_changed {
+                expr.remap_children_from_pairs(&remapped);
+            }
+            if let Some(tag_target) = col_action
+                && let ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(
+                    ref mut u,
+                )) = expr.kind
+            {
+                if tag_target {
+                    u.qualifier.insert(0, ctx.target_alias_sym);
+                } else {
+                    u.plan_id = Some(ctx.source_plan_id);
+                }
+            }
+        }
+        id
+    };
+
+    cache.insert(id, result_id);
+    Ok(result_id)
+}
+
+fn disambiguate_merge_unqualified_columns_in_graph(
+    graph: &mut PlanGraph,
+    imported: &mut [ExpressionId],
+    scopes: &[DmlExprScope],
+    target_schema: &arrow_schema::Schema,
+    source_schema: &arrow_schema::Schema,
+    target_alias: &str,
+    source_plan_id: i64,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    let target_alias_sym = graph
+        .intern_symbol(target_alias)
+        .map_err(PlanBackendError::from)?;
+    let source_roots: Vec<ExpressionId> = imported
+        .iter()
+        .zip(scopes.iter())
+        .filter_map(|(&id, &scope)| matches!(scope, DmlExprScope::Source).then_some(id))
+        .collect();
+    let source_reachable = collect_reachable_expr_set(graph, &source_roots);
+    let ctx = MergeDisambiguationCtx {
+        source_reachable: &source_reachable,
+        target_schema,
+        source_schema,
+        target_alias_sym,
+        source_plan_id,
+        case_sensitive,
+    };
+    let mut cache = std::collections::HashMap::new();
+    for (root, &scope) in imported.iter_mut().zip(scopes.iter()) {
+        if matches!(scope, DmlExprScope::TargetAndSource) {
+            *root = clone_and_disambiguate_expr_tree(graph, *root, &ctx, &mut cache)?;
         }
     }
     Ok(())
@@ -5804,7 +5911,7 @@ pub(crate) async fn resolve_scoped_merge_expr_batch_in_op(
         source_alias,
         source_plan_id,
     )?;
-    let imported = graph
+    let mut imported = graph
         .import_expression_fragment(fragment, &[], None)
         .map_err(PlanBackendError::from)?;
     if imported.len() != scopes.len() {
@@ -5820,6 +5927,8 @@ pub(crate) async fn resolve_scoped_merge_expr_batch_in_op(
     {
         disambiguate_merge_unqualified_columns_in_graph(
             &mut graph,
+            &mut imported,
+            scopes,
             target_schema.as_ref(),
             source_schema.as_ref(),
             eff_target_alias.unwrap_or("__sail_merge_target_scope"),
@@ -6883,4 +6992,168 @@ pub(crate) async fn apply_delta_check_constraints_physical(
     Ok(Arc::new(
         datafusion::physical_plan::filter::FilterExec::try_new(phys_predicate, input)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_plan_core::graph::{PlanContext, UnresolvedColumn};
+    use sail_plan_function::registry::FunctionPrimitiveRegistry;
+
+    use super::*;
+    use crate::config::ServicePlanConfig;
+
+    #[tokio::test]
+    async fn batched_merge_disambiguation_preserves_source_scope_and_scales_in_one_schedule()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let context = datafusion::prelude::SessionContext::new();
+        let config = ServicePlanConfig::default();
+        let kernels: Arc<dyn FunctionKernels> =
+            Arc::new(FunctionPrimitiveRegistry::with_builtins());
+        let parent_op = PlanningOperation::new(&context, &config, kernels);
+
+        let target_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("v", arrow_schema::DataType::Int32, true),
+        ]));
+        let source_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("v", arrow_schema::DataType::Int32, true),
+            arrow_schema::Field::new("src_only", arrow_schema::DataType::Int32, true),
+        ]));
+
+        // 1. Spark Connect MERGE (`source_plan_id = Some(42)`) batch mixing TargetAndSource
+        //    and Source items that share the exact same unqualified column node `v` (present
+        //    in both target and source). Disambiguating TargetAndSource must clone before
+        //    mutating so the Source item resolves cleanly in DmlExprScope::Source.
+        {
+            let mut g = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+            let v_sym = g.intern_symbol("v").map_err(|e| format!("{e:?}"))?;
+            let shared_v = g
+                .add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                        qualifier: Vec::new(),
+                        name: v_sym,
+                        plan_id: None,
+                        is_metadata_column: false,
+                        resolved_index: None,
+                    })),
+                    Origin::none(),
+                ))
+                .map_err(|e| format!("{e:?}"))?;
+            let src_only_sym = g.intern_symbol("src_only").map_err(|e| format!("{e:?}"))?;
+            let src_only_col = g
+                .add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                        qualifier: Vec::new(),
+                        name: src_only_sym,
+                        plan_id: None,
+                        is_metadata_column: false,
+                        resolved_index: None,
+                    })),
+                    Origin::none(),
+                ))
+                .map_err(|e| format!("{e:?}"))?;
+            let frag = g
+                .extract_expression_fragment(&[shared_v, shared_v, src_only_col], None, Vec::new())
+                .map_err(|e| format!("{e:?}"))?;
+
+            let source_aliases = vec![
+                ("id".to_string(), "__src_id".to_string()),
+                ("v".to_string(), "__src_v".to_string()),
+                ("src_only".to_string(), "__src_src_only".to_string()),
+            ];
+            let resolved = resolve_scoped_merge_expr_batch_in_op(
+                &parent_op,
+                &frag,
+                &[
+                    DmlExprScope::TargetAndSource,
+                    DmlExprScope::Source,
+                    DmlExprScope::Source,
+                ],
+                &target_schema,
+                &source_schema,
+                &source_aliases,
+                Some("t"),
+                Some("s"),
+                Some(42),
+            )
+            .await?;
+            assert_eq!(resolved.len(), 3);
+            assert_eq!(
+                resolved[0].to_string(),
+                "v",
+                "TargetAndSource unqualified v should resolve to target column v"
+            );
+            assert_eq!(
+                resolved[1].to_string(),
+                "__src_v",
+                "Source-scoped v must resolve to source column and not be mutated to target"
+            );
+            assert_eq!(resolved[2].to_string(), "__src_src_only");
+        }
+
+        // 2. Scaling from 2 to 10 assignments resolves all expressions cleanly in a single
+        //    batched call with exact output arity.
+        for width in [2usize, 10usize] {
+            let mut src_fields = vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int32,
+                false,
+            )];
+            let mut g = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+            let mut roots = Vec::with_capacity(width);
+            let mut scopes = Vec::with_capacity(width);
+            for i in 0..width {
+                let col_name = format!("c_{i}");
+                src_fields.push(arrow_schema::Field::new(
+                    &col_name,
+                    arrow_schema::DataType::Int32,
+                    true,
+                ));
+                let sym = g.intern_symbol(&col_name).map_err(|e| format!("{e:?}"))?;
+                let col_expr = g
+                    .add_expression(Expression::new(
+                        ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                            qualifier: Vec::new(),
+                            name: sym,
+                            plan_id: None,
+                            is_metadata_column: false,
+                            resolved_index: None,
+                        })),
+                        Origin::none(),
+                    ))
+                    .map_err(|e| format!("{e:?}"))?;
+                roots.push(col_expr);
+                scopes.push(if i % 2 == 0 {
+                    DmlExprScope::TargetAndSource
+                } else {
+                    DmlExprScope::Source
+                });
+            }
+            let wide_source = Arc::new(arrow_schema::Schema::new(src_fields));
+            let wide_aliases: Vec<(String, String)> = wide_source
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), format!("__src_{}", f.name())))
+                .collect();
+            let frag = g
+                .extract_expression_fragment(&roots, None, Vec::new())
+                .map_err(|e| format!("{e:?}"))?;
+            let resolved = resolve_scoped_merge_expr_batch_in_op(
+                &parent_op,
+                &frag,
+                &scopes,
+                &target_schema,
+                &wide_source,
+                &wide_aliases,
+                Some("t"),
+                Some("s"),
+                None,
+            )
+            .await?;
+            assert_eq!(resolved.len(), width);
+        }
+
+        Ok(())
+    }
 }

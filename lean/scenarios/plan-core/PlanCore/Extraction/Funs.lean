@@ -34918,7 +34918,7 @@ def graph.symbol.SymbolTable.matches
       else core.str.Str.eq_ignore_ascii_case left_text right_text
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 741:4-748:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 739:4-746:1 -/
 @[rust_loop_body]
 def graph.compare.symbol_slices_match_loop.body
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -34939,7 +34939,7 @@ def graph.compare.symbol_slices_match_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 741:4-748:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 739:4-746:1 -/
 @[rust_loop]
 def graph.compare.symbol_slices_match_loop
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -34952,7 +34952,7 @@ def graph.compare.symbol_slices_match_loop
     i
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 731:0-748:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 729:0-746:1 -/
 def graph.compare.symbol_slices_match
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
   (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) :
@@ -34966,7 +34966,7 @@ def graph.compare.symbol_slices_match
     graph.compare.symbol_slices_match_loop graph1 qa qb case_sensitive 0#usize
 
 /-- [sail_plan_core::graph::compare::compare_lambda_var_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 707:0-729:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 705:0-727:1 -/
 def graph.compare.compare_lambda_var_rhs
   (graph1 : graph.PlanGraph) (name_a : Slice graph.id.SymbolId)
   (id_a : core.option.Option graph.id.LambdaId)
@@ -35040,7 +35040,7 @@ def graph.compare.compare_lambda_var_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 697:4-705:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 695:4-703:1 -/
 @[rust_loop_body]
 def graph.compare.push_sort_order_pairs_loop.body
   (a : Slice graph.expression.SortOrderExpr)
@@ -35069,7 +35069,7 @@ def graph.compare.push_sort_order_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 697:4-705:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 695:4-703:1 -/
 @[rust_loop]
 def graph.compare.push_sort_order_pairs_loop
   (a : Slice graph.expression.SortOrderExpr)
@@ -35085,7 +35085,7 @@ def graph.compare.push_sort_order_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 688:0-705:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 686:0-703:1 -/
 def graph.compare.push_sort_order_pairs
   (a : Slice graph.expression.SortOrderExpr)
   (b : Slice graph.expression.SortOrderExpr)
@@ -35205,7 +35205,7 @@ impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
 }
 
 /-- [sail_plan_core::graph::compare::compare_optional_window_frame]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 669:0-671:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 667:0-669:1 -/
 def graph.compare.compare_optional_window_frame
   (a : core.option.Option graph.expression.WindowFrame)
   (b : core.option.Option graph.expression.WindowFrame) :
@@ -35215,7 +35215,7 @@ def graph.compare.compare_optional_window_frame
     graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame a b
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 655:12-658:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 653:12-656:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop0.body
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -35243,7 +35243,7 @@ def graph.compare.compare_window_spec_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 655:12-658:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 653:12-656:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop0
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -35258,7 +35258,7 @@ def graph.compare.compare_window_spec_loop0
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 660:12-663:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 658:12-661:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop1.body
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -35286,7 +35286,7 @@ def graph.compare.compare_window_spec_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 660:12-663:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 658:12-661:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop1
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -35301,7 +35301,7 @@ def graph.compare.compare_window_spec_loop1
     (stack, j)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 625:0-667:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 623:0-665:1 -/
 def graph.compare.compare_window_spec
   (sa : graph.expression.WindowSpec) (sb : graph.expression.WindowSpec)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -35349,7 +35349,7 @@ def graph.compare.compare_window_spec
             else ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 610:0-623:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 608:0-621:1 -/
 def graph.compare.compare_window_rhs
   (wa : graph.expression.WindowExpression)
   (b : graph.expression.ExpressionKind)
@@ -35400,7 +35400,7 @@ def graph.compare.compare_window_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::push_optional_expr_pair]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 673:0-686:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 671:0-684:1 -/
 def graph.compare.push_optional_expr_pair
   (a : core.option.Option graph.id.ExpressionId)
   (b : core.option.Option graph.id.ExpressionId)
@@ -35421,7 +35421,7 @@ def graph.compare.push_optional_expr_pair
       ok (true, stack1)
 
 /-- [sail_plan_core::graph::compare::optional_symbol_matches]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 592:0-608:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 590:0-606:1 -/
 def graph.compare.optional_symbol_matches
   (graph1 : graph.PlanGraph) (a : core.option.Option graph.id.SymbolId)
   (b : core.option.Option graph.id.SymbolId)
@@ -35447,7 +35447,7 @@ def graph.compare.optional_symbol_matches
         graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq sa sb
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 582:4-590:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 580:4-588:1 -/
 @[rust_loop_body]
 def graph.compare.push_call_argument_pairs_loop.body
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -35475,7 +35475,7 @@ def graph.compare.push_call_argument_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 582:4-590:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 580:4-588:1 -/
 @[rust_loop]
 def graph.compare.push_call_argument_pairs_loop
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -35492,7 +35492,7 @@ def graph.compare.push_call_argument_pairs_loop
     (stack, k)
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 571:0-590:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 569:0-588:1 -/
 def graph.compare.push_call_argument_pairs
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
   (args_b : Slice graph.expression.CallArgument)
@@ -35589,7 +35589,7 @@ def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::compare::function_definitions_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 547:0-569:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 545:0-567:1 -/
 def graph.compare.function_definitions_match
   (graph1 : graph.PlanGraph) (ida : graph.id.FunctionId)
   (idb : graph.id.FunctionId) (policy : graph.compare.ExprComparePolicy) :
@@ -35643,7 +35643,7 @@ def graph.compare.function_definitions_match
         else ok false
 
 /-- [sail_plan_core::graph::compare::compare_function_targets]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 513:0-545:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 511:0-543:1 -/
 def graph.compare.compare_function_targets
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (fb : graph.expression.FunctionCall)
@@ -35762,7 +35762,7 @@ def graph.compare.compare_function_targets
       graph.compare.function_definitions_match graph1 ida idb policy
 
 /-- [sail_plan_core::graph::compare::compare_function_call_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 478:0-511:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 476:0-509:1 -/
 def graph.compare.compare_function_call_rhs
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (b : graph.expression.ExpressionKind)
@@ -35848,7 +35848,7 @@ def graph.compare.compare_function_call_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_extract_value_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 460:0-476:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 458:0-474:1 -/
 def graph.compare.compare_extract_value_rhs
   (child_a : graph.id.ExpressionId) (ext_a : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -35895,7 +35895,7 @@ def graph.compare.compare_extract_value_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_get_struct_field_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 433:0-458:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 431:0-456:1 -/
 def graph.compare.compare_get_struct_field_rhs
   (graph1 : graph.PlanGraph) (ga : graph.expression.GetStructField)
   (b : graph.expression.ExpressionKind)
@@ -35958,7 +35958,7 @@ def graph.compare.compare_get_struct_field_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_like_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 413:0-431:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 411:0-429:1 -/
 def graph.compare.compare_like_rhs
   (la : graph.expression.LikeExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36021,7 +36021,7 @@ def graph.compare.compare_like_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 406:4-409:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 404:4-407:5 -/
 @[rust_loop_body]
 def graph.compare.compare_in_list_rhs_loop.body
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -36049,7 +36049,7 @@ def graph.compare.compare_in_list_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 406:4-409:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 404:4-407:5 -/
 @[rust_loop]
 def graph.compare.compare_in_list_rhs_loop
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -36063,7 +36063,7 @@ def graph.compare.compare_in_list_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 393:0-411:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 391:0-409:1 -/
 def graph.compare.compare_in_list_rhs
   (ia : graph.expression.InListExpression)
   (b : graph.expression.ExpressionKind)
@@ -36119,7 +36119,7 @@ def graph.compare.compare_in_list_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 385:4-389:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 383:4-387:5 -/
 @[rust_loop_body]
 def graph.compare.compare_case_rhs_loop.body
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36148,7 +36148,7 @@ def graph.compare.compare_case_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 385:4-389:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 383:4-387:5 -/
 @[rust_loop]
 def graph.compare.compare_case_rhs_loop
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36163,7 +36163,7 @@ def graph.compare.compare_case_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 367:0-391:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 365:0-389:1 -/
 def graph.compare.compare_case_rhs
   (ca : graph.expression.CaseExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36226,7 +36226,7 @@ def graph.compare.compare_case_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_cast_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 352:0-365:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 350:0-363:1 -/
 def graph.compare.compare_cast_rhs
   (ca : graph.expression.CastExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36292,7 +36292,7 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_binary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 329:0-350:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 327:0-348:1 -/
 def graph.compare.compare_binary_rhs
   (oa : graph.expression.BinaryOperator) (la : graph.id.ExpressionId)
   (ra : graph.id.ExpressionId) (b : graph.expression.ExpressionKind)
@@ -36357,7 +36357,7 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_unary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 309:0-327:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 307:0-325:1 -/
 def graph.compare.compare_unary_rhs
   (oa : graph.expression.UnaryOperator) (ea : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -36540,7 +36540,7 @@ impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
 /-- [sail_plan_core::graph::compare::compare_unresolved_columns]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 280:0-307:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 278:0-305:1 -/
 def graph.compare.compare_unresolved_columns
   (graph1 : graph.PlanGraph) (ua : graph.expression.UnresolvedColumn)
   (ub : graph.expression.UnresolvedColumn) (case_sensitive : Bool) :
@@ -36615,7 +36615,7 @@ def graph.compare.compare_unresolved_columns
   else ok false
 
 /-- [sail_plan_core::graph::compare::compare_column_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 263:0-278:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 261:0-276:1 -/
 def graph.compare.compare_column_syntax
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (cb : graph.expression.ColumnReference) (case_sensitive : Bool) :
@@ -36636,7 +36636,7 @@ def graph.compare.compare_column_syntax
       ca cb
 
 /-- [sail_plan_core::graph::compare::compare_column_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 246:0-261:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 244:0-259:1 -/
 def graph.compare.compare_column_rhs
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (b : graph.expression.ExpressionKind)
@@ -36698,7 +36698,7 @@ impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
 }
 
 /-- [sail_plan_core::graph::compare::compare_literal_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 232:0-244:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 230:0-242:1 -/
 def graph.compare.compare_literal_rhs
   (graph1 : graph.PlanGraph) (la : graph.value.TypedValue)
   (b : graph.expression.ExpressionKind) :
@@ -36761,7 +36761,7 @@ def graph.compare.compare_literal_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::compare_expression_kinds]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 188:0-230:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 186:0-228:1 -/
 def graph.compare.compare_expression_kinds
   (graph1 : graph.PlanGraph) (a : graph.expression.ExpressionKind)
   (b : graph.expression.ExpressionKind)
@@ -37094,7 +37094,7 @@ def graph.compare.exprs_equal_bound_display_key
     graph.compare.ExprComparePolicy.BoundDisplayKey
 
 /-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 118:4-148:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 116:4-146:1
     Visibility: public -/
 @[rust_loop_body]
 def graph.compare.expr_is_deterministic_for_grouping_loop.body
@@ -37242,7 +37242,7 @@ def graph.compare.expr_is_deterministic_for_grouping_loop.body
                 ok (cont (stack2, visited1))
 
 /-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 118:4-148:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 116:4-146:1
     Visibility: public -/
 @[rust_loop]
 def graph.compare.expr_is_deterministic_for_grouping_loop
@@ -37257,7 +37257,7 @@ def graph.compare.expr_is_deterministic_for_grouping_loop
     (stack, visited)
 
 /-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 114:0-148:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 112:0-146:1
     Visibility: public -/
 def graph.compare.expr_is_deterministic_for_grouping
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do
@@ -37272,7 +37272,7 @@ def graph.compare.expr_is_deterministic_for_grouping
   graph.compare.expr_is_deterministic_for_grouping_loop ret graph1 visited
 
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 156:4-186:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 154:4-184:1
     Visibility: public -/
 @[rust_loop_body]
 def graph.compare.expr_is_safe_to_share_loop.body
@@ -37424,7 +37424,7 @@ def graph.compare.expr_is_safe_to_share_loop.body
                   ok (cont (stack2, visited1))
 
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 156:4-186:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 154:4-184:1
     Visibility: public -/
 @[rust_loop]
 def graph.compare.expr_is_safe_to_share_loop
@@ -37438,7 +37438,7 @@ def graph.compare.expr_is_safe_to_share_loop
     (stack, visited)
 
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 152:0-186:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 150:0-184:1
     Visibility: public -/
 def graph.compare.expr_is_safe_to_share
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do

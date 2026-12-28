@@ -55,7 +55,8 @@ impl UnifiedPlanner {
         self.kernels()
     }
 
-    /// Creates a native `PlanningOperation` bound to this planner's immutable function registry.
+    /// Creates a native `PlanningOperation` bound to the immutable function registry of this
+    /// planner.
     pub fn new_operation(
         &self,
         context: &SessionContext,
