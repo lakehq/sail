@@ -661,25 +661,29 @@ async fn list_files_for_scan<'a>(
         future::ready(!deduplicate || seen.insert(file.object_meta.location.clone()))
     });
 
+    let file_schema = source.config().schema.file_schema();
+    let statistics = if source.config().collect_stat {
+        ScanStatistics::Collect(Arc::new(SchemaFingerprint::from_schema(file_schema)))
+    } else {
+        ScanStatistics::Unknown(Arc::new(Statistics::new_unknown(file_schema)))
+    };
     let files = file_list
         .map(|part_file| async {
             let part_file = part_file?;
-            let (statistics, ordering) = if source.config().collect_stat {
-                do_collect_statistics_and_ordering(
-                    source,
-                    ctx,
-                    &store,
-                    &object_store_url,
-                    &part_file,
-                )
-                .await?
-            } else {
-                (
-                    Arc::new(Statistics::new_unknown(
-                        source.config().schema.file_schema(),
-                    )),
-                    None,
-                )
+            let (statistics, ordering) = match &statistics {
+                ScanStatistics::Collect(fingerprint) => {
+                    do_collect_statistics_and_ordering(
+                        source,
+                        ctx,
+                        &store,
+                        &object_store_url,
+                        &part_file,
+                        fingerprint,
+                    )
+                    .await?
+                }
+                // with_statistics adds partition values using copy-on-write.
+                ScanStatistics::Unknown(stats) => (Arc::clone(stats), None),
             };
             Ok(part_file
                 .with_statistics(statistics)
@@ -726,16 +730,21 @@ async fn list_files_for_scan<'a>(
     })
 }
 
+enum ScanStatistics {
+    Collect(Arc<SchemaFingerprint>),
+    Unknown(Arc<Statistics>),
+}
+
 async fn do_collect_statistics_and_ordering(
     source: &ListingTableSource,
     ctx: &dyn Session,
     store: &Arc<dyn ObjectStore>,
     object_store_url: &ObjectStoreUrl,
-    part_file: &datafusion_datasource::PartitionedFile,
+    part_file: &PartitionedFile,
+    schema_fingerprint: &Arc<SchemaFingerprint>,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
-    let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
     let stats_table = file_statistic_cache.as_ref().map(|_| {
         statistics_cache_table_ref(
@@ -759,7 +768,7 @@ async fn do_collect_statistics_and_ordering(
             };
             if let Some(cached) = cache.get(&pre_key) {
                 // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-                if cached.is_valid_for(meta, &schema_fingerprint)
+                if cached.is_valid_for(meta, schema_fingerprint)
                     && object_meta_matches_cached(&cached.meta, meta)
                     && cached.statistics.column_statistics.len() == file_schema.fields().len()
                 {
@@ -800,7 +809,7 @@ async fn do_collect_statistics_and_ordering(
                 &post_key,
                 CachedFileMetadata::new(
                     meta.clone(),
-                    schema_fingerprint,
+                    Arc::clone(schema_fingerprint),
                     Arc::clone(&statistics),
                     file_meta.ordering.clone(),
                 ),
@@ -940,6 +949,7 @@ mod tests {
         let state = ctx.state();
 
         let file_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let fingerprint = Arc::new(SchemaFingerprint::from_schema(&file_schema));
         let table_schema = TableSchema::from(file_schema);
         let read_format = Arc::new(ParquetFormatFactory::read(&state, Vec::new())?);
         let config = ListingTableSourceConfig {
@@ -982,6 +992,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_e1.clone()),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1003,6 +1014,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_e2),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1026,6 +1038,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_v1),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1048,6 +1061,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_v2),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1069,6 +1083,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_unvalidated.clone()),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1084,6 +1099,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_unvalidated),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
