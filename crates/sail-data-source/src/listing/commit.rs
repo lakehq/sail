@@ -1163,7 +1163,7 @@ impl WriteCommit {
             .await);
         }
 
-        if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
+        if let Err(error) = execute_catalog_table_replace(&context, &mut prepared).await {
             if is_commit_state_unknown(&error) {
                 return Err(error);
             }

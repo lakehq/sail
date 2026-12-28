@@ -451,6 +451,8 @@ pub trait CatalogProvider: Send + Sync {
     }
 
     /// Registers file partitions in the catalog, inheriting table storage metadata.
+    /// When a write also creates the table, `expected_table` carries its planned
+    /// definition so the provider can check the registration target under its lock.
     /// Existing partitions are ignored when `if_not_exists` is true.
     async fn create_file_partitions(
         &self,
@@ -458,6 +460,7 @@ pub trait CatalogProvider: Send + Sync {
         _table: &str,
         _partitions: Vec<CreateFilePartitionOptions>,
         _if_not_exists: bool,
+        _expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         Ok(())
     }

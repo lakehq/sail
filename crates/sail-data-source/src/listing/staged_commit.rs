@@ -1187,7 +1187,7 @@ async fn publish_staged_commit(
         destinations,
         stores,
         mut old_files,
-        catalog,
+        mut catalog,
     } = prepared;
 
     // Publish all replacement files before updating catalog metadata or deleting old files
@@ -1305,7 +1305,7 @@ async fn publish_staged_commit(
 
     // A definite catalog rejection rolls back the same files as a publish failure.
     if publish_error.is_none()
-        && let Some(prep) = &catalog
+        && let Some(prep) = &mut catalog
         && let Err(err) = execute_catalog_table_replace(context, prep).await
     {
         if is_commit_state_unknown(&err) {

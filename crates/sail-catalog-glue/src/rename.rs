@@ -2356,6 +2356,7 @@ mod tests {
                 expected_options: vec![],
             }],
             true,
+            None,
         );
         tokio::pin!(create_part_fut);
         assert!(
@@ -2409,6 +2410,7 @@ mod tests {
                     expected_options: vec![],
                 }],
                 true,
+                None,
             );
             tokio::pin!(create_part_fut);
             tokio::select! {

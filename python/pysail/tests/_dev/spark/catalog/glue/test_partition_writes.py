@@ -954,6 +954,105 @@ def test_spark_datasource_placeholder_location_uses_serde_path(spark, moto_endpo
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
+@pytest.mark.parametrize(
+    ("lookup", "change"),
+    [
+        (1, "delimiter"),
+        (1, "serde"),
+        (2, "location"),
+        (2, "schema"),
+        (2, "delimiter"),
+        (2, "ownership"),
+        (2, "equivalent"),
+    ],
+)
+def test_ctas_checks_table_before_partition_registration(moto_endpoint, tmp_path, lookup, change):
+    import json
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import urlsplit
+
+    from pysail.testing._dev.containers.cloud_storage import forward_http_request, read_request_body, serve_local_http
+    from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
+    glue = _glue_client(moto_endpoint)
+    upstream = urlsplit(moto_endpoint)
+    name = f"partition_guard_{lookup}_{change}"
+    root = tmp_path / name
+    create_request = None
+    # GetTable runs once after CreateTable and again under the partition registration lock.
+    lookups = 0
+    registered = False
+
+    class SwapTable(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal create_request, lookups, registered
+            body = read_request_body(self)
+            target = self.headers.get("X-Amz-Target")
+            if target == "AWSGlue.CreateTable":
+                create_request = json.loads(body)
+            elif target == "AWSGlue.BatchCreatePartition":
+                registered = True
+            elif target == "AWSGlue.GetTable" and create_request is not None:
+                lookups += 1
+                if lookups == lookup:
+                    table_input = create_request["TableInput"]
+                    storage = table_input["StorageDescriptor"]
+                    params = table_input.setdefault("Parameters", {})
+                    if change == "location":
+                        storage["Location"] = (tmp_path / "other").as_uri()
+                    elif change == "ownership":
+                        table_input["TableType"] = "EXTERNAL_TABLE"
+                    elif change == "schema":
+                        storage["Columns"][0]["Name"] = "other"
+                    elif change == "delimiter":
+                        params["option.delimiter"] = "|"
+                    elif change == "serde":
+                        storage["SerdeInfo"].setdefault("Parameters", {})["separatorChar"] = "|"
+                    else:
+                        # An explicit table option overrides the SerDe's separator.
+                        params["option.sep"] = params.pop("option.delimiter")
+                        storage["SerdeInfo"].setdefault("Parameters", {})["separatorChar"] = "|"
+                    glue.delete_table(DatabaseName="guard_db", Name=name)
+                    glue.create_table(**create_request)
+            forward_http_request(self, upstream.hostname, upstream.port, body)
+
+    with serve_local_http(SwapTable) as endpoint:
+        config = (
+            f'[{{name="sail", type="glue", catalog_id="123456789012", region="us-east-1", endpoint_url="{endpoint}"}}]'
+        )
+        with (
+            spark_connect_server(
+                envs={"SAIL_CATALOG__LIST": config, "AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing"}
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            table = f"guard_db.{name}"
+            command = "CREATE OR REPLACE" if change == "ownership" else "CREATE"
+            options = "" if change == "serde" else "OPTIONS (delimiter ';')"
+            create = (
+                f"{command} TABLE {table} USING csv {options} PARTITIONED BY (p) "
+                "AS SELECT 'left' AS a, 'right' AS b, 1 AS p"
+            )
+            spark.sql(f"CREATE DATABASE guard_db LOCATION '{tmp_path.as_uri()}'")
+            try:
+                if change == "equivalent":
+                    spark.sql(create)
+                    assert registered
+                    assert lookups == lookup
+                    assert spark.table(table).collect() == [("left", "right", 1)]
+                else:
+                    with pytest.raises(PySparkException, match="changed before partition registration"):
+                        spark.sql(create)
+                    assert lookups == lookup
+                    assert not registered
+                    assert not glue.get_partitions(DatabaseName="guard_db", TableName=name)["Partitions"]
+                lines = [line for path in root.rglob("*.csv") for line in path.read_text().splitlines()]
+                assert lines == ["left,right" if change == "serde" else "left;right"]
+            finally:
+                spark.sql("DROP DATABASE guard_db CASCADE")
+
+
 def test_glue_proxy_concurrent_partition_conflict_and_post_commit_lookup_failure(moto_endpoint, tmp_path):
     import http.client
     import http.server
@@ -2232,6 +2331,18 @@ def test_open_csv_partition_records_effective_delimiter_override(spark, moto_end
         part = glue.get_partition(DatabaseName="test_db", TableName=table_name, PartitionValues=["k"])["Partition"]
         assert part["StorageDescriptor"]["SerdeInfo"]["Parameters"]["separatorChar"] == ";"
         assert spark.table(table).collect() == [("one", "two", "k")]
+
+
+def test_replace_partitioned_external_table_without_location(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "external_partitioned"
+    table = f"test_db.{name}"
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{tmp_path.as_uri()}'")
+    with _drop_table_after(spark, table):
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1)")
+        spark.sql(f"CREATE OR REPLACE TABLE {table} USING parquet PARTITIONED BY (p) AS SELECT 2 AS id, 2 AS p")
+        assert glue.get_table(DatabaseName="test_db", Name=name)["Table"]["TableType"] == "EXTERNAL_TABLE"
+        assert spark.table(table).collect() == [(2, 2)]
 
 
 def test_save_as_table_overwrite_preserves_table_type(spark, moto_endpoint, tmp_path):

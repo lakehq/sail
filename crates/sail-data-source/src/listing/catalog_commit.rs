@@ -21,6 +21,7 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateFilePartitionOptions, CreateTableOptions};
 use sail_common::utils::hive_partition::escape_path_name;
+use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -1127,17 +1128,24 @@ pub(crate) async fn prepare_catalog_commit(
 
 pub(crate) async fn execute_catalog_table_replace(
     context: &TaskContext,
-    prepared: &PreparedCatalogCommit,
+    prepared: &mut PreparedCatalogCommit,
 ) -> Result<()> {
-    if let Some((table, options)) = &prepared.replace_table {
+    if let Some((table, options)) = &mut prepared.replace_table {
         let manager = context.extension::<CatalogManager>()?;
-        manager
+        let status = manager
             .create_table(table, options.clone())
             .await
             .map_err(|e| match e {
                 CatalogError::CommitStateUnknown(err) => DataFusionError::External(Box::new(err)),
                 other => exec_datafusion_err!("{other}"),
             })?;
+        // A replacement can retain the prior table's ownership. Use the committed
+        // type for the partition check while keeping the planned schema and options.
+        if options.mode.is_replace()
+            && let TableKind::Table { is_external, .. } = status.kind
+        {
+            options.is_external = is_external;
+        }
     }
     Ok(())
 }
@@ -1152,7 +1160,15 @@ pub(crate) async fn finalize_catalog_partitions(
     let manager = context.extension::<CatalogManager>()?;
     if !prepared.to_create.is_empty() {
         manager
-            .create_file_partitions(&prepared.catalog_table, prepared.to_create.clone(), true)
+            .create_file_partitions(
+                &prepared.catalog_table,
+                prepared.to_create.clone(),
+                true,
+                prepared
+                    .replace_table
+                    .as_ref()
+                    .map(|(_, options)| options.clone()),
+            )
             .await
             .map_err(|e| exec_datafusion_err!("{e}"))?;
     }

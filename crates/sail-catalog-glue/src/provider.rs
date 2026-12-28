@@ -995,6 +995,35 @@ fn csv_table_option_overrides(
     overrides
 }
 
+fn effective_csv_read_options(
+    storage: Option<&StorageDescriptor>,
+    parameters: Option<&HashMap<String, String>>,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut options = csv_read_options(storage, parameters, true);
+    for (key, value) in overrides {
+        upsert_option(&mut options, key.clone(), value.clone());
+    }
+    options
+}
+
+pub(super) fn csv_table_options_match(expected: &TableInput, actual: &Table) -> bool {
+    let options = |storage: Option<&StorageDescriptor>,
+                   parameters: Option<&HashMap<String, String>>| {
+        effective_csv_read_options(storage, parameters, &csv_table_option_overrides(parameters))
+    };
+    let planned = options(expected.storage_descriptor(), expected.parameters());
+    let stored = options(actual.storage_descriptor(), actual.parameters());
+    planned.len() == stored.len()
+        && planned.iter().all(|(key, value)| {
+            let actual = stored
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str());
+            csv_option_value_matches(key, actual, value)
+        })
+}
+
 fn serde_key_canonical_csv_option(serde_key: &str) -> Option<&'static str> {
     match serde_key {
         "separatorChar" | "field.delim" => Some("delimiter"),
@@ -2479,6 +2508,7 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         partitions: Vec<CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         if partitions.is_empty() {
             return Ok(());
@@ -2493,10 +2523,14 @@ impl CatalogProvider for GlueCatalogProvider {
 
         tokio::spawn(async move {
             let _lock = lock;
-            // TODO: Carry the planned table format and partition keys into partition registration
-            // and reject descriptor changes before registering partitions against a replaced table.
             let glue_table =
                 fetch_glue_table(&client, catalog_id.clone(), &database_name, &table_name).await?;
+            // A concurrent writer can replace the table after the post-create lookup.
+            // Validate the descriptor we actually use to build the partition inputs.
+            if let Some(options) = expected_table {
+                let (expected, format) = hive::hive_table_input(&table_name, options)?;
+                hive::validate_partition_target(&glue_table, &expected, format)?;
+            }
             let spark_table = spark_table_format(&glue_table);
             let expected_table_format = canonical_file_format(&table_format(&glue_table));
             let csv_option_overrides = if expected_table_format == "csv" {
@@ -2505,15 +2539,11 @@ impl CatalogProvider for GlueCatalogProvider {
                 vec![]
             };
             let table_csv_options = if expected_table_format == "csv" {
-                let mut opts = csv_read_options(
+                effective_csv_read_options(
                     glue_table.storage_descriptor(),
                     glue_table.parameters(),
-                    true,
-                );
-                for (key, value) in &csv_option_overrides {
-                    upsert_option(&mut opts, key.clone(), value.clone());
-                }
-                opts
+                    &csv_option_overrides,
+                )
             } else {
                 vec![]
             };
