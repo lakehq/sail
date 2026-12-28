@@ -528,12 +528,19 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         table: &str,
         partitions: Vec<super::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("create_file_partitions", move |inner| async move {
             inner
-                .create_file_partitions(&database, &table, partitions, if_not_exists)
+                .create_file_partitions(
+                    &database,
+                    &table,
+                    partitions,
+                    if_not_exists,
+                    expected_table,
+                )
                 .await
         })
         .await

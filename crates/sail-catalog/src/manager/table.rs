@@ -327,10 +327,11 @@ impl CatalogManager {
         table: &[T],
         partitions: Vec<crate::provider::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .create_file_partitions(&database, &table, partitions, if_not_exists)
+            .create_file_partitions(&database, &table, partitions, if_not_exists, expected_table)
             .await
     }
 

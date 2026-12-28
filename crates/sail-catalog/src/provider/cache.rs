@@ -732,9 +732,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         partitions: Vec<super::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         self.inner
-            .create_file_partitions(database, table, partitions, if_not_exists)
+            .create_file_partitions(database, table, partitions, if_not_exists, expected_table)
             .await
     }
 

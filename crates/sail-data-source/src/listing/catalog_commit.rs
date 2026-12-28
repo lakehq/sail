@@ -21,6 +21,7 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateFilePartitionOptions, CreateTableOptions};
 use sail_common::utils::hive_partition::escape_path_name;
+use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -51,6 +52,12 @@ pub(crate) enum PublishMoveOutcome {
     Copied,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredTable {
+    options: CreateTableOptions,
+    existed: bool,
+}
+
 /// The resolved file destinations, pre-resolved object stores, cleanup targets,
 /// and catalog metadata mutations computed before publishing or deleting any objects.
 #[derive(Debug, Clone)]
@@ -63,13 +70,37 @@ pub(crate) struct PreparedCatalogCommit {
     pub old_files: BTreeMap<ObjectStoreUrl, Vec<Path>>,
     /// Whether `table_path/_SUCCESS` existed prior to a full overwrite.
     pub has_success_file: bool,
-    /// Deferred Hive-style table replacement to run after publishing and before deleting old files.
-    pub replace_table: Option<(Vec<String>, CreateTableOptions)>,
+    /// Hive-style table creation or replacement after publishing and before deleting old files.
+    pub replace_table: Option<DeferredTable>,
     /// New partitions to register in the catalog.
     pub to_create: Vec<CreateFilePartitionOptions>,
     /// Existing partitions to drop from the catalog.
     pub to_drop: Vec<Vec<String>>,
     pub catalog_table: Vec<String>,
+}
+
+impl PreparedCatalogCommit {
+    /// Empty partition directories left by a failed create block managed-location reuse.
+    pub(crate) async fn cleanup_rolled_back_partitions(
+        &self,
+        table_store_url: &ObjectStoreUrl,
+        table_path: &Path,
+    ) {
+        if table_store_url.as_str() == "file:///"
+            && let Some(table) = &self.replace_table
+            && !table.existed
+            && !table.options.is_external
+            && !table.options.partition_by.is_empty()
+        {
+            remove_empty_local_dirs_for_paths(
+                &self.destinations,
+                table_store_url,
+                table_path,
+                false,
+            )
+            .await;
+        }
+    }
 }
 
 pub(crate) fn catalog_commit_cache_invalidation(
@@ -354,7 +385,7 @@ pub(crate) async fn prepare_catalog_commit(
             )?;
         }
         let create_options: CreateTableOptions = serde_json::from_str(replace_json)
-            .map_err(|e| exec_datafusion_err!("invalid table replacement options: {e}"))?;
+            .map_err(|e| exec_datafusion_err!("invalid table creation options: {e}"))?;
         let mut destinations = Vec::with_capacity(rel_files.len());
         let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
         let mut written_partitions: BTreeMap<Vec<String>, String> = BTreeMap::new();
@@ -395,7 +426,10 @@ pub(crate) async fn prepare_catalog_commit(
             stores,
             old_files,
             has_success_file,
-            replace_table: Some((config.catalog_table.clone(), create_options)),
+            replace_table: Some(DeferredTable {
+                options: create_options,
+                existed: config.is_existing_table,
+            }),
             to_create,
             to_drop: vec![],
             catalog_table: config.catalog_table.clone(),
@@ -1103,17 +1137,24 @@ pub(crate) async fn prepare_catalog_commit(
 
 pub(crate) async fn execute_catalog_table_replace(
     context: &TaskContext,
-    prepared: &PreparedCatalogCommit,
+    prepared: &mut PreparedCatalogCommit,
 ) -> Result<()> {
-    if let Some((table, options)) = &prepared.replace_table {
+    if let Some(DeferredTable { options, .. }) = &mut prepared.replace_table {
         let manager = context.extension::<CatalogManager>()?;
-        manager
-            .create_table(table, options.clone())
+        let status = manager
+            .create_table(&prepared.catalog_table, options.clone())
             .await
             .map_err(|e| match e {
                 CatalogError::CommitStateUnknown(err) => DataFusionError::External(Box::new(err)),
                 other => exec_datafusion_err!("{other}"),
             })?;
+        // A replacement can retain the prior table's ownership. Use the committed
+        // type for the partition check while keeping the planned schema and options.
+        if options.mode.is_replace()
+            && let TableKind::Table { is_external, .. } = status.kind
+        {
+            options.is_external = is_external;
+        }
     }
     Ok(())
 }
@@ -1128,7 +1169,15 @@ pub(crate) async fn finalize_catalog_partitions(
     let manager = context.extension::<CatalogManager>()?;
     if !prepared.to_create.is_empty() {
         manager
-            .create_file_partitions(&prepared.catalog_table, prepared.to_create.clone(), true)
+            .create_file_partitions(
+                &prepared.catalog_table,
+                prepared.to_create.clone(),
+                true,
+                prepared
+                    .replace_table
+                    .as_ref()
+                    .map(|table| table.options.clone()),
+            )
             .await
             .map_err(|e| exec_datafusion_err!("{e}"))?;
     }
@@ -1314,11 +1363,15 @@ async fn remove_empty_local_dirs_for_paths(
     destinations: &[(ObjectStoreUrl, Path)],
     store_url: &ObjectStoreUrl,
     root: &Path,
+    include_root: bool,
 ) {
     let local = object_store::local::LocalFileSystem::new();
     let store_id = canonical_store_identity(store_url);
     let prefix = format!("{}/", root.as_ref());
-    let mut dirs: Vec<&str> = vec![root.as_ref()];
+    let mut dirs = Vec::new();
+    if include_root {
+        dirs.push(root.as_ref());
+    }
     for (dest_store_url, dest_path) in destinations {
         if canonical_store_identity(dest_store_url) != store_id {
             continue;
@@ -1384,7 +1437,7 @@ pub(crate) async fn restore_moved_aside_by_store(
                 && is_local
                 && has_io_error_kind(err, std::io::ErrorKind::IsADirectory)
             {
-                remove_empty_local_dirs_for_paths(destinations, &store_url, &original).await;
+                remove_empty_local_dirs_for_paths(destinations, &store_url, &original, true).await;
                 outcome = store.rename(&aside, &original).await;
             }
             if let Err(err) = outcome {

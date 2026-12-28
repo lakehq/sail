@@ -11,6 +11,8 @@ use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
+use datafusion_common::parquet_config::DFTimeUnit;
+use datafusion_common::parsers::CompressionTypeVariant;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::lakehouse::{
@@ -453,7 +455,7 @@ impl GlueCatalogProvider {
         fetch_glue_table(client, self.catalog_id(), &database_name, table).await
     }
 
-    async fn resolved_table_status(
+    pub(super) async fn resolved_table_status(
         &self,
         database: &Namespace,
         table: &Table,
@@ -993,6 +995,121 @@ fn csv_table_option_overrides(
         }
     }
     overrides
+}
+
+fn effective_csv_read_options(
+    storage: Option<&StorageDescriptor>,
+    parameters: Option<&HashMap<String, String>>,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut options = csv_read_options(storage, parameters, true);
+    for (key, value) in overrides {
+        upsert_option(&mut options, key.clone(), value.clone());
+    }
+    options
+}
+
+pub(super) fn table_read_options_match(
+    format: &str,
+    expected: &TableInput,
+    actual: &Table,
+) -> bool {
+    let planned = table_read_options(
+        format,
+        expected.parameters().into_iter().flatten(),
+        expected.storage_descriptor(),
+    );
+    let stored = table_read_options(
+        format,
+        actual.parameters().into_iter().flatten(),
+        actual.storage_descriptor(),
+    );
+    planned.is_some()
+        && planned == stored
+        && (format != "csv" || csv_table_options_match(expected, actual))
+}
+
+// Compare file selection and decoding, ignoring write-only properties. Reject
+// conflicting aliases instead of letting HashMap iteration order select one.
+pub(super) fn table_read_options<'a>(
+    format: &str,
+    parameters: impl IntoIterator<Item = (&'a String, &'a String)>,
+    storage: Option<&StorageDescriptor>,
+) -> Option<HashMap<&'static str, String>> {
+    let mut options = HashMap::new();
+    for (key, value) in parameters {
+        let Some(key) = strip_ascii_prefix_ignore_case(key, "option.") else {
+            continue;
+        };
+        let (key, value) = match (format, key.to_ascii_lowercase().as_str()) {
+            (_, "pathglobfilter" | "path_glob_filter") => ("pathGlobFilter", value.clone()),
+            ("parquet", "coerceint96" | "coerce_int96") if !value.is_empty() => {
+                ("coerceInt96", value.parse::<DFTimeUnit>().ok()?.to_string())
+            }
+            ("json", "compression" | "codec") => (
+                "compression",
+                value.parse::<CompressionTypeVariant>().ok()?.to_string(),
+            ),
+            ("json", "schemainfermaxrecords" | "schema_infer_max_records") => (
+                "schemaInferMaxRecords",
+                value.parse::<usize>().ok()?.to_string(),
+            ),
+            ("json", "dropfieldifallnull" | "drop_field_if_all_null") => {
+                ("dropFieldIfAllNull", value.to_ascii_lowercase())
+            }
+            ("text" | "textfile", "linesep" | "line_sep" | "terminator") => {
+                ("lineSep", value.clone())
+            }
+            ("text" | "textfile", "wholetext" | "whole_text") => {
+                ("wholeText", value.to_ascii_lowercase())
+            }
+            _ => continue,
+        };
+        if options.get(key).is_some_and(|prev| prev != &value) {
+            return None;
+        }
+        options.insert(key, value);
+    }
+    // Spark datasource tables can also supply the glob through SerDe parameters.
+    if !options.contains_key("pathGlobFilter")
+        && let Some(params) = storage
+            .and_then(|sd| sd.serde_info())
+            .and_then(|serde| serde.parameters())
+    {
+        for (key, pattern) in params {
+            if (key.eq_ignore_ascii_case("pathGlobFilter")
+                || key.eq_ignore_ascii_case("path_glob_filter"))
+                && options
+                    .insert("pathGlobFilter", pattern.clone())
+                    .is_some_and(|prev| prev != *pattern)
+            {
+                return None;
+            }
+        }
+    }
+    options.retain(|key, value| match *key {
+        "wholeText" | "dropFieldIfAllNull" => value != "false",
+        "pathGlobFilter" | "lineSep" | "compression" => !value.is_empty(),
+        _ => true,
+    });
+    Some(options)
+}
+
+fn csv_table_options_match(expected: &TableInput, actual: &Table) -> bool {
+    let options = |storage: Option<&StorageDescriptor>,
+                   parameters: Option<&HashMap<String, String>>| {
+        effective_csv_read_options(storage, parameters, &csv_table_option_overrides(parameters))
+    };
+    let planned = options(expected.storage_descriptor(), expected.parameters());
+    let stored = options(actual.storage_descriptor(), actual.parameters());
+    planned.len() == stored.len()
+        && planned.iter().all(|(key, value)| {
+            let actual = stored
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str());
+            csv_option_value_matches(key, actual, value)
+        })
 }
 
 fn serde_key_canonical_csv_option(serde_key: &str) -> Option<&'static str> {
@@ -2479,6 +2596,7 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         partitions: Vec<CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         if partitions.is_empty() {
             return Ok(());
@@ -2493,10 +2611,14 @@ impl CatalogProvider for GlueCatalogProvider {
 
         tokio::spawn(async move {
             let _lock = lock;
-            // TODO: Carry the planned table format and partition keys into partition registration
-            // and reject descriptor changes before registering partitions against a replaced table.
             let glue_table =
                 fetch_glue_table(&client, catalog_id.clone(), &database_name, &table_name).await?;
+            // A concurrent writer can replace the table after the post-create lookup.
+            // Validate the descriptor we actually use to build the partition inputs.
+            if let Some(options) = expected_table {
+                let (expected, format) = hive::hive_table_input(&table_name, options)?;
+                hive::validate_partition_target(&glue_table, &expected, format)?;
+            }
             let spark_table = spark_table_format(&glue_table);
             let expected_table_format = canonical_file_format(&table_format(&glue_table));
             let csv_option_overrides = if expected_table_format == "csv" {
@@ -2505,15 +2627,11 @@ impl CatalogProvider for GlueCatalogProvider {
                 vec![]
             };
             let table_csv_options = if expected_table_format == "csv" {
-                let mut opts = csv_read_options(
+                effective_csv_read_options(
                     glue_table.storage_descriptor(),
                     glue_table.parameters(),
-                    true,
-                );
-                for (key, value) in &csv_option_overrides {
-                    upsert_option(&mut opts, key.clone(), value.clone());
-                }
-                opts
+                    &csv_option_overrides,
+                )
             } else {
                 vec![]
             };
