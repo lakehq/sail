@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/// Frozen semantic behavior options captured for one planning operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticOptions {
+    pub case_sensitive: bool,
+    pub ansi_mode: bool,
+    pub operation_timestamp_microseconds: i64,
+}
+
+#[expect(clippy::derivable_impls)]
+impl Default for SemanticOptions {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            ansi_mode: false,
+            operation_timestamp_microseconds: 0,
+        }
+    }
+}
+
+/// Frozen planning, optimization, and limit options captured for one operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanningOptions {
+    pub batch_size: u32,
+    pub target_partitions: u32,
+    pub enable_predicate_simplification: bool,
+    pub enable_filter_pushdown: bool,
+    pub enable_projection_pruning: bool,
+    pub max_graph_nodes: u32,
+    pub max_optimization_rounds: u32,
+    pub max_rewrite_steps: u32,
+    pub max_requests: u32,
+}
+
+impl Default for PlanningOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: 8192,
+            target_partitions: 4,
+            enable_predicate_simplification: true,
+            enable_filter_pushdown: true,
+            enable_projection_pruning: true,
+            max_graph_nodes: 65536,
+            max_optimization_rounds: 8,
+            max_rewrite_steps: 256,
+            max_requests: 256,
+        }
+    }
+}
+
+/// Immutable per-operation context stored inside a `PlanGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanContext {
+    pub operation_id: u64,
+    pub registry_version: u64,
+    pub semantic: SemanticOptions,
+    pub planning: PlanningOptions,
+}
+
+impl Default for PlanContext {
+    fn default() -> Self {
+        Self {
+            operation_id: 1,
+            registry_version: 1,
+            semantic: SemanticOptions::default(),
+            planning: PlanningOptions::default(),
+        }
+    }
+}

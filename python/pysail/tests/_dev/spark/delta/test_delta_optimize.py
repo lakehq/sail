@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
@@ -27,7 +29,9 @@ def _assert_file_sizes(metrics, files):
     }
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L359-L457
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L359-L457
 @pytest.mark.parametrize("mapping", ["none", "name", "id"])
 @pytest.mark.parametrize("multiple", [False, True], ids=["null-empty", "date-multiple"])
 def test_optimize_partition_groups(spark, tmp_path, request, mapping, multiple):
@@ -82,7 +86,12 @@ def test_optimize_partition_groups(spark, tmp_path, request, mapping, multiple):
     assert historical.orderBy("id").collect() == before_rows
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L248-L309
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L248-L309
 @pytest.mark.parametrize(
     "compactable",
     [(2, 4, 6), (3, 4), (1, 6), (2, 3, 4, 5, 6), (1,)],
@@ -107,7 +116,12 @@ def test_optimize_interleaved_singleton_partitions(spark, semantic_table, compac
     assert spark.table(name).orderBy("id", "part").collect() == rows
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeMetricsSuite.scala#L41-L264
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeMetricsSuite.scala#L41-L264
 @pytest.mark.parametrize("indexed", [0, 1, 2])
 def test_optimize_metrics_history_and_artifacts(spark, semantic_table, indexed):
     name, path = semantic_table
@@ -172,7 +186,12 @@ def test_optimize_metrics_history_and_artifacts(spark, semantic_table, indexed):
     assert _tree(path) == before_tree
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeMetricsSuite.scala#L201-L236
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeMetricsSuite.scala#L201-L236
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "singleton"])
 def test_optimize_noop_metrics(spark, semantic_table, populated):
     name, path = semantic_table
@@ -189,7 +208,12 @@ def test_optimize_noop_metrics(spark, semantic_table, populated):
     assert spark.table(name).collect() == ([Row(id=1, part=None)] if populated else [])
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L167-L224
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L167-L224
 @pytest.mark.integration
 @pytest.mark.parametrize("deleted", [16, 32, 48], ids=["ratio-below", "ratio-equal", "ratio-above"])
 @pytest.mark.parametrize("size_delta", [-1, 0, 1], ids=["size-ineligible", "size-equal", "size-eligible"])
@@ -264,6 +288,9 @@ def test_optimize_dv_ratio_and_file_size_boundaries(spark, delta_jvm_spark, tmp_
                     reader.read.format("delta").option("versionAsOf", version).load(str(path)).orderBy("id").collect()
                     == expected
                 )
+
+
+# SPDX-SnippetEnd
 
 
 def test_optimize_zorder_basic_where_and_idempotent(spark, tmp_path, request):
@@ -485,7 +512,9 @@ def test_optimize_zorder_types_nulls_and_errors(spark, tmp_path, request):
     assert spark.table(name).orderBy("i", "l").collect() == rows_before
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeZOrderSuite.scala#L163-L197
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeZOrderSuite.scala#L163-L197
 @pytest.mark.parametrize("mapping", ["none", "name", "id"])
 def test_zorder_requires_statistics(spark, tmp_path, mapping):
     path = tmp_path / "stats"
@@ -507,3 +536,6 @@ def test_zorder_requires_statistics(spark, tmp_path, mapping):
     with _settings(spark, **{"spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled": "false"}):
         assert spark.sql(sql).first().metrics.numFilesRemoved == 1
     assert spark.table(table).collect() == [Row(id=1, nested=Row(a=2, b=3))]
+
+
+# SPDX-SnippetEnd

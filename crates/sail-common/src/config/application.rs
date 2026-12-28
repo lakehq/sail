@@ -25,6 +25,7 @@ pub const SAIL_ENV_VAR_PREFIX: &str = "SAIL_";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub mode: ExecutionMode,
+    pub planner: PlannerMode,
     pub runtime: RuntimeConfig,
     pub cluster: ClusterConfig,
     pub execution: ExecutionConfig,
@@ -83,6 +84,14 @@ impl AppConfig {
             .extract()
             .map_err(|e| CommonError::InvalidArgument(e.to_string()))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    #[default]
+    Legacy,
+    Unified,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +565,7 @@ pub struct ExecutionConfig {
     pub file_listing_cache: FileListingCacheConfig,
     pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
     pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
+    pub iceberg_statistics: IcebergStatisticsConfig,
     pub checkpoint: CheckpointConfig,
 }
 
@@ -605,6 +615,63 @@ pub struct IcebergMetadataCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcebergFallbackOperation {
+    Append,
+    Replace,
+    Delete,
+    Overwrite,
+}
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IcebergRewriteStatisticsMode {
+    #[default]
+    Auto,
+    Inherit,
+    Refresh,
+    None,
+}
+
+fn deserialize_non_negative_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(serde::de::Error::custom(format!(
+            "expected a finite non-negative number, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergStatisticsConfig {
+    #[serde(deserialize_with = "deserialize_non_negative_f64")]
+    pub puffin_ndv_max_row_drift: f64,
+    pub puffin_ndv_fallback_operations: Vec<IcebergFallbackOperation>,
+    pub rewrite_data_files_mode: IcebergRewriteStatisticsMode,
+}
+
+impl Default for IcebergStatisticsConfig {
+    fn default() -> Self {
+        Self {
+            puffin_ndv_max_row_drift: 0.1,
+            puffin_ndv_fallback_operations: vec![
+                IcebergFallbackOperation::Append,
+                IcebergFallbackOperation::Replace,
+                IcebergFallbackOperation::Delete,
+            ],
+            rewrite_data_files_mode: IcebergRewriteStatisticsMode::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -917,6 +984,39 @@ pub enum OneLakeApi {
     Iceberg,
 }
 
+/// OAuth 2.0 client credentials configuration for an Iceberg REST catalog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergRestOAuthConfig {
+    /// Optional OAuth 2.0 client ID for the client credentials flow. Requires
+    /// `oauth_client_secret`. Omit for secret-only OAuth endpoints such as
+    /// Snowflake Horizon Catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// OAuth 2.0 client secret for the client credentials flow, or a
+    /// secret-only credential such as a Snowflake Horizon Programmatic Access
+    /// Token. Cannot be combined with bearer token or HTTP Basic options.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    pub oauth_client_secret: Option<SecretString>,
+    /// OAuth 2.0 token endpoint URI (equivalent to Iceberg
+    /// `oauth2-server-uri`). Defaults to `<uri>/v1/oauth/tokens` when
+    /// omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_server_uri: Option<String>,
+    /// Optional OAuth 2.0 `scope` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
+    /// Optional OAuth 2.0 `audience` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_audience: Option<String>,
+    /// Optional OAuth 2.0 `resource` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -948,12 +1048,10 @@ pub enum CatalogType {
         /// than `none`.
         #[serde(skip_serializing_if = "Option::is_none")]
         access_delegation: Option<String>,
+        /// Bearer token for authentication. `oauth_access_token` is accepted as
+        /// a deprecated alias.
         #[serde(
-            skip_serializing_if = "Option::is_none",
-            serialize_with = "serialize_optional_secret"
-        )]
-        oauth_access_token: Option<SecretString>,
-        #[serde(
+            alias = "oauth_access_token",
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_optional_secret"
         )]
@@ -966,6 +1064,8 @@ pub enum CatalogType {
         /// plain string.
         #[serde(skip_serializing_if = "Option::is_none")]
         bearer_access_token_file: Option<String>,
+        #[serde(flatten)]
+        oauth: Box<IcebergRestOAuthConfig>,
         /// User name for HTTP Basic authentication, which some REST catalog
         /// servers accept instead of a token. Must be set together with
         /// `password` and cannot be combined with the token options.
@@ -1234,8 +1334,9 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        APP_CONFIG, AppConfig, CelebornCompressionCodec, InternalConfigPlaceholder, OtlpProtocol,
-        SystemTelemetrySignal, TelemetryConfig, TelemetrySignal,
+        APP_CONFIG, AppConfig, CelebornCompressionCodec, IcebergFallbackOperation,
+        IcebergRewriteStatisticsMode, IcebergStatisticsConfig, InternalConfigPlaceholder,
+        OtlpProtocol, SystemTelemetrySignal, TelemetryConfig, TelemetrySignal,
     };
     use crate::config::loader::ConfigDefinition;
 
@@ -1334,6 +1435,49 @@ mod tests {
         assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"traces\"").is_err());
         assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"logs\"").is_err());
         assert!(toml::from_str::<Wrapper<NonZeroU64>>("value = 0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loads_iceberg_statistics_defaults_and_validates_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))
+            .merge(InternalConfigPlaceholder)
+            .extract()?;
+        assert_eq!(
+            config.execution.iceberg_statistics,
+            IcebergStatisticsConfig::default()
+        );
+
+        let invalid = toml::from_str::<IcebergStatisticsConfig>(
+            r#"
+            puffin_ndv_max_row_drift = -0.1
+            puffin_ndv_fallback_operations = ["append"]
+            rewrite_data_files_mode = "auto"
+            "#,
+        );
+        assert!(invalid.is_err());
+
+        let parsed = toml::from_str::<IcebergStatisticsConfig>(
+            r#"
+            puffin_ndv_max_row_drift = 0.25
+            puffin_ndv_fallback_operations = ["append", "replace", "overwrite"]
+            rewrite_data_files_mode = "refresh"
+            "#,
+        )?;
+        assert_eq!(parsed.puffin_ndv_max_row_drift, 0.25);
+        assert_eq!(
+            parsed.puffin_ndv_fallback_operations,
+            vec![
+                IcebergFallbackOperation::Append,
+                IcebergFallbackOperation::Replace,
+                IcebergFallbackOperation::Overwrite,
+            ]
+        );
+        assert_eq!(
+            parsed.rewrite_data_files_mode,
+            IcebergRewriteStatisticsMode::Refresh
+        );
         Ok(())
     }
 }

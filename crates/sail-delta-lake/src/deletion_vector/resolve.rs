@@ -40,11 +40,7 @@ pub fn resolve_dv_absolute_path(
             let uuid_encoded = &path_field[path_field.len() - 20..];
             let decoded = decode_z85_uuid(uuid_encoded)?;
             let uuid = Uuid::from_bytes(decoded);
-            let relative_path = if prefix.is_empty() {
-                format!("deletion_vector_{uuid}.bin")
-            } else {
-                format!("{prefix}/deletion_vector_{uuid}.bin")
-            };
+            let relative_path = uuid_dv_path(uuid, prefix);
             let path = table_root
                 .join(&relative_path)
                 .map_err(|e| DeltaError::generic(format!("failed to resolve DV path: {e}")))?;
@@ -59,23 +55,19 @@ pub fn resolve_dv_absolute_path(
     }
 }
 
-/// Compute the storage fields for a new UUID-based deletion vector file.
-///
-/// Returns `(path_or_inline_dv, relative_path, uuid)` where:
-/// - `path_or_inline_dv` is `<2-char prefix><Z85-encoded UUID>` (22 chars) to store in the
-///   descriptor; the prefix is the first 2 hex characters of the UUID string representation.
-/// - `relative_path` is `<prefix>/deletion_vector_<uuid>.bin`, the path relative to the
-///   table root where the DV file will be written.
-pub fn new_uuid_dv_path() -> DeltaResult<(String, String, Uuid)> {
+fn uuid_dv_path(uuid: Uuid, prefix: &str) -> String {
+    if prefix.is_empty() {
+        format!("deletion_vector_{uuid}.bin")
+    } else {
+        format!("{prefix}/deletion_vector_{uuid}.bin")
+    }
+}
+
+/// Return the descriptor's prefix + Z85 UUID and the corresponding table-relative path.
+pub(super) fn new_uuid_dv_path(prefix: &str) -> DeltaResult<(String, String)> {
     let uuid = Uuid::new_v4();
     let encoded = encode_z85_uuid(&uuid)?;
-    let uuid_str = uuid.to_string();
-    // Use the first 2 hex chars of the UUID as the random directory prefix.
-    // This embeds the prefix directly in path_or_inline_dv per the Delta protocol spec.
-    let prefix = &uuid_str[..2];
-    let path_or_inline_dv = format!("{prefix}{encoded}");
-    let relative_path = format!("{prefix}/deletion_vector_{uuid_str}.bin");
-    Ok((path_or_inline_dv, relative_path, uuid))
+    Ok((format!("{prefix}{encoded}"), uuid_dv_path(uuid, prefix)))
 }
 
 // ── Z85 (base-85) encoding for UUIDs ─────────────────────────────────────────

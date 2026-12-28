@@ -20,13 +20,14 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, Partitioning, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
-use datafusion_common::stats::Precision;
+use datafusion_common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion_common::{DataFusionError, Result};
 use futures::stream::TryStreamExt;
 use object_store::path::Path as ObjectPath;
@@ -189,6 +190,9 @@ pub struct IcebergDeleteApplyExec {
     iceberg_schema: IcebergSchema,
     output_schema: SchemaRef,
     input_file_projection: Option<ProjectionExprs>,
+    /// Optional estimated fraction of live rows remaining after deletes (`0.0..=1.0`),
+    /// derived from partition statistics for driver-side query planning only.
+    estimated_live_ratio: Option<f64>,
     /// Cached plan properties (derived from the child's schema).
     cache: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -238,8 +242,65 @@ impl IcebergDeleteApplyExec {
             iceberg_schema,
             output_schema,
             input_file_projection: None,
+            estimated_live_ratio: None,
             cache,
             metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    pub fn with_estimated_live_ratio(mut self, ratio: Option<f64>) -> Self {
+        self.estimated_live_ratio = ratio.filter(|r| r.is_finite() && (0.0..=1.0).contains(r));
+        self
+    }
+
+    /// Scale a file's raw `null_count` to match estimated live rows after deletes.
+    pub(crate) fn estimate_live_null_count(
+        nulls: usize,
+        raw_rows: usize,
+        est_rows: usize,
+    ) -> usize {
+        if est_rows == 0 || nulls == 0 {
+            0
+        } else if nulls >= raw_rows {
+            est_rows
+        } else if raw_rows > 0 && est_rows < raw_rows {
+            ((nulls as f64) * (est_rows as f64 / raw_rows as f64)).floor() as usize
+        } else {
+            nulls.min(est_rows)
+        }
+    }
+
+    /// Estimate live rows remaining after applying the configured deletes to a single data file.
+    pub(crate) fn estimate_live_rows(
+        raw_rows: usize,
+        positional_deletes: &[PositionDeleteFile],
+        equality_deletes: &[EqualityDeleteFile],
+        estimated_live_ratio: Option<f64>,
+    ) -> usize {
+        let dv_only_deleted = if equality_deletes.is_empty()
+            && !positional_deletes.is_empty()
+            && positional_deletes
+                .iter()
+                .all(|d| matches!(d, PositionDeleteFile::DeletionVector { .. }))
+        {
+            let total: u64 = positional_deletes
+                .iter()
+                .map(|d| match d {
+                    PositionDeleteFile::DeletionVector { cardinality, .. } => *cardinality,
+                    PositionDeleteFile::File { .. } => 0,
+                })
+                .fold(0u64, u64::saturating_add);
+            Some(usize::try_from(total).unwrap_or(usize::MAX))
+        } else {
+            None
+        };
+        match dv_only_deleted {
+            Some(deleted) => raw_rows.saturating_sub(deleted),
+            None => match estimated_live_ratio.filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
+            {
+                Some(ratio) => (((raw_rows as f64) * ratio).round() as usize).min(raw_rows),
+                None => raw_rows,
+            },
         }
     }
 
@@ -443,6 +504,93 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let [child_stats] = input_stats else {
+            return datafusion_common::internal_err!(
+                "IcebergDeleteApplyExec requires statistics from one child"
+            );
+        };
+        if self.input_file_projection.is_some()
+            || child_stats.column_statistics.len() != self.output_schema.fields().len()
+        {
+            return Ok(Arc::new(Statistics::new_unknown(&self.output_schema)));
+        }
+        let mut stats = child_stats.as_ref().clone();
+        // Changelog scans select only deleted rows; keep estimates conservative and inexact.
+        if !self.include_positional_deletes.is_empty() || !self.include_equality_deletes.is_empty()
+        {
+            stats.num_rows = stats.num_rows.to_inexact();
+            stats.total_byte_size = stats.total_byte_size.to_inexact();
+            stats.column_statistics =
+                vec![ColumnStatistics::new_unknown(); self.output_schema.fields().len()];
+            return Ok(Arc::new(stats));
+        }
+
+        let raw_rows = stats.num_rows.get_value().copied();
+        let est_rows = raw_rows.map(|rows| {
+            Self::estimate_live_rows(
+                rows,
+                &self.positional_deletes,
+                &self.equality_deletes,
+                self.estimated_live_ratio,
+            )
+        });
+        let ratio = match (raw_rows, est_rows) {
+            (Some(raw), Some(est)) if raw > 0 && est < raw => Some((est as f64) / (raw as f64)),
+            _ => None,
+        };
+
+        // Active deletes can remove arbitrary rows, so never report exact statistics.
+        stats.num_rows = est_rows.map_or(Precision::Absent, Precision::Inexact);
+        stats.total_byte_size = match stats.total_byte_size.get_value().copied() {
+            Some(bytes) => {
+                let scaled = match ratio {
+                    Some(r) => ((bytes as f64) * r).ceil() as usize,
+                    None => bytes,
+                };
+                Precision::Inexact(scaled)
+            }
+            None => Precision::Absent,
+        };
+        stats.column_statistics = stats
+            .column_statistics
+            .into_iter()
+            .map(|col| {
+                let mut col = col.to_inexact();
+                if let Some(est) = est_rows {
+                    let est_nulls =
+                        col.null_count
+                            .get_value()
+                            .copied()
+                            .map(|nulls| match raw_rows {
+                                Some(raw) => Self::estimate_live_null_count(nulls, raw, est),
+                                None => nulls.min(est),
+                            });
+                    if let Some(est_nulls) = est_nulls {
+                        col.null_count = Precision::Inexact(est_nulls);
+                    }
+                    let live_non_null = est_nulls.map_or(est, |n| est.saturating_sub(n));
+                    if let Some(&ndv) = col.distinct_count.get_value() {
+                        col.distinct_count = Precision::Inexact(ndv.min(live_non_null));
+                    }
+                }
+                if let (Some(r), Some(&bytes)) = (ratio, col.byte_size.get_value()) {
+                    col.byte_size = Precision::Inexact(((bytes as f64) * r).ceil() as usize);
+                }
+                col
+            })
+            .collect();
+        Ok(Arc::new(stats))
     }
 
     fn execute(

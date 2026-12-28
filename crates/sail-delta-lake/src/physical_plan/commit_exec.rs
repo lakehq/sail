@@ -20,13 +20,14 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableReplacement};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
-use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
@@ -49,8 +50,8 @@ use crate::table::{
     resolved_delta_catalog_context,
 };
 use crate::transaction::{
-    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, OperationMetrics,
-    extract_add_partition_key,
+    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, IDENTITY_COMMITINFO_TAG,
+    OperationMetrics, extract_add_partition_key,
 };
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
@@ -131,6 +132,7 @@ pub struct DeltaCommitExec {
     commit_context: DeltaCommitContext,
     lakehouse_table: Option<LakehouseExecutionContext>,
     staged_create: Option<DeltaStagedCreate>,
+    table_replacement: Option<TableReplacement>,
     metrics: ExecutionPlanMetricsSet,
     output: CommandOutput,
     cache: Arc<PlanProperties>,
@@ -188,6 +190,7 @@ impl DeltaCommitExec {
             commit_context,
             lakehouse_table,
             staged_create: None,
+            table_replacement: None,
             metrics: ExecutionPlanMetricsSet::new(),
             output,
             cache,
@@ -205,12 +208,21 @@ impl DeltaCommitExec {
         self
     }
 
+    pub fn with_table_replacement(mut self, table_replacement: Option<TableReplacement>) -> Self {
+        self.table_replacement = table_replacement;
+        self
+    }
+
     pub fn output(&self) -> CommandOutput {
         self.output
     }
 
     pub fn staged_create(&self) -> Option<&DeltaStagedCreate> {
         self.staged_create.as_ref()
+    }
+
+    pub fn table_replacement(&self) -> Option<&TableReplacement> {
+        self.table_replacement.as_ref()
     }
 
     fn compute_properties(schema: SchemaRef) -> Arc<PlanProperties> {
@@ -562,7 +574,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 self.lakehouse_table.clone(),
             )
             .with_output(self.output)
-            .with_staged_create(self.staged_create.clone()),
+            .with_staged_create(self.staged_create.clone())
+            .with_table_replacement(self.table_replacement.clone()),
         ))
     }
 
@@ -586,7 +599,9 @@ impl ExecutionPlan for DeltaCommitExec {
         // The write creates the table that the catalog staged, and the catalog registers
         // the table after the version 0 commit succeeds.
         let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
+        let table_replacement = self.table_replacement.clone();
 
+        let properties = CommitProperties::with_checksum_config(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -682,9 +697,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 }
             }
 
-            if !has_data && commit_context.transaction.is_none() {
-                return output.empty_batch();
-            }
             // A missing count from any removal partition must not become a partial total.
             // Exact scan/DV operation counts remain authoritative when available.
             if unknown_touched_rows {
@@ -701,8 +713,32 @@ impl ExecutionPlan for DeltaCommitExec {
                 txn.last_updated = Some(Utc::now().timestamp_millis());
                 final_actions.push(CommitAction::Txn(txn));
             }
+            // Empty overwrites may emit writer metrics but no log actions. They still
+            // register a missing name, just like an idempotent retry.
+            if (!has_data && commit_context.transaction.is_none())
+                || !has_commit_payload_actions(&final_actions)
+            {
+                if let Some(replacement) = table_replacement
+                    && !replacement.existing
+                {
+                    let manager = context.extension::<CatalogManager>()?;
+                    manager
+                        .publish_table_replacement(replacement, Box::pin(async { Ok(None) }))
+                        .await
+                        .map_err(|err| {
+                            let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+                            let df_err = DataFusionError::External(Box::new(err));
+                            if is_unknown {
+                                NonRetryableError::wrap(df_err)
+                            } else {
+                                df_err
+                            }
+                        })?;
+                }
+                return output.empty_batch();
+            }
             if !table_exists {
-                final_actions = apply_identity_high_water_marks(
+                (final_actions, _) = apply_identity_high_water_marks(
                     final_actions,
                     None,
                     &commit_context,
@@ -724,10 +760,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 final_actions.len(),
                 kinds
             );
-
-            if !has_commit_payload_actions(&final_actions) {
-                return output.empty_batch();
-            }
 
             let catalog_managed_table = match lakehouse_table.as_ref() {
                 Some(lakehouse_table)
@@ -858,6 +890,7 @@ impl ExecutionPlan for DeltaCommitExec {
 
             if !table_exists
                 && staged_create.is_none()
+                && table_replacement.is_none()
                 && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
             {
                 match log_store.get_latest_version(-1).await {
@@ -869,6 +902,7 @@ impl ExecutionPlan for DeltaCommitExec {
 
             if !table_exists
                 && staged_create.is_none()
+                && table_replacement.is_none()
                 && is_create_bootstrap_only_commit(&final_actions)
                 && Self::existing_create_bootstrap_commit_matches(
                     &log_store,
@@ -1015,14 +1049,18 @@ impl ExecutionPlan for DeltaCommitExec {
                 }
             }
 
-            if table_exists {
-                final_actions = apply_identity_high_water_marks(
+            let identity_only_metadata_update = if table_exists {
+                let (updated_actions, identity_only) = apply_identity_high_water_marks(
                     final_actions,
                     reference.as_deref().map(|snapshot| snapshot.metadata()),
                     &commit_context,
                     &identity_evidence,
                 )?;
-            }
+                final_actions = updated_actions;
+                identity_only
+            } else {
+                false
+            };
 
             // Dynamic partition overwrites generate their removes here, after the writers finish.
             if commit_context.rearrange_only {
@@ -1098,8 +1136,7 @@ impl ExecutionPlan for DeltaCommitExec {
                             }
                             _ => {
                                 let bootstrap_commit = CommitBuilder::from(
-                                    CommitProperties::default()
-                                        .with_user_metadata(user_metadata.clone()),
+                                    properties.clone().with_user_metadata(user_metadata.clone()),
                                 )
                                 .with_actions(bootstrap_actions)
                                 .build(None, log_store.clone(), operation)
@@ -1155,7 +1192,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
                     CommitBuilder::from(
-                        CommitProperties::default()
+                        properties
                             .with_operation_metrics(operation_metrics)
                             .with_user_metadata(user_metadata),
                     )
@@ -1172,6 +1209,15 @@ impl ExecutionPlan for DeltaCommitExec {
                     operation_metrics.finalize_for(&operation);
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
+                    let mut commit_properties = properties
+                        .with_operation_metrics(operation_metrics)
+                        .with_user_metadata(user_metadata)
+                        .with_reads_target_table(commit_context.reads_target_table)
+                        .with_read_scope(explicit_read_scope);
+                    if identity_only_metadata_update {
+                        commit_properties =
+                            commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                    }
                     let staged =
                         DeltaCatalogCommitCoordinator::new(context.as_ref(), lakehouse_context)
                             .with_rearrange_only(commit_context.rearrange_only)
@@ -1181,29 +1227,64 @@ impl ExecutionPlan for DeltaCommitExec {
                                 reference,
                                 &final_actions,
                                 &operation,
-                                CommitProperties::default()
-                                    .with_operation_metrics(operation_metrics)
-                                    .with_user_metadata(user_metadata)
-                                    .with_reads_target_table(commit_context.reads_target_table)
-                                    .with_read_scope(explicit_read_scope),
+                                commit_properties,
                             )
                             .await?;
                     FinalizedCommit {
+                        version: staged.version,
+                        commit_timestamp: Some(staged.in_commit_timestamp),
                         snapshot: None,
                         metrics: staged.metrics,
                         created_commit: None,
+                        commit_actions: None,
+                        committed_metadata: staged.metadata,
                     }
                 }
+            } else if let Some(mut replacement) = table_replacement {
+                operation_metrics.finalize_for(&operation);
+                result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
+                let effective_metadata = final_actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata),
+                        _ => None,
+                    })
+                    .or_else(|| reference.as_deref().map(|snapshot| snapshot.metadata()));
+                if let Some(metadata) = effective_metadata {
+                    crate::lake_source::populate_replacement_from_delta_metadata(
+                        &mut replacement,
+                        metadata,
+                    )?;
+                }
+                let mut commit_properties = properties
+                    .with_operation_metrics(operation_metrics)
+                    .with_user_metadata(user_metadata)
+                    .with_reads_target_table(commit_context.reads_target_table);
+                if identity_only_metadata_update {
+                    commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                }
+                let mut builder = CommitBuilder::from(commit_properties)
+                    .with_actions(final_actions)
+                    .with_reject_concurrent_creation(reference.is_none());
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let commit = builder.build(reference.clone(), log_store.clone(), operation);
+                let manager = context.extension::<CatalogManager>()?;
+                publish_delta_replacement(&manager, replacement, commit).await?
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                let mut builder = CommitBuilder::from(
-                    CommitProperties::default()
-                        .with_operation_metrics(operation_metrics)
-                        .with_user_metadata(user_metadata)
-                        .with_reads_target_table(commit_context.reads_target_table),
-                )
-                .with_actions(final_actions);
+                let mut commit_properties = properties
+                    .with_operation_metrics(operation_metrics)
+                    .with_user_metadata(user_metadata)
+                    .with_reads_target_table(commit_context.reads_target_table);
+                if identity_only_metadata_update {
+                    commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                }
+                let mut builder =
+                    CommitBuilder::from(commit_properties).with_actions(final_actions);
                 if let Some(read_scope) = explicit_read_scope {
                     builder = builder.with_read_scope(read_scope);
                 }
@@ -1252,14 +1333,100 @@ impl ExecutionPlan for DeltaCommitExec {
     }
 }
 
+/// A replacement may fail to register after committing storage. Only a successful log
+/// commit makes a subsequent catalog conflict unsafe to retry. Registration-only paths
+/// use the catalog directly and retain their normal conflict handling.
+pub(crate) async fn publish_delta_replacement(
+    manager: &CatalogManager,
+    replacement: TableReplacement,
+    commit: crate::transaction::PreCommit,
+) -> Result<FinalizedCommit> {
+    let name = replacement.catalog_table.join(".");
+    let publication_name = name.clone();
+    let property_updates = replacement.property_updates.clone();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let publication = Box::pin(async move {
+        let finalized = commit.await.map_err(delta_error_to_catalog_error)?;
+        let published = finalized
+            .committed_metadata
+            .as_ref()
+            .map(|metadata| {
+                crate::lake_source::delta_metadata_to_replacement_metadata(
+                    &property_updates,
+                    metadata,
+                )
+                .map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{publication_name}', but reading finalized metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })
+            })
+            .transpose()?;
+        let _ = tx.send(finalized);
+        Ok(published)
+    });
+    if let Err(err) = manager
+        .publish_table_replacement(replacement, publication)
+        .await
+    {
+        let err = if rx.try_recv().is_ok() {
+            CatalogError::CommitStateUnknown(
+                format!(
+                    "Delta log commit succeeded for '{name}', but catalog publication failed: {err}"
+                )
+                .into(),
+            )
+        } else {
+            err
+        };
+        let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+        let err = DataFusionError::External(Box::new(err));
+        return Err(if is_unknown {
+            NonRetryableError::wrap(err)
+        } else {
+            err
+        });
+    }
+    rx.await.map_err(|_| {
+        DataFusionError::Internal(
+            "Delta replacement publication completed without commit metrics".to_string(),
+        )
+    })
+}
+
+fn delta_error_to_catalog_error(err: DeltaError) -> CatalogError {
+    match &err {
+        DeltaError::Transaction(crate::spec::TransactionError::CommitConflict(conflict)) => {
+            return CatalogError::Conflict(conflict.to_string());
+        }
+        DeltaError::Transaction(crate::spec::TransactionError::VersionAlreadyExists(version)) => {
+            return CatalogError::Conflict(format!("Delta version {version} already exists"));
+        }
+        _ => {}
+    }
+    let mut cause: &(dyn std::error::Error + 'static) = &err;
+    loop {
+        if cause.is::<CommitStateUnknownError>() {
+            return CatalogError::CommitStateUnknown(err.to_string().into());
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => return CatalogError::External(err.to_string()),
+        }
+    }
+}
+
 fn apply_identity_high_water_marks(
     mut actions: Vec<CommitAction>,
     reference_metadata: Option<&Metadata>,
     context: &DeltaCommitContext,
     evidence: &[IdentityHighWaterMarks],
-) -> Result<Vec<CommitAction>> {
+) -> Result<(Vec<CommitAction>, bool)> {
     if context.identity_columns_to_track.is_empty() {
-        return Ok(actions);
+        return Ok((actions, false));
     }
     let metadata_index = actions
         .iter()
@@ -1284,24 +1451,26 @@ fn apply_identity_high_water_marks(
 
     let candidates = collect_identity_writer_candidates(context, evidence, &identity_columns)?;
     if candidates.is_empty() {
-        return Ok(actions);
+        return Ok((actions, false));
     }
 
     let (updated_schema, changed) =
-        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates)?;
+        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates, false)?;
     if !changed {
-        return Ok(actions);
+        return Ok((actions, false));
     }
 
     let updated_metadata = base_metadata
         .with_schema(&updated_schema)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if let Some(idx) = metadata_index {
+    let identity_only_metadata_update = if let Some(idx) = metadata_index {
         actions[idx] = CommitAction::Metadata(updated_metadata);
+        false
     } else {
         actions.insert(0, CommitAction::Metadata(updated_metadata));
-    }
-    Ok(actions)
+        true
+    };
+    Ok((actions, identity_only_metadata_update))
 }
 
 fn has_commit_payload_actions(actions: &[CommitAction]) -> bool {
@@ -1434,7 +1603,7 @@ pub(crate) fn merge_identity_high_water_marks(
         })
         .collect();
     let (schema, changed) =
-        update_identity_high_water_marks_in_schema(schema, &identities, &candidates)?;
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates, false)?;
     if changed {
         Ok(incoming.clone().with_schema(&schema)?)
     } else {
@@ -1442,10 +1611,25 @@ pub(crate) fn merge_identity_high_water_marks(
     }
 }
 
+pub(crate) fn sync_identity_high_water_mark_in_schema(
+    schema: StructType,
+    column_name: &str,
+    candidate: Option<i64>,
+    allow_lowering: bool,
+) -> Result<(StructType, bool)> {
+    let Some(candidate) = candidate else {
+        return Ok((schema, false));
+    };
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = HashMap::from([(column_name.to_string(), candidate)]);
+    update_identity_high_water_marks_in_schema(schema, &identities, &candidates, allow_lowering)
+}
+
 fn update_identity_high_water_marks_in_schema(
     schema: StructType,
     identity_columns: &[IdentityColumnCommitInfo],
     candidates: &HashMap<String, i64>,
+    allow_lowering: bool,
 ) -> Result<(StructType, bool)> {
     let identity_by_name = identity_columns
         .iter()
@@ -1465,9 +1649,9 @@ fn update_identity_high_water_marks_in_schema(
                 identity_value_is_before_start(candidate, identity.start, identity.step);
             let rounded = round_identity_high_water_mark(identity.start, identity.step, candidate)?;
             let new_high_water_mark = match identity.high_water_mark {
-                Some(old) if identity.step > 0 => old.max(rounded),
-                Some(old) => old.min(rounded),
-                None => rounded,
+                Some(old) if !allow_lowering && identity.step > 0 => old.max(rounded),
+                Some(old) if !allow_lowering => old.min(rounded),
+                _ => rounded,
             };
             let old_bad = identity.high_water_mark.is_some_and(|old| {
                 identity_value_is_before_start(old, identity.start, identity.step)
@@ -1519,7 +1703,7 @@ fn round_identity_high_water_mark(start: i64, step: i64, value: i64) -> Result<i
     })?;
     let overflow =
         || DataFusionError::Plan("identity high water mark rounding overflowed BIGINT".to_string());
-    if value_offset.checked_rem(step).ok_or_else(overflow)? == 0 {
+    if step == 1 || step == -1 || value_offset.checked_rem(step).ok_or_else(overflow)? == 0 {
         return Ok(value);
     }
     let quotient = value_offset.checked_div(step).ok_or_else(overflow)?;
@@ -1645,22 +1829,236 @@ mod identity_tests {
             (10, 3, 42, 43),
             (0, -3, -4, -6),
             (0, -3, 4, 3),
+            (0, 1, i64::MAX, i64::MAX),
             (i64::MAX, 1, i64::MAX, i64::MAX),
+            (0, -1, i64::MIN, i64::MIN),
+            (10, -1, i64::MIN + 10, i64::MIN + 10),
             (i64::MIN, -1, i64::MIN, i64::MIN),
+            (0, -2, i64::MIN, i64::MIN),
         ] {
             assert_eq!(
                 round_identity_high_water_mark(start, step, value).ok(),
-                Some(expected)
+                Some(expected),
+                "start={start}, step={step}, value={value}"
             );
         }
         for (start, step, value) in [
-            (0, -1, i64::MIN),
             (0, 0, 1),
             (i64::MIN, 1, i64::MAX),
+            (10, -1, i64::MIN),
             (0, 2, i64::MAX),
+            (0, -3, i64::MIN),
         ] {
-            assert!(round_identity_high_water_mark(start, step, value).is_err());
+            assert!(
+                round_identity_high_water_mark(start, step, value).is_err(),
+                "expected overflow for start={start}, step={step}, value={value}"
+            );
         }
+    }
+
+    #[test]
+    fn apply_identity_high_water_marks_tracks_identity_only_metadata_updates() -> Result<()> {
+        use crate::spec::{DataType, MetadataValue, StructField, StructType};
+
+        let make_metadata = |hwm: Option<i64>| -> Result<Metadata> {
+            let mut metadata = HashMap::from([
+                (
+                    ColumnMetadataKey::IdentityStart.as_ref().to_string(),
+                    MetadataValue::Number(1),
+                ),
+                (
+                    ColumnMetadataKey::IdentityStep.as_ref().to_string(),
+                    MetadataValue::Number(2),
+                ),
+                (
+                    ColumnMetadataKey::IdentityAllowExplicitInsert
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Boolean(true),
+                ),
+            ]);
+            if let Some(hwm) = hwm {
+                metadata.insert(
+                    ColumnMetadataKey::IdentityHighWaterMark
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Number(hwm),
+                );
+            }
+            let schema = StructType::try_new([StructField {
+                name: "id".to_string(),
+                data_type: DataType::LONG,
+                nullable: true,
+                metadata,
+            }])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            Metadata::try_new(None, None, schema, vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        let context = DeltaCommitContext {
+            identity_columns_to_track: vec!["id".into()],
+            identity_writer_partitions: Some(1),
+            ..Default::default()
+        };
+        let reference = make_metadata(None)?;
+
+        // Sole metadata update for identity high water mark -> identity_only = true.
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![],
+            Some(&reference),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(identity_only);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], CommitAction::Metadata(_)));
+
+        // Pre-existing metadata action in commit (e.g. schema evolution) -> identity_only = false.
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![CommitAction::Metadata(reference.clone())],
+            Some(&reference),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(!identity_only);
+        assert_eq!(actions.len(), 1);
+
+        // No high water mark change -> identity_only = false and no metadata action inserted.
+        let existing_high = make_metadata(Some(5))?;
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![],
+            Some(&existing_high),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(!identity_only);
+        assert!(actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_identity_high_water_mark_matches_delta_spark() -> Result<()> {
+        use crate::spec::{DataType, MetadataValue, StructField, StructType};
+
+        let make_schema = |start: i64, step: i64, allow_explicit: bool, hwm: Option<i64>| {
+            let mut metadata = HashMap::from([
+                (
+                    ColumnMetadataKey::IdentityStart.as_ref().to_string(),
+                    MetadataValue::Number(start),
+                ),
+                (
+                    ColumnMetadataKey::IdentityStep.as_ref().to_string(),
+                    MetadataValue::Number(step),
+                ),
+                (
+                    ColumnMetadataKey::IdentityAllowExplicitInsert
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Boolean(allow_explicit),
+                ),
+            ]);
+            if let Some(hwm) = hwm {
+                metadata.insert(
+                    ColumnMetadataKey::IdentityHighWaterMark
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Number(hwm),
+                );
+            }
+            StructType::try_new([StructField {
+                name: "id".to_string(),
+                data_type: DataType::LONG,
+                nullable: true,
+                metadata,
+            }])
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        type SyncCase = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+
+        for allow_explicit in [false, true] {
+            for allow_lowering in [false, true] {
+                let cases: &[SyncCase] = &[
+                    // Empty / null candidate leaves watermark unchanged.
+                    (1, 3, None, None, None),
+                    (1, 3, Some(4), None, Some(4)),
+                    // existing = None, positive step
+                    (1, 3, None, Some(2), Some(4)),
+                    (1, 3, None, Some(0), None),
+                    (1, 3, None, Some(1), Some(1)),
+                    (1, 3, None, Some(7), Some(7)),
+                    // existing = None, negative step
+                    (1, -3, None, Some(-1), Some(-2)),
+                    (1, -3, None, Some(2), None),
+                    (1, -3, None, Some(1), Some(1)),
+                    (1, -3, None, Some(-5), Some(-5)),
+                    // existing = Some, positive step
+                    (1, 3, Some(4), Some(5), Some(7)),
+                    (1, 3, Some(4), Some(0), Some(4)),
+                    (1, 3, Some(-5), Some(-2), Some(-2)),
+                    (1, 3, Some(-5), Some(0), Some(1)),
+                    (
+                        1,
+                        3,
+                        Some(-5),
+                        Some(-9),
+                        if allow_lowering { Some(-8) } else { Some(-5) },
+                    ),
+                    (
+                        1,
+                        3,
+                        Some(4),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(4) },
+                    ),
+                    (1, 3, Some(4), Some(7), Some(7)),
+                    // existing = Some, negative step
+                    (1, -3, Some(-2), Some(-3), Some(-5)),
+                    (1, -3, Some(-2), Some(2), Some(-2)),
+                    (1, -3, Some(7), Some(4), Some(4)),
+                    (1, -3, Some(7), Some(6), Some(4)),
+                    (
+                        1,
+                        -3,
+                        Some(7),
+                        Some(11),
+                        if allow_lowering { Some(10) } else { Some(7) },
+                    ),
+                    (
+                        1,
+                        -3,
+                        Some(-2),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(-2) },
+                    ),
+                    (1, -3, Some(-2), Some(-5), Some(-5)),
+                ];
+                for &(start, step, existing, candidate, expected) in cases {
+                    let schema = make_schema(start, step, allow_explicit, existing)?;
+                    let (updated, _) = sync_identity_high_water_mark_in_schema(
+                        schema,
+                        "id",
+                        candidate,
+                        allow_lowering,
+                    )?;
+                    let actual = updated
+                        .field("id")
+                        .and_then(|f| metadata_i64(f, &ColumnMetadataKey::IdentityHighWaterMark));
+                    assert_eq!(
+                        actual, expected,
+                        "start={start}, step={step}, existing={existing:?}, candidate={candidate:?}, allow_lowering={allow_lowering}"
+                    );
+                }
+            }
+        }
+
+        // Overflow on rounding fails cleanly.
+        let schema = make_schema(1, 10, true, None)?;
+        assert!(
+            sync_identity_high_water_mark_in_schema(schema, "id", Some(i64::MAX), false).is_err()
+        );
+        Ok(())
     }
 }
 

@@ -266,3 +266,42 @@ def test_rest_partition_evolution(spark, reference_catalog):
         assert str(loaded.spec().fields[0].transform) == "truncate[2]"
     finally:
         spark.sql("DROP NAMESPACE rest_partitions CASCADE")
+
+
+def test_rest_identifier_fields_rely_and_pruning(spark, reference_catalog):
+    import re
+
+    namespace = "rest_rely_pruning"
+    table = f"{namespace}.t"
+    spark.sql(f"CREATE NAMESPACE {namespace}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT NOT NULL, val STRING) USING iceberg")
+        spark.sql(f"ALTER TABLE {table} SET IDENTIFIER FIELDS id")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'aaa'), (1, 'aab')")
+        spark.sql(f"INSERT INTO {table} VALUES (2, 'bba'), (3, 'bbz'), (4, 'bb%z')")
+        spark.sql(f"INSERT INTO {table} VALUES (5, NULL)")
+
+        # Identifier inference is disabled by default.
+        assert "AggregateExec:" in spark.sql(f"SELECT DISTINCT id, val FROM {table}")._explain_string()  # noqa: SLF001
+
+        # Enable via REST catalog table property and verify PyIceberg observes it.
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('identifier-fields.rely' = 'true')")
+        assert reference_catalog.load_table(table).properties.get("identifier-fields.rely") == "true"
+        assert "AggregateExec:" not in spark.sql(f"SELECT DISTINCT id, val FROM {table}")._explain_string()  # noqa: SLF001
+
+        # Session override disables inference even when table property is true.
+        spark.conf.set("spark.sql.iceberg.identifier-fields-rely", "false")
+        assert "AggregateExec:" in spark.sql(f"SELECT DISTINCT id, val FROM {table}")._explain_string()  # noqa: SLF001
+
+        # Complex prefix LIKE prunes to the single matching S3 data file while keeping FilterExec.
+        q = spark.sql(f"SELECT val FROM {table} WHERE val LIKE 'bb%z' ORDER BY val")
+        plan = q._explain_string()  # noqa: SLF001
+        assert len(re.findall(r"[^\s\[\],]+\.parquet", plan)) == 1
+        assert "FilterExec:" in plan
+        assert [r.val for r in q.collect()] == ["bb%z", "bbz"]
+    finally:
+        try:  # noqa: SIM105
+            spark.conf.unset("spark.sql.iceberg.identifier-fields-rely")
+        except Exception:  # noqa: BLE001, S110
+            pass
+        spark.sql(f"DROP NAMESPACE {namespace} CASCADE")

@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::graph::{Deferred, PlanFragment, Relation, RelationKind};
+
+/// Checks `FragmentClosed`: an execution fragment has valid storage, no exchange nodes,
+/// no pending choices, and every `FragmentInput` leaf matches a declared fragment input.
+pub fn is_fragment_closed(fragment: &PlanFragment) -> bool {
+    if !fragment.graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = fragment.graph.reachable_relations();
+    for (i, relation) in fragment.graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_relation_fragment_closed(fragment, relation) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks `ParametersBound` for a fragment.
+pub fn are_parameters_bound(fragment: &PlanFragment) -> bool {
+    fragment.graph.is_valid_storage()
+}
+
+fn is_relation_fragment_closed(fragment: &PlanFragment, relation: &Relation) -> bool {
+    match &relation.kind {
+        RelationKind::ExchangeWrite(_) | RelationKind::ExchangeRead(_) => false,
+        RelationKind::FragmentInput(input_id) => {
+            let Some(declared) = fragment.inputs.get(input_id.0 as usize) else {
+                return false;
+            };
+            if declared.id != *input_id {
+                return false;
+            }
+            match &relation.schema {
+                Deferred::Ready(schema) => schema == &declared.schema,
+                Deferred::Pending(_) => false,
+            }
+        }
+        RelationKind::Scan(scan) => {
+            scan.source.is_ready() && scan.snapshot.is_ready() && scan.read.is_ready()
+        }
+        _ => true,
+    }
+}

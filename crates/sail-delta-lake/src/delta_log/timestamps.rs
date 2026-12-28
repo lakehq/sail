@@ -162,7 +162,9 @@ pub(crate) async fn resolve_historical_timestamps(
         .collect())
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L682-L701
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L682-L701
 pub(crate) fn monotonize_commit_timestamps<'a>(
     timestamps: impl IntoIterator<Item = &'a mut i64>,
 ) -> DeltaResult<()> {
@@ -179,6 +181,7 @@ pub(crate) fn monotonize_commit_timestamps<'a>(
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 pub(crate) fn in_commit_timestamp_from_actions(actions: &[Action]) -> Option<i64> {
     actions.iter().find_map(|action| match action {
@@ -270,10 +273,12 @@ pub(crate) async fn read_version_checksum(
             return Ok(None);
         }
     };
-    if checksum.num_metadata != 1 || checksum.num_protocol != 1 {
+    if !checksum.validate_invariants() {
         log::debug!(
             "ignoring invalid Delta version checksum at version {version}: \
-             num_metadata={}, num_protocol={}",
+             num_files={}, table_size_bytes={}, num_metadata={}, num_protocol={}",
+            checksum.num_files,
+            checksum.table_size_bytes,
             checksum.num_metadata,
             checksum.num_protocol
         );
@@ -412,7 +417,9 @@ mod tests {
     use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore};
     use crate::spec::{CommitInfo, DataType, Metadata, StructField, StructType, TableFeature};
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaTimeTravelSuite.scala#L150-L179
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/DeltaTimeTravelSuite.scala#L150-L179
     #[test]
     fn file_timestamps_increase_in_version_order() -> DeltaResult<()> {
         let mut timestamps = [100, 100, 80, 102, 120];
@@ -420,6 +427,7 @@ mod tests {
         assert_eq!(timestamps, [100, 101, 102, 103, 120]);
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     fn test_log_store(store: Arc<dyn ObjectStore>) -> LogStoreRef {
         default_logstore(
@@ -486,6 +494,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt,
@@ -494,6 +504,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store
@@ -699,6 +710,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 0,
             num_protocol: 1,
             in_commit_timestamp_opt: Some(999),
@@ -707,6 +720,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store

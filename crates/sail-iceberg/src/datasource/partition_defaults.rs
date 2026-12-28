@@ -231,7 +231,9 @@ pub(crate) fn create_data_scan_with_partition_defaults(
 
     let target = config.projected_schema()?;
     let original_source = config.file_source.clone();
-    let mut scans = Vec::with_capacity(groups.len());
+    let original_statistics = config.statistics();
+    let mut prepared_branches = Vec::with_capacity(groups.len());
+    let mut branch_statistics = Vec::with_capacity(groups.len());
     for (defaults, file_groups) in groups {
         let table_schema =
             TableSchema::builder(defaults.schema(original_source.table_schema().file_schema())?)
@@ -293,6 +295,19 @@ pub(crate) fn create_data_scan_with_partition_defaults(
         {
             statistics.total_byte_size = Precision::Inexact(byte_size);
         }
+        branch_statistics.push(statistics);
+        prepared_branches.push((source, file_groups, partitioning));
+    }
+
+    crate::datasource::scan::apply_branch_distinct_counts(
+        &mut branch_statistics,
+        &original_statistics,
+    );
+
+    let mut scans = Vec::with_capacity(prepared_branches.len());
+    for ((source, file_groups, partitioning), statistics) in
+        prepared_branches.into_iter().zip(branch_statistics)
+    {
         let scan = FileScanConfigBuilder::from(config.clone())
             .with_source(source)
             .with_file_groups(file_groups)
@@ -331,7 +346,13 @@ pub(crate) fn create_data_scan_with_partition_defaults(
     let scan = if scans.len() == 1 {
         scans.remove(0)
     } else {
-        UnionExec::try_new(scans)?
+        let unioned = UnionExec::try_new(scans)?;
+        let projected_target = project_distinct_count_statistics(
+            &original_statistics,
+            original_source.projection(),
+            &target,
+        );
+        crate::datasource::scan::wrap_union_with_distinct_counts(unioned, &projected_target)
     };
     Ok(match config.limit {
         Some(limit) => Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(
@@ -341,6 +362,28 @@ pub(crate) fn create_data_scan_with_partition_defaults(
         )),
         None => scan,
     })
+}
+
+fn project_distinct_count_statistics(
+    original_statistics: &datafusion_common::Statistics,
+    projection: Option<&datafusion::physical_expr::projection::ProjectionExprs>,
+    target: &Schema,
+) -> datafusion_common::Statistics {
+    match projection {
+        Some(projection) => {
+            let mut projected = datafusion_common::Statistics::new_unknown(target);
+            for (dst_idx, proj_expr) in projection.iter().enumerate() {
+                if let Some(col) = proj_expr.expr.downcast_ref::<Column>()
+                    && let Some(src_col) = original_statistics.column_statistics.get(col.index())
+                    && let Some(dst_col) = projected.column_statistics.get_mut(dst_idx)
+                {
+                    dst_col.distinct_count = src_col.distinct_count;
+                }
+            }
+            projected
+        }
+        None => original_statistics.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -526,5 +569,62 @@ mod tests {
         })?;
         assert!(saw_scan);
         Ok(())
+    }
+
+    #[test]
+    fn project_distinct_count_statistics_follows_projection_output_order() {
+        use datafusion::physical_expr::expressions::Literal;
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+        use datafusion_common::ScalarValue;
+        use datafusion_common::stats::{ColumnStatistics, Precision, Statistics};
+
+        let original = Statistics {
+            num_rows: Precision::Inexact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(10),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(20),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(30),
+                    ..ColumnStatistics::new_unknown()
+                },
+            ],
+        };
+
+        // Reordered [2, 0], repeated [0], and non-column expression slot.
+        let projection = ProjectionExprs::new(vec![
+            ProjectionExpr::new(Arc::new(Column::new("c", 2)), "c"),
+            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
+            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a_dup"),
+            ProjectionExpr::new(Arc::new(Literal::new(ScalarValue::Int32(Some(1)))), "const"),
+        ]);
+        let target = Schema::new(vec![
+            Field::new("c", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("a_dup", DataType::Int32, true),
+            Field::new("const", DataType::Int32, false),
+        ]);
+
+        let projected = project_distinct_count_statistics(&original, Some(&projection), &target);
+        let ndvs: Vec<Precision<usize>> = projected
+            .column_statistics
+            .iter()
+            .map(|c| c.distinct_count)
+            .collect();
+        assert_eq!(
+            ndvs,
+            vec![
+                Precision::Inexact(30),
+                Precision::Inexact(10),
+                Precision::Inexact(10),
+                Precision::Absent,
+            ]
+        );
     }
 }

@@ -214,7 +214,11 @@ pub async fn build_delete_plan(
     let operation = Some(DeltaOperation::Delete {
         predicate: condition.source,
     });
-    let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut writer_options = if partition_only {
+        DeltaWriterExecOptions::for_metadata_only(ctx.options().clone())
+    } else {
+        DeltaWriterExecOptions::try_from(ctx.options().clone())?
+    };
     writer_options.materialized_row_tracking_columns = tracking;
     writer_options.row_level_command = (!partition_only).then_some(RowLevelCommand::Delete);
     let write_context = prepare_delta_write_context(
@@ -403,7 +407,7 @@ pub async fn build_delete_plan_mor(
     let change_data_writer = if change_data_enabled {
         let input = datafusion::physical_plan::execution_plan::reset_plan_states(matches.clone())?;
         let input = super::change_data::tag_change_rows(input, &table_schema, "delete")?;
-        let options = DeltaWriterExecOptions::from(ctx.options().clone());
+        let options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
         let write_context = prepare_delta_write_context(
             ctx.table_url(),
             Some(snapshot_state),
@@ -462,6 +466,9 @@ pub async fn build_delete_plan_mor(
             MERGE_ROW_INDEX_COLUMN,
             DeletionVectorRowOperationMode::Delete,
             version,
+            snapshot_state
+                .table_properties()
+                .deletion_vector_prefix_length(),
             Some(snapshot_state.physical_partition_columns()),
             Some(DeltaOperation::Delete {
                 predicate: condition.source,

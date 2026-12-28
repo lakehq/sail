@@ -7,10 +7,8 @@
 //! TODO: Consider `CALL delta.checkpoint(...)` and `CALL delta.compact_log(...)` for explicit
 //! log maintenance, `CALL delta.upgrade_table_protocol(...)` for validated protocol upgrades,
 //! and `CALL delta.add_feature_support(...)` / `CALL delta.drop_feature(...)` for feature changes.
-//! TODO: Implement native GENERATE before
-//! considering `CALL delta.restore(...)`, `CALL delta.convert_to_delta(...)`,
+//! TODO: Consider `CALL delta.restore(...)`, `CALL delta.convert_to_delta(...)`,
 //! `CALL delta.generate(...)`, `CALL delta.clone(...)`, and `CALL delta.reorg(...)` aliases.
-//! Native ALTER TABLE DROP FEATURE also needs feature-removal and history-protection support.
 //! All CALL aliases above are intentionally deferred and are not registered.
 
 use std::sync::Arc;
@@ -32,7 +30,10 @@ use crate::spec::inspection::{
     restore_schema, vacuum_schema,
 };
 
+mod drop_feature;
+mod generate;
 mod maintenance;
+mod managed;
 pub(crate) mod optimize;
 mod reorg;
 mod restore;
@@ -61,8 +62,11 @@ impl LakeProcedureProvider for DeltaLakeSource {
         call.validate()?;
         if matches!(
             call.invocation.procedure.name.as_str(),
-            "optimize" | "reorg" | "vacuum" | "restore"
+            "optimize" | "reorg" | "drop_feature" | "vacuum" | "restore" | "generate"
         ) {
+            if call.invocation.procedure.name == "generate" {
+                generate::validate_mode(&call.invocation)?;
+            }
             let LakeProcedurePlanningTarget::Table {
                 info, predicates, ..
             } = target
@@ -138,6 +142,16 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             ]);
             optimize_schema()
         }
+        DeltaCommandType::DropFeature => {
+            parameters.extend([
+                LakeProcedureParameter::required("feature", LakeProcedureDataType::Utf8),
+                LakeProcedureParameter::required(
+                    "truncate_history",
+                    LakeProcedureDataType::Boolean,
+                ),
+            ]);
+            Arc::new(datafusion::arrow::datatypes::Schema::empty())
+        }
         DeltaCommandType::Reorg => {
             parameters.push(LakeProcedureParameter::optional(
                 "predicate",
@@ -163,6 +177,13 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             ]);
             restore_schema()
         }
+        DeltaCommandType::Generate => {
+            parameters.push(LakeProcedureParameter::required(
+                "mode",
+                LakeProcedureDataType::Utf8,
+            ));
+            Arc::new(datafusion::arrow::datatypes::Schema::empty())
+        }
     };
     LakeProcedure {
         name: kind.name().to_string(),
@@ -182,8 +203,10 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             kind,
             DeltaCommandType::Optimize
                 | DeltaCommandType::Reorg
+                | DeltaCommandType::DropFeature
                 | DeltaCommandType::Vacuum
                 | DeltaCommandType::Restore
+                | DeltaCommandType::Generate
         ) {
             LakeProcedureAccess::MetadataCommit
         } else {

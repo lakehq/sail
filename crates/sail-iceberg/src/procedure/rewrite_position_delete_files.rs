@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringBuilder,
+    StringViewArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
@@ -42,7 +43,7 @@ use super::snapshot::{commit_snapshot_operation, load_commit_metadata};
 use crate::IcebergWriterExecOptions;
 use crate::datasource::predicate::Predicate;
 use crate::io::deletion_vector::{DeletionVector, DeletionVectorEncoder, read_deletion_vector};
-use crate::io::{ManifestReadBudget, StoreContext};
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, ManifestReadBudget, StoreContext};
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
 use crate::operations::snapshot::{CreatedPathCleanup, assign_manifest_row_ids};
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
@@ -915,7 +916,7 @@ impl RewritePositionDeleteFiles {
             .iter()
             .map(|spec| (spec.spec_id(), spec))
             .collect();
-        let mut read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
+        let read_budget = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
         let delete_manifests = scan_manifests_with_budget(
             store,
             metadata,
@@ -923,14 +924,13 @@ impl RewritePositionDeleteFiles {
                 snapshots: SnapshotScope::Current,
                 content: Some(ManifestContentType::Deletes),
             },
-            &mut read_budget,
+            &read_budget,
         )
         .await?;
         if delete_manifests.is_empty() {
             return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         }
-        let mut matching_candidates = Vec::new();
-        let mut candidates_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
+        let mut to_read = Vec::new();
         for descriptor in delete_manifests {
             let spec = specs_by_id
                 .get(&descriptor.partition_spec_id)
@@ -947,13 +947,31 @@ impl RewritePositionDeleteFiles {
                 }
                 _ => true,
             };
-            if !manifest_may_match {
-                continue;
+            if manifest_may_match {
+                to_read.push((descriptor, spec));
             }
-            let (_, entries, _) = read_entries(store, &descriptor, &mut read_budget).await?;
-            let mut manifest_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
-            let manifest_bytes: usize = entries.iter().map(estimate_manifest_entry_bytes).sum();
-            manifest_guard.try_grow(manifest_bytes)?;
+        }
+        let mut matching_candidates = Vec::new();
+        let mut candidates_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
+        let mut loaded = futures::stream::iter(
+            to_read
+                .into_iter()
+                .map(|(descriptor, spec)| {
+                    let read_budget = &read_budget;
+                    let tracker = Arc::clone(&memory_tracker);
+                    async move {
+                        let (_, entries, _) = read_entries(store, &descriptor, read_budget).await?;
+                        let mut manifest_guard = MemoryGuard::new(tracker);
+                        let manifest_bytes: usize =
+                            entries.iter().map(estimate_manifest_entry_bytes).sum();
+                        manifest_guard.try_grow(manifest_bytes)?;
+                        Ok::<_, DataFusionError>((descriptor, spec, entries, manifest_guard))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        while let Some((descriptor, spec, entries, manifest_guard)) = loaded.try_next().await? {
             for (ordinal, entry) in entries.into_iter().enumerate() {
                 if !EntrySelection::live().matches(&entry)
                     || entry.data_file.content != DataContentType::PositionDeletes
@@ -989,6 +1007,7 @@ impl RewritePositionDeleteFiles {
             }
             drop(manifest_guard);
         }
+        drop(loaded);
         if matching_candidates.is_empty() {
             return Ok(TrackedPartialProgressBatches::empty(memory_tracker));
         }
@@ -1090,7 +1109,7 @@ impl RewritePositionDeleteFiles {
         table_url: &Url,
         metadata: &TableMetadata,
         output_schema: SchemaRef,
-        mut read_budget: ManifestReadBudget,
+        read_budget: ManifestReadBudget,
         memory_tracker: Arc<CoordinatorMemoryTracker>,
         max_output_bytes: usize,
         cleanup: &Arc<Mutex<TrackedCleanup>>,
@@ -1145,7 +1164,7 @@ impl RewritePositionDeleteFiles {
                 snapshots: SnapshotScope::Current,
                 content: None,
             },
-            &mut read_budget,
+            &read_budget,
         )
         .await?;
 
@@ -1172,7 +1191,20 @@ impl RewritePositionDeleteFiles {
             HashMap::new();
         let mut candidates_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
 
-        for mut descriptor in delete_manifests {
+        enum DeleteManifestLoad {
+            Untouched(ManifestFile),
+            Loaded {
+                descriptor: ManifestFile,
+                spec: PartitionSpec,
+                manifest_metadata: ManifestMetadata,
+                entries: Vec<ManifestEntry>,
+                entries_bytes: usize,
+                guard: MemoryGuard,
+            },
+        }
+
+        let mut delete_tasks = Vec::with_capacity(delete_manifests.len());
+        for descriptor in delete_manifests {
             let spec = specs_by_id
                 .get(&descriptor.partition_spec_id)
                 .copied()
@@ -1188,29 +1220,76 @@ impl RewritePositionDeleteFiles {
                 }
                 _ => true,
             };
-            if !manifest_may_match {
-                if missing_counts(&descriptor) {
-                    let (_, entries, _) =
-                        read_entries(store, &descriptor, &mut read_budget).await?;
-                    let mut temp_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
-                    let entry_bytes: usize =
+            delete_tasks.push((descriptor, spec, manifest_may_match));
+        }
+
+        let delete_futures: Vec<_> = delete_tasks
+            .into_iter()
+            .map(|(mut descriptor, spec, manifest_may_match)| {
+                let read_budget = &read_budget;
+                let tracker = Arc::clone(&memory_tracker);
+                async move {
+                    if !manifest_may_match {
+                        if missing_counts(&descriptor) {
+                            let (_, entries, _) =
+                                read_entries(store, &descriptor, read_budget).await?;
+                            let mut temp_guard = MemoryGuard::new(tracker);
+                            let entry_bytes: usize =
+                                entries.iter().map(estimate_manifest_entry_bytes).sum();
+                            temp_guard.try_grow(entry_bytes)?;
+                            populate_counts(&mut descriptor, &entries)?;
+                        }
+                        return Ok::<_, DataFusionError>(DeleteManifestLoad::Untouched(descriptor));
+                    }
+                    let (manifest_metadata, entries, _) =
+                        read_entries(store, &descriptor, read_budget).await?;
+                    let entries_bytes: usize =
                         entries.iter().map(estimate_manifest_entry_bytes).sum();
-                    temp_guard.try_grow(entry_bytes)?;
-                    populate_counts(&mut descriptor, &entries)?;
+                    let mut guard = MemoryGuard::new(tracker);
+                    guard.try_grow(entries_bytes)?;
+                    if missing_counts(&descriptor) {
+                        populate_counts(&mut descriptor, &entries)?;
+                    }
+                    Ok(DeleteManifestLoad::Loaded {
+                        descriptor,
+                        spec: spec.clone(),
+                        manifest_metadata,
+                        entries,
+                        entries_bytes,
+                        guard,
+                    })
                 }
-                untouched_delete_manifests.push(descriptor);
-                continue;
-            }
-            let (mut manifest_metadata, entries, _) =
-                read_entries(store, &descriptor, &mut read_budget).await?;
-            let manifest_entries_bytes: usize =
-                entries.iter().map(estimate_manifest_entry_bytes).sum();
-            manifests_guard.try_grow(manifest_entries_bytes)?;
-            if missing_counts(&descriptor) {
-                populate_counts(&mut descriptor, &entries)?;
-            }
+            })
+            .collect();
+        let mut delete_stream =
+            futures::stream::iter(delete_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+
+        while let Some(item) = delete_stream.try_next().await? {
+            let (descriptor, spec, mut manifest_metadata, entries, manifest_entries_bytes, guard) =
+                match item {
+                    DeleteManifestLoad::Untouched(descriptor) => {
+                        untouched_delete_manifests.push(descriptor);
+                        continue;
+                    }
+                    DeleteManifestLoad::Loaded {
+                        descriptor,
+                        spec,
+                        manifest_metadata,
+                        entries,
+                        entries_bytes,
+                        guard,
+                    } => (
+                        descriptor,
+                        spec,
+                        manifest_metadata,
+                        entries,
+                        entries_bytes,
+                        guard,
+                    ),
+                };
+            manifests_guard.absorb(guard);
             manifest_metadata.format_version = metadata.format_version;
-            if spec_sources_present(spec, &manifest_metadata.schema) {
+            if spec_sources_present(&spec, &manifest_metadata.schema) {
                 source_schema_by_spec
                     .entry(descriptor.partition_spec_id)
                     .or_insert_with(|| {
@@ -1272,7 +1351,8 @@ impl RewritePositionDeleteFiles {
                 if !(metadata.format_version == FormatVersion::V3
                     && candidate.data_file.is_deletion_vector())
                     && self.predicate.as_ref().is_none_or(|pred| {
-                        pred.partition(spec, &entry.data_file.partition).may_match()
+                        pred.partition(&spec, &entry.data_file.partition)
+                            .may_match()
                     })
                 {
                     candidates_guard.try_grow(candidate_bytes)?;
@@ -1319,7 +1399,8 @@ impl RewritePositionDeleteFiles {
         let mut live_data_files: HashMap<PartitionKey, HashMap<String, LiveDataFile>> =
             HashMap::new();
         let mut live_data_files_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
-        for descriptor in &mut data_manifests {
+        let mut data_tasks = Vec::new();
+        for (idx, descriptor) in data_manifests.iter().enumerate() {
             let needs_counts = missing_counts(descriptor);
             let manifest_may_match = match (
                 &self.predicate,
@@ -1333,15 +1414,38 @@ impl RewritePositionDeleteFiles {
             };
             let needs_index =
                 affected_spec_ids.contains(&descriptor.partition_spec_id) && manifest_may_match;
-            if !needs_counts && !needs_index {
-                continue;
+            if needs_counts || needs_index {
+                data_tasks.push((idx, descriptor.clone(), needs_counts, needs_index));
             }
-            let (_, entries, _) = read_entries(store, descriptor, &mut read_budget).await?;
-            let mut data_manifest_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
-            let manifest_bytes: usize = entries.iter().map(estimate_manifest_entry_bytes).sum();
-            data_manifest_guard.try_grow(manifest_bytes)?;
+        }
+        let data_futures: Vec<_> = data_tasks
+            .into_iter()
+            .map(|(idx, descriptor, needs_counts, needs_index)| {
+                let read_budget = &read_budget;
+                let tracker = Arc::clone(&memory_tracker);
+                async move {
+                    let (_, entries, _) = read_entries(store, &descriptor, read_budget).await?;
+                    let mut data_manifest_guard = MemoryGuard::new(tracker);
+                    let manifest_bytes: usize =
+                        entries.iter().map(estimate_manifest_entry_bytes).sum();
+                    data_manifest_guard.try_grow(manifest_bytes)?;
+                    Ok::<_, DataFusionError>((
+                        idx,
+                        needs_counts,
+                        needs_index,
+                        entries,
+                        data_manifest_guard,
+                    ))
+                }
+            })
+            .collect();
+        let mut data_stream =
+            futures::stream::iter(data_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        while let Some((idx, needs_counts, needs_index, entries, data_manifest_guard)) =
+            data_stream.try_next().await?
+        {
             if needs_counts {
-                populate_counts(descriptor, &entries)?;
+                populate_counts(&mut data_manifests[idx], &entries)?;
             }
             if needs_index {
                 for entry in entries {
@@ -1768,15 +1872,27 @@ impl RewritePositionDeleteFiles {
         let mut removed_position_deletes: u64 = 0;
         let mut final_delete_manifests: Vec<ManifestFile> = untouched_delete_manifests;
 
+        let mut replaced_by_manifest: HashMap<&str, HashSet<usize>> = HashMap::new();
+        for key in &replaced_keys {
+            replaced_by_manifest
+                .entry(key.manifest_path.as_str())
+                .or_default()
+                .insert(key.manifest_ordinal);
+        }
+
         for (descriptor, manifest_metadata, entries, manifest_entries_bytes) in
             loaded_delete_manifests
         {
+            let Some(replaced_ordinals) =
+                replaced_by_manifest.get(descriptor.manifest_path.as_str())
+            else {
+                drop(entries);
+                manifests_guard.shrink_by(manifest_entries_bytes);
+                final_delete_manifests.push(descriptor);
+                continue;
+            };
             let has_replaced = entries.iter().enumerate().any(|(ordinal, entry)| {
-                EntrySelection::live().matches(entry)
-                    && replaced_keys.contains(&DeleteEntryKey {
-                        manifest_path: descriptor.manifest_path.clone(),
-                        manifest_ordinal: ordinal,
-                    })
+                EntrySelection::live().matches(entry) && replaced_ordinals.contains(&ordinal)
             });
             if !has_replaced {
                 drop(entries);
@@ -1790,11 +1906,7 @@ impl RewritePositionDeleteFiles {
                 if !EntrySelection::live().matches(&entry) {
                     continue;
                 }
-                let key = DeleteEntryKey {
-                    manifest_path: descriptor.manifest_path.clone(),
-                    manifest_ordinal: ordinal,
-                };
-                if replaced_keys.contains(&key) {
+                if replaced_ordinals.contains(&ordinal) {
                     if entry.data_file.is_deletion_vector() {
                         removed_dvs += 1;
                     } else {
@@ -2790,7 +2902,8 @@ async fn read_parquet_position_deletes(
                 None
             };
 
-            let file_col = batch.column(f_idx);
+            let file_col =
+                StringColumnRef::try_from_array(batch.column(f_idx).as_ref(), file_path)?;
             let pos_col = batch
                 .column(p_idx)
                 .as_any()
@@ -2803,26 +2916,53 @@ async fn read_parquet_position_deletes(
             let row_col = r_idx.map(|idx| batch.column(idx));
 
             let mut batch_positions: BTreeMap<String, RoaringTreemap> = BTreeMap::new();
+            let mut last_path: Option<&str> = None;
+            let mut last_eligible = false;
+            let mut active_bitmap: Option<RoaringTreemap> = None;
             for row in 0..batch.num_rows() {
                 if file_col.is_null(row) || pos_col.is_null(row) {
                     continue;
                 }
-                let target_path = string_value_at(file_col.as_ref(), row, file_path)?;
-                let Some(live_file) = live_files.get(target_path) else {
-                    continue;
+                let target_path = file_col.value(row);
+                let eligible = if last_path == Some(target_path) {
+                    last_eligible
+                } else {
+                    if let Some(bitmap) = active_bitmap.take()
+                        && let Some(prev) = last_path
+                        && !bitmap.is_empty()
+                    {
+                        *batch_positions.entry(prev.to_string()).or_default() |= bitmap;
+                    }
+                    let is_eligible = match live_files.get(target_path) {
+                        Some(live_file) if live_file.sequence_number <= delete_sequence_number => {
+                            if let Some(filter) = target_filter.as_deref_mut() {
+                                if !filter.target_paths.contains(target_path) {
+                                    outcome.has_other_live_targets = true;
+                                    false
+                                } else {
+                                    outcome.matched_target = true;
+                                    if let Some(max_seq) =
+                                        filter.max_seq_by_file.get_mut(target_path)
+                                    {
+                                        *max_seq = (*max_seq).max(delete_sequence_number);
+                                    }
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false,
+                    };
+                    last_path = Some(target_path);
+                    last_eligible = is_eligible;
+                    if is_eligible {
+                        active_bitmap = Some(RoaringTreemap::new());
+                    }
+                    is_eligible
                 };
-                if live_file.sequence_number > delete_sequence_number {
+                if !eligible {
                     continue;
-                }
-                if let Some(filter) = target_filter.as_deref_mut() {
-                    if !filter.target_paths.contains(target_path) {
-                        outcome.has_other_live_targets = true;
-                        continue;
-                    }
-                    outcome.matched_target = true;
-                    if let Some(max_seq) = filter.max_seq_by_file.get_mut(target_path) {
-                        *max_seq = (*max_seq).max(delete_sequence_number);
-                    }
                 }
                 let pos = pos_col.value(row);
                 if pos < 0 {
@@ -2837,10 +2977,15 @@ async fn read_parquet_position_deletes(
                         "Cannot rewrite position deletes with row data for data file {target_path} at position {pos}"
                     );
                 }
-                batch_positions
-                    .entry(target_path.to_string())
-                    .or_default()
-                    .insert(pos as u64);
+                if let Some(bitmap) = active_bitmap.as_mut() {
+                    bitmap.insert(pos as u64);
+                }
+            }
+            if let Some(bitmap) = active_bitmap.take()
+                && let Some(prev) = last_path
+                && !bitmap.is_empty()
+            {
+                *batch_positions.entry(prev.to_string()).or_default() |= bitmap;
             }
             tracked.insert_batch_positions(batch_positions)?;
             drop(batch_guard);
@@ -2891,17 +3036,45 @@ fn find_pos_delete_column(schema: &Schema, name: &str, field_id: &str) -> Option
         })
 }
 
-fn string_value_at<'a>(array: &'a dyn Array, row: usize, file_path: &str) -> Result<&'a str> {
-    if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
-        return Ok(arr.value(row));
+enum StringColumnRef<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> StringColumnRef<'a> {
+    fn try_from_array(array: &'a dyn Array, file_path: &str) -> Result<Self> {
+        if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+            return Ok(Self::Utf8(arr));
+        }
+        if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+            return Ok(Self::LargeUtf8(arr));
+        }
+        if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+            return Ok(Self::Utf8View(arr));
+        }
+        exec_err!(
+            "Position-delete file {file_path} '{POS_DELETE_FILE_PATH_COL}' column is not Utf8"
+        )
     }
-    if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok(arr.value(row));
+
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Utf8(arr) => arr.is_null(row),
+            Self::LargeUtf8(arr) => arr.is_null(row),
+            Self::Utf8View(arr) => arr.is_null(row),
+        }
     }
-    if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
-        return Ok(arr.value(row));
+
+    #[inline]
+    fn value(&self, row: usize) -> &'a str {
+        match self {
+            Self::Utf8(arr) => arr.value(row),
+            Self::LargeUtf8(arr) => arr.value(row),
+            Self::Utf8View(arr) => arr.value(row),
+        }
     }
-    exec_err!("Position-delete file {file_path} '{POS_DELETE_FILE_PATH_COL}' column is not Utf8")
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3050,10 +3223,11 @@ async fn encode_v2_position_delete_files(
                 let mut max_pos: i64 = 0;
 
                 while cursor.is_some() {
-                    let mut paths: Vec<String> = Vec::with_capacity(chunk_rows);
+                    let mut paths_builder =
+                        StringBuilder::with_capacity(chunk_rows, chunk_rows.saturating_mul(64));
                     let mut pos_vals: Vec<i64> = Vec::with_capacity(chunk_rows);
 
-                    while paths.len() < chunk_rows {
+                    while pos_vals.len() < chunk_rows {
                         let Some(active) = cursor.as_mut() else {
                             break;
                         };
@@ -3070,7 +3244,7 @@ async fn encode_v2_position_delete_files(
                             }
                             min_pos.get_or_insert(pos_i64);
                             max_pos = pos_i64;
-                            paths.push(active.path.clone());
+                            paths_builder.append_value(active.path.as_str());
                             pos_vals.push(pos_i64);
                             if active.iter.peek().is_none() {
                                 let finished_bytes = active.entry_bytes;
@@ -3084,15 +3258,13 @@ async fn encode_v2_position_delete_files(
                         }
                     }
 
-                    if paths.is_empty() {
+                    if pos_vals.is_empty() {
                         break;
                     }
-                    let path_refs: Vec<Option<&str>> =
-                        paths.iter().map(|s| Some(s.as_str())).collect();
                     let batch = RecordBatch::try_new(
                         arrow_schema.clone(),
                         vec![
-                            Arc::new(StringArray::from(path_refs)),
+                            Arc::new(paths_builder.finish()),
                             Arc::new(Int64Array::from(pos_vals)),
                         ],
                     )?;

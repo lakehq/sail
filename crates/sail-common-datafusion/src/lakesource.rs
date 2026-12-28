@@ -355,6 +355,8 @@ pub struct LakeSourceAlterTableResult {
     pub catalog_updated: bool,
     /// Committed schema for catalogs that keep a copy of the table's columns.
     pub schema: Option<SchemaRef>,
+    /// Actual field names resolved by the format for ALTER COLUMN TYPE.
+    pub resolved_column_path: Option<Vec<String>>,
     /// Property changes implied by the alteration, such as renamed statistics columns.
     pub properties: Vec<(String, String)>,
     /// Properties removed from the previous format metadata by the alteration.
@@ -443,11 +445,28 @@ pub enum LakeSourceAlterTableOperation {
         columns: Vec<Vec<String>>,
         case_sensitive: bool,
     },
+    /// Synchronizes a Delta IDENTITY column's high-water mark with existing table data.
+    SyncIdentity {
+        column_path: Vec<String>,
+        case_sensitive: bool,
+    },
 }
+
+/// Owned callback that invalidates format-specific table caches for `(provider_id, catalog_tables, locations)`.
+pub type TableCacheInvalidator = Box<dyn Fn(&str, &[Vec<String>], &[&str]) + Send + Sync>;
 
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Returns an owned cache invalidation callback bound to `ctx` for catalog-level DDL
+    /// (such as `RENAME TABLE`), or `None` when no relevant cache is active in this session.
+    fn prepare_table_cache_invalidation(
+        &self,
+        _ctx: &TaskContext,
+    ) -> Option<TableCacheInvalidator> {
+        None
+    }
+
     /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
     fn with_metadata_columns(
         &self,
@@ -661,6 +680,11 @@ pub trait LakeSource: DataSource {
                 not_impl_err!(
                     "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+                not_impl_err!(
+                    "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
                 )
             }
         }?;

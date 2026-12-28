@@ -6,6 +6,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_catalog::lakehouse::LakehouseCapability;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -498,9 +499,11 @@ impl PlanResolver<'_> {
             spec::CreateTableMode::CreateIfNotExists => {
                 super::super::write::WriteMode::IgnoreIfExists
             }
-            spec::CreateTableMode::CreateOrReplace => super::super::write::WriteMode::Replace {
-                error_if_absent: false,
-            },
+            spec::CreateTableMode::CreateOrReplace => {
+                return Err(PlanError::internal(
+                    "path CREATE OR REPLACE must verify existing Delta metadata",
+                ));
+            }
             spec::CreateTableMode::Replace => super::super::write::WriteMode::Replace {
                 error_if_absent: true,
             },
@@ -512,7 +515,8 @@ impl PlanResolver<'_> {
             })
             .with_mode(write_mode)
             .with_format("delta".to_string())
-            .with_table_is_external(true);
+            .with_table_is_external(true)
+            .with_metadata_only();
         self.resolve_write_with_builder(empty_input, builder, state)
             .await
     }
@@ -547,7 +551,20 @@ impl PlanResolver<'_> {
         let mut columns = self.resolve_table_columns(columns, state)?;
         let constraints = self.resolve_table_constraints(constraints)?;
         let manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+        let partition_by =
+            self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
+        for partition in &partition_by {
+            if columns.iter().any(|column| {
+                column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
+            }) {
+                return Err(PlanError::invalid(format!(
+                    "PARTITIONED BY IDENTITY column `{}` is not supported",
+                    partition.column
+                )));
+            }
+        }
+        let delta_path = manager.delta_table_path(table.parts()).await?;
+        if let Some(path) = delta_path {
             if location.is_some() {
                 return Err(PlanError::invalid(
                     "Cannot specify LOCATION when creating a path-based Delta table",
@@ -568,7 +585,7 @@ impl PlanResolver<'_> {
                     "BUCKET BY in path-based Delta CREATE TABLE statement",
                 ));
             }
-            match file_format {
+            match &file_format {
                 Some(spec::TableFileFormat::General { format })
                     if !format.eq_ignore_ascii_case("delta") =>
                 {
@@ -582,18 +599,6 @@ impl PlanResolver<'_> {
                     ));
                 }
                 _ => {}
-            }
-            let partition_by =
-                self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
-            for partition in &partition_by {
-                if columns.iter().any(|column| {
-                    column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
-                }) {
-                    return Err(PlanError::invalid(format!(
-                        "PARTITIONED BY IDENTITY column `{}` is not supported",
-                        partition.column
-                    )));
-                }
             }
             if columns.is_empty() {
                 if matches!(
@@ -637,33 +642,34 @@ impl PlanResolver<'_> {
                     "CREATE TABLE for a Delta path requires column definitions or AS SELECT",
                 ));
             }
-            let builder = super::super::write::WritePlanBuilder::new()
-                .with_partition_by(partition_by)
-                .with_table_properties(properties)
-                .with_table_comment(comment)
-                .with_options(options);
-            return self
-                .resolve_create_delta_path(path, &columns, mode, builder, state)
-                .await;
-        }
-        let (location, location_reservation) = if let Some(location) = location {
-            (location, None)
-        } else {
-            self.resolve_default_table_location(&table).await?
-        };
-        let format = self.resolve_catalog_data_source_format(file_format)?;
-        let partition_by =
-            self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
-        for partition in &partition_by {
-            if columns.iter().any(|column| {
-                column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
-            }) {
-                return Err(PlanError::invalid(format!(
-                    "PARTITIONED BY IDENTITY column `{}` is not supported",
-                    partition.column
-                )));
+            // A schema-only CREATE OR REPLACE without a catalog entry verifies the
+            // existing Delta log. An empty overwrite would instead delete every row.
+            if mode != spec::CreateTableMode::CreateOrReplace {
+                let builder = super::super::write::WritePlanBuilder::new()
+                    .with_partition_by(partition_by)
+                    .with_table_properties(properties)
+                    .with_table_comment(comment)
+                    .with_options(options);
+                return self
+                    .resolve_create_delta_path(path, &columns, mode, builder, state)
+                    .await;
             }
         }
+        let (location, location_reservation, format) = if let Some(path) = delta_path {
+            (path.to_string(), None, "delta".to_string())
+        } else {
+            let (location, reservation) = if let Some(location) = location {
+                (location, None)
+            } else {
+                self.resolve_default_table_location(&table).await?
+            };
+            (
+                location,
+                reservation,
+                self.resolve_catalog_data_source_format(file_format)?,
+            )
+        };
+        let is_external = is_external || delta_path.is_some();
         let sort_by = self.resolve_catalog_table_sort(sort_by)?;
         let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
         let cluster_by = cluster_by.map(|cols| {
@@ -687,6 +693,13 @@ impl PlanResolver<'_> {
                     "CLUSTER BY is only supported for Delta Lake tables",
                 ));
             }
+        }
+        if format.eq_ignore_ascii_case("delta") {
+            if mode == spec::CreateTableMode::CreateOrReplace && columns.is_empty() {
+                return Err(PlanError::invalid("schema is not provided"));
+            }
+            self.validate_delta_create_checks(&table, mode, &columns, &options, &properties, state)
+                .await?;
         }
         let properties = properties
             .into_iter()
@@ -902,21 +915,26 @@ impl PlanResolver<'_> {
         if database.location.is_none() {
             return Ok((unique_location(), None));
         }
-        let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
-        else {
+        let provider = catalog_manager.session_local_catalog_provider(&database.catalog)?;
+        if provider.is_none()
+            && !catalog_manager
+                .catalog_capabilities(&database.catalog)?
+                .contains(&LakehouseCapability::RequireEmptyManagedLocation)
+        {
             return Ok((location, None));
-        };
-        // Uncertain commits must block access to their own table only.
-        let namespace = database.database.try_into()?;
-        match provider.get_table(&namespace, last.as_ref()).await {
+        }
+        // Existing catalog entries own their storage already. In particular,
+        // IF NOT EXISTS must not reject the table's own non-empty directory.
+        match catalog_manager.get_table(table.parts()).await {
             Ok(existing) => {
                 return Ok((
                     match existing.kind {
                         TableKind::Table {
                             location: Some(current),
-                            is_external: false,
+                            is_external,
                             ..
-                        } => current,
+                        } if !is_external || provider.is_none() => current,
+                        _ if provider.is_none() => location,
                         // A refresh keeps the external table's own location.
                         // Its unused default must not block IF NOT EXISTS.
                         _ => unique_location(),
@@ -933,8 +951,24 @@ impl PlanResolver<'_> {
             Some(dir) => occupied_table_directory(dir)
                 .await
                 .map_err(datafusion_common::DataFusionError::IoError)?,
+            None if provider.is_none() => {
+                sail_data_source::table_location_has_objects(&self.ctx.state(), &location).await?
+            }
             None => false,
         };
+        let occupied_error = || {
+            PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            ))
+        };
+        let Some(provider) = provider else {
+            return if occupied {
+                Err(occupied_error())
+            } else {
+                Ok((location, None))
+            };
+        };
+        let namespace = database.database.try_into()?;
         // Session-local renames retain their original location. A new table
         // with the old name must not share that directory, and concurrent
         // creates in databases sharing a location must reserve atomically.
@@ -953,9 +987,7 @@ impl PlanResolver<'_> {
         };
         // An implicit managed location can later be truncated or purged.
         if occupied {
-            return Err(PlanError::analysis(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
-            )));
+            return Err(occupied_error());
         }
         Ok((location, Some(reservation)))
     }
@@ -1289,6 +1321,10 @@ impl PlanResolver<'_> {
                     default,
                 }
             }
+            spec::AlterTableOperation::SyncIdentity { name } => AlterTableOptions::SyncIdentity {
+                name: name.into(),
+                case_sensitive: self.config.case_sensitive,
+            },
             spec::AlterTableOperation::DropCheckConstraint { name, if_exists } => {
                 AlterTableOptions::DropCheckConstraint {
                     name: String::from(name).to_lowercase(),

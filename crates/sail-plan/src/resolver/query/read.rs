@@ -30,7 +30,7 @@ use sail_common_datafusion::lakerelation::{
 };
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::rename::logical_plan::{
-    rename_logical_plan, rename_logical_plan_reusing_projection,
+    rename_logical_plan, rename_logical_plan_reusing_projection, rename_logical_plan_with_qualifier,
 };
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -123,6 +123,13 @@ impl PlanResolver<'_> {
         if let Ok(table_reference) = &table_reference
             && let Some(cte) = state.get_cte(table_reference)
         {
+            if cte.is_parameter_view()
+                && let Some((view, _)) = &state.config().persistent_view
+            {
+                return Err(PlanError::analysis(format!(
+                    "Cannot create view {view} that references temporary view: [{table_reference}]"
+                )));
+            }
             if temporal.is_some() {
                 return Err(PlanError::unsupported(
                     "SQL time travel is not supported for CTEs",
@@ -173,6 +180,17 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn qualify_catalog_read(
+        manager: &CatalogManager,
+        reference: &[String],
+        state: &PlanResolverState,
+    ) -> Result<Vec<String>, CatalogError> {
+        match &state.config().persistent_view {
+            Some((_, context)) => manager.resolve_view_dependency(context, reference),
+            None => manager.resolve_fully_qualified_object_name(reference),
+        }
+    }
+
     /// Looks up a temporary view, catalog table, or catalog view, reusing earlier lookups in
     /// the statement regardless of how the table name was qualified (`t`, `db.t`, `cat.db.t`,
     /// or case variants in case-insensitive catalogs).
@@ -193,7 +211,7 @@ impl PlanResolver<'_> {
                 {
                     lookup
                 } else {
-                    let table = manager.resolve_fully_qualified_object_name(reference)?;
+                    let table = Self::qualify_catalog_read(manager, reference, state)?;
                     Self::lookup_catalog_object(manager, table, state).await?
                 }
             }
@@ -246,7 +264,7 @@ impl PlanResolver<'_> {
             state.insert_written_lookup(key, Arc::clone(&lookup));
             return Ok(lookup);
         }
-        let table = manager.resolve_fully_qualified_object_name(reference)?;
+        let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
             _ => {
@@ -266,6 +284,16 @@ impl PlanResolver<'_> {
         required_format: Option<&str>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(context) = state.view_context() {
+            // Caller temporary views and unqualified lookup cache entries must not
+            // shadow dependencies resolved in the view's namespace.
+            let table = manager.resolve_view_dependency(context, reference)?;
+            return if required_format.is_some() {
+                Self::lookup_catalog_table(manager, &table, state).await
+            } else {
+                Self::lookup_catalog_object(manager, table, state).await
+            };
+        }
         if required_format.is_some() {
             Self::lookup_catalog_table(manager, reference, state).await
         } else {
@@ -445,23 +473,29 @@ impl PlanResolver<'_> {
             TableKind::View {
                 definition,
                 columns,
-                comment: _,
-                properties: _,
+                ..
             } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for views",
                     ));
                 }
+                let mut scope = state.enter_view_scope(&lookup)?;
                 self.resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
-                    state,
+                    scope.state(),
                 )
                 .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
+                if let Some((view, _)) = &state.config().persistent_view {
+                    return Err(PlanError::analysis(format!(
+                        "Cannot create view {view} that references temporary view: [{}]",
+                        reference.join(".")
+                    )));
+                }
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",
@@ -469,7 +503,7 @@ impl PlanResolver<'_> {
                 }
                 let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan(plan, &names)?;
+                let plan = rename_logical_plan_with_qualifier(plan, &names, table_reference)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);

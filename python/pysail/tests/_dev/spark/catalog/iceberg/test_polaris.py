@@ -221,7 +221,9 @@ def remote(
         f'[{{name="sail", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
         f'warehouse="{_POLARIS_CATALOG_NAME}", vended_credentials=true, '
         f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
-        f'oauth_access_token="{polaris_vended_stack.access_token}"}}]'
+        f'oauth_client_id="{_POLARIS_CLIENT_ID}", '
+        f'oauth_client_secret="{_POLARIS_CLIENT_SECRET}", '
+        'oauth_scope="PRINCIPAL_ROLE:ALL"}]'
     )
     with isolated_spark_connect_server(
         mode=sail_mode,

@@ -754,11 +754,7 @@ impl<'a> CheckpointManager<'a> {
         let total_size_in_bytes = checkpoint_size
             .checked_add(sidecar_size)
             .ok_or_else(|| DeltaTableError::generic("checkpoint size overflow"))?;
-        let checkpoint_name = cp_path
-            .as_ref()
-            .strip_prefix("_delta_log/")
-            .unwrap_or(cp_path.as_ref())
-            .to_string();
+        let checkpoint_name = cp_path.as_ref().trim_prefix("_delta_log/").to_string();
 
         // Step 3: Write _last_checkpoint hint pointing to the UUID-named checkpoint.
         let last_checkpoint_path = last_checkpoint_path();
@@ -2547,6 +2543,7 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
@@ -2596,6 +2593,7 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let checkpoint_rows = vec![
             CheckpointActionRow {

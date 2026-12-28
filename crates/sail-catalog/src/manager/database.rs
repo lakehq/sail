@@ -6,7 +6,9 @@ use sail_common_datafusion::catalog::DatabaseStatus;
 
 use crate::error::CatalogResult;
 use crate::manager::CatalogManager;
-use crate::provider::{CreateDatabaseOptions, DropDatabaseOptions, Namespace};
+use crate::provider::{
+    AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions, Namespace,
+};
 use crate::utils::{match_pattern, quote_names_if_needed};
 
 impl CatalogManager {
@@ -128,5 +130,14 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database) = self.resolve_database(database)?;
         provider.drop_database(&database, options).await
+    }
+
+    pub async fn alter_database<T: AsRef<str>>(
+        &self,
+        database: &[T],
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let (provider, database) = self.resolve_database(database)?;
+        provider.alter_database(&database, options).await
     }
 }

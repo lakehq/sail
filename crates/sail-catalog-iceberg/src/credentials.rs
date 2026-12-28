@@ -20,11 +20,15 @@ const S3_REGION_KEY: &str = "client.region";
 const S3_PATH_STYLE_ACCESS_KEY: &str = "s3.path-style-access";
 pub(crate) const S3_REMOTE_SIGNING_ENABLED_KEY: &str = "s3.remote-signing-enabled";
 
+const EXPIRATION_TIME_KEY: &str = "expiration-time";
+
 const ADLS_SAS_TOKEN_PREFIX: &str = "adls.sas-token.";
+const ADLS_SAS_TOKEN_EXPIRES_AT_MS_KEY: &str = "adls.sas-token-expires-at-ms";
 const ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX: &str = "adls.sas-token-expires-at-ms.";
 
 const GCS_OAUTH2_TOKEN_KEY: &str = "gcs.oauth2.token";
 const GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY: &str = "gcs.oauth2.token-expires-at";
+const GCS_OAUTH2_TOKEN_EXPIRES_AT_MS_KEY: &str = "gcs.oauth2.token-expires-at-ms";
 
 /// Returns whether an Iceberg REST config key may carry secret credential material or
 /// rotating token metadata that must be excluded from `Debug` output and session fingerprints.
@@ -36,8 +40,11 @@ pub(crate) fn is_secret_config_key(key: &str) -> bool {
             | S3_SECRET_ACCESS_KEY_KEY
             | S3_SESSION_TOKEN_KEY
             | S3_SESSION_TOKEN_EXPIRES_AT_MS_KEY
+            | EXPIRATION_TIME_KEY
+            | ADLS_SAS_TOKEN_EXPIRES_AT_MS_KEY
             | GCS_OAUTH2_TOKEN_KEY
             | GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY
+            | GCS_OAUTH2_TOKEN_EXPIRES_AT_MS_KEY
             | "token"
             | "credential"
             | "header.authorization"
@@ -359,7 +366,8 @@ fn extract_s3_credential(
         return Ok(ExtractedCredential::None);
     };
     let session_token = non_empty_secret(secret_config, S3_SESSION_TOKEN_KEY);
-    let expires_at_ms = parse_i64(secret_config, S3_SESSION_TOKEN_EXPIRES_AT_MS_KEY);
+    let expires_at_ms = parse_i64(secret_config, S3_SESSION_TOKEN_EXPIRES_AT_MS_KEY)
+        .or_else(|| parse_i64(secret_config, EXPIRATION_TIME_KEY));
 
     let endpoint_url = resolve_s3_setting(
         credential_config,
@@ -445,13 +453,16 @@ fn extract_adls_credential(
         .copied()?;
 
     let expires_key = format!("{ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX}{suffix}");
-    let expires_at_ms = parse_i64(secret_config, &expires_key).or_else(|| {
-        secret_config.iter().find_map(|(k, v)| {
-            k.strip_prefix(ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX)
-                .filter(|s| s.eq_ignore_ascii_case(suffix))
-                .and_then(|_| v.trim().parse::<i64>().ok())
+    let expires_at_ms = parse_i64(secret_config, &expires_key)
+        .or_else(|| {
+            secret_config.iter().find_map(|(k, v)| {
+                k.strip_prefix(ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX)
+                    .filter(|s| s.eq_ignore_ascii_case(suffix))
+                    .and_then(|_| v.trim().parse::<i64>().ok())
+            })
         })
-    });
+        .or_else(|| parse_i64(secret_config, ADLS_SAS_TOKEN_EXPIRES_AT_MS_KEY))
+        .or_else(|| parse_i64(secret_config, EXPIRATION_TIME_KEY));
 
     Some(TableStorageCredentials {
         credential: StorageCredential::AzureSas {
@@ -466,7 +477,9 @@ fn extract_gcs_credential(
     secret_config: &HashMap<String, String>,
 ) -> Option<TableStorageCredentials> {
     let token = non_empty_secret(secret_config, GCS_OAUTH2_TOKEN_KEY)?;
-    let expires_at_ms = parse_i64(secret_config, GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY);
+    let expires_at_ms = parse_i64(secret_config, GCS_OAUTH2_TOKEN_EXPIRES_AT_KEY)
+        .or_else(|| parse_i64(secret_config, GCS_OAUTH2_TOKEN_EXPIRES_AT_MS_KEY))
+        .or_else(|| parse_i64(secret_config, EXPIRATION_TIME_KEY));
     Some(TableStorageCredentials {
         credential: StorageCredential::GcsOauth { token },
         expires_at_ms,
@@ -1018,5 +1031,163 @@ pub(crate) fn select_refreshed_storage_credential(
         }
         ExtractedCredential::RemoteSigning => Ok(RefreshedStorageCredential::RemoteSigning),
         ExtractedCredential::None => Ok(RefreshedStorageCredential::NotFound),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use sail_common_datafusion::catalog::ScopedStorageCredentials;
+
+    use super::*;
+
+    fn vended_expires_at_ms(creds: &[ScopedTableStorageCredentials]) -> Option<i64> {
+        assert_eq!(creds.len(), 1);
+        match &creds[0].credentials {
+            ScopedStorageCredentials::Vended(table_creds) => table_creds.expires_at_ms,
+            ScopedStorageCredentials::DefaultStore => None,
+        }
+    }
+
+    #[test]
+    fn expiration_time_key_is_treated_as_secret_metadata() {
+        assert!(is_secret_config_key("expiration-time"));
+        assert!(is_secret_config_key("EXPIRATION-TIME"));
+        assert!(is_secret_config_key("adls.sas-token-expires-at-ms"));
+        assert!(is_secret_config_key("gcs.oauth2.token-expires-at-ms"));
+    }
+
+    #[test]
+    fn s3_credential_falls_back_to_expiration_time() {
+        let catalog_props = HashMap::new();
+        let entry = crate::r#gen::StorageCredential {
+            prefix: "s3://bucket/warehouse/db/tbl".to_string(),
+            config: HashMap::from([
+                ("s3.access-key-id".to_string(), "ASIA-KEY".to_string()),
+                ("s3.secret-access-key".to_string(), "SECRET".to_string()),
+                ("s3.session-token".to_string(), "TOKEN".to_string()),
+                ("expiration-time".to_string(), "1800000000000".to_string()),
+            ]),
+        };
+
+        let creds = extract_table_storage_credentials_with_locations(
+            "s3://bucket/warehouse/db/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[entry]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_800_000_000_000));
+
+        // Provider-specific key takes precedence over generic `expiration-time`.
+        let entry_with_both = crate::r#gen::StorageCredential {
+            prefix: "s3://bucket/warehouse/db/tbl".to_string(),
+            config: HashMap::from([
+                ("s3.access-key-id".to_string(), "ASIA-KEY".to_string()),
+                ("s3.secret-access-key".to_string(), "SECRET".to_string()),
+                ("s3.session-token".to_string(), "TOKEN".to_string()),
+                (
+                    "s3.session-token-expires-at-ms".to_string(),
+                    "1900000000000".to_string(),
+                ),
+                ("expiration-time".to_string(), "1800000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "s3://bucket/warehouse/db/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[entry_with_both]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_900_000_000_000));
+    }
+
+    #[test]
+    fn adls_and_gcs_credentials_fall_back_to_expiration_variants() {
+        let catalog_props = HashMap::new();
+        let adls_unsuffixed = crate::r#gen::StorageCredential {
+            prefix: "abfss://container@acct.dfs.core.windows.net/tbl".to_string(),
+            config: HashMap::from([
+                (
+                    "adls.sas-token.acct.dfs.core.windows.net".to_string(),
+                    "sv=1".to_string(),
+                ),
+                (
+                    "adls.sas-token-expires-at-ms".to_string(),
+                    "1810000000000".to_string(),
+                ),
+                ("expiration-time".to_string(), "1800000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "abfss://container@acct.dfs.core.windows.net/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[adls_unsuffixed]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_810_000_000_000));
+
+        let adls_generic = crate::r#gen::StorageCredential {
+            prefix: "abfss://container@acct.dfs.core.windows.net/tbl".to_string(),
+            config: HashMap::from([
+                (
+                    "adls.sas-token.acct.dfs.core.windows.net".to_string(),
+                    "sv=1".to_string(),
+                ),
+                ("expiration-time".to_string(), "1820000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "abfss://container@acct.dfs.core.windows.net/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[adls_generic]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_820_000_000_000));
+
+        let gcs_ms = crate::r#gen::StorageCredential {
+            prefix: "gs://bucket/tbl".to_string(),
+            config: HashMap::from([
+                ("gcs.oauth2.token".to_string(), "ya29.tok".to_string()),
+                (
+                    "gcs.oauth2.token-expires-at-ms".to_string(),
+                    "1830000000000".to_string(),
+                ),
+                ("expiration-time".to_string(), "1800000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "gs://bucket/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[gcs_ms]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_830_000_000_000));
+
+        let gcs_generic = crate::r#gen::StorageCredential {
+            prefix: "gs://bucket/tbl".to_string(),
+            config: HashMap::from([
+                ("gcs.oauth2.token".to_string(), "ya29.tok".to_string()),
+                ("expiration-time".to_string(), "1840000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "gs://bucket/tbl",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[gcs_generic]),
+        )
+        .unwrap();
+        assert_eq!(vended_expires_at_ms(&creds), Some(1_840_000_000_000));
     }
 }

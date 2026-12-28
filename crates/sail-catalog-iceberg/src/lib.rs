@@ -2,9 +2,11 @@
 
 mod adapter;
 mod credentials;
+mod oauth;
 mod provider;
 mod sigv4;
 mod sigv4_state;
+pub use oauth::{OAuthCatalogCredentials, OAuthOptions, resolve_oauth_token_url};
 pub use sigv4_state::SigV4Options;
 
 #[expect(unused_imports)]

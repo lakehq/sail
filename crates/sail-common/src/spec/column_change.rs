@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<ColumnChange<u8>>(&json)?, change);
         let mapped = change
             .clone()
-            .try_map_type(|ty| Ok::<_, std::convert::Infallible>(u16::from(ty)))?;
+            .try_map_type(|ty| Ok::<_, !>(u16::from(ty)))?;
         assert_eq!(serde_json::to_value(mapped)?, serde_json::to_value(change)?);
         Ok(())
     }

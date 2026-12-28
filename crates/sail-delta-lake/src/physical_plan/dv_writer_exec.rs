@@ -80,6 +80,7 @@ pub struct DeletionVectorRowsWriterConfig {
     row_index_column: String,
     operation_mode: DeletionVectorRowOperationMode,
     version: i64,
+    random_prefix_length: u32,
     partition_value_columns: Option<Vec<PhysicalPartitionColumn>>,
     operation: Option<DeltaOperation>,
 }
@@ -90,6 +91,7 @@ impl DeletionVectorRowsWriterConfig {
         row_index_column: impl Into<String>,
         operation_mode: DeletionVectorRowOperationMode,
         version: i64,
+        random_prefix_length: u32,
         partition_value_columns: Option<Vec<PhysicalPartitionColumn>>,
         operation: Option<DeltaOperation>,
     ) -> Self {
@@ -98,6 +100,7 @@ impl DeletionVectorRowsWriterConfig {
             row_index_column: row_index_column.into(),
             operation_mode,
             version,
+            random_prefix_length,
             partition_value_columns,
             operation,
         }
@@ -117,6 +120,7 @@ pub struct DeletionVectorRowsWriterExec {
     row_index_column: String,
     operation_mode: DeletionVectorRowOperationMode,
     version: i64,
+    random_prefix_length: u32,
     partition_value_columns: Option<Vec<PhysicalPartitionColumn>>,
     operation: Option<crate::spec::DeltaOperation>,
     metrics: ExecutionPlanMetricsSet,
@@ -135,6 +139,7 @@ impl DeletionVectorRowsWriterExec {
             row_index_column,
             operation_mode,
             version,
+            random_prefix_length,
             partition_value_columns,
             operation,
         } = config;
@@ -173,6 +178,7 @@ impl DeletionVectorRowsWriterExec {
             row_index_column,
             operation_mode,
             version,
+            random_prefix_length,
             partition_value_columns,
             operation,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -206,6 +212,10 @@ impl DeletionVectorRowsWriterExec {
 
     pub fn version(&self) -> i64 {
         self.version
+    }
+
+    pub fn random_prefix_length(&self) -> u32 {
+        self.random_prefix_length
     }
 
     pub fn partition_value_columns(&self) -> Option<&[PhysicalPartitionColumn]> {
@@ -559,6 +569,7 @@ impl ExecutionPlan for DeletionVectorRowsWriterExec {
                 self.row_index_column.clone(),
                 self.operation_mode,
                 self.version,
+                self.random_prefix_length,
                 self.partition_value_columns.clone(),
                 self.operation.clone(),
             ),
@@ -622,6 +633,7 @@ impl ExecutionPlan for DeletionVectorRowsWriterExec {
         let table_url = self.table_url.clone();
         let path_column = self.path_column.clone();
         let row_index_column = self.row_index_column.clone();
+        let random_prefix_length = self.random_prefix_length;
         let partition_value_columns = self.partition_value_columns.clone();
         let operation = self.operation.clone();
         let operation_mode = self.operation_mode;
@@ -675,7 +687,11 @@ impl ExecutionPlan for DeletionVectorRowsWriterExec {
                 .get_store(&table_url)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-            let dv_writer = DeletionVectorWriter::new(Arc::clone(&object_store), table_url.clone());
+            let dv_writer = DeletionVectorWriter::new(
+                Arc::clone(&object_store),
+                table_url.clone(),
+                random_prefix_length,
+            );
             let deletion_timestamp = current_timestamp_millis()?;
             let mut output_actions: Vec<Action> = Vec::new();
             let mut write_metrics = RowLevelDvWriteMetrics::default();
@@ -956,6 +972,7 @@ mod tests {
                 "row_index",
                 DeletionVectorRowOperationMode::Delete,
                 0,
+                5,
                 Some(vec![]),
                 Some(DeltaOperation::Delete { predicate: None }),
             ),
@@ -1034,6 +1051,7 @@ mod tests {
                 "path",
                 "row_index",
                 DeletionVectorRowOperationMode::Update,
+                0,
                 0,
                 None,
                 None,

@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from urllib.parse import unquote
 
@@ -14,7 +17,106 @@ from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _paths, _settings, _tree
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L591-L627
+def test_vacuum_after_unsetting_random_prefixes_with_change_data_and_deletion_vectors(spark, tmp_path):
+    path = tmp_path / "dv"
+    table = f"delta.`{path}`"
+    (
+        spark.range(3, numPartitions=1)
+        .write.format("delta")
+        .option("delta.enableDeletionVectors", True)
+        .option("delta.enableChangeDataFeed", True)
+        .save(str(path))
+    )
+    spark.sql(
+        f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.randomizeFilePrefixes'='true', 'delta.randomPrefixLength'='5')"
+    ).collect()
+    spark.sql(f"DELETE FROM {table} WHERE id = 0").collect()  # noqa: S608
+    (obsolete,) = path.rglob("deletion_vector_*.bin")
+    assert re.fullmatch(r"[a-zA-Z0-9]{5}", str(obsolete.parent.relative_to(path)))
+    spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES ('delta.randomizeFilePrefixes')").collect()
+    spark.sql(f"DELETE FROM {table} WHERE id = 1").collect()  # noqa: S608
+    (current,) = path.glob("deletion_vector_*.bin")
+    commits = _commits(path)
+    expired = {obsolete}
+    for version, deleted, prefix in [(2, 0, r"[a-zA-Z0-9]{5}"), (4, 1, "_change_data")]:
+        files = {path / entry["cdc"]["path"] for entry in commits[version] if "cdc" in entry}
+        assert all(re.fullmatch(prefix, str(file.parent.relative_to(path))) for file in files)
+        rows = [row for file in files for row in pq.ParquetFile(file).read().to_pylist()]
+        assert rows == [{"id": deleted, "_change_type": "delete"}]
+        expired.update(files)
+
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        for mode in ("FULL", "LITE"):
+            candidates = spark.sql(f"VACUUM {table} {mode} RETAIN 0 HOURS DRY RUN").collect()
+            assert _paths(candidates) == {str(file) for file in expired}
+        spark.sql(f"VACUUM {table} LITE RETAIN 0 HOURS").collect()
+    assert all(not file.exists() for file in expired)
+    assert current.is_file()
+    assert spark.table(table).collect() == [(2,)]
+
+
+@pytest.mark.parametrize("mode", ["FULL", "LITE"])
+def test_vacuum_preserves_active_files_across_prefix_changes(spark, semantic_table, mode):
+    name, path = semantic_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'keep'), (2, 'drop')").collect()  # noqa: S608
+    spark.sql(
+        f"ALTER TABLE {name} SET TBLPROPERTIES "
+        "('delta.randomizeFilePrefixes'='true', 'delta.writePartitionColumnsToParquet'='false')"
+    ).collect()
+    spark.sql(f"INSERT INTO {name} VALUES (3, 'keep'), (4, 'drop')").collect()  # noqa: S608
+    spark.sql(f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.randomizeFilePrefixes')").collect()
+    active = _active_files(path)
+    files = {path / add.path: add.partitionValues["part"] for add in active}
+    assert set(files) == set(path.rglob("*.parquet"))
+    expected = {1: "keep", 2: "drop", 3: "keep", 4: "drop"}
+    observed = {}
+    for file, partition in files.items():
+        data = pq.ParquetFile(file).read()
+        (row,) = data.to_pylist()
+        observed[row["id"]] = partition
+        if row["id"] in (1, 2):
+            assert file.parent.name == f"part={partition}"
+            assert row["part"] == partition
+        else:
+            assert file.parent.parent == path
+            assert len(file.parent.name) == 2
+            assert file.parent.name.isalnum()
+            assert data.column_names == ["id"]
+    assert observed == expected
+    expired = {file for file, part in files.items() if part == "drop"}
+    retained = {file: file.read_bytes() for file, part in files.items() if part == "keep"}
+    # Missing files in an excluded partition make an accidental full scan observable.
+    removed = {file: file.read_bytes() for file in expired}
+    try:
+        for file in expired:
+            file.unlink()
+        assert spark.read.format("delta").load(str(path)).where("part = 'keep'").orderBy("id").collect() == [
+            (1, "keep"),
+            (3, "keep"),
+        ]
+    finally:
+        for file, data in removed.items():
+            file.write_bytes(data)
+
+    spark.sql(f"DELETE FROM {name} WHERE part = 'drop'").collect()  # noqa: S608
+    assert {path / add.path for add in _active_files(path)} == set(retained)
+    old = time.time() - 8 * 24 * 3600
+    for file in files:
+        os.utime(file, (old, old))
+    before = _tree(path)
+    assert spark.sql(f"VACUUM {name} {mode} DRY RUN").collect() == []
+    command = f"VACUUM {name} {mode} RETAIN 0 HOURS"
+    with _settings(spark, **{"spark.databricks.delta.retentionDurationCheck.enabled": "false"}):
+        assert _paths(spark.sql(command + " DRY RUN").collect()) == {str(file) for file in expired}
+        assert _tree(path) == before
+        assert _paths(spark.sql(command).collect()) == {str(path)}
+    assert {file: file.read_bytes() for file in path.rglob("*.parquet")} == retained
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(1, "keep"), (3, "keep")]
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L591-L627
 @pytest.mark.parametrize("partition", ["part", "_underscore_col_"])
 @pytest.mark.parametrize("value", ["a b", "#hash", "a%b", "a/b", "a=b", None])
 def test_vacuum_hidden_and_escaped_partitions(spark, tmp_path, partition, value):
@@ -41,7 +143,12 @@ def test_vacuum_hidden_and_escaped_partitions(spark, tmp_path, partition, value)
     assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == data.orderBy("id").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L816-L846
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L816-L846
 @pytest.mark.xfail(strict=True, reason="VACUUM empty-directory cleanup is not supported")
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "active"])
 def test_vacuum_directories_and_base_protection(spark, semantic_table, populated):
@@ -67,7 +174,12 @@ def test_vacuum_directories_and_base_protection(spark, semantic_table, populated
     assert spark.table(name).collect() == ([Row(id=1, part="kept")] if populated else [])
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L296-L317
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L296-L317
 @pytest.mark.parametrize("target_kind", ["name", "path", "delta-path"])
 @pytest.mark.parametrize("clause", ["", "FULL", "RETAIN 168 HOURS", "FULL RETAIN 168 HOURS", "RETAIN 168.0 HOURS"])
 def test_vacuum_retention_forms(spark, semantic_table, target_kind, clause):
@@ -93,7 +205,12 @@ def test_vacuum_retention_forms(spark, semantic_table, target_kind, clause):
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1359-L1459
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1359-L1459
 @pytest.mark.parametrize(
     ("dry_run", "logging", "expired"),
     [(False, True, True), (True, True, True), (False, False, False), (False, True, False)],
@@ -144,6 +261,9 @@ def test_vacuum_audit_metrics(spark, semantic_table, dry_run, logging, expired):
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
+# SPDX-SnippetEnd
+
+
 _SCHEMA = StructType([StructField("id", LongType(), True), StructField("value", StringType(), True)])
 _SETTINGS = {
     "spark.databricks.delta.vacuum.logging.enabled": "false",
@@ -169,7 +289,9 @@ def _assert_table(spark, path):
     assert reopened.orderBy("id").collect() == [Row(id=1, value="kept"), Row(id=2, value=None)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1359-L1459
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1359-L1459
 def test_vacuum_logging_disabled_deletes_expired_orphan(spark, vacuum_safety_table):
     path = vacuum_safety_table
     orphan = path / "expired-orphan.txt"
@@ -202,7 +324,12 @@ def test_vacuum_logging_disabled_deletes_expired_orphan(spark, vacuum_safety_tab
         _assert_table(spark, path)
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L1021-L1065
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/commands/VacuumCommand.scala#L1021-L1065
 @pytest.mark.parametrize(
     "directory_cleanup",
     [
@@ -259,6 +386,9 @@ def test_vacuum_visible_directory_preserves_protected_child(spark, vacuum_safety
             _assert_table(spark, path)
 
 
+# SPDX-SnippetEnd
+
+
 def _vacuum_tree(path):
     # Spark records VACUUM LITE bookkeeping even when transaction-log auditing is off.
     auxiliary = {"_delta_log/_last_vacuum_info", "_delta_log/._last_vacuum_info.crc"}
@@ -267,7 +397,7 @@ def _vacuum_tree(path):
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1728-L1806
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1728-L1806
 def test_vacuum_lite_removes_logged_files_only(spark, tmp_path):
     path = tmp_path / "lite"
     target = f"delta.`{path}`"
@@ -575,7 +705,7 @@ def test_vacuum_lite_monotonizes_surviving_pre_anchor_commits(spark, tmp_path, c
     if case == "ict-disabled-without-crc":
         writer = writer.option("delta.writeChecksumFile.enabled", "false")
     if case == "ict-disabled-with-dv-no-crc":
-        writer = writer.option("delta.enableDeletionVectors", "true")
+        writer = writer.option("delta.enableDeletionVectors", "true").option("delta.writeChecksumFile.enabled", "false")
     writer.save(str(path))
     if case == "ict-disabled-with-dv-no-crc":
         spark.sql(f"DELETE FROM {target} WHERE id = 1").collect()  # noqa: S608
@@ -647,6 +777,7 @@ def test_vacuum_lite_anchor_before_checkpoint_without_crc(spark, tmp_path, case)
             .write.format("delta")
             .option("delta.enableInCommitTimestamps", "true")
             .option("delta.enableDeletionVectors", "true")
+            .option("delta.writeChecksumFile.enabled", "false")
             .option("delta.enableChangeDataFeed", "true")
             .option("delta.checkpointInterval", "3")
             .save(str(path))
@@ -684,6 +815,7 @@ def test_vacuum_lite_anchor_before_checkpoint_without_crc(spark, tmp_path, case)
             .write.format("delta")
             .option("delta.enableInCommitTimestamps", "true")
             .option("delta.enableDeletionVectors", "true")
+            .option("delta.writeChecksumFile.enabled", "false")
             .option("delta.checkpointInterval", "5")
             .save(str(path))
         )
@@ -838,7 +970,7 @@ def test_vacuum_lite_preserves_progress_with_longer_retention(spark, tmp_path, c
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1869-L1940
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1869-L1940
 @pytest.mark.parametrize("gap", ["prefix", "middle", "after-progress"])
 def test_vacuum_lite_requires_contiguous_history(spark, tmp_path, gap):
     path = tmp_path / "history"
@@ -879,7 +1011,7 @@ def test_vacuum_lite_requires_contiguous_history(spark, tmp_path, gap):
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1282-L1475
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1282-L1475
 def _write_vacuum_dvs(writer, path):
     writer.range(3, numPartitions=1).write.format("delta").option("delta.enableDeletionVectors", "true").save(str(path))
     writer.sql(f"DELETE FROM delta.`{path}` WHERE id = 0").collect()  # noqa: S608

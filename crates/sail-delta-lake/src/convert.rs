@@ -39,17 +39,14 @@ use crate::schema::normalize::normalize_delta_schema;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
 use crate::spec::{
-    Add, ColumnMappingMode, ColumnName, CommitAction, DataSkippingNumIndexedCols, DeltaOperation,
-    SelectedStatsColumn, StructType, TableProperties, canonicalize_and_validate_table_properties,
-    selected_stats_physical_paths,
+    Add, ColumnMappingMode, CommitAction, DeltaOperation, StructType, TableProperties,
+    canonicalize_and_validate_table_properties, selected_stats_physical_paths,
 };
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::writer::stats::{StatsSelection, create_add};
-
-const FOOTER_READ_CONCURRENCY: usize = 16;
 
 fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
     DataFusionError::External(Box::new(error))
@@ -531,27 +528,17 @@ fn build_final_arrow_schema(
 
 fn build_add_action(
     file: &LoadedParquetFile,
-    collect_stats: bool,
-    num_indexed_cols: DataSkippingNumIndexedCols,
-    stats_columns: &Option<Vec<ColumnName>>,
-    selected_stats_columns: &[SelectedStatsColumn],
-    stats_excluded_columns: &HashSet<String>,
+    selection: Option<&StatsSelection<'_>>,
 ) -> Result<Add> {
     let modification_time = file.meta.last_modified.timestamp_millis();
     let size = file.meta.size as i64;
-    if collect_stats {
-        let selection = StatsSelection {
-            num_indexed_cols,
-            stats_columns,
-            selected_stats_columns: Some(selected_stats_columns),
-            stats_excluded_columns,
-        };
+    if let Some(selection) = selection {
         let mut add = create_add(
             &file.partition_values,
             file.relative_path.clone(),
             size,
             file.parquet_metadata.as_ref(),
-            &selection,
+            selection,
             &HashMap::new(),
         )
         .map_err(external)?;
@@ -727,6 +714,12 @@ pub(crate) async fn prepare(
     }
 
     // Read Parquet footers concurrently to extract Arrow schemas and file statistics.
+    let footer_read_concurrency: usize = ctx
+        .session_config()
+        .options()
+        .execution
+        .meta_fetch_concurrency
+        .into();
     let session_tz: Arc<str> =
         Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
     let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
@@ -761,7 +754,7 @@ pub(crate) async fn prepare(
                 })
             }
         })
-        .buffered(FOOTER_READ_CONCURRENCY)
+        .buffered(footer_read_concurrency)
         .try_collect()
         .await?;
 
@@ -828,7 +821,6 @@ pub(crate) async fn prepare(
         ColumnMappingMode::None,
         &[],
     );
-    let stats_columns = table_properties.data_skipping_stats_columns;
 
     let result_metadata = LakeSourceMetadata {
         cluster_by: None,
@@ -842,6 +834,26 @@ pub(crate) async fn prepare(
     };
 
     let stats_excluded_columns = variant_top_level_columns(&result_metadata.schema);
+    let selection = if info.collect_stats {
+        let session_default = ctx
+            .session_config()
+            .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
+            .map(|service| service.get_option(crate::options::STRING_PREFIX_LENGTH))
+            .transpose()?
+            .flatten();
+        Some(StatsSelection {
+            num_indexed_cols,
+            string_prefix_length: crate::writer::stats::string_prefix_length(
+                &table_properties,
+                session_default.as_deref(),
+            )?,
+            stats_columns: &table_properties.data_skipping_stats_columns,
+            selected_stats_columns: Some(&selected_stats_columns),
+            stats_excluded_columns: &stats_excluded_columns,
+        })
+    } else {
+        None
+    };
     let num_files = loaded.len() as i64;
     let mut actions = Vec::with_capacity(2 + loaded.len());
     actions.push(CommitAction::Protocol(protocol));
@@ -849,11 +861,7 @@ pub(crate) async fn prepare(
     for file in &loaded {
         actions.push(CommitAction::Add(build_add_action(
             file,
-            info.collect_stats,
-            num_indexed_cols,
-            &stats_columns,
-            &selected_stats_columns,
-            &stats_excluded_columns,
+            selection.as_ref(),
         )?));
     }
 

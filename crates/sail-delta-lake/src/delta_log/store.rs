@@ -176,6 +176,19 @@ impl DefaultLogStore {
     }
 }
 
+fn is_definitive_put_rejection(err: &ObjectStoreError) -> bool {
+    matches!(
+        err,
+        ObjectStoreError::NotFound { .. }
+            | ObjectStoreError::InvalidPath { .. }
+            | ObjectStoreError::NotImplemented { .. }
+            | ObjectStoreError::NotSupported { .. }
+            | ObjectStoreError::PermissionDenied { .. }
+            | ObjectStoreError::Unauthenticated { .. }
+            | ObjectStoreError::Precondition { .. }
+    )
+}
+
 #[async_trait]
 impl LogStore for DefaultLogStore {
     fn name(&self) -> String {
@@ -224,7 +237,26 @@ impl LogStore for DefaultLogStore {
                             Err(TransactionError::VersionAlreadyExists(version))
                         }
                     }
-                    Err(err) => Err(TransactionError::from(err)),
+                    Err(err) if is_definitive_put_rejection(&err) => {
+                        Err(TransactionError::from(err))
+                    }
+                    Err(put_err) => {
+                        // An ambiguous PUT failure (for example, a lost acknowledgement or
+                        // timeout) may still have committed or remain in flight; fail closed
+                        // so callers cannot treat the commit as safely rolled back or silently
+                        // ignore a lost reply.
+                        let msg = format!(
+                            "Delta commit PUT at version {version} ({path}) returned an \
+                             ambiguous error: commit outcome unknown; commit may have succeeded"
+                        );
+                        Err(TransactionError::LogStoreError {
+                            source: Box::new(CommitStateUnknownError::with_source(
+                                msg.clone(),
+                                put_err,
+                            )),
+                            msg,
+                        })
+                    }
                 }
             }
             CommitOrBytes::TmpCommit(_) => {

@@ -35,7 +35,9 @@ def _read_commit_actions(path, version: int) -> list[dict]:
     return [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L171-L252
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L171-L252
 def test_restore_to_version_basic(spark, restore_table):
     name, path = restore_table
     # v1: insert initial rows
@@ -112,6 +114,9 @@ def test_restore_to_version_basic(spark, restore_table):
         Row(id=2, val="updated"),
         Row(id=3, val="c"),
     ]
+
+
+# SPDX-SnippetEnd
 
 
 def test_restore_sql_syntax_variants(spark, restore_table):
@@ -470,13 +475,19 @@ def test_restore_with_deletion_vectors(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L431-L474
-def test_restore_with_column_mapping_and_cdf(spark, tmp_path):
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSuiteBase.scala#L431-L474
+@pytest.mark.parametrize("mode", ["name", "id"])
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_restore_with_column_mapping_and_cdf(spark, tmp_path, mode, partitioned):
     name = "delta_restore_cm_cdf"
     path = tmp_path / "restore_cm_cdf"
+    partition_clause = "PARTITIONED BY (val) " if partitioned else ""
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, val STRING) USING delta "
-        f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.enableChangeDataFeed' = 'true') "
+        f"{partition_clause}"
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}', 'delta.enableChangeDataFeed' = 'true') "
         f"LOCATION '{escape_sql_string_literal(str(path))}'"
     )
     try:
@@ -488,22 +499,35 @@ def test_restore_with_column_mapping_and_cdf(spark, tmp_path):
         assert spark.table(name).columns == ["id", "val"]
         assert spark.table(name).orderBy("id").collect() == [Row(id=1, val="a")]
 
-        # CDF at v4 should show the removed row (id=2) as a delete.
+        # Version 4 removes a file written under the old logical name. Its
+        # physical column still supplies the value under the restored name.
         cdf = (
             spark.read.format("delta")
             .option("readChangeFeed", "true")
             .option("startingVersion", "4")
             .option("endingVersion", "4")
             .load(str(path))
-            .select("id", "_change_type")
+            .select("id", "val", "_change_type")
             .collect()
         )
-        assert cdf == [Row(id=2, _change_type="delete")]
+        assert cdf == [Row(id=2, val="b", _change_type="delete")]
+
+        # Including v3 puts the logical rename inside the requested range.
+        expected_error = (
+            "incompatible partition schema at version 3" if partitioned else "incompatible schema at version 3"
+        )
+        with pytest.raises(Exception, match=expected_error):
+            spark.sql(f"SELECT * FROM table_changes('{name}', 3, 4)").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
 def test_restore_prior_to_column_mapping_upgrade_fails(spark, restore_table):
     name, path = restore_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # v1 (mode = none)
@@ -518,6 +542,9 @@ def test_restore_prior_to_column_mapping_upgrade_fails(spark, restore_table):
     with pytest.raises(Exception, match="column mapping mode"):
         spark.sql(f"RESTORE TABLE {name} TO VERSION AS OF 1").collect()
     assert _tree(path) == before
+
+
+# SPDX-SnippetEnd
 
 
 def test_restore_error_cases(spark, restore_table, tmp_path):

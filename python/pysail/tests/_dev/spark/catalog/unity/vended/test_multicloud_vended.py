@@ -4,7 +4,7 @@
 
 """Real-Docker multi-cloud Unity Catalog vended-credential tests (GCS & Azure).
 
-Tests Sail end-to-end against real OSS Unity Catalog (`uc-0.7.0`), real `fake-gcs-server`
+Tests Sail end-to-end against real OSS Unity Catalog (`uc-0.8.0`), real `fake-gcs-server`
 fronted by `gcs_bearer_proxy` (enforcing `Authorization: Bearer`), and real Azurite
 (natively validating genuine HMAC-SHA256 Azure Blob Service SAS tokens):
 - GCS `gs://` + `gcs://` alias + real Bearer-authenticated write & read + GCS case isolation
@@ -30,7 +30,7 @@ from pysail.testing._dev.containers.cloud_storage import (
     gcs_bearer_proxy,
 )
 from pysail.testing._dev.containers.unity import pull_image
-from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
+from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG, DEFAULT_DELTA_API_IMAGE
 from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
     SCHEMA_ID_VAL,
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.timeout(600)
 
-_UNITY_IMAGE = "unitycatalog/unitycatalog:v0.7.0"
+_UNITY_IMAGE = DEFAULT_DELTA_API_IMAGE
 _GCS_VALID_TOKEN = "real-docker-uc-gcs-bearer-token"
 
 
@@ -67,10 +67,11 @@ def spark_doctest() -> None:
 
 @pytest.fixture(scope="module")
 def multicloud_unity_url(tmp_path_factory: pytest.TempPathFactory) -> Generator[str, None, None]:
-    """Start a real `uc-0.7.0` container for multi-cloud managed Delta tables (GCS & Azure)."""
+    """Start a real `uc-0.8.0` container for multi-cloud managed Delta tables (GCS & Azure)."""
     tmp_dir: Path = tmp_path_factory.mktemp("unity_multicloud")
     storage_root = tmp_dir / "root"
     storage_root.mkdir(parents=True, exist_ok=True)
+    storage_root.chmod(0o777)
     properties = tmp_dir / "server.properties"
     properties.write_text("server.env=dev\nserver.authorization=disable\nserver.managed-table.enabled=true\n")
     pull_image(_UNITY_IMAGE)
@@ -97,9 +98,9 @@ def multicloud_unity_url(tmp_path_factory: pytest.TempPathFactory) -> Generator[
 
 
 def test_unity_vended_gcs_schemes_and_case_isolation(multicloud_unity_url: str):
-    """Verify GCS against real uc-0.7.0 + real fake-gcs-server + gcs_bearer_proxy:
+    """Verify GCS against real uc-0.8.0 + real fake-gcs-server + gcs_bearer_proxy:
     - `gs://` read & write with vended `gcs.oauth-token` (zero ambient GCP creds)
-    - `gcs://` alias (registered canonically as `gs://` in uc-0.7.0, scheme rewritten in thin proxy)
+    - `gcs://` alias (registered canonically as `gs://` in uc-0.8.0, scheme rewritten in thin proxy)
     - GCS bucket-case isolation (`gs://GcsLower/...` fails closed on `gs://gcslower/...`;
       invalid uppercase decoy ignored when paired with valid lowercase credential).
     """
@@ -234,9 +235,9 @@ def test_unity_vended_gcs_schemes_and_case_isolation(multicloud_unity_url: str):
 
 
 def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str):
-    """Verify Azure against real uc-0.7.0 + real Azurite with genuine HMAC-SHA256 SAS tokens:
+    """Verify Azure against real uc-0.8.0 + real Azurite with genuine HMAC-SHA256 SAS tokens:
     - `abfss://` table location matching `abfs://` credential prefix (read & write, zero ambient creds)
-    - `wasbs://` alias (registered canonically as `abfss://` in uc-0.7.0, scheme rewritten in thin proxy)
+    - `wasbs://` alias (registered canonically as `abfss://` in uc-0.8.0, scheme rewritten in thin proxy)
       matching `wasb://` credential prefix with leading `?` SAS token
     - Azure container-case isolation (`abfs://AzLower@...` fails closed on `abfss://azlower@...`;
       invalid uppercase decoy ignored when paired with valid lowercase SAS token).

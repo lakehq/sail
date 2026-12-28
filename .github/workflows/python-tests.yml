@@ -127,16 +127,19 @@ jobs:
             test "$status" -eq 5
           }
 
+      # Save the Ivy cache only on `main` so pull requests do not create
+      # per-PR duplicate entries that exhaust the repository cache limit.
+      # Pull requests still restore caches saved on `main`.
       - name: Resolve Ivy Cache Save Key
         id: ivy-cache-save
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        if: ${{ github.ref == 'refs/heads/main' && contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
         env:
           CACHE_PREFIX: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
           MATCHED_KEY: ${{ steps.ivy-cache.outputs.cache-matched-key }}
         run: .github/scripts/resolve-ivy-cache-key.sh >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/save@v6
-        if: ${{ steps.ivy-cache-save.outputs.save == 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && steps.ivy-cache-save.outputs.save == 'true' }}
         name: Save Ivy Cache
         with:
           path: |

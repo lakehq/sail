@@ -480,7 +480,9 @@ fn metadata_location_update_options(
     AlterTableOptions::SetTableProperties { properties }
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/hive-metastore/src/main/java/org/apache/iceberg/hive/HMSTablePropertyHelper.java#L199-L235
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/hive-metastore/src/main/java/org/apache/iceberg/hive/HMSTablePropertyHelper.java#L199-L235
 fn snapshot_property_updates(metadata: &TableMetadata) -> [AlterTableOptions; 2] {
     const ID: &str = "current-snapshot-id";
     const TIMESTAMP: &str = "current-snapshot-timestamp-ms";
@@ -509,6 +511,7 @@ fn snapshot_property_updates(metadata: &TableMetadata) -> [AlterTableOptions; 2]
         AlterTableOptions::SetTableProperties { properties },
     ]
 }
+// SPDX-SnippetEnd
 
 fn metadata_directory(metadata_location: &str) -> Option<&str> {
     metadata_location

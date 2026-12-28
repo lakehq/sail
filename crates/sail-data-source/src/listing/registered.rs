@@ -167,6 +167,7 @@ pub(super) async fn prepare_registered_scan(
         false,
         true,
         options.sampling,
+        &crate::url::ResolvedFileMetas::new(),
     )
     .await?;
     config.compression = config

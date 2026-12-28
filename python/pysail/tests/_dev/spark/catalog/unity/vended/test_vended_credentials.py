@@ -129,9 +129,12 @@ def test_tables_are_read_and_written_with_vended_credentials(
     new_session.sql(f"INSERT INTO {table} VALUES (5, 'e')")
     new_session.sql(f"INSERT INTO {table} VALUES (6, 'f')")
     issued, sent = _usage(vended_storage, prefix, mark)
-    assert len(issued) == 1
-    assert "s3:PutObject" in issued[0][1]
-    assert {x[3] for x in sent if x[0] == "PutObject"} == {issued[0][0]}
+    # UC OSS v0.8.0 also mints short-lived server-side read credentials during backfill verification;
+    # verify Sail itself obtained one write credential and reused it for all PutObjects.
+    write_issued = [x for x in issued if "s3:PutObject" in x[1]]
+    assert len(write_issued) == 1, issued
+    assert all(actions == READ for _, actions, _ in issued if "s3:PutObject" not in actions), issued
+    assert {x[3] for x in sent if x[0] == "PutObject"} == {write_issued[0][0]}
     assert spark.sql(f"SELECT count(*) FROM {table}").collect() == [(4,)]
 
 
@@ -609,7 +612,7 @@ def _s3_cred_entry(
 def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
     sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
 ):
-    """Verify S3 credential routing rules against real uc-0.7.0 + real Silo STS:
+    """Verify S3 credential routing rules against real uc-0.8.0 + real Silo STS:
     - s3a:// alias + S3-compat env-keys-only (s3.endpoint + client.region with ambient keys)
     - Invalid S3-compat incomplete keys and non-HTTP endpoint fail closed
     - Real Docker bucket-case isolation (s3://Unity/... rejected; decoy ignored in favor of s3://unity/...)
@@ -627,14 +630,14 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
         finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
         return stg_loc.rstrip("/")
 
-    # Seed genuine MANAGED Delta tables in real uc-0.7.0 + real Silo.
+    # Seed genuine MANAGED Delta tables in real uc-0.8.0 + real Silo.
     loc_s3a = _seed_managed("t_s3a", {"id": [30], "val": ["s3a"]})
     loc_bad_keys = _seed_managed("t_bad_keys", {"id": [31], "val": ["bad"]})
     loc_bad_url = _seed_managed("t_bad_url", {"id": [32], "val": ["bad"]})
     loc_case_fail = _seed_managed("t_case_fail", {"id": [33], "val": ["case"]})
     loc_case_ok = _seed_managed("t_case_ok", {"id": [34], "val": ["case_ok"]})
     # Seed real Delta table at raw UTF-8 key `ext/{db}/café/t1` and segment-boundary `ext/{db}/t2`
-    # in real Silo, backed by real MANAGED table entries in uc-0.7.0 with location rewritten in proxy.
+    # in real Silo, backed by real MANAGED table entries in uc-0.8.0 with location rewritten in proxy.
     cafe_files = build_delta_v0_files(
         catalog_managed=False, initial_rows={"id": [40], "val": ["cafe"]}, data_schema=SCHEMA_ID_VAL
     )
@@ -871,14 +874,14 @@ def test_rejects_all_32_whatwg_traversal_prefixes(
     sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
 ):
     """Every one of the 32 WHATWG dot-segment, empty-segment, and control-char traversal
-    credential prefixes is rejected before URL normalization against real uc-0.7.0 + real Silo STS."""
+    credential prefixes is rejected before URL normalization against real uc-0.8.0 + real Silo STS."""
     db = f"trav_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
     s3_admin = vended_storage.client("s3")
 
     # Seed real Delta tables in Silo at every distinct s3://unity/... location so that if Sail
     # ever accepted any traversal prefix, real Silo would authorize and return rows.
-    # Register all 32 as genuine MANAGED tables on uc-0.7.0 so Sail always calls /credentials.
+    # Register all 32 as genuine MANAGED tables on uc-0.8.0 so Sail always calls /credentials.
     seeded_s3_locs: set[str] = set()
     case_by_table: dict[str, tuple[str, str]] = {}
     for idx, (loc, unsafe_prefix) in enumerate(_UNSAFE_TRAVERSAL_CASES):
@@ -1092,9 +1095,17 @@ def test_vended_credentials_default_disabled_skips_uc_vending_and_uses_ambient_c
 
         assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
         issued, sent = _usage(vended_storage, prefix, mark)
-        assert issued == [], f"expected no STS credentials issued for {table}, got {issued}"
-        assert sent, f"expected ambient storage requests for {table}"
-        assert {entry[3] for entry in sent} == {STORE_USER}, sent
+        # UC OSS v0.8.0 mints a server-side READ credential solely to HEAD published `_delta_log/*.json`
+        # commits during backfill verification; Sail itself must use only ambient `STORE_USER` credentials.
+        server_read_keys = {key for key, actions, _ in issued if actions == READ}
+        assert len(server_read_keys) == len(issued), f"unexpected write STS credentials issued: {issued}"
+        client_sent = [
+            entry
+            for entry in sent
+            if not (entry[0] == "HeadObject" and entry[3] in server_read_keys and "/_delta_log/" in entry[1])
+        ]
+        assert client_sent, f"expected ambient storage requests for {table}"
+        assert {entry[3] for entry in client_sent} == {STORE_USER}, client_sent
 
     # Negative control: with default `vended_credentials=false` and zero ambient credentials,
     # Sail still skips UC credential vending and fails on storage access.
@@ -1286,7 +1297,7 @@ def test_cold_shallow_clone_fetches_vended_read_credentials_for_non_cm_managed_d
 
         spark.sql(f"CREATE TABLE {db}.cm_src (id INT, val STRING) USING DELTA")
 
-        # OSS Unity Catalog v0.7.0 requires `io.unitycatalog.tableId` on `POST /tables` for managed
+        # OSS Unity Catalog v0.8.0 requires `io.unitycatalog.tableId` on `POST /tables` for managed
         # tables; strip it from `properties` on `GET` for `ncm_src` so the test exercises a real
         # UC managed non-catalog-coordinated Delta table while keeping `cm_src` untouched.
         def _strip_ncm_table_id(path: str, data: dict[str, Any]) -> dict[str, Any]:

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::common::stats::{ColumnStatistics, Statistics};
+use datafusion::common::stats::{Precision, Statistics};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -14,11 +14,20 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 #[derive(Debug, Clone)]
 pub struct IcebergMetadataScanExec {
     input: Arc<dyn ExecutionPlan>,
+    distinct_counts: Vec<Precision<usize>>,
 }
 
 impl IcebergMetadataScanExec {
     pub fn new(input: Arc<dyn ExecutionPlan>) -> Self {
-        Self { input }
+        Self {
+            input,
+            distinct_counts: Vec::new(),
+        }
+    }
+
+    pub fn with_distinct_counts(mut self, distinct_counts: Vec<Precision<usize>>) -> Self {
+        self.distinct_counts = distinct_counts;
+        self
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -82,7 +91,9 @@ impl ExecutionPlan for IcebergMetadataScanExec {
                 "IcebergMetadataScanExec requires exactly one child"
             )
         })?;
-        Ok(Arc::new(Self::new(input)))
+        Ok(Arc::new(
+            Self::new(input).with_distinct_counts(self.distinct_counts.clone()),
+        ))
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
@@ -92,18 +103,46 @@ impl ExecutionPlan for IcebergMetadataScanExec {
     fn statistics_from_inputs(
         &self,
         input_stats: &[Arc<Statistics>],
-        _args: &StatisticsArgs,
+        args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         let [statistics] = input_stats else {
             return internal_err!("IcebergMetadataScanExec requires statistics from one child");
         };
         let mut statistics = statistics.as_ref().clone();
+        let total_rows = statistics.num_rows.get_value().copied();
+        let allow_table_ndv = args.partition().is_none();
         // Literal projections regenerate exact column statistics. Keep these local to the
         // metadata scan so unsafe CASTs above it cannot be folded by AggregateStatistics.
         statistics.column_statistics = statistics
             .column_statistics
             .into_iter()
-            .map(ColumnStatistics::to_inexact)
+            .enumerate()
+            .map(|(index, column)| {
+                let exact_child_ndv = match column.distinct_count {
+                    Precision::Exact(v) => Some(v),
+                    _ => None,
+                };
+                let mut column = column.to_inexact();
+                if allow_table_ndv
+                    && let Some(mut ndv) = self
+                        .distinct_counts
+                        .get(index)
+                        .and_then(|p| p.get_value().copied())
+                {
+                    if let Some(child_ndv) = exact_child_ndv {
+                        ndv = ndv.min(child_ndv);
+                    }
+                    if let Some(rows) = total_rows {
+                        let non_null = match column.null_count.get_value().copied() {
+                            Some(nulls) => rows.saturating_sub(nulls),
+                            None => rows,
+                        };
+                        ndv = ndv.min(non_null);
+                    }
+                    column.distinct_count = Precision::Inexact(ndv);
+                }
+                column
+            })
             .collect();
         Ok(Arc::new(statistics))
     }

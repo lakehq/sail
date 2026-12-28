@@ -635,15 +635,33 @@ pub(super) async fn mount_delta_config(server: &MockServer, response: ResponseTe
         .await;
 }
 
-pub(super) async fn mount_delta_config_ok(server: &MockServer) {
+pub(super) async fn mount_delta_config_with_endpoints(server: &MockServer, endpoints: &[&str]) {
     let config = serde_json::json!({
-        "endpoints": [
-            "GET /v1/catalogs/main/schemas/{schema}/tables/{table}",
-            "POST /v1/catalogs/main/schemas/{schema}/tables/{table}"
-        ],
+        "endpoints": endpoints,
         "protocol-version": "1.0"
     });
     mount_delta_config(server, ResponseTemplate::new(200).set_body_json(config)).await;
+}
+
+pub(super) async fn mount_delta_config_ok(server: &MockServer) {
+    mount_delta_config_with_endpoints(
+        server,
+        &[
+            "POST /v1/catalogs/main/schemas/{schema}/staging-tables",
+            "POST /v1/catalogs/main/schemas/{schema}/tables",
+            "GET /v1/catalogs/main/schemas/{schema}/tables",
+            "GET /v1/catalogs/main/schemas/{schema}/tables/{table}",
+            "POST /v1/catalogs/main/schemas/{schema}/tables/{table}",
+            "DELETE /v1/catalogs/main/schemas/{schema}/tables/{table}",
+            "HEAD /v1/catalogs/main/schemas/{schema}/tables/{table}",
+            "POST /v1/catalogs/main/schemas/{schema}/tables/{table}/rename",
+            "GET /v1/catalogs/main/schemas/{schema}/tables/{table}/credentials",
+            "POST /v1/catalogs/main/schemas/{schema}/tables/{table}/metrics",
+            "GET /v1/staging-tables/{table_id}/credentials",
+            "GET /v1/temporary-path-credentials",
+        ],
+    )
+    .await;
 }
 
 pub(super) async fn mount_legacy_delta_table(server: &MockServer) {

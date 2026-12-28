@@ -103,7 +103,7 @@ pub(crate) async fn scan_manifests(
         store,
         metadata,
         scope,
-        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+        &ManifestReadBudget::new(u64::MAX, usize::MAX),
     )
     .await
 }
@@ -112,7 +112,7 @@ pub(crate) async fn scan_manifests_with_budget(
     store: &StoreContext,
     metadata: &TableMetadata,
     scope: &ManifestScope,
-    input: &mut ManifestReadBudget,
+    input: &ManifestReadBudget,
 ) -> Result<Vec<ManifestFile>> {
     let snapshots = match scope.snapshots {
         SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
@@ -125,8 +125,13 @@ pub(crate) async fn scan_manifests_with_budget(
     };
     let mut paths = HashSet::new();
     let mut manifests = vec![];
-    for snapshot in snapshots {
-        let list = load_snapshot_manifest_list_with_budget(store, snapshot, input).await?;
+    let list_futures: Vec<_> = snapshots
+        .into_iter()
+        .map(|snapshot| load_snapshot_manifest_list_with_budget(store, snapshot, input))
+        .collect();
+    let mut lists =
+        stream::iter(list_futures).buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some(list) = lists.try_next().await? {
         for manifest in list.into_entries() {
             if scope
                 .content
@@ -228,6 +233,7 @@ pub(crate) async fn collect_live_files<T: Send>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
@@ -241,6 +247,23 @@ pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
         SnapshotScope::Snapshot(snapshot_id),
         concurrency,
         |entry| select(entry.data_file),
+    )
+    .await
+}
+
+pub(crate) async fn collect_live_entries_for_snapshot<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Snapshot(snapshot_id),
+        concurrency,
+        select,
     )
     .await
 }
@@ -303,7 +326,7 @@ pub(crate) fn balance_by_size<T>(
 ) -> Vec<Vec<T>> {
     let count = partitions.max(1).min(items.len().max(1));
     items.sort_by_key(|item| Reverse(size(item)));
-    let mut groups: Vec<Vec<T>> = (0..count).map(|_| vec![]).collect();
+    let mut groups: Vec<Vec<T>> = Vec::from_fn(count, |_| vec![]);
     let mut loads: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
     for item in items {
         if let Some(Reverse((bytes, index))) = loads.pop() {

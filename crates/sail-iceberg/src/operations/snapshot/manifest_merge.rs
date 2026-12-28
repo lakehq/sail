@@ -3,11 +3,12 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
+use futures::{StreamExt, TryStreamExt};
 use sail_common_datafusion::datasource::OptionLayer;
 
 use super::{CreatedPathCleanup, SnapshotProducer};
 use crate::error::DataSourceResult;
-use crate::io::{ManifestReadBudget, StoreContext};
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, ManifestReadBudget, StoreContext};
 use crate::options::r#gen::IcebergWritePartialOptions;
 use crate::options::{BuildPartialOptions, PartialOptions};
 use crate::spec::{
@@ -60,7 +61,7 @@ impl ManifestInput {
     async fn into_entries(
         self,
         store: &StoreContext,
-        budget: &mut ManifestReadBudget,
+        budget: &ManifestReadBudget,
     ) -> Result<(ManifestMetadata, Vec<ManifestEntry>), String> {
         if let Some((writer, _)) = self.pending {
             let (entries, header) = writer.finish().into_parts();
@@ -221,9 +222,13 @@ pub(crate) async fn merge_bin(
     let content = first.content.clone();
     let mut metadata: Option<ManifestMetadata> = None;
     let mut entries = Vec::new();
-    let mut budget = ManifestReadBudget::new(u64::MAX, usize::MAX);
-    for input in bin {
-        let (header, source) = input.into_entries(store, &mut budget).await?;
+    let budget = ManifestReadBudget::new(u64::MAX, usize::MAX);
+    let entry_futures = bin
+        .into_iter()
+        .map(|input| input.into_entries(store, &budget));
+    let mut loaded =
+        futures::stream::iter(entry_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some((header, source)) = loaded.try_next().await? {
         if header.partition_spec.spec_id() != spec_id
             || header.content != content
             || metadata

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
-use datafusion::common::stats::{ColumnStatistics, Statistics};
+use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::datasource::object_store::ObjectStoreUrl;
 pub use sail_common_datafusion::datasource::MERGE_FILE_COLUMN as PATH_COLUMN;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use url::Url;
 use crate::datasource::file_metadata::FileMetadataField;
 use crate::options::DeltaLogReplayStrategy;
 use crate::snapshot::SnapshotPruningStats;
-use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult};
+use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult, VersionChecksum};
 use crate::table::DeltaSnapshot;
 pub const COMMIT_VERSION_COLUMN: &str = "_commit_version";
 pub const COMMIT_TIMESTAMP_COLUMN: &str = "_commit_timestamp";
@@ -48,6 +48,48 @@ pub(crate) fn create_object_store_url(location: &Url) -> DeltaResult<ObjectStore
 }
 
 impl DeltaSnapshot {
+    pub(crate) fn datafusion_table_statistics(&self) -> Option<Statistics> {
+        if self.load_config().require_files {
+            self.datafusion_table_statistics_for_adds(self.adds())
+        } else {
+            self.validated_version_checksum()
+                .and_then(|checksum| self.datafusion_table_statistics_from_checksum(checksum))
+        }
+    }
+
+    /// A matching log header does not verify the active files. Even an empty checksum
+    /// or one containing allFiles can only provide estimates until file replay.
+    pub(crate) fn datafusion_table_statistics_from_checksum(
+        &self,
+        checksum: &VersionChecksum,
+    ) -> Option<Statistics> {
+        if !self.has_authoritative_header() {
+            return None;
+        }
+        if let Some(all_files) = checksum.all_files.as_deref()
+            && let Ok(files) = self.build_files_batch_from_adds(all_files)
+            && let Ok(pruning_stats) = SnapshotPruningStats::try_new(&files, self)
+            && let Some(statistics) = pruning_stats.statistics()
+        {
+            return Some(statistics.to_inexact());
+        }
+
+        let num_rows = if checksum.num_files == 0 {
+            Precision::Inexact(0)
+        } else {
+            Precision::Absent
+        };
+        let total_byte_size = usize::try_from(checksum.table_size_bytes)
+            .map(Precision::Inexact)
+            .unwrap_or(Precision::Absent);
+        let column_statistics = vec![ColumnStatistics::new_unknown(); self.schema().fields().len()];
+        Some(Statistics {
+            num_rows,
+            total_byte_size,
+            column_statistics,
+        })
+    }
+
     pub(crate) fn datafusion_table_statistics_for_adds(&self, adds: &[Add]) -> Option<Statistics> {
         if !self.load_config().require_files {
             return None;

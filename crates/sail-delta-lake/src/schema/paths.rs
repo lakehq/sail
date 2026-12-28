@@ -71,15 +71,16 @@ pub(crate) fn physical_paths_with_leaves(
 // Spark's ParquetReadSupport looks up each field using toLowerCase(Locale.ROOT).
 // Preserve expansions (e.g. dotted capital I). Java and Rust can disagree on
 // word boundaries for final sigma, so protect both lowercase forms.
+pub(crate) fn parquet_name_key(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+        .collect()
+}
+
 pub(crate) fn parquet_path_key(path: &[String]) -> Vec<String> {
     path.iter()
-        .map(|component| {
-            component
-                .chars()
-                .flat_map(char::to_lowercase)
-                .map(|ch| if ch == 'ς' { 'σ' } else { ch })
-                .collect()
-        })
+        .map(|component| parquet_name_key(component))
         .collect()
 }
 

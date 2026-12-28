@@ -115,7 +115,9 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {
-            custom.push(rule);
+            custom.push(Arc::new(
+                deduplicate::OptimizeProjectionsWithGroupingKeys::default(),
+            ));
             custom.push(Arc::new(PruneSeededRandomColumns));
             continue;
         }

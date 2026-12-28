@@ -28,7 +28,11 @@ pub use actions::{
 };
 pub(crate) use actions::{LogicalFileKey, logical_file_key};
 pub use checkpoint::{CheckpointActionRow, LastCheckpointHint, LastCheckpointV2};
-pub use checksum::VersionChecksum;
+pub use checksum::{
+    DEFAULT_FILE_SIZE_HISTOGRAM_BOUNDARIES, DELETED_RECORD_COUNTS_HISTOGRAM_BINS,
+    DELETED_RECORD_COUNTS_HISTOGRAM_BOUNDARIES, DeletedRecordCountsHistogram, FileSizeHistogram,
+    VersionChecksum, deletion_vectors_readable, deletion_vectors_writable,
+};
 pub use datafusion::arrow::datatypes::SchemaRef;
 pub use domain_metadata::{
     CLUSTERING_DOMAIN_NAME, ClusteringDomain, ENABLE_ROW_TRACKING_KEY, EffectiveClusteringColumns,

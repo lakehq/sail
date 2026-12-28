@@ -3,7 +3,7 @@
 //! Delta ratified commit ratification, ratified commit discovery, and Delta REST API
 //! update/metadata/domain-metadata translation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -14,9 +14,10 @@ use sail_catalog::openapi::ApiError;
 use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
-    DeltaCatalogCommit, DeltaCommitActions, DeltaDomainMetadataInfo, DeltaMetadataInfo,
-    DeltaProtocolInfo,
+    DeltaCatalogCommit, DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo,
+    DeltaMetadataHistory, DeltaMetadataInfo, DeltaProtocolInfo,
 };
+use sail_common_datafusion::catalog::same_storage_location;
 
 use super::delta_api::{
     ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol, retry_after_header,
@@ -42,7 +43,14 @@ impl UnityCatalogProvider {
                 .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
                 .await?
             {
-                ResolvedDeltaCommitApi::V1 { .. } => {
+                ResolvedDeltaCommitApi::V1 { capabilities, .. } => {
+                    if !capabilities.supports_update_table() {
+                        return Err(CatalogError::NotSupported(format!(
+                            "Unity Catalog {} does not advertise support for Delta table updates \
+                             (POST /v1/catalogs/{catalog_name}/schemas/{{schema}}/tables/{{table}})",
+                            self.get_name()
+                        )));
+                    }
                     let request = delta_update_table_request(commit)?;
                     match self
                         .send_delta_with_auth_refresh(|client| {
@@ -149,6 +157,318 @@ impl UnityCatalogProvider {
         }
     }
 
+    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (filesystem-committed)
+    /// Delta table to Unity Catalog via `POST /delta/v1/.../tables/{table}` when applicable.
+    ///
+    /// - For **external** Delta tables (`sync.is_external`), sends metadata/protocol/domain
+    ///   updates with `update-metadata-snapshot-version` when the server supports external
+    ///   `/delta/v1` updates, and falls back to Delta-log-only (latching per catalog) on
+    ///   legacy `/api/2.1/unity-catalog` servers without `/delta/v1` or managed-only `/delta/v1`
+    ///   servers.
+    /// - For classic non-catalog-managed **managed** Delta tables (`!sync.is_external`), skips
+    ///   `/delta/v1` metadata-only updates immediately and returns `Ok(true)` (Delta-log-only),
+    ///   because Unity Catalog's `/delta/v1` managed table contract requires catalog-managed
+    ///   protocol/commit actions (`minReaderVersion >= 3`, `catalogManaged`, `add-commit` /
+    ///   `set-latest-backfilled-version`) and must not fail or latch external sync off.
+    pub(super) async fn sync_delta_table_metadata_impl(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        if !sync.is_external {
+            return Ok(true);
+        }
+        if self.is_external_delta_sync_unsupported(&catalog_name) {
+            return Ok(true);
+        }
+        let ResolvedDeltaCommitApi::V1 {
+            capabilities,
+            probed_table,
+        } = self
+            .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
+            .await?
+        else {
+            // Legacy Unity Catalog servers without `/delta/v1` (and Unity-compatible endpoints
+            // pinned to Preview) have no external Delta metadata update endpoint; the Delta
+            // transaction log remains the sole authority.
+            return Ok(true);
+        };
+        if !capabilities.supports_load_table() || !capabilities.supports_update_table() {
+            return Ok(true);
+        }
+        let version = sync.version;
+        let unchanged = sync.delta_log.metadata.is_none()
+            && sync.delta_log.protocol.is_none()
+            && sync.delta_log.domain_metadata.is_empty();
+        if unchanged && sync.delta_log.base_metadata.is_none() {
+            return Ok(true);
+        }
+        // External updates are not serialized by the Delta commit coordinator. Probe the
+        // table endpoint before requiring `table_id` so managed-only servers fall back cleanly,
+        // and guard against both a replaced table and a newer or concurrent catalog update.
+        let metadata = match self
+            .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
+            .await?
+        {
+            Ok(response) => response.metadata,
+            Err(e) => return self.external_sync_error(&catalog_name, &schema_name, table, e),
+        };
+        let table_id = self.resolve_external_sync_table_id(
+            &catalog_name,
+            &schema_name,
+            table,
+            sync.table_id.as_deref(),
+            sync.table_uri.as_deref(),
+            &metadata,
+        )?;
+        if let Some(newer) = metadata.last_commit_version.filter(|v| *v > version) {
+            return Err(CatalogError::Conflict(format!(
+                "Unity Catalog already has a newer metadata version {newer} for {} \
+                 than version {version}",
+                quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+            )));
+        }
+        if unchanged && metadata.last_commit_version == Some(version) {
+            return Ok(true);
+        }
+        // A retry with no new commit still has to repair the entire definition,
+        // even when only the immediately preceding publication was missed.
+        let gap = unchanged || metadata.last_commit_version.is_none_or(|v| v < version - 1);
+        let base = sync.delta_log.base_metadata.as_ref();
+        let changed = sync.delta_log.metadata.as_ref();
+        let candidates = metadata
+            .properties
+            .iter()
+            .flatten()
+            .filter(|(key, _)| {
+                gap && !is_delta_derived_property(key)
+                    && base.is_none_or(|m| !m.configuration.contains_key(*key))
+                    && changed.is_none_or(|m| !m.configuration.contains_key(*key))
+            })
+            .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+            .collect::<Vec<_>>();
+        let needs_history = !candidates.is_empty();
+        let published = match (&sync.history, metadata.last_commit_version) {
+            (Some(history), Some(v)) if v >= 0 && (unchanged || needs_history) => {
+                history.definition(v).await?
+            }
+            _ => None,
+        };
+        if unchanged
+            && published
+                .as_ref()
+                .is_some_and(|published| same_published_definition(published, &sync.delta_log))
+        {
+            // Only data changed since the catalog's last metadata update.
+            return Ok(true);
+        }
+        let (version, timestamp) = if unchanged && let Some(history) = &sync.history {
+            let min_start = (version - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(0);
+            let clamped = metadata
+                .last_commit_version
+                .is_some_and(|v| v.saturating_add(1) < min_start);
+            let start = metadata
+                .last_commit_version
+                .map_or(min_start, |v| v.saturating_add(1).max(min_start));
+            let Some(commit) = history.latest_metadata_commit(start, version).await? else {
+                if clamped {
+                    if published.is_some() {
+                        return Err(CatalogError::Conflict(format!(
+                            "Unity Catalog metadata for {} is out of sync with the Delta log, \
+                             and no metadata commit was found within the last \
+                             {METADATA_RECOVERY_HISTORY_LIMIT} versions (latest version {version}). \
+                             Refresh the catalog from the Delta log before retrying.",
+                            quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                        )));
+                    }
+                    log::warn!(
+                        "No metadata change found within the last {METADATA_RECOVERY_HISTORY_LIMIT} \
+                         Delta versions for {} (latest version {version}). Leaving the catalog \
+                         version unchanged.",
+                        quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                    );
+                }
+                return Ok(true);
+            };
+            if metadata.last_commit_version.is_none()
+                && metadata
+                    .created_time
+                    .is_some_and(|created| commit.1 < created)
+            {
+                // A metadata change before registration cannot be a missed publication.
+                return Ok(true);
+            }
+            commit
+        } else {
+            (version, sync.timestamp)
+        };
+        let prior_properties = if needs_history {
+            let published_config = published
+                .and_then(|p| p.base_metadata)
+                .map(|m| m.configuration);
+            if let Some(history) = &sync.history {
+                let end = if unchanged { version } else { version - 1 };
+                Some(
+                    removed_property_evidence(
+                        history.as_ref(),
+                        metadata.last_commit_version,
+                        metadata.created_time,
+                        published_config.as_ref(),
+                        candidates,
+                        end,
+                    )
+                    .await?,
+                )
+            } else {
+                published_config
+            }
+        } else {
+            published
+                .and_then(|p| p.base_metadata)
+                .map(|m| m.configuration)
+        };
+        let Some(mut request) = delta_external_metadata_sync_request(
+            table_id,
+            version,
+            timestamp,
+            sync.delta_log,
+            &metadata,
+            gap,
+            prior_properties.as_ref(),
+        )?
+        else {
+            return Ok(true);
+        };
+        if let Some(etag) = metadata.etag {
+            request
+                .requirements
+                .push(delta_gen::DeltaTableRequirement::AssertEtag { etag });
+        }
+        let result = self
+            .send_delta_with_auth_refresh(|client| {
+                let catalog_name = catalog_name.clone();
+                let schema_name = schema_name.clone();
+                let table = table.to_string();
+                let request = request.clone();
+                async move {
+                    client
+                        .update_table(catalog_name, schema_name, table, request)
+                        .await
+                }
+            })
+            .await?;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e) if e.status().is_some_and(|s| s.is_success()) => Ok(true),
+            Err(e) => self.external_sync_error(&catalog_name, &schema_name, table, e),
+        }
+    }
+
+    fn resolve_external_sync_table_id(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        expected_table_id: Option<&str>,
+        expected_table_uri: Option<&str>,
+        metadata: &delta_gen::DeltaLoadTableMetadata,
+    ) -> CatalogResult<String> {
+        let name = || quote_names_if_needed(&[catalog_name, schema_name, table]);
+        if let Some(table_id) = expected_table_id.filter(|id| !id.is_empty()) {
+            if !metadata.table_uuid.is_empty()
+                && !metadata.table_uuid.eq_ignore_ascii_case(table_id)
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "Unity Catalog table {} was replaced (expected table ID `{table_id}`, got `{}`)",
+                    name(),
+                    metadata.table_uuid
+                )));
+            }
+            return Ok(table_id.to_string());
+        }
+        if metadata
+            .table_type
+            .as_deref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case("EXTERNAL"))
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Unity Catalog table {} is no longer an external table",
+                name()
+            )));
+        }
+        let Some(expected_uri) = expected_table_uri.filter(|uri| !uri.is_empty()) else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        };
+        let Some(actual_location) = metadata.location.as_deref().filter(|loc| !loc.is_empty())
+        else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        };
+        if !same_storage_location(
+            expected_uri,
+            &self.normalize_location(actual_location.to_string()),
+        ) {
+            return Err(CatalogError::Conflict(format!(
+                "Unity Catalog table {} was replaced at a different location",
+                name()
+            )));
+        }
+        if metadata
+            .table_type
+            .as_deref()
+            .is_none_or(|t| !t.eq_ignore_ascii_case("EXTERNAL"))
+            || metadata.table_uuid.is_empty()
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        }
+        Ok(metadata.table_uuid.clone())
+    }
+
+    fn external_sync_error<E>(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        error: ApiError<E>,
+    ) -> CatalogResult<bool> {
+        let status = error.status();
+        if is_external_delta_sync_unsupported(status, error.error_type(), &error.to_string()) {
+            self.mark_external_delta_sync_unsupported(catalog_name);
+            log::warn!(
+                "Unity Catalog server does not support external Delta table \
+                 metadata updates via /delta/v1 for catalog `{catalog_name}` ({error}); changes \
+                 were committed to the Delta transaction log only. Run \
+                 `REPAIR TABLE <table> SYNC METADATA` on platforms that cache table metadata \
+                 separately."
+            );
+            return Ok(true);
+        }
+        let name = quote_names_if_needed(&[catalog_name, schema_name, table]);
+        match status {
+            Some(reqwest::StatusCode::NOT_FOUND) => Err(delta_not_found_error(
+                &error,
+                catalog_name,
+                schema_name,
+                Some(table),
+            )),
+            Some(reqwest::StatusCode::CONFLICT) => Err(CatalogError::Conflict(format!(
+                "Syncing Delta table {name} metadata to Unity Catalog conflicted: {error}",
+            ))),
+            _ => Err(request_error(
+                status,
+                error.error_type(),
+                format!("Syncing Delta table {name} metadata to Unity Catalog failed: {error}",),
+            )),
+        }
+    }
+
     pub(super) async fn get_delta_ratified_commits_impl(
         &self,
         database: &Namespace,
@@ -161,7 +481,17 @@ impl UnityCatalogProvider {
             .await?;
         let identity = &request.context.table_identity;
         match resolved_api {
-            ResolvedDeltaCommitApi::V1 { probed_table } => {
+            ResolvedDeltaCommitApi::V1 {
+                capabilities,
+                probed_table,
+            } => {
+                if probed_table.is_none() && !capabilities.supports_load_table() {
+                    return Err(CatalogError::NotSupported(format!(
+                        "Unity Catalog {} does not advertise support for loading Delta tables \
+                         (GET /v1/catalogs/{catalog_name}/schemas/{{schema}}/tables/{{table}})",
+                        self.get_name()
+                    )));
+                }
                 // On V1, `load_table` only needs `table_id` (to verify `table_uuid`), so
                 // skip legacy `GET /tables` even when `table_uri` is absent.
                 let table_id = match identity.table_id.as_deref().filter(|id| !id.is_empty()) {
@@ -612,7 +942,9 @@ fn delta_update_table_request(
     } = delta_log;
     match (metadata, base_metadata) {
         (Some(metadata), Some(base)) if metadata == base => {}
-        (Some(metadata), Some(base)) => delta_metadata_updates(&base, &metadata, &mut updates)?,
+        (Some(metadata), Some(base)) => {
+            delta_metadata_updates(&base, &metadata, None, None, &mut updates)?
+        }
         (Some(_), None) => {
             return Err(CatalogError::InvalidArgument(
                 "Unity Catalog Delta commit that changes the table metadata expects the current table metadata"
@@ -639,26 +971,243 @@ fn delta_update_table_request(
     })
 }
 
-/// Adds the updates of the Delta REST API for the differences between two metadata actions
-/// of the Delta log.
+// Bound backward history recovery for both unstamped registrations and long-lived
+// tables whose last published catalog version has been cleaned up or lagged behind data writes.
+const METADATA_RECOVERY_HISTORY_LIMIT: i64 = 64;
+
+/// Recover evidence for user keys missing from the latest Delta configuration.
+/// Checks the published Delta snapshot (when available) and then the state just before
+/// each recent unpublished definition change, stopping as soon as every candidate is
+/// accounted for.
+async fn removed_property_evidence(
+    history: &dyn DeltaMetadataHistory,
+    published_version: Option<i64>,
+    created_time: Option<i64>,
+    published_properties: Option<&BTreeMap<String, String>>,
+    mut candidates: Vec<(&str, &str)>,
+    mut end: i64,
+) -> CatalogResult<BTreeMap<String, String>> {
+    let mut found = BTreeMap::new();
+    if let Some(published) = published_properties {
+        candidates.retain(|&(key, value)| {
+            if published.get(key).is_some_and(|old| old == value) {
+                found.insert(key.to_string(), value.to_string());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let min_start = (end - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(1);
+    let start = published_version.map_or(min_start, |v| v.saturating_add(1).max(min_start));
+    while end >= start && !candidates.is_empty() {
+        let Some((changed, timestamp)) = history.latest_metadata_commit(start, end).await? else {
+            break;
+        };
+        if published_version.is_none() && created_time.is_some_and(|created| timestamp < created) {
+            break;
+        }
+        end = changed - 1;
+        if published_version == Some(end) {
+            break;
+        }
+        let Some(previous) = history.definition(end).await?.and_then(|p| p.base_metadata) else {
+            break;
+        };
+        candidates.retain(|&(key, value)| {
+            if previous
+                .configuration
+                .get(key)
+                .is_some_and(|old| old == value)
+            {
+                found.insert(key.to_string(), value.to_string());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if published_version.is_none() && created_time.is_none() && !found.is_empty() {
+        return Err(CatalogError::Conflict(
+            "Unity Catalog supplied neither a metadata version nor a creation time to verify \
+             property removals. Refresh the catalog from the Delta log before retrying."
+                .to_string(),
+        ));
+    }
+    Ok(found)
+}
+
+/// Converts a post-commit metadata sync of an external Delta table into a
+/// `/delta/v1` `updateTable` request. Returns `Ok(None)` when no catalog-visible metadata,
+/// protocol, or domain metadata changed.
+fn delta_external_metadata_sync_request(
+    table_id: String,
+    version: i64,
+    timestamp: i64,
+    delta_log: DeltaCommitActions,
+    catalog: &delta_gen::DeltaLoadTableMetadata,
+    gap: bool,
+    prior_properties: Option<&BTreeMap<String, String>>,
+) -> CatalogResult<Option<delta_gen::DeltaUpdateTableRequest>> {
+    let mut updates = Vec::new();
+    let DeltaCommitActions {
+        metadata,
+        base_metadata,
+        protocol,
+        base_protocol,
+        domain_metadata,
+        base_domain_metadata,
+    } = delta_log;
+    // The catalog may have missed earlier metadata commits, including the one being
+    // retried. Compare the committed definition with the catalog, not just the prior log.
+    if let Some(base) = base_metadata.as_ref() {
+        let current = metadata.as_ref().unwrap_or(base);
+        let prior_properties = if gap {
+            prior_properties
+        } else {
+            Some(&base.configuration)
+        };
+        delta_metadata_updates(base, current, Some(catalog), prior_properties, &mut updates)?;
+        // The v1 response can omit the table comment. Recover a missed clear even if
+        // this commit and its predecessor both have no description.
+        if gap
+            && catalog.comment.is_none()
+            && base.description.is_none()
+            && current.description.is_none()
+        {
+            updates.push(delta_gen::DeltaTableUpdate::SetTableComment {
+                comment: String::new(),
+            });
+        }
+    } else if metadata.is_some() {
+        return Err(CatalogError::InvalidArgument(
+            "Unity Catalog Delta metadata sync expects the current table metadata".to_string(),
+        ));
+    }
+    // A gap can also hide a previous protocol or domain change. The catalog exposes
+    // only their property projections, so publish the effective actions together.
+    let protocol = if gap {
+        protocol.or(base_protocol)
+    } else {
+        protocol.filter(|protocol| base_protocol.as_ref() != Some(protocol))
+    };
+    if let Some(protocol) = protocol {
+        updates.push(delta_gen::DeltaTableUpdate::SetProtocol {
+            protocol: Box::new(delta_protocol(protocol)),
+        });
+    }
+    let mut domains = if gap { base_domain_metadata } else { vec![] };
+    domains.extend(domain_metadata);
+    if gap && let Some(properties) = &catalog.properties {
+        for (domain, keys) in [
+            (
+                "delta.clustering",
+                &["clusteringColumns", "delta.clusteringColumns"][..],
+            ),
+            (
+                "delta.rowTracking",
+                &["delta.rowTracking.rowIdHighWaterMark"][..],
+            ),
+        ] {
+            if keys.iter().any(|key| properties.contains_key(*key))
+                && !domains.iter().any(|d| d.domain == domain)
+            {
+                domains.push(DeltaDomainMetadataInfo {
+                    domain: domain.to_string(),
+                    removed: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    delta_domain_metadata_updates(&domains, &mut updates)?;
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    updates.push(delta_gen::DeltaTableUpdate::UpdateMetadataSnapshotVersion {
+        last_commit_version: version,
+        last_commit_timestamp_ms: timestamp,
+    });
+    Ok(Some(delta_gen::DeltaUpdateTableRequest {
+        requirements: vec![delta_gen::DeltaTableRequirement::AssertTableUuid { uuid: table_id }],
+        updates,
+    }))
+}
+
+/// Returns `true` when an error from `POST /delta/v1/.../tables/{table}` indicates that the
+/// Unity Catalog server does not support external Delta table metadata updates over
+/// `/delta/v1` (for example, managed-only `/delta/v1` servers that reject external tables or
+/// require `add-commit` / `set-latest-backfilled-version`, or servers returning `405`/`501`).
+fn is_external_delta_sync_unsupported(
+    status: Option<reqwest::StatusCode>,
+    error_type: Option<&str>,
+    message: &str,
+) -> bool {
+    match status {
+        Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
+            true
+        }
+        Some(reqwest::StatusCode::BAD_REQUEST) => {
+            // A table replaced with a non-Delta table also produces
+            // UnsupportedTableFormatException. Only cache explicit capability errors.
+            let lower = message.to_ascii_lowercase();
+            let managed_only = error_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("UnsupportedTableFormatException")
+                    || t.eq_ignore_ascii_case("NotImplementedException")
+            }) && (lower.contains("only managed delta tables")
+                || lower.contains("external table updates are not implemented"));
+            let requires_managed_commit_action = error_type
+                .is_some_and(|t| t.eq_ignore_ascii_case("InvalidParameterValueException"))
+                && lower.contains("add-commit")
+                && lower.contains("set-latest-backfilled-version")
+                && lower.contains("required");
+            let unknown_snapshot_version_action = error_type
+                .is_some_and(|t| t.eq_ignore_ascii_case("BadRequestException"))
+                && lower.contains("could not resolve type id")
+                && lower.contains("update-metadata-snapshot-version");
+            managed_only || requires_managed_commit_action || unknown_snapshot_version_action
+        }
+        Some(reqwest::StatusCode::FORBIDDEN) => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("can only be changed from a cluster or warehouse")
+        }
+        _ => false,
+    }
+}
+
+/// Compare managed changes to the base log and external changes to the catalog snapshot.
 fn delta_metadata_updates(
     base: &DeltaMetadataInfo,
     metadata: &DeltaMetadataInfo,
+    catalog: Option<&delta_gen::DeltaLoadTableMetadata>,
+    prior_properties: Option<&BTreeMap<String, String>>,
     updates: &mut Vec<delta_gen::DeltaTableUpdate>,
 ) -> CatalogResult<()> {
-    let base_schema = DeltaStructSchema::parse(&base.schema_string)?;
     let new_schema = DeltaStructSchema::parse(&metadata.schema_string)?;
-    if base_schema != new_schema {
+    let schema_changed = match catalog.and_then(|c| c.columns.as_ref()) {
+        Some(columns) => columns["fields"] != new_schema.to_delta_wire_json()["fields"],
+        None => DeltaStructSchema::parse(&base.schema_string)? != new_schema,
+    };
+    if schema_changed {
         updates.push(delta_gen::DeltaTableUpdate::SetColumns {
             columns: Box::new(new_schema.to_delta_wire_json()),
         });
     }
-    if base.partition_columns != metadata.partition_columns {
+    let partitions = catalog
+        .and_then(|c| c.partition_columns.as_ref())
+        .unwrap_or(&base.partition_columns);
+    if partitions != &metadata.partition_columns {
         updates.push(delta_gen::DeltaTableUpdate::SetPartitionColumns {
             partition_columns: metadata.partition_columns.clone(),
         });
     }
-    if base.description != metadata.description {
+    // Some v1 servers omit the table comment from loadTable.
+    if base.description != metadata.description
+        || catalog.is_some_and(|c| {
+            c.comment.as_deref().unwrap_or_default()
+                != metadata.description.as_deref().unwrap_or_default()
+        })
+    {
         updates.push(delta_gen::DeltaTableUpdate::SetTableComment {
             comment: metadata.description.clone().unwrap_or_default(),
         });
@@ -672,7 +1221,28 @@ fn delta_metadata_updates(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<HashMap<_, _>>()
     };
-    let base_properties = properties(base);
+    let base_properties = if let Some(stored) = catalog.and_then(|c| c.properties.as_ref()) {
+        stored
+            .iter()
+            .filter_map(|(key, value)| {
+                let value = value.as_str()?;
+                // A missing key can be catalog-only, regardless of its name.
+                // For an earlier UNSET, require evidence of the same key and
+                // value in Delta before removing it from the catalog.
+                let catalog_only = !base.configuration.contains_key(key)
+                    && prior_properties
+                        .and_then(|previous| previous.get(key))
+                        .map(String::as_str)
+                        != Some(value);
+                if is_delta_derived_property(key) || catalog_only {
+                    return None;
+                }
+                Some((key.clone(), value.to_string()))
+            })
+            .collect()
+    } else {
+        properties(base)
+    };
     let mut new_properties = properties(metadata);
     let mut removals = base_properties
         .keys()
@@ -801,6 +1371,74 @@ fn delta_domain_metadata_updates(
         updates.push(delta_gen::DeltaTableUpdate::RemoveDomainMetadata { domains: removals });
     }
     Ok(())
+}
+
+/// Compares two snapshot definitions for DDL-visible equivalence, ignoring
+/// high-water-mark-only changes in active `delta.rowTracking` domain metadata
+/// while retaining checks for domain presence and removal.
+fn same_published_definition(published: &DeltaCommitActions, current: &DeltaCommitActions) -> bool {
+    published.metadata == current.metadata
+        && published.base_metadata == current.base_metadata
+        && published.protocol == current.protocol
+        && published.base_protocol == current.base_protocol
+        && published.domain_metadata == current.domain_metadata
+        && same_base_domain_metadata(
+            &published.base_domain_metadata,
+            &current.base_domain_metadata,
+        )
+}
+
+fn same_base_domain_metadata(
+    left: &[DeltaDomainMetadataInfo],
+    right: &[DeltaDomainMetadataInfo],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left_sorted: Vec<_> = left.iter().collect();
+    let mut right_sorted: Vec<_> = right.iter().collect();
+    left_sorted.sort_by(|a, b| a.domain.cmp(&b.domain));
+    right_sorted.sort_by(|a, b| a.domain.cmp(&b.domain));
+    left_sorted.into_iter().zip(right_sorted).all(|(a, b)| {
+        if a.domain != b.domain {
+            return false;
+        }
+        if a.domain == "delta.rowTracking" {
+            same_row_tracking_domain(a, b)
+        } else {
+            a == b
+        }
+    })
+}
+
+fn same_row_tracking_domain(
+    left: &DeltaDomainMetadataInfo,
+    right: &DeltaDomainMetadataInfo,
+) -> bool {
+    if left.removed != right.removed {
+        return false;
+    }
+    if left.removed {
+        return true;
+    }
+    if row_tracking_domain_configuration(left).is_err()
+        || row_tracking_domain_configuration(right).is_err()
+    {
+        return left.configuration == right.configuration;
+    }
+    let (Ok(mut left_json), Ok(mut right_json)) = (
+        serde_json::from_str::<serde_json::Value>(&left.configuration),
+        serde_json::from_str::<serde_json::Value>(&right.configuration),
+    ) else {
+        return left.configuration == right.configuration;
+    };
+    if let Some(obj) = left_json.as_object_mut() {
+        obj.remove("rowIdHighWaterMark");
+    }
+    if let Some(obj) = right_json.as_object_mut() {
+        obj.remove("rowIdHighWaterMark");
+    }
+    left_json == right_json
 }
 
 /// Whether the catalog derives the table property from the protocol, the domain metadata,

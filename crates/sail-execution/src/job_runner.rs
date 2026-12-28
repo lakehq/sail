@@ -261,14 +261,6 @@ mod tests {
         open: Arc<AtomicUsize>,
     }
 
-    struct Open(Arc<AtomicUsize>);
-
-    impl Drop for Open {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
     impl PartitionStream for Pending {
         fn schema(&self) -> &SchemaRef {
             &self.schema
@@ -276,7 +268,9 @@ mod tests {
 
         fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
             self.open.fetch_add(1, Ordering::SeqCst);
-            let open = Open(Arc::clone(&self.open));
+            let open = std::mem::DropGuard::new(Arc::clone(&self.open), |open| {
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
             let stream = futures::stream::pending::<Result<RecordBatch>>().map(move |batch| {
                 let _ = &open;
                 batch

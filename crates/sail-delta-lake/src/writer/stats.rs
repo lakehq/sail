@@ -105,9 +105,31 @@ impl FloatStatBounds {
     }
 }
 
+pub(crate) const DEFAULT_STRING_PREFIX_LENGTH: usize = 32;
+
+pub(crate) fn string_prefix_length(
+    properties: &crate::spec::TableProperties,
+    session_default: Option<&str>,
+) -> datafusion_common::Result<usize> {
+    if let Some(length) = properties.data_skipping_string_prefix_length {
+        return Ok(length);
+    }
+    let Some(value) = session_default else {
+        return Ok(DEFAULT_STRING_PREFIX_LENGTH);
+    };
+    let length = value.parse::<i32>().map_err(|_| {
+        datafusion_common::DataFusionError::Plan(format!(
+            "Invalid {}: {value}",
+            crate::options::STRING_PREFIX_LENGTH
+        ))
+    })?;
+    Ok(length.max(0) as usize)
+}
+
 /// Column selection rules for collecting per-file Delta statistics.
 pub(crate) struct StatsSelection<'a> {
     pub num_indexed_cols: DataSkippingNumIndexedCols,
+    pub string_prefix_length: usize,
     pub stats_columns: &'a Option<Vec<ColumnName>>,
     pub selected_stats_columns: Option<&'a [SelectedStatsColumn]>,
     pub stats_excluded_columns: &'a HashSet<String>,
@@ -271,6 +293,7 @@ fn stats_from_metadata(
                 stats.min = Some(fb_min);
                 stats.max = Some(fb_max);
             }
+            stats.truncate_strings(selection.string_prefix_length);
             apply_min_max_for_column(
                 stats,
                 column_descr.clone(),
@@ -893,7 +916,49 @@ struct AggregatedStats {
     pub has_unindexed_non_null: bool,
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L920-L987
+fn truncate_string_max(value: &mut String, length: usize) -> bool {
+    if value.is_empty() || value.len() <= length {
+        return true;
+    }
+    if length == 0 {
+        return false;
+    }
+    // Delta's maximum uses JVM String offsets. Never split a surrogate pair,
+    // and extend past U+10FFFF only while the prefix stays within twice the limit.
+    let mut units = 0;
+    for (offset, c) in value.char_indices() {
+        if units >= length && c != char::MAX {
+            value.truncate(offset);
+            value.push(if c < '\x7f' { '\x7f' } else { char::MAX });
+            return true;
+        }
+        units += c.len_utf16();
+        if units > length.saturating_mul(2) {
+            return false;
+        }
+    }
+    true
+}
+// SPDX-SnippetEnd
+
 impl AggregatedStats {
+    fn truncate_strings(&mut self, length: usize) {
+        // Delta's minimum uses Spark substring, which counts Unicode code points.
+        if let Some(StatsScalar::String(value)) = &mut self.min
+            && let Some((offset, _)) = value.char_indices().nth(length)
+        {
+            value.truncate(offset);
+        }
+        if let Some(StatsScalar::String(value)) = &mut self.max
+            && !truncate_string_max(value, length)
+        {
+            self.max = None;
+        }
+    }
+
     fn from_parquet(
         stats: &Statistics,
         logical_type: Option<&LogicalType>,

@@ -20,6 +20,7 @@ sail-data-source = { path = "../sail-data-source" }
 sail-function = { path = "../sail-function" }
 sail-logical-plan = { path = "../sail-logical-plan" }
 sail-physical-plan = { path = "../sail-physical-plan" }
+sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
 # DataFusion dependencies
 datafusion = { workspace = true }
@@ -45,6 +46,7 @@ futures = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
+rand = { workspace = true }
 parquet = { workspace = true }
 bytes = { workspace = true }
 indexmap = { workspace = true }

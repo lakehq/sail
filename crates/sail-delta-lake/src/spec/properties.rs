@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
 
+use parquet::file::properties::WriterVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::domain_metadata::{
@@ -39,10 +40,10 @@ impl DataSkippingNumIndexedCols {
     }
 }
 
-impl TryFrom<&str> for DataSkippingNumIndexedCols {
-    type Error = DeltaTableError;
+impl FromStr for DataSkippingNumIndexedCols {
+    type Err = DeltaTableError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let num: i64 = value.parse().map_err(|_| {
             DeltaTableError::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
         })?;
@@ -129,6 +130,8 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub randomize_file_prefixes: Option<bool>,
+    pub random_prefix_length: Option<u32>,
     pub write_partition_columns_to_parquet: Option<bool>,
     pub enable_materialize_partition_columns_feature: Option<bool>,
     pub enable_row_tracking: Option<bool>,
@@ -140,6 +143,8 @@ pub struct TableProperties {
     pub column_mapping_mode: Option<ColumnMappingMode>,
     pub data_skipping_num_indexed_cols: Option<DataSkippingNumIndexedCols>,
     pub data_skipping_stats_columns: Option<Vec<ColumnName>>,
+    pub data_skipping_string_prefix_length: Option<usize>,
+    pub parquet_format_version: Option<WriterVersion>,
     pub deleted_file_retention_duration: Option<Duration>,
     pub set_transaction_retention_duration: Option<Duration>,
     pub isolation_level: Option<IsolationLevel>,
@@ -215,6 +220,19 @@ impl TableProperties {
         self.enable_variant_shredding.unwrap_or(false)
     }
 
+    // Column mapping forces random directories for data and change files only.
+    pub(crate) fn data_file_prefix_length(&self, mode: ColumnMappingMode) -> u32 {
+        if mode != ColumnMappingMode::None || self.randomize_file_prefixes == Some(true) {
+            self.random_prefix_length.unwrap_or(2)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn deletion_vector_prefix_length(&self) -> u32 {
+        self.data_file_prefix_length(ColumnMappingMode::None)
+    }
+
     pub fn enable_row_tracking(&self) -> bool {
         self.enable_row_tracking.unwrap_or(false)
     }
@@ -264,6 +282,9 @@ impl TableProperties {
         self.isolation_level.unwrap_or_default()
     }
 }
+
+pub(crate) const CHECKPOINT_PROTECTION_VERSION: &str =
+    "delta.requireCheckpointProtectionBeforeVersion";
 
 fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
     s.as_bytes()
@@ -341,14 +362,6 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
         };
         let value = canonicalize_and_validate_table_property_value(&key, value)?;
         canonicalized.insert(key, value);
-    }
-    if canonicalized
-        .get("delta.randomizeFilePrefixes")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    {
-        return Err(DeltaTableError::generic(
-            "delta.randomizeFilePrefixes=true is not supported by the Delta writer",
-        ));
     }
     Ok(canonicalized)
 }
@@ -438,6 +451,8 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         | "column_mapping_mode"
         | "columnmappingmode"
         | "column_mapping" => Some("delta.columnMapping.mode"),
+        "delta.parquet.format.version" => Some("delta.parquet.format.version"),
+        "delta.dataskippingstringprefixlength" => Some("delta.dataSkippingStringPrefixLength"),
         "delta.dataskippingnumindexedcols"
         | "data_skipping_num_indexed_cols"
         | "dataskippingnumindexedcols" => Some("delta.dataSkippingNumIndexedCols"),
@@ -450,6 +465,9 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         | "deletedfileretentionduration" => Some("delta.deletedFileRetentionDuration"),
         "delta.isolationlevel" | "isolation_level" | "isolationlevel" => {
             Some("delta.isolationLevel")
+        }
+        "delta.dropfeaturetruncatehistory.retentionduration" => {
+            Some("delta.dropFeatureTruncateHistory.retentionDuration")
         }
         "delta.logretentionduration" | "log_retention_duration" | "logretentionduration" => {
             Some("delta.logRetentionDuration")
@@ -523,22 +541,27 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                 "invalid boolean value for {key}: {value}"
             ))),
         },
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
         // Java's String.split drops trailing empty fields. Preserve the original property value.
-        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L859-L870
         "delta.universalFormat.enabledFormats" => match value.trim_end_matches(',') {
             "" | "hudi" | "iceberg" | "hudi,iceberg" | "iceberg,hudi" => Ok(()),
             _ => Err(DeltaTableError::generic(format!(
                 "{key} Must be a comma-separated list of formats from the list: {{hudi,iceberg}}."
             ))),
         },
+        // SPDX-SnippetEnd
         // Delta Spark parses these settings as signed 32-bit integers, including
         // during post-commit checkpointing. Keep snapshot parsing permissive for
         // existing tables, but do not publish values that Spark cannot consume.
-        "delta.checkpointInterval" | "delta.dataSkippingNumIndexedCols" => {
-            let minimum = if key == "delta.checkpointInterval" {
-                1
-            } else {
-                -1
+        "delta.checkpointInterval"
+        | "delta.dataSkippingNumIndexedCols"
+        | "delta.dataSkippingStringPrefixLength" => {
+            let minimum = match key {
+                "delta.checkpointInterval" => 1,
+                "delta.dataSkippingNumIndexedCols" => -1,
+                _ => 0,
             };
             if value.parse::<i32>().is_ok_and(|n| n >= minimum) {
                 Ok(())
@@ -571,14 +594,13 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                     ))
                 })
         }
-        "delta.randomPrefixLength" => value
-            .parse::<i32>()
-            .ok()
-            .filter(|length| *length > 0)
-            .map(|_| ())
-            .ok_or_else(|| {
-                DeltaTableError::generic("delta.randomPrefixLength needs to be greater than 0")
-            }),
+        "delta.randomPrefixLength" => {
+            parse_random_prefix_length(value)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    DeltaTableError::generic("delta.randomPrefixLength needs to be greater than 0")
+                })
+        }
         "delta.checkpointPolicy" => CheckpointPolicy::from_str(value).map(|_| ()),
         "delta.inCommitTimestampEnablementVersion" => {
             parse_non_negative_i64(value).map(|_| ()).ok_or_else(|| {
@@ -592,9 +614,11 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
                 DeltaTableError::generic(format!("invalid value for {key}: expected integer"))
             })
         }
+        "delta.parquet.format.version" => parquet_format_version(value).map(|_| ()),
         "delta.columnMapping.mode" => ColumnMappingMode::try_from(value).map(|_| ()),
         "delta.dataSkippingStatsColumns" => ColumnName::parse_column_name_list(value).map(|_| ()),
         "delta.deletedFileRetentionDuration"
+        | "delta.dropFeatureTruncateHistory.retentionDuration"
         | "delta.logRetentionDuration"
         | "delta.setTransactionRetentionDuration" => {
             parse_interval(value).map(|_| ()).ok_or_else(|| {
@@ -634,6 +658,10 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        "delta.randomizeFilePrefixes" => props.randomize_file_prefixes = Some(parse_bool(value)?),
+        "delta.randomPrefixLength" => {
+            props.random_prefix_length = Some(parse_random_prefix_length(value)?)
+        }
         "delta.writePartitionColumnsToParquet" => {
             props.write_partition_columns_to_parquet = Some(parse_bool(value)?)
         }
@@ -657,8 +685,15 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         "delta.columnMapping.mode" => {
             props.column_mapping_mode = ColumnMappingMode::try_from(value).ok()
         }
+        "delta.parquet.format.version" => {
+            props.parquet_format_version = Some(parquet_format_version(value).ok()?)
+        }
+        "delta.dataSkippingStringPrefixLength" => {
+            props.data_skipping_string_prefix_length =
+                Some(usize::try_from(value.parse::<i32>().ok()?).ok()?)
+        }
         "delta.dataSkippingNumIndexedCols" => {
-            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(value).ok()
+            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::from_str(value).ok()
         }
         "delta.dataSkippingStatsColumns" => {
             props.data_skipping_stats_columns = ColumnName::parse_column_name_list(value).ok()
@@ -709,6 +744,14 @@ fn parse_bool(s: &str) -> Option<bool> {
 }
 // SPDX-SnippetEnd
 
+fn parse_random_prefix_length(value: &str) -> Option<u32> {
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|length| *length > 0)
+        .map(|length| length as u32)
+}
+
 fn parse_i64(s: &str) -> Option<i64> {
     s.parse().ok()
 }
@@ -721,7 +764,7 @@ fn parse_non_negative_i64(s: &str) -> Option<i64> {
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-kernel-rs/blob/f105333a003232d7284f1a8f06cca3b6d6b232a9/kernel/src/table_properties/deserialize.rs#L142-L146
-fn parse_interval(s: &str) -> Option<Duration> {
+pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
     let lower = s.trim().to_ascii_lowercase();
     let mut parts = lower.split_whitespace().peekable();
     if parts.peek() == Some(&"interval") {
@@ -767,6 +810,58 @@ fn parse_interval(s: &str) -> Option<Duration> {
 }
 // SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/java/org/apache/spark/sql/delta/util/ParquetFormatVersion.java#L51-L75
+fn parquet_format_version(value: &str) -> DeltaResult<WriterVersion> {
+    let invalid = || {
+        DeltaTableError::generic(format!(
+            "invalid delta.parquet.format.version: {value}; expected a three-part version >= 1.0.0"
+        ))
+    };
+    let mut parts = value.splitn(3, '.');
+    let number = |part: &str| {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        part.parse::<i32>().map_err(|_| invalid())
+    };
+    let major = number(parts.next().ok_or_else(invalid)?)?;
+    let minor = number(parts.next().ok_or_else(invalid)?)?;
+    let rest = parts.next().ok_or_else(invalid)?;
+    let (patch, suffix) = rest.split_at(
+        rest.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len()),
+    );
+    // Parquet's build metadata matches Java regex .* and has no version precedence.
+    let suffix = if let Some((suffix, build)) = suffix.split_once('+') {
+        if build.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return Err(invalid());
+        }
+        suffix
+    } else {
+        suffix
+    };
+    // parquet-java parses every numeric prerelease identifier as a signed Int,
+    // even when the major/minor/patch alone determine the writer version.
+    if let Some((_, prerelease)) = suffix.split_once('-') {
+        for id in prerelease.split('.') {
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                id.parse::<i32>().map_err(|_| invalid())?;
+            }
+        }
+    }
+    let version = (major, minor, number(patch)?, suffix.is_empty());
+    if version >= (2, 12, 0, true) {
+        Ok(WriterVersion::PARQUET_2_0)
+    } else if version >= (1, 0, 0, true) {
+        Ok(WriterVersion::PARQUET_1_0)
+    } else {
+        Err(invalid())
+    }
+}
+// SPDX-SnippetEnd
+
 /// Resolve the effective `DataSkippingNumIndexedCols` for a given table configuration.
 pub fn resolve_data_skipping_num_indexed_cols(
     props: &TableProperties,
@@ -779,6 +874,33 @@ pub fn resolve_data_skipping_num_indexed_cols(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parquet_prerelease_identifiers_follow_java_integer_limits() -> DeltaResult<()> {
+        for invalid in [
+            "2.12.0-2147483648",
+            "2.12.1-rc.2147483648+build",
+            "2.12.0rc-1.2147483648",
+            "2.12.0+build\n",
+        ] {
+            assert!(parquet_format_version(invalid).is_err(), "{invalid:?}");
+        }
+        for prerelease in [
+            "2.12.0-2147483647",
+            "2.12.0-a2147483648",
+            "2.12.0-1+build.2147483648",
+        ] {
+            assert_eq!(
+                parquet_format_version(prerelease)?,
+                WriterVersion::PARQUET_1_0
+            );
+        }
+        assert_eq!(
+            parquet_format_version("2.12.0+build-2147483648")?,
+            WriterVersion::PARQUET_2_0
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_checkpoint_interval_default_is_ten() {
@@ -865,7 +987,9 @@ mod tests {
         Ok(())
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/UniversalFormatSuiteBase.scala#L545-L560
     #[test]
     fn uniform_formats_are_distinct_case_sensitive_names() -> DeltaResult<()> {
         let key = "delta.universalFormat.enabledFormats";
@@ -907,6 +1031,7 @@ mod tests {
         }
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     #[test]
     fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {

@@ -22,6 +22,7 @@ use url::Url;
 use super::bitmap::DeletionVectorBitmap;
 use super::resolve::{new_uuid_dv_path, resolve_dv_absolute_path};
 use crate::spec::{DeletionVectorDescriptor, DeltaError, DeltaResult, StorageType};
+use crate::writer::RandomPrefix;
 
 /// Version byte for the DV file format.
 const DV_FILE_FORMAT_VERSION: u8 = 1;
@@ -196,11 +197,16 @@ fn read_dv_entry(data: &[u8], size_in_bytes: i32) -> DeltaResult<DeletionVectorB
 pub struct DeletionVectorWriter {
     store: Arc<dyn ObjectStore>,
     table_root: Url,
+    random_prefix: RandomPrefix,
 }
 
 impl DeletionVectorWriter {
-    pub fn new(store: Arc<dyn ObjectStore>, table_root: Url) -> Self {
-        Self { store, table_root }
+    pub fn new(store: Arc<dyn ObjectStore>, table_root: Url, random_prefix_length: u32) -> Self {
+        Self {
+            store,
+            random_prefix: RandomPrefix::new(table_root.scheme(), random_prefix_length),
+            table_root,
+        }
     }
 
     /// Write a deletion vector bitmap to a new file and return the descriptor.
@@ -210,6 +216,7 @@ impl DeletionVectorWriter {
         &self,
         bitmap: &DeletionVectorBitmap,
     ) -> DeltaResult<DeletionVectorDescriptor> {
+        let prefix = self.random_prefix.generate()?;
         let bitmap_data = bitmap.serialize()?;
         let size_in_bytes = bitmap_data.len() as i32;
 
@@ -224,7 +231,7 @@ impl DeletionVectorWriter {
         file_content.extend_from_slice(&bitmap_data);
         file_content.extend_from_slice(&checksum.to_be_bytes());
 
-        let (encoded_uuid, relative_path, _uuid) = new_uuid_dv_path()?;
+        let (encoded_uuid, relative_path) = new_uuid_dv_path(&prefix)?;
         // The relative_path is relative to the table root (e.g., "70/deletion_vector_<uuid>.bin").
         // We must prefix it with the table root path for the object store.
         let table_root_path = Path::from_url_path(self.table_root.path())?;
@@ -250,7 +257,7 @@ pub async fn write_deletion_vector(
     table_root: &Url,
     bitmap: &DeletionVectorBitmap,
 ) -> DeltaResult<DeletionVectorDescriptor> {
-    let writer = DeletionVectorWriter::new(store, table_root.clone());
+    let writer = DeletionVectorWriter::new(store, table_root.clone(), 0);
     writer.write(bitmap).await
 }
 
@@ -393,7 +400,7 @@ mod tests {
         let store = Arc::new(RangeStore::default());
         let root = Url::parse("memory:///table/").unwrap();
         let bitmap = DeletionVectorBitmap::from_row_indices([1, 5]);
-        let writer = DeletionVectorWriter::new(store.clone(), root.clone());
+        let writer = DeletionVectorWriter::new(store.clone(), root.clone(), 4);
         let descriptor = writer.write(&bitmap).await.unwrap();
         for size in [
             descriptor.size_in_bytes - 4,

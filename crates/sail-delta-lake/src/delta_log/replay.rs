@@ -275,6 +275,7 @@ pub(crate) async fn load_replayed_table_header(
         txns: Arc::new(state.txns),
         domain_metadata: Arc::new(state.domain_metadata),
         commit_timestamps: Arc::new(commit_timestamps),
+        version_checksum: None,
     }))
 }
 

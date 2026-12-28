@@ -669,8 +669,7 @@ Feature: Delta Lake Update
       Then data files in location count is 2
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         📄 part-<id>.<codec>.parquet
         """

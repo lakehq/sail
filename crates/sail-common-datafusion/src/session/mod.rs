@@ -3,6 +3,7 @@
 pub mod access_cleanup;
 pub mod activity;
 pub mod config;
+pub mod iceberg;
 pub mod job;
 pub mod multipart;
 pub mod parquet;

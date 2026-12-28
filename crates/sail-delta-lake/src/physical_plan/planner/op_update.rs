@@ -47,5 +47,5 @@ pub async fn build_update_plan_mor(
     let changed_rows: Arc<dyn ExecutionPlan> =
         Arc::new(FilterExec::try_new(update_predicate, expanded)?);
 
-    assemble_row_level_mor_plan(ctx, info, changed_rows).await
+    assemble_row_level_mor_plan(ctx, info, changed_rows, true).await
 }

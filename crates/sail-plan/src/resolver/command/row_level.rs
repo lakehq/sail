@@ -88,6 +88,16 @@ impl PlanResolver<'_> {
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<RowLevelTarget> {
+        self.resolve_lakehouse_target(table, LakehouseOperation::Write, state)
+            .await
+    }
+
+    pub(super) async fn resolve_lakehouse_target(
+        &self,
+        table: &spec::ObjectName,
+        operation: LakehouseOperation,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<RowLevelTarget> {
         if let [format, path] = table.parts() {
             let format = format.as_ref().to_ascii_lowercase();
             let registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -202,7 +212,7 @@ impl PlanResolver<'_> {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
                 let lakehouse_table = self
-                    .begin_resolved_table_access(resolved, LakehouseOperation::Write)
+                    .begin_resolved_table_access(resolved, operation)
                     .await?;
                 let (effective_properties, effective_partition_by) = if normalized_format == "delta"
                     && matches!(

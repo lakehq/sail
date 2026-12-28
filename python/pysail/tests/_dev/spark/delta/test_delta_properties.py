@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import re
 
+import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 
@@ -31,7 +34,9 @@ def lifecycle_table(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L105-L223
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L105-L223
 @pytest.mark.parametrize("mixed_case", [False, True], ids=["canonical", "mixed-case"])
 def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, lifecycle_table, mixed_case):
     name, path = lifecycle_table
@@ -72,7 +77,12 @@ def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, 
     assert spark.table(name).orderBy("id").collect() == [Row(id=value) for value in range(1, 8)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L135-L223
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L135-L223
 @pytest.mark.parametrize(
     ("key", "value", "error"),
     [
@@ -80,6 +90,7 @@ def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, 
         ("delta.writePartitionColumnsToParquet", "1", "(?i)invalid boolean"),
         ("delta.enableMaterializePartitionColumnsFeature", "yes", "(?i)invalid boolean"),
         ("delta.key", "value", r"(?i)(unknown.*config|config.*unknown)"),
+        ("delta.randomizeFilePrefixes", "yes", "(?i)invalid boolean"),
         ("delta.randomPrefixLength", "-1", r"(?i)randomPrefixLength.*(greater|positive|invalid|integer)"),
         ("delta.randomPrefixLength", "value", r"(?i)randomPrefixLength.*(greater|positive|invalid|integer)"),
     ],
@@ -96,6 +107,9 @@ def test_property_validation_is_atomic(spark, lifecycle_table, key, value, error
             f"ALTER TABLE {name} SET TBLPROPERTIES ('custom.valid' = 'must-not-persist', '{key}' = '{value}')"
         ).collect()
     _assert_unchanged(spark, name, path, before, rows, schema)
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("sql_view", [False, True], ids=["dataframe-view", "sql-view"])
@@ -115,7 +129,9 @@ def test_property_update_rejects_temporary_view_without_mutation(spark, lifecycl
         spark.catalog.dropTempView(view)
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1182-L1239
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1182-L1239
 def test_protocol_upgrade_and_downgrade_preserve_rows(spark, lifecycle_table):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
@@ -134,7 +150,12 @@ def test_protocol_upgrade_and_downgrade_preserve_rows(spark, lifecycle_table):
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1212-L1239
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1212-L1239
 def test_feature_support_upgrades_reader_writer_dependencies(spark, lifecycle_table):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
@@ -155,7 +176,10 @@ def test_feature_support_upgrades_reader_writer_dependencies(spark, lifecycle_ta
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-@pytest.mark.parametrize("feature", ["abc", "checkpointProtection"])
+# SPDX-SnippetEnd
+
+
+@pytest.mark.parametrize("feature", ["abc", "unknownFeature"])
 def test_unsupported_feature_preserves_protocol_and_files(spark, lifecycle_table, feature):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
@@ -179,7 +203,9 @@ def property_table(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L186-L243
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L186-L243
 def test_reserved_property_configuration_is_live_and_restored(spark, property_table):
     name, path = property_table
     setting = "spark.databricks.delta.allowArbitraryProperties.enabled"
@@ -213,7 +239,12 @@ def test_reserved_property_configuration_is_live_and_restored(spark, property_ta
     assert "checkpoint_interval" not in _effective(path, "metaData")["configuration"]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaConfigSuite.scala#L36-L77
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaConfigSuite.scala#L36-L77
 @pytest.mark.parametrize(
     "interval",
     ["5 MINUTES", "inTERval 5 minutes", "-1 day 86400001 milliseconds", "1 day -1 microseconds"],
@@ -226,6 +257,9 @@ def test_retention_calendar_interval_forms(spark, property_table, interval):
     assert _effective(path, "metaData")["configuration"]["delta.logRetentionDuration"] == interval
     spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize(
@@ -257,18 +291,12 @@ def test_invalid_properties_remain_atomic_with_arbitrary_properties_enabled(spar
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-def test_random_prefix_length_does_not_enable_unsupported_layout(spark, property_table):
+def test_random_prefix_length_alone_does_not_enable_randomization(spark, property_table):
     name, path = property_table
     spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.randomPrefixLength'='5')").collect()
     assert _effective(path, "metaData")["configuration"]["delta.randomPrefixLength"] == "5"
-    before = _tree(path)
-    with (
-        _settings(spark, **{"spark.databricks.delta.allowArbitraryProperties.enabled": "true"}),
-        pytest.raises(Exception, match=r"randomizeFilePrefixes.*not supported"),
-    ):
-        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.randomizeFilePrefixes'='true')").collect()
-    assert _tree(path) == before
     spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
+    assert all("/" not in file.path for file in _active_files(path))
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
@@ -363,7 +391,9 @@ def test_create_property_aliases_preserve_storage_behavior(spark, tmp_path, ctas
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L252-L256
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L252-L256
 @pytest.mark.parametrize("deletion_vectors", [False, True], ids=["explicit-invalid-pair", "invalid-writer-only"])
 def test_invalid_protocol_request_rejected_before_merge(spark, property_table, deletion_vectors):
     name, path = property_table
@@ -388,7 +418,12 @@ def test_invalid_protocol_request_rejected_before_merge(spark, property_table, d
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L351-L384
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L351-L384
 @pytest.mark.parametrize("entry", ["create", "ctas", "write", "alter"])
 @pytest.mark.parametrize(
     ("log", "deleted", "enabled", "valid"),
@@ -450,6 +485,9 @@ def test_retention_compatibility(spark, tmp_path, entry, log, deleted, enabled, 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
+# SPDX-SnippetEnd
+
+
 def test_retention_partial_alter_uses_defaults_and_restores_check(spark, property_table):
     name, path = property_table
     setting = "spark.databricks.delta.vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility"
@@ -472,7 +510,9 @@ def test_retention_partial_alter_uses_defaults_and_restores_check(spark, propert
         assert _effective(path, "metaData")["configuration"]["delta.logRetentionDuration"] == "2 days"
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingUpdateSuite.scala#L90-L110
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingUpdateSuite.scala#L90-L110
 @pytest.mark.xfail(strict=True, reason="Delta row tracking is not supported")
 def test_row_tracking_preserves_row_ids_across_append_and_update(spark, tmp_path):
     name = "row_tracking_properties"
@@ -499,8 +539,12 @@ def test_row_tracking_preserves_row_ids_across_append_and_update(spark, tmp_path
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L225-L418
-@pytest.mark.xfail(strict=True, reason="Delta random file prefixes are not supported")
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L225-L418
 @pytest.mark.parametrize("partitioned", [False, True])
 def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partitioned):
     name = "random_prefix_properties"
@@ -512,13 +556,15 @@ def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partition
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1, 'x')").collect()  # noqa: S608
         initial = {file.path for file in _active_files(path)}
+        assert initial
+        assert all(file.startswith("part=x/") if partitioned else "/" not in file for file in initial)
         spark.sql(
             f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.randomizeFilePrefixes'='true', 'delta.randomPrefixLength'='5')"
         ).collect()
         spark.sql(f"INSERT INTO {name} VALUES (2, 'y')").collect()  # noqa: S608
         randomized = {file.path for file in _active_files(path)} - initial
         assert randomized
-        assert all(re.fullmatch(r"[A-Za-z0-9]{5}/.*\.parquet", file) for file in randomized)
+        assert all(re.fullmatch(r"[A-Za-z0-9]{5}/part-[^/]+\.parquet", file) for file in randomized)
         configuration = _effective(path, "metaData")["configuration"]
         assert configuration["delta.randomizeFilePrefixes"] == "true"
         assert configuration["delta.randomPrefixLength"] == "5"
@@ -527,7 +573,10 @@ def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partition
         restored = {file.path for file in _active_files(path)} - initial - randomized
         assert restored
         assert all(file.startswith("part=z/") if partitioned else "/" not in file for file in restored)
-        assert "delta.randomizeFilePrefixes" not in _effective(path, "metaData")["configuration"]
+        configuration = _effective(path, "metaData")["configuration"]
+        assert "delta.randomizeFilePrefixes" not in configuration
+        assert configuration["delta.randomPrefixLength"] == "5"
+        assert {file.path for file in _active_files(path)} == initial | randomized | restored
         assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [
             Row(id=1, part="x"),
             Row(id=2, part="y"),
@@ -535,6 +584,115 @@ def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partition
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# SPDX-SnippetEnd
+
+
+def test_oversized_random_prefix_rejected_only_when_used(spark, lifecycle_table):
+    name, path = lifecycle_table
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.randomPrefixLength'='32768')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
+    spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.randomizeFilePrefixes'='true')").collect()
+    before = _tree(path)
+    with pytest.raises(Exception, match=r"(?i)randomPrefixLength"):
+        spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
+    assert _tree(path) == before
+    spark.sql(f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.randomPrefixLength')").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (3)").collect()  # noqa: S608
+    assert spark.table(name).orderBy("id").collect() == [(1,), (3,)]
+
+
+def test_random_prefix_per_file_within_one_partition(spark, tmp_path):
+    path = tmp_path / "rollover"
+    (
+        spark.range(8, numPartitions=1)
+        .write.format("delta")
+        .option("delta.randomizeFilePrefixes", True)
+        .option("delta.randomPrefixLength", 12)
+        .option("targetFileSize", 1)
+        .option("writeBatchSize", 1)
+        .save(str(path))
+    )
+    files = _active_files(path)
+    expected = [(i,) for i in range(8)]
+    assert len(files) == len(expected)
+    assert all(re.fullmatch(r"[a-zA-Z0-9]{12}/part-[^/]+\.parquet", add.path) for add in files)
+    # Individual prefixes may collide, but rollovers should not reuse one writer directory.
+    assert len({add.path.split("/")[0] for add in files}) > 1
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == expected
+
+
+@pytest.mark.parametrize("mapping", ["none", "name", "id"])
+def test_random_prefixes_for_data_and_deletion_vectors(spark, tmp_path, mapping):
+    path = tmp_path / "prefixes"
+    # Column mapping forces random data directories even when the property is false.
+    enabled = mapping == "none"
+    (
+        spark.range(4, numPartitions=1)
+        .write.format("delta")
+        .option("delta.randomizeFilePrefixes", enabled)
+        .option("delta.randomPrefixLength", "6")
+        .option("delta.columnMapping.mode", mapping)
+        .option("delta.enableDeletionVectors", "true")
+        .save(str(path))
+    )
+    (original,) = _active_files(path)
+    assert re.fullmatch(r"[a-zA-Z0-9]{6}/part-[^/]+\.parquet", original.path)
+    spark.sql(f"DELETE FROM delta.`{path}` WHERE id = 2").collect()  # noqa: S608
+    (current,) = _active_files(path)
+    assert current.path == original.path
+    descriptor = current.deletionVector
+    assert descriptor["storageType"] == "u"
+    prefix = descriptor["pathOrInlineDv"][:-20]
+    if enabled:
+        assert re.fullmatch(r"[a-zA-Z0-9]{6}", prefix)
+    else:
+        assert prefix == ""
+    (vector,) = path.rglob("deletion_vector_*.bin")
+    assert vector.parent == path / prefix
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(0,), (1,), (3,)]
+
+
+@pytest.mark.integration
+@pytest.mark.spark(version=">=4.1", reason="Delta Spark 4.1 added delta.randomizeFilePrefixes support")
+@pytest.mark.parametrize("spark_first", [True, False], ids=["spark-creates", "sail-creates"])
+def test_random_file_prefixes_alternating_writes(spark, delta_jvm_spark, tmp_path, spark_first):
+    path = tmp_path / "random_prefix_interop"
+    target = f"delta.`{path}`"
+    creator, appender = (delta_jvm_spark, spark) if spark_first else (spark, delta_jvm_spark)
+
+    def query(engine, statement):
+        if engine is spark:
+            return engine.sql(statement).collect()
+        with classic_spark_mode():
+            return engine.sql(statement).collect()
+
+    query(
+        creator,
+        f"CREATE TABLE {target} (id INT, part STRING) USING delta PARTITIONED BY (part) "
+        "TBLPROPERTIES ('delta.randomizeFilePrefixes'='true')",
+    )
+    query(creator, f"INSERT INTO {target} VALUES (1, 'a/b')")  # noqa: S608
+    select = f"SELECT * FROM {target} ORDER BY id"  # noqa: S608
+    assert query(appender, select) == [(1, "a/b")]
+    query(appender, f"INSERT INTO {target} VALUES (2, NULL)")  # noqa: S608
+    assert query(creator, select) == [(1, "a/b"), (2, None)]
+    query(creator, f"INSERT INTO {target} VALUES (3, 'a/b')")  # noqa: S608
+    assert query(appender, select) == [(1, "a/b"), (2, None), (3, "a/b")]
+    rows = []
+    for add in _active_files(path):
+        assert re.fullmatch(r"[a-zA-Z0-9]{2}/part-[^/]+\.parquet", add.path)
+        file = path / add.path
+        assert file.stat().st_size == add.size
+        data = pq.ParquetFile(file).read()
+        assert data.column_names in (["id"], ["id", "part"])
+        for record in data.to_pylist():
+            part = add.partitionValues["part"]
+            if "part" in record:
+                assert record["part"] == part
+            rows.append((record["id"], part))
+    assert sorted(rows) == [(1, "a/b"), (2, None), (3, "a/b")]
 
 
 def test_save_as_table_overwrite_preserves_tblproperties_while_replace_resets(spark, tmp_path):

@@ -14,6 +14,7 @@ from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql import Row
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import is_jvm_spark
 from pysail.testing.spark.utils.sql import escape_sql_identifier
 
@@ -825,6 +826,44 @@ def test_csv_read_projected_columns(spark, tmp_path, compression, columns):
     assert spark.read.option("header", True).csv(str(path)).count() == len(expected)
 
 
+def test_csv_filter_pushdown_session_setting(spark, tmp_path):
+    path = tmp_path / "values.csv"
+    path.write_text("n,bad\ny,1\n", encoding="utf-8")
+    df = spark.read.schema("kind STRING, v STRING").csv(str(path))
+    key = "spark.sql.csv.filterPushdown.enabled"
+    previous = spark.conf.get(key)
+    try:
+        # With ANSI enabled the cast fails unless the scan rejects the first row.
+        predicate = "cast(v AS int) > 0 AND kind = 'y'"
+        spark.conf.set(key, "false")
+        with pytest.raises(Exception, match="bad"):
+            df.where(predicate).collect()
+        spark.conf.set(key, "true")
+        filtered = df.where(predicate)
+        assert filtered.collect() == [Row(kind="y", v="1")]
+        assert filtered.limit(1).collect() == [Row(kind="y", v="1")]
+    finally:
+        spark.conf.set(key, previous)
+
+
+def test_csv_selective_filter_stops_at_limit(tmp_path):
+    # A parallel local scan can satisfy the limit before reaching a malformed
+    # later batch. Cluster workers may read ahead independently of the driver.
+    path = tmp_path / "selective.csv"
+    path.write_text("X,1\n" + "A,2\n" * 200_000 + "B,3,extra\n", encoding="utf-8")
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "2"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        df = spark.read.schema("k STRING, v STRING").option("mode", "FAILFAST").csv(str(path))
+        filtered = df.where("k = 'X'")
+        assert filtered.limit(1).collect() == [Row(k="X", v="1")]
+        assert filtered.selectExpr("k", "v", "input_file_block_start() AS start").limit(1).collect() == [
+            Row(k="X", v="1", start=0)
+        ]
+
+
 def test_csv_read_ignores_comment_at_end_of_file(spark, tmp_path):
     # Spark drops comment lines wherever they are (CSVExprUtils.filterCommentAndEmpty),
     # including a comment at the end of the file without a trailing newline.
@@ -905,3 +944,32 @@ def test_csv_write_preserves_input_sort(spark, tmp_path, mode):
         assert values == sorted(values, reverse=True)
         count += len(values)
     assert count == size
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="JVM Spark caches InMemoryFileIndex metadata on temp views until an explicit REFRESH",
+)
+def test_single_file_temp_view_observes_updated_content(spark, tmp_path):
+    csv_file = tmp_path / "single.csv"
+    csv_file.write_text("", encoding="utf-8")
+    spark.read.schema("v STRING").csv(str(csv_file)).createOrReplaceTempView("v_single_csv")
+    assert spark.sql("SELECT v FROM v_single_csv").collect() == []
+
+    csv_file.write_text("hello\nworld\n", encoding="utf-8")
+    assert spark.sql("SELECT v FROM v_single_csv ORDER BY v").collect() == [Row(v="hello"), Row(v="world")]
+
+    pq_dir = tmp_path / "pq_src"
+    spark.range(5).coalesce(1).write.mode("overwrite").parquet(str(pq_dir))
+    pq_file = next(pq_dir.glob("*.parquet"))
+    target_pq = tmp_path / "single.parquet"
+    target_pq.write_bytes(pq_file.read_bytes())
+
+    spark.read.parquet(str(target_pq)).createOrReplaceTempView("v_single_pq")
+    assert spark.sql("SELECT count(*) FROM v_single_pq").collect() == [Row(count=5)]
+
+    spark.range(10).coalesce(1).write.mode("overwrite").parquet(str(pq_dir))
+    pq_file = next(pq_dir.glob("*.parquet"))
+    target_pq.write_bytes(pq_file.read_bytes())
+    assert spark.sql("SELECT count(*) FROM v_single_pq").collect() == [Row(count=10)]
+    assert [r[0] for r in spark.sql("SELECT id FROM v_single_pq ORDER BY id").collect()] == list(range(10))

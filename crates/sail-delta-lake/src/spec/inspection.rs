@@ -28,7 +28,9 @@ pub(crate) enum DeltaCommandType {
     Vacuum,
     Optimize,
     Reorg,
+    DropFeature,
     Restore,
+    Generate,
 }
 
 impl DeltaCommandType {
@@ -39,7 +41,9 @@ impl DeltaCommandType {
             Self::Vacuum,
             Self::Optimize,
             Self::Reorg,
+            Self::DropFeature,
             Self::Restore,
+            Self::Generate,
         ]
         .into_iter()
         .find(|kind| kind.name().eq_ignore_ascii_case(name))
@@ -52,7 +56,9 @@ impl DeltaCommandType {
             Self::Vacuum => "vacuum",
             Self::Optimize => "optimize",
             Self::Reorg => "reorg",
+            Self::DropFeature => "drop_feature",
             Self::Restore => "restore",
+            Self::Generate => "generate",
         }
     }
 }

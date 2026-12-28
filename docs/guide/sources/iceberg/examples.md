@@ -110,7 +110,7 @@ LOCATION 'file:///tmp/sail/iceberg_v3_users'
 TBLPROPERTIES ('format-version' = '3');
 ```
 
-To upgrade a filesystem-backed table, change the same property:
+To upgrade an existing table, change the same property:
 
 ```sql
 ALTER TABLE users SET TBLPROPERTIES ('format-version' = '3');
@@ -170,7 +170,17 @@ WHEN MATCHED THEN UPDATE SET name = source.name
 WHEN NOT MATCHED THEN INSERT (id, name) VALUES (source.id, source.name);
 ```
 
-Version 2 merge-on-read `UPDATE` and `MERGE` write Parquet position deletes and replacement rows. See the [DML support matrix](./features#dml-operations) for restrictions on version 2 merge-on-read row-level `DELETE`.
+Version 2 merge-on-read `DELETE`, `UPDATE`, and `MERGE` write Parquet position-delete files (with configurable `write.delete.granularity` / `delete-granularity` and `write.delete.target-file-size-bytes` / `target-delete-file-size-bytes`), and row-level concurrency isolation can be configured with `write.delete.isolation-level`, `write.update.isolation-level`, and `write.merge.isolation-level` (`serializable` by default, or `snapshot`).
+
+`MERGE WITH SCHEMA EVOLUTION` adds new top-level or nested struct columns and widens compatible types during a merge:
+
+```sql
+MERGE WITH SCHEMA EVOLUTION INTO users AS target
+USING (SELECT * FROM VALUES (1, 'Alice', 30), (4, 'Dave', 25) AS s(id, name, age)) AS source
+ON target.id = source.id
+WHEN MATCHED THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *;
+```
 
 For a version 3 table, set each DML operation to merge-on-read through its table property:
 
@@ -254,13 +264,47 @@ rows.show()
 
 The start must be a strict ancestor of the end. Equal IDs and unrelated branches raise an error. A range containing only deletes, overwrites, or compaction returns no rows. Appends remain visible even if a later snapshot in the range removed those rows. The result uses the current table schema.
 
+## Changelog Views
+
+Use `system.create_changelog_view` to inspect row-level inserts, deletes, and updates across a snapshot or timestamp range:
+
+```sql
+CALL system.create_changelog_view(
+  table => 'users',
+  changelog_view => 'users_updates',
+  options => map('start-snapshot-id', '<start_id>', 'end-snapshot-id', '<end_id>'),
+  compute_updates => true,
+  identifier_columns => array('id')
+);
+
+SELECT id, name, _change_type, _change_ordinal, _commit_snapshot_id
+FROM users_updates
+ORDER BY _change_ordinal, id;
+```
+
+## Hidden File Metadata Columns
+
+Select `_file`, `_pos`, and `_spec_id` on Parquet Iceberg tables to inspect each row's source file path, 0-based row position, and partition spec ID:
+
+```sql
+SELECT id, _file, _pos, _spec_id
+FROM users
+ORDER BY id;
+```
+
 ## Metadata and Maintenance
 
-Inspect snapshots and compact the SQL `users` table:
+Inspect snapshots, partitions, position deletes, historical metadata tables, and compact the SQL `users` table:
 
 ```sql
 SELECT snapshot_id, committed_at FROM users.snapshots;
 SELECT * FROM users.refs;
+SELECT partition.year, record_count, file_count, position_delete_file_count
+FROM metrics.partitions;
+SELECT file_path, pos, delete_file_path
+FROM iceberg_mor_users.position_deletes;
+SELECT file_path, record_count
+FROM users.data_files VERSION AS OF 'release_1';
 CALL system.ancestors_of(table => 'users');
 CALL system.rewrite_data_files(
   table => 'users',
@@ -325,5 +369,35 @@ A failed rewrite can leave uncommitted data files. Use `remove_orphan_files` aft
 ```sql
 CALL system.remove_orphan_files(table => 'users', dry_run => true);
 ```
+
+Reorder manifests by partition fields, compact position-delete files with partial progress, compute Puffin table and partition statistics, or stage rewritten metadata for table path relocation:
+
+```sql
+CALL system.rewrite_manifests(
+  table => 'events',
+  sort_by => array('event_time_day', 'id_bucket')
+);
+
+CALL system.rewrite_position_delete_files(
+  table => 'iceberg_mor_users',
+  options => map(
+    'rewrite-all', 'true',
+    'partial-progress.enabled', 'true',
+    'partial-progress.max-commits', '4'
+  )
+);
+
+CALL system.compute_table_stats(table => 'users');
+CALL system.compute_partition_stats(table => 'metrics');
+
+CALL system.rewrite_table_path(
+  table => 'users',
+  source_prefix => 'file:///tmp/sail/users',
+  target_prefix => 'file:///tmp/sail/users_copy',
+  staging_location => 'file:///tmp/sail/staging'
+);
+```
+
+After copying every `(source, target)` pair listed in `file_list_location` returned by `rewrite_table_path`, register the relocated table with `CALL system.register_table(...)`.
 
 See the [feature matrix](./features#catalogs-and-maintenance) for other maintenance procedures.

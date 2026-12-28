@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: Apache-2.0
+
 """Review release package artifacts and write a Markdown report."""
 
 import argparse

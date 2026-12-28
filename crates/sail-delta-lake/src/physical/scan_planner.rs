@@ -17,12 +17,11 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
-use sail_data_source::options::ResolveOptions;
 
 use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
 use crate::datasource::scan::{
     FileScanParams, TableStatsMode, build_file_scan_config, file_scan_projection_for_schema,
-    map_statistics_to_schema,
+    map_statistics_to_schema, projected_byte_size,
 };
 use crate::datasource::{
     DeltaMetadataAggregateConfig, DeltaScanConfig, RowTrackingScanColumns,
@@ -368,6 +367,38 @@ pub(crate) async fn plan_delta_scan(
             let include_stats = pruning_expr
                 .as_ref()
                 .is_some_and(|expr| predicate_requires_stats(expr, &table_partition_cols));
+            let has_pruning_expr = pruning_expr.is_some();
+            if let Some(crc) = snapshot.load_validated_checksum(log_store.as_ref()).await {
+                log::debug!(
+                    "Delta replay estimates for version {}: files={}, allFiles={}, DVs={:?}, deleted rows={:?}, largest file size bin (bytes, count)={:?}, deletion counts by bin={:?}",
+                    snapshot.version(),
+                    crc.num_files,
+                    crc.all_files.is_some(),
+                    crc.num_deletion_vectors_opt,
+                    crc.num_deleted_records_opt,
+                    crc.file_size_histogram.as_ref().and_then(|hist| {
+                        hist.sorted_bin_boundaries
+                            .iter()
+                            .zip(&hist.file_counts)
+                            .rfind(|(_, count)| **count > 0)
+                    }),
+                    crc.deleted_record_counts_histogram_opt
+                        .as_ref()
+                        .map(|hist| &hist.deleted_record_counts),
+                );
+            }
+            let output_statistics = snapshot
+                .datafusion_table_statistics()
+                .map(|statistics| {
+                    map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
+                })
+                .map(|statistics| {
+                    if has_row_filter || limit.is_some() || has_pruning_expr {
+                        statistics.to_inexact()
+                    } else {
+                        statistics
+                    }
+                });
             (
                 build_replayed_adds_input(
                     session,
@@ -378,10 +409,20 @@ pub(crate) async fn plan_delta_scan(
                     include_stats,
                 )
                 .await?,
-                None,
+                output_statistics,
             )
         }
     };
+
+    // The trailing partition/filter fields are internal to this scan. Cost the
+    // visible prefix, including widths ProjectionExec cannot infer (e.g. Boolean).
+    let mut output_statistics = output_statistics;
+    if let (Some(stats), Some(len)) = (&mut output_statistics, projection_prefix_len)
+        && len < logical_schema.fields().len()
+        && let Some(bytes) = projected_byte_size(&stats.column_statistics, 0..len)
+    {
+        stats.total_byte_size = datafusion::common::stats::Precision::Inexact(bytes);
+    }
 
     let mut scan_exec: Arc<dyn ExecutionPlan> = Arc::new(
         DeltaScanByAddsExec::new(
@@ -467,8 +508,8 @@ async fn build_replayed_adds_input(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let table_url = log_store.config().location.clone();
     let partition_columns = snapshot.metadata().partition_columns();
-    let mut planner_options = DeltaWriteOptions::resolve(session, Vec::new())?;
-    planner_options.delta_log_replay_strategy = config.delta_log_replay_strategy;
+    let planner_options =
+        DeltaWriteOptions::with_log_replay_strategy(config.delta_log_replay_strategy)?;
     let planner_ctx = PlannerContext::new(
         session,
         DeltaPlannerConfig::new(

@@ -58,7 +58,7 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
                 .transpose()?;
             let exec = if matches!(
                 node.call.invocation.procedure.name.as_str(),
-                "optimize" | "reorg"
+                "optimize" | "reorg" | "drop_feature"
             ) {
                 crate::procedure::optimize::plan(session, node, predicate).await?
             } else {

@@ -171,6 +171,9 @@ impl PlanResolver<'_> {
                         if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                             return Err(PlanError::invalid("invalid scalar function clause"));
                         }
+                        if let Some(validate) = state.config().validate_scalar_function {
+                            validate(&canonical_function_name)?;
+                        }
                         let input = ScalarFunctionInput {
                             arguments,
                             function_context: FunctionContextInput {

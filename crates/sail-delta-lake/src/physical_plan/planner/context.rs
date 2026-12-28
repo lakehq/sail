@@ -7,7 +7,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use object_store::ObjectStore;
-use sail_common_datafusion::catalog::{CatalogTableColumnIdentity, LakehouseExecutionContext};
+use sail_common_datafusion::catalog::{
+    CatalogTableColumnIdentity, LakehouseExecutionContext, TableReplacement,
+};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, TableDefinitionReplace};
 use url::Url;
@@ -63,8 +65,12 @@ pub struct DeltaPlannerConfig {
     pub create_actions: Option<(Protocol, Metadata)>,
     /// Staged catalog registration performed by `DeltaCommitExec` after writing version 0.
     pub staged_create: Option<DeltaStagedCreate>,
+    /// Staged catalog table replacement finalized by `DeltaCommitExec` via `publish_table_replacement`.
+    pub table_replacement: Option<TableReplacement>,
     /// Whether the statement read its own target table at the current snapshot.
     pub reads_target_table: bool,
+    /// Whether this write is schema-only DDL that commits metadata without writing Parquet files.
+    pub metadata_only: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -96,7 +102,9 @@ impl DeltaPlannerConfig {
             table_definition_replace: None,
             create_actions: None,
             staged_create: None,
+            table_replacement: None,
             reads_target_table: false,
+            metadata_only: false,
         }
     }
 
@@ -146,6 +154,11 @@ impl DeltaPlannerConfig {
         self
     }
 
+    pub fn with_table_replacement(mut self, table_replacement: Option<TableReplacement>) -> Self {
+        self.table_replacement = table_replacement;
+        self
+    }
+
     pub fn with_identity_columns(
         mut self,
         identity_columns: HashMap<String, CatalogTableColumnIdentity>,
@@ -174,6 +187,11 @@ impl DeltaPlannerConfig {
 
     pub fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
         self.reads_target_table = reads_target_table;
+        self
+    }
+
+    pub fn with_metadata_only(mut self, metadata_only: bool) -> Self {
+        self.metadata_only = metadata_only;
         self
     }
 
@@ -218,6 +236,20 @@ impl<'a> PlannerContext<'a> {
 
     pub fn options(&self) -> &DeltaWriteOptions {
         &self.config.options
+    }
+
+    pub fn metadata_only(&self) -> bool {
+        self.config.metadata_only
+    }
+
+    pub fn writer_options(&self) -> Result<DeltaWriterExecOptions> {
+        if self.metadata_only() {
+            Ok(DeltaWriterExecOptions::for_metadata_only(
+                self.options().clone(),
+            ))
+        } else {
+            DeltaWriterExecOptions::try_from(self.options().clone())
+        }
     }
 
     pub fn partition_columns(&self) -> &[String] {
@@ -323,7 +355,8 @@ impl<'a> PlannerContext<'a> {
         operation_override: Option<crate::spec::DeltaOperation>,
         change_data_row_tags: bool,
     ) -> Result<DeltaWriteContext> {
-        let mut options = DeltaWriterExecOptions::from(self.options().clone())
+        let mut options = self
+            .writer_options()?
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())

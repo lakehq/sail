@@ -57,6 +57,10 @@ pub struct PlanConfig {
     pub legacy_type_coercion_datetime_to_string: bool,
     /// Whether size/cardinality return -1 for null input when ANSI mode is disabled.
     pub legacy_size_of_null: bool,
+    /// Keep partition specs as strings, including CHAR and VARCHAR keys.
+    pub legacy_char_varchar_as_string: bool,
+    /// Skip casts for partition specs other than CHAR and VARCHAR keys.
+    pub legacy_skip_type_validation_on_alter_partition: bool,
     /// Type coercion policy for values written into table columns.
     pub store_assignment_policy: StoreAssignmentPolicy,
     /// Whether MERGE assignments can omit nullable target fields inside nested values.
@@ -91,6 +95,9 @@ pub struct PlanConfig {
     /// Whether `COUNT()` is accepted with no arguments. Spark's legacy behavior returns zero;
     /// it does not interpret the call as `COUNT(*)`.
     pub legacy_allow_parameterless_count: bool,
+    /// Whether to omit null struct fields when generating JSON objects
+    /// (`spark.sql.jsonGenerator.ignoreNullFields`, default true).
+    pub json_generator_ignore_null_fields: bool,
 }
 
 impl PlanConfig {
@@ -136,6 +143,8 @@ impl Default for PlanConfig {
             ansi_mode: true,
             legacy_type_coercion_datetime_to_string: false,
             legacy_size_of_null: true,
+            legacy_char_varchar_as_string: false,
+            legacy_skip_type_validation_on_alter_partition: false,
             store_assignment_policy: StoreAssignmentPolicy::Ansi,
             merge_nested_type_coercion: false,
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,
@@ -151,6 +160,7 @@ impl Default for PlanConfig {
             range_exchange_sample_size_per_partition: 100,
             tvf_allow_multiple_table_arguments: false,
             legacy_allow_parameterless_count: false,
+            json_generator_ignore_null_fields: true,
         }
     }
 }

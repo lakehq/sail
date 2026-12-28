@@ -10,6 +10,13 @@
     * In `kubernetes-cluster` mode, Sail manages a cluster in Kubernetes. The driver and workers run in separate
       pods and communicate with each other via RPC.
 
+- key: planner
+  type: string
+  default: "legacy"
+  description: |
+    The query planner backend to use. Valid values are `legacy` and `unified`.
+  hidden: true
+
 - key: runtime.stack_size
   type: number
   default: "8388608"
@@ -608,6 +615,42 @@
     This setting is only effective when the cache is enabled.
     When the limit is reached, least recently used entries are evicted.
     Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.puffin_ndv_max_row_drift
+  type: number
+  default: "0.1"
+  description: |
+    Maximum relative row drift allowed when falling back along the Iceberg
+    `parent_snapshot_id` chain to reuse an ancestor snapshot's Puffin NDV statistics
+    during query planning. Setting this to `0.0` allows only zero-drift ancestors
+    such as pure compaction (`replace`) snapshots.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.puffin_ndv_fallback_operations
+  type: array
+  default: '["append", "replace", "delete"]'
+  description: |
+    Iceberg snapshot operations allowed when walking the `parent_snapshot_id` chain
+    for ancestor Puffin NDV statistics. Valid values are `append`, `replace`, `delete`,
+    and `overwrite`. An empty list (`[]`) restricts Puffin NDV lookup to exact snapshot
+    matches only.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_statistics.rewrite_data_files_mode
+  type: string
+  default: "auto"
+  description: |
+    Controls Puffin statistics handling during Iceberg `rewrite_data_files` compaction.
+    Valid values are `auto` (pass through compressed Puffin blobs atomically on pure
+    compaction, and recompute tracked columns when digesting merge-on-read delete files
+    if an ancestor Puffin file predates the deletes), `inherit` (only pass through
+    compressed Puffin blobs when logically exact), `refresh` (also recompute all eligible
+    primitive columns when digesting merge-on-read delete files even without prior Puffin
+    statistics), and `none` (disable Puffin inheritance and refresh during compaction).
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 

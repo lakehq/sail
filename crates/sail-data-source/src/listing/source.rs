@@ -42,8 +42,8 @@ use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, Regist
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
-    PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
-    resolve_listing_writer_url, resolve_read_urls,
+    PathGlobFilter, resolve_catalog_read_urls_with_metas, resolve_catalog_writer_url,
+    resolve_listing_writer_url, resolve_read_urls_with_metas,
 };
 
 /// A trait for creating format instances when reading and writing listing files.
@@ -96,6 +96,13 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         files: &[ListingFileSample<'_>],
     ) -> Result<CompressionTypeVariant>;
+
+    /// Whether an explicit user schema needs physical file schema inference
+    /// for case-insensitive column-name reconciliation. Formats without
+    /// embedded column names (e.g. headerless CSV) return `false`.
+    fn needs_physical_schema_reconciliation(&self) -> bool {
+        true
+    }
 
     /// Infer the file schema from the given files.
     async fn infer_schema(
@@ -247,10 +254,10 @@ impl<T: FormatFactory> ListingDataSource<T> {
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
         let parquet_path_read = T::name() == "parquet" && lakehouse_table.is_none();
-        let urls = if lakehouse_table.is_some() {
-            resolve_catalog_read_urls(ctx, paths, hadoop_paths).await?
+        let (urls, resolved_metas) = if lakehouse_table.is_some() {
+            resolve_catalog_read_urls_with_metas(ctx, paths, hadoop_paths).await?
         } else {
-            resolve_read_urls(ctx, paths, hadoop_paths, parquet_path_read).await?
+            resolve_read_urls_with_metas(ctx, paths, hadoop_paths, parquet_path_read).await?
         };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
@@ -268,6 +275,7 @@ impl<T: FormatFactory> ListingDataSource<T> {
             recursive,
             false,
             sampling,
+            &resolved_metas,
         )
         .await?;
         let explicit_schema = schema.filter(|s| !s.fields().is_empty());
@@ -284,6 +292,8 @@ impl<T: FormatFactory> ListingDataSource<T> {
                 // including case-insensitive matches.
                 let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
                     || (read_case_sensitive && !positional_partitions)
+                    || (!positional_partitions
+                        && !read_format.needs_physical_schema_reconciliation())
                 {
                     None
                 } else {
@@ -573,8 +583,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             options,
             lakehouse_table,
             sql_insert: _,
+            metadata_only: _,
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             snapshot_pins: _,
             overwrite_static_partition,
             catalog_commit,
@@ -612,8 +624,12 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             | SinkMode::ReplaceTableDefinition(_) => {}
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         }
-        let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
-            if commit.is_existing_table {
+        // A replacement writes a new definition even when a table already exists.
+        let use_existing_options = catalog_commit
+            .as_ref()
+            .is_some_and(|commit| commit.is_existing_table && commit.replace_table_json.is_none());
+        let catalog_table_layers = catalog_commit.as_ref().map(|_| {
+            if use_existing_options {
                 options
                     .iter()
                     .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
@@ -673,7 +689,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                             k.eq_ignore_ascii_case("option.compression")
                                 || k.eq_ignore_ascii_case("option.codec")
                         }),
-                        OptionLayer::OptionList { items } if !commit.is_existing_table => {
+                        OptionLayer::OptionList { items } if !use_existing_options => {
                             items.iter().any(|(k, _)| {
                                 k.eq_ignore_ascii_case("compression")
                                     || k.eq_ignore_ascii_case("codec")
@@ -685,7 +701,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     if !has_explicit_compression {
                         table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
                     }
-                    if !commit.is_existing_table {
+                    if !use_existing_options {
                         validate_format_partition_options(
                             T::name(),
                             &[],

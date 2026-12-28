@@ -281,7 +281,7 @@ fn rewrite_filter_in(
         }
         Expr::Not(inner) if !truth_only => match *inner {
             Expr::InSubquery(mut query) => {
-                query.negated = !query.negated;
+                query.negated.toggle();
                 rewrite_filter_in(Expr::InSubquery(query), false, rewriter)
             }
             Expr::Not(inner) => rewrite_filter_in(*inner, false, rewriter),

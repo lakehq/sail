@@ -95,6 +95,7 @@ pub(crate) struct DeletionVector {
     pub positions: RoaringTreemap,
 }
 
+#[cfg(test)]
 pub(crate) const TARGET_PUFFIN_SIZE: usize = 64 * 1024 * 1024;
 
 pub(crate) struct EncodedDeletionVectorFile {

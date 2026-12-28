@@ -348,6 +348,7 @@ pub fn prepare_delta_write_context(
                 apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
             let built = build_delta_table_definition(DeltaTableDefinitionInput {
                 kernel_schema,
+                overwrite_schema: options.overwrite_schema_enabled(),
                 partition_columns: partition_columns.to_vec(),
                 cluster_by: options.cluster_by.as_deref(),
                 configuration: metadata_configuration.clone(),

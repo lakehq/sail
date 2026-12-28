@@ -170,8 +170,7 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
         """
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         """
       When query
@@ -257,8 +256,7 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
         """
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         """
       Given statement
@@ -667,8 +665,7 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
       Then data files in location count is 1
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         """
 
@@ -731,8 +728,7 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
         """
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         """
       Given statement
@@ -741,8 +737,7 @@ Feature: Delta Lake Deletion Vectors (Merge-on-Read)
         """
       Then file tree in location matches
         """
-        📂 <hex-prefix>
-          📄 deletion_vector_<uuid>.bin
+        📄 deletion_vector_<uuid>.bin
         📄 part-<id>.<codec>.parquet
         """
       When query

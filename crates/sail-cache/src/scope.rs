@@ -399,6 +399,25 @@ pub fn try_listing_table_ref_for_prefix_with_version<C: CacheScopeContext + ?Siz
     (policy_version, is_route_scoped, table_ref)
 }
 
+const HEAD_CACHE_SCHEMA: &str = "head";
+
+/// Returns the table reference that scopes single-file `HEAD` cache entries at `path` in the
+/// object store at `object_store_url` in `ctx`, namespaced separately from directory listing
+/// entries so `HEAD` results never collide with or poison recursive directory listings.
+pub fn try_head_table_ref_for_path_with_version<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    path: &Path,
+    ctx: &C,
+) -> (u64, bool, Option<TableReference>) {
+    let (policy_version, is_route_scoped, table_ref) =
+        try_listing_table_ref_for_prefix_with_version(object_store_url, path, ctx);
+    let head_ref = table_ref.map(|table_ref| match table_ref {
+        TableReference::Bare { table } => TableReference::partial(HEAD_CACHE_SCHEMA, table),
+        other => other,
+    });
+    (policy_version, is_route_scoped, head_ref)
+}
+
 /// Returns the table reference that scopes file listing cache entries under `prefix` in the
 /// object store at `object_store_url` in `ctx`, or `None` when the listing cache must be
 /// bypassed.
@@ -439,10 +458,13 @@ pub fn try_uniform_listing_table_ref_for_subtree<C: CacheScopeContext + ?Sized>(
 /// Extracts the base object-store scope from a bare listing-cache [`TableReference`], stripping
 /// any trailing `" vended <instance_id>:<store_id>:<token>"` suffix.
 pub(crate) fn extract_base_listing_scope(table: &TableReference) -> Option<&str> {
-    let TableReference::Bare { table } = table else {
-        return None;
+    let raw = match table {
+        TableReference::Bare { table } => table.as_ref(),
+        TableReference::Partial { schema, table } if schema.as_ref() == HEAD_CACHE_SCHEMA => {
+            table.as_ref()
+        }
+        _ => return None,
     };
-    let raw = table.as_ref();
     if let Some((base, suffix)) = raw.rsplit_once(" vended ") {
         let mut parts = suffix.splitn(3, ':');
         if let (Some(inst), Some(store), Some(rest)) = (parts.next(), parts.next(), parts.next())
