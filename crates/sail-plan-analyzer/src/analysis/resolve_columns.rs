@@ -584,7 +584,7 @@ impl ResolveColumnsRelationRewriter {
                 Ok(id)
             }
             RelationKind::Range(_) => self.resolve_range(graph, id),
-            RelationKind::LocalRelation(_) => {
+            RelationKind::LocalRelation(_) | RelationKind::FragmentInput(_) => {
                 let Deferred::Ready(_) = relation.schema else {
                     return Err(PlanError::UnresolvedSource { origin });
                 };

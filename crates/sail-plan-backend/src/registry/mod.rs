@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
@@ -278,6 +279,27 @@ impl LakeSnapshotPins {
     }
 }
 
+static GLOBAL_BOUND_FUNCTION_COUNTER: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+
+fn global_bound_function_counter() -> Arc<AtomicU64> {
+    Arc::clone(GLOBAL_BOUND_FUNCTION_COUNTER.get_or_init(|| Arc::new(AtomicU64::new(1))))
+}
+
+fn allocate_checked_u64(counter: &AtomicU64, label: &str) -> PlanBackendResult<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(1) else {
+            return Err(PlanBackendError::InvalidArgument(format!(
+                "{label} handle space exhausted"
+            )));
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Per-operation registry holding pinned table providers, local relations, site builders,
 /// bound dynamic function implementations, snapshot pins, and speculative scopes.
 #[derive(Clone)]
@@ -288,7 +310,7 @@ pub struct ResourceRegistry {
     local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
     site_builders: HashMap<u32, Arc<dyn PinnedPlanBuilder>>,
     bound_functions: HashMap<BoundFunctionId, BoundFunctionImplementation>,
-    next_bound_function_id: u64,
+    next_bound_function_id: Arc<AtomicU64>,
     scopes: HashMap<u32, HashSet<ResourceBindingKey>>,
     local_relation_scopes: HashMap<u32, HashSet<String>>,
     site_builder_scopes: HashMap<u32, HashSet<u32>>,
@@ -304,7 +326,7 @@ impl ResourceRegistry {
             local_relations: HashMap::new(),
             site_builders: HashMap::new(),
             bound_functions: HashMap::new(),
-            next_bound_function_id: 1,
+            next_bound_function_id: global_bound_function_counter(),
             scopes: HashMap::new(),
             local_relation_scopes: HashMap::new(),
             site_builder_scopes: HashMap::new(),
@@ -318,6 +340,41 @@ impl ResourceRegistry {
         let mut reg = Self::new();
         reg.operation_id = Some(operation_id);
         reg
+    }
+
+    /// Creates an isolated child registry bound to `child_operation_id` that shares monotonic
+    /// bound-function ID allocation so sibling operations never allocate colliding handles.
+    pub fn new_child(&self, child_operation_id: u64) -> Self {
+        Self {
+            operation_id: Some(child_operation_id),
+            pins: self.pins.clone(),
+            bindings: HashMap::new(),
+            local_relations: HashMap::new(),
+            site_builders: HashMap::new(),
+            bound_functions: HashMap::new(),
+            next_bound_function_id: Arc::clone(&self.next_bound_function_id),
+            scopes: HashMap::new(),
+            local_relation_scopes: HashMap::new(),
+            site_builder_scopes: HashMap::new(),
+            bound_function_scopes: HashMap::new(),
+        }
+    }
+
+    /// Creates a child registry bound to `child_operation_id` that inherits already-pinned
+    /// resources while isolating newly allocated provisional resources and sharing monotonic
+    /// bound-function ID allocation.
+    pub fn fork_with_pinned_resources(&self, child_operation_id: u64) -> Self {
+        let mut child = self.clone();
+        child.operation_id = Some(child_operation_id);
+        child.next_bound_function_id = Arc::clone(&self.next_bound_function_id);
+        child
+    }
+
+    /// Overrides the bound-function counter starting value for exhaustion testing without
+    /// mutating the global counter.
+    pub fn with_bound_function_counter_start(mut self, start: u64) -> Self {
+        self.next_bound_function_id = Arc::new(AtomicU64::new(start));
+        self
     }
 
     pub fn operation_id(&self) -> Option<u64> {
@@ -370,15 +427,15 @@ impl ResourceRegistry {
         &mut self,
         scope_id: u32,
         implementation: BoundFunctionImplementation,
-    ) -> BoundFunctionId {
-        let id = BoundFunctionId(self.next_bound_function_id);
-        self.next_bound_function_id = self.next_bound_function_id.saturating_add(1);
+    ) -> PlanBackendResult<BoundFunctionId> {
+        let raw_id = allocate_checked_u64(&self.next_bound_function_id, "bound function")?;
+        let id = BoundFunctionId(raw_id);
         self.bound_functions.insert(id, implementation);
         self.bound_function_scopes
             .entry(scope_id)
             .or_default()
             .insert(id);
-        id
+        Ok(id)
     }
 
     /// Returns a previously pinned source by portable key.
@@ -706,6 +763,26 @@ pub enum FunctionNamespace {
     Default,
 }
 
+/// Ordered candidate step in the Spark-compatible function lookup policy produced by
+/// `FunctionKernels::plan_function_lookup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionLookupStep {
+    /// Operation-wide inline user-defined function handle (never falls back).
+    InlineUdf(u32),
+    /// Catalog-registered user function (`spark.udf.register`, `spark.udtf.register`).
+    CatalogFunction {
+        raw_name: String,
+        canonical_name: String,
+    },
+    /// Session-registered DataFusion UDAF / UDF.
+    SessionFunction {
+        raw_name: String,
+        canonical_name: String,
+    },
+    /// Authoritative built-in function discovered from `FunctionResolver`.
+    Builtin(DiscoveredFunction),
+}
+
 /// Built-in or resolved function discovery metadata returned by `FunctionKernels::discover_function`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredFunction {
@@ -844,6 +921,57 @@ pub trait FunctionKernels: Send + Sync {
         _is_internal: Option<bool>,
     ) -> Option<DiscoveredFunction> {
         None
+    }
+
+    /// Returns the authoritative ordered candidate sequence for resolving a function or table
+    /// function reference under Spark-compatible namespace precedence rules.
+    fn plan_function_lookup(
+        &self,
+        name: &[String],
+        inline_id: Option<u32>,
+        is_user_defined: bool,
+        is_internal: Option<bool>,
+    ) -> Vec<FunctionLookupStep> {
+        if let Some(id) = inline_id {
+            return vec![FunctionLookupStep::InlineUdf(id)];
+        }
+        let discovered = self.discover_function(name, is_internal);
+        let explicit_system = is_internal == Some(true)
+            || discovered
+                .as_ref()
+                .is_some_and(|d| d.namespace == FunctionNamespace::SystemBuiltin);
+        if explicit_system {
+            return discovered
+                .into_iter()
+                .map(FunctionLookupStep::Builtin)
+                .collect();
+        }
+        let mut steps = Vec::new();
+        if let [raw] = name {
+            let canonical = raw.to_ascii_lowercase();
+            steps.push(FunctionLookupStep::CatalogFunction {
+                raw_name: raw.clone(),
+                canonical_name: canonical.clone(),
+            });
+            if is_user_defined {
+                steps.push(FunctionLookupStep::SessionFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical.clone(),
+                });
+            }
+            if let Some(d) = discovered {
+                steps.push(FunctionLookupStep::Builtin(d));
+            }
+            if !is_user_defined {
+                steps.push(FunctionLookupStep::SessionFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical,
+                });
+            }
+        } else if let Some(d) = discovered {
+            steps.push(FunctionLookupStep::Builtin(d));
+        }
+        steps
     }
 
     fn bind_function(

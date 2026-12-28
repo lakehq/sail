@@ -278,3 +278,256 @@ def test_unified_planner_pivot_max_values_and_shared_subquery(remote):
         assert (subq_row.doubled_max, subq_row.cnt) == (8, 5)
     finally:
         session.stop()
+
+
+def test_unified_planner_udtf_plan_time_evaluation_safety(remote, tmp_path):
+    from pyspark.sql import SparkSession
+    from pyspark.sql.functions import lit, udtf
+    from pyspark.sql.types import IntegerType, StructType
+    from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
+
+    counter_file = tmp_path / "udf_invocations.txt"
+    counter_path = str(counter_file)
+
+    def read_count() -> int:
+        if not counter_file.exists():
+            return 0
+        return len(counter_file.read_text(encoding="utf-8").splitlines())
+
+    def reset_count() -> None:
+        if counter_file.exists():
+            counter_file.unlink()
+
+    def make_counting_udf():
+        def count_call(x: int) -> int:
+            with open(counter_path, "a", encoding="utf-8") as fh:
+                fh.write("1\n")
+            return x + 1
+
+        return count_call
+
+    session = SparkSession.builder.remote(remote).create()
+    try:
+        session.udf.register("udtf_probe_counter", make_counting_udf(), IntegerType())
+        inline_counter = F.udf(make_counting_udf(), IntegerType())
+
+        class TypedUdtf:
+            def eval(self, v: int):
+                yield (v,)
+
+        class AnalyzedUdtf:
+            @staticmethod
+            def analyze(arg: AnalyzeArgument) -> AnalyzeResult:
+                return AnalyzeResult(StructType().add("out_v", arg.dataType))
+
+            def eval(self, v: int):
+                yield (v,)
+
+        # Registered UDTFs: one with explicit returnType and one using analyze().
+        session.udtf.register("reg_typed_udtf", udtf(TypedUdtf, returnType="out_v: int"))
+        session.udtf.register("reg_analyzed_udtf", udtf(AnalyzedUdtf))
+
+        # Inline UDTFs: one with explicit returnType and one using analyze().
+        inline_typed_udtf = udtf(TypedUdtf, returnType="out_v: int")
+        inline_analyzed_udtf = udtf(AnalyzedUdtf)
+
+        # Registered UDTF with declared returnType: analysis and EXPLAIN must not invoke UDF.
+        reset_count()
+        df_reg_typed = session.sql("SELECT * FROM reg_typed_udtf(udtf_probe_counter(5))")
+        assert [f.name for f in df_reg_typed.schema.fields] == ["out_v"]
+        df_reg_typed.explain(extended=True)
+        assert read_count() == 0
+        assert [(r.out_v,) for r in df_reg_typed.collect()] == [(6,)]
+        assert read_count() >= 1
+
+        # Registered UDTF with analyze(): analysis and EXPLAIN must not invoke UDF.
+        reset_count()
+        df_reg_analyzed = session.sql("SELECT * FROM reg_analyzed_udtf(udtf_probe_counter(7))")
+        assert [f.name for f in df_reg_analyzed.schema.fields] == ["out_v"]
+        df_reg_analyzed.explain(extended=True)
+        assert read_count() == 0
+        assert [(r.out_v,) for r in df_reg_analyzed.collect()] == [(8,)]
+        assert read_count() >= 1
+
+        # Inline UDTF with declared returnType: analysis and EXPLAIN must not invoke UDF.
+        reset_count()
+        df_inline_typed = inline_typed_udtf(inline_counter(lit(9)))
+        assert [f.name for f in df_inline_typed.schema.fields] == ["out_v"]
+        df_inline_typed.explain(extended=True)
+        assert read_count() == 0
+        assert [(r.out_v,) for r in df_inline_typed.collect()] == [(10,)]
+        assert read_count() >= 1
+
+        # Inline UDTF with analyze(): analysis and EXPLAIN must not invoke UDF.
+        reset_count()
+        df_inline_analyzed = inline_analyzed_udtf(inline_counter(lit(11)))
+        assert [f.name for f in df_inline_analyzed.schema.fields] == ["out_v"]
+        df_inline_analyzed.explain(extended=True)
+        assert read_count() == 0
+        assert [(r.out_v,) for r in df_inline_analyzed.collect()] == [(12,)]
+        assert read_count() >= 1
+    finally:
+        session.stop()
+
+
+def test_unified_planner_delta_merge_schema_evolution_and_defaults(remote, tmp_path):
+    from pyspark.sql import SparkSession
+
+    delta_dir = tmp_path / "delta_merge_target"
+    session = SparkSession.builder.remote(remote).create()
+    try:
+        session.sql(
+            f"""
+            CREATE TABLE delta_evo_target (
+                id INT,
+                v INT,
+                tag STRING DEFAULT 'def_tag',
+                doubled INT GENERATED ALWAYS AS (v * 2)
+            )
+            USING DELTA
+            LOCATION '{delta_dir}'
+            TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')
+            """
+        )
+        session.sql("INSERT INTO delta_evo_target (id, v) VALUES (1, 10), (2, 20)")
+
+        # Multi-column schema-evolving MERGE adding three new columns in one operation.
+        session.sql(
+            """
+            MERGE WITH SCHEMA EVOLUTION INTO delta_evo_target AS t
+            USING (
+                SELECT 1 AS id, 15 AS v, 'a' AS extra_a, 100 AS extra_b, true AS extra_c
+                UNION ALL
+                SELECT 3 AS id, 30 AS v, 'c' AS extra_a, 300 AS extra_b, false AS extra_c
+            ) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET
+                t.v = s.v,
+                t.extra_a = s.extra_a,
+                t.extra_b = s.extra_b,
+                t.extra_c = s.extra_c
+            WHEN NOT MATCHED THEN INSERT (id, v, extra_a, extra_b, extra_c)
+                VALUES (s.id, s.v, s.extra_a, s.extra_b, s.extra_c)
+            """
+        )
+
+        rows = sorted(
+            [
+                (r.id, r.v, r.tag, r.doubled, r.extra_a, r.extra_b, r.extra_c)
+                for r in session.sql(
+                    "SELECT id, v, tag, doubled, extra_a, extra_b, extra_c FROM delta_evo_target"
+                ).collect()
+            ],
+            key=lambda item: item[0],
+        )
+        assert rows == [
+            (1, 15, "def_tag", 30, "a", 100, True),
+            (2, 20, "def_tag", 40, None, None, None),
+            (3, 30, "def_tag", 60, "c", 300, False),
+        ]
+
+        # Invalid target-only column reference in NOT MATCHED BY TARGET INSERT must fail cleanly.
+        with pytest.raises(Exception, match=r"unresolved column|cannot be resolved|not found"):
+            session.sql(
+                """
+                MERGE INTO delta_evo_target AS t
+                USING (SELECT 4 AS id, 40 AS v) AS s
+                ON t.id = s.id
+                WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, t.v)
+                """
+            ).collect()
+    finally:
+        session.stop()
+
+
+def test_unified_planner_local_cluster_commands_udfs_and_failure_isolation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pyspark.sql import SparkSession
+    from pyspark.sql.types import LongType
+
+    out_dir = tmp_path / "cluster_parquet"
+    with spark_connect_server(envs={"SAIL_PLANNER": "unified", "SAIL_MODE": "local-cluster"}) as server:
+        session = SparkSession.builder.remote(server.remote).create()
+        try:
+            # Driver-only commands.
+            session.sql("SET spark.sql.ansi.enabled = true")
+            session.range(1, 6).createOrReplaceTempView("cluster_nums")
+            table_names = {r.tableName for r in session.sql("SHOW TABLES").collect()}
+            assert "cluster_nums" in table_names
+
+            # Worker write and read with dynamic registered and inline Python UDFs.
+            session.udf.register("cluster_add", lambda x: x + 100, LongType())
+            inline_mul = F.udf(lambda x: x * 2, LongType())
+            session.sql("SELECT id, cluster_add(id) AS added FROM cluster_nums").select(
+                F.col("id"),
+                F.col("added"),
+                inline_mul(F.col("id")).alias("doubled"),
+            ).write.mode("overwrite").parquet(str(out_dir))
+
+            rows = sorted(
+                [(r.id, r.added, r.doubled) for r in session.read.parquet(str(out_dir)).collect()],
+                key=lambda item: item[0],
+            )
+            assert rows == [(i, i + 100, i * 2) for i in range(1, 6)]
+
+            # Failed commands fail explicitly and leave the session clean for subsequent work.
+            with pytest.raises(Exception, match=r"unresolved column"):
+                session.sql("SELECT nonexistent_col FROM cluster_nums").collect()
+            with pytest.raises(Exception, match=r"(?i)divi.*by zero|DIVIDE_BY_ZERO"):
+                session.sql("SELECT 1 / 0").collect()
+            assert session.sql("SELECT sum(id) AS s FROM cluster_nums").collect()[0].s == 15
+        finally:
+            session.stop()
+
+        # Repeated concurrent sessions against the same local-cluster unified server.
+        def run_session_worker(offset: int) -> int:
+            s = SparkSession.builder.remote(server.remote).create()
+            try:
+                s.udf.register("worker_fn", lambda x, k=offset: x + k, LongType())
+                return s.sql("SELECT worker_fn(CAST(10 AS BIGINT)) AS v").collect()[0].v
+            finally:
+                s.stop()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(run_session_worker, [1, 20, 300]))
+        assert results == [11, 30, 310]
+
+
+def test_unified_planner_rollback_to_legacy_and_streaming(remote, monkeypatch):
+    from pyspark.sql import SparkSession
+
+    # Unified streaming query lifecycle.
+    u_session = SparkSession.builder.remote(remote).create()
+    try:
+        q = u_session.readStream.format("rate").load().writeStream.format("console").queryName("u-stream-1").start()
+        try:
+            assert q.isActive
+            q.explain()
+            q.processAllAvailable()
+        finally:
+            q.stop()
+        assert not q.isActive
+        unified_val = u_session.sql("SELECT sum(id) AS s FROM range(10)").collect()[0].s
+    finally:
+        u_session.stop()
+
+    # Rollback to explicit legacy planner for subsequent operations produces identical results.
+    with spark_connect_server(envs={"SAIL_PLANNER": "legacy"}) as legacy_server:
+        l_session = SparkSession.builder.remote(legacy_server.remote).create()
+        try:
+            legacy_val = l_session.sql("SELECT sum(id) AS s FROM range(10)").collect()[0].s
+            assert legacy_val == unified_val == 45
+        finally:
+            l_session.stop()
+
+    # Default planner with no SAIL_PLANNER override remains legacy.
+    monkeypatch.delenv("SAIL_PLANNER", raising=False)
+    with spark_connect_server() as default_server:
+        d_session = SparkSession.builder.remote(default_server.remote).create()
+        try:
+            explain_df = d_session.sql("EXPLAIN EXTENDED SELECT 1")
+            plan_text = "\n".join(str(r[0]) for r in explain_df.collect())
+            assert "Analyzed Unified Plan" not in plan_text
+        finally:
+            d_session.stop()

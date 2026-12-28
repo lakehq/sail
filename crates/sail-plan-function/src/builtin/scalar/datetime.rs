@@ -45,7 +45,8 @@ use crate::builtin::datetime_utils::{
 use crate::context::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::kernel::{
-    BoundExpr, binary, call_higher_order, call_udf, case_expr, cast, lit, try_cast, udf_fn, when,
+    BoundExpr, binary, call_higher_order, call_udf, case_expr, cast, lit, private_cast, try_cast,
+    udf_fn, when,
 };
 
 fn integer_part(expr: BoundExpr, part: &str) -> BoundExpr {
@@ -195,7 +196,7 @@ fn date_trunc(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     let truncated = match truncated.data_type()? {
         DataType::Timestamp(TimeUnit::Microsecond, _) => truncated,
         DataType::Timestamp(_, tz) => {
-            cast(truncated, DataType::Timestamp(TimeUnit::Microsecond, tz))
+            private_cast(truncated, DataType::Timestamp(TimeUnit::Microsecond, tz))
         }
         other => {
             return Err(PlanError::InternalError(format!(
@@ -403,14 +404,14 @@ fn date_days_arithmetic(dt1: BoundExpr, dt2: BoundExpr, op: Operator) -> BoundEx
         (Some(ScalarValue::Date32(_)), Some(ScalarValue::Date32(_))) => (dt1, dt2),
         _ => (cast(dt1, DataType::Date32), cast(dt2, DataType::Date32)),
     };
-    let dt1 = cast(dt1, DataType::Int64);
-    let dt2 = cast(dt2, DataType::Int64);
+    let dt1 = private_cast(dt1, DataType::Int64);
+    let dt2 = private_cast(dt2, DataType::Int64);
     binary(dt1, op, dt2)
 }
 
 fn timestamp_micros(expr: BoundExpr) -> BoundExpr {
-    cast(
-        cast(expr, DataType::Timestamp(TimeUnit::Microsecond, None)),
+    private_cast(
+        private_cast(expr, DataType::Timestamp(TimeUnit::Microsecond, None)),
         DataType::Int64,
     )
 }
@@ -424,8 +425,8 @@ fn timestamp_day_diff(start: BoundExpr, end: BoundExpr) -> BoundExpr {
                 .otherwise(lit(0_i64))
                 .unwrap_or_else(|_| lit(0_i64))
     };
-    let start = cast(start, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let end = cast(end, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let start = private_cast(start, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let end = private_cast(end, DataType::Timestamp(TimeUnit::Microsecond, None));
     let days = day_number(end.clone()) - day_number(start.clone());
     let (start_time, end_time) = (timestamp_time_micros(start), timestamp_time_micros(end));
     days.clone()
@@ -453,10 +454,10 @@ fn timestamp_months(expr: BoundExpr) -> BoundExpr {
 }
 
 fn timestamp_month_diff(start: BoundExpr, end: BoundExpr) -> PlanResult<BoundExpr> {
-    let start = cast(start, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let end = cast(end, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let start_date = cast(start.clone(), DataType::Date32);
-    let end_date = cast(end.clone(), DataType::Date32);
+    let start = private_cast(start, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let end = private_cast(end, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let start_date = private_cast(start.clone(), DataType::Date32);
+    let end_date = private_cast(end.clone(), DataType::Date32);
     let start_time = timestamp_time_micros(start);
     let end_time = timestamp_time_micros(end);
     let end_day = cast(end_date.clone(), DataType::Int32);
@@ -641,8 +642,8 @@ fn to_date(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             ))
         } else if let DataType::Timestamp(unit, Some(_)) = data_type {
             let tz_label = input.function_context.plan_config.session_timezone_label();
-            Ok(cast(
-                cast(expr, DataType::Timestamp(unit, Some(tz_label))),
+            Ok(private_cast(
+                private_cast(expr, DataType::Timestamp(unit, Some(tz_label))),
                 DataType::Date32,
             ))
         } else {
@@ -1035,6 +1036,53 @@ fn current_localtimestamp_microseconds(input: ScalarFunctionInput) -> PlanResult
     Ok(udf_fn::to_local_time(vec![expr]))
 }
 
+fn current_time_operation(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
+    let target_type = match input.arguments.as_slice() {
+        [] => DataType::Time64(TimeUnit::Microsecond),
+        [precision] => {
+            let invalid =
+                || PlanError::invalid("time precision must be a constant integer from 0 to 6");
+            if precision.is_volatile() || precision.has_non_constant_arg() {
+                return Err(invalid());
+            }
+            let value = precision.as_literal().ok_or_else(invalid)?;
+            match LiteralValue(value).try_to_i32().map_err(|_| invalid())? {
+                0 => DataType::Time32(TimeUnit::Second),
+                3 => DataType::Time32(TimeUnit::Millisecond),
+                6 => DataType::Time64(TimeUnit::Microsecond),
+                1 | 2 | 4 | 5 => DataType::Time64(TimeUnit::Microsecond),
+                _ => return Err(invalid()),
+            }
+        }
+        _ => {
+            return Err(PlanError::invalid(
+                "expected zero arguments or a time precision",
+            ));
+        }
+    };
+    let timezone = input.function_context.plan_config.session_timezone.clone();
+    let micros = input
+        .function_context
+        .plan_config
+        .operation_timestamp_microseconds;
+    let now = lit(ScalarValue::TimestampMicrosecond(
+        Some(micros),
+        Some(timezone),
+    ));
+    let local_ts = udf_fn::to_local_time(vec![now]);
+    let local_micros = private_cast(local_ts, DataType::Int64);
+    let day_micros = lit(MICROS_PER_DAY);
+    let rem = local_micros % day_micros.clone();
+    let time_of_day_micros =
+        when(rem.clone().lt(lit(0_i64)), rem.clone() + day_micros).otherwise(rem)?;
+    let time64 = private_cast(time_of_day_micros, DataType::Time64(TimeUnit::Microsecond));
+    if target_type == DataType::Time64(TimeUnit::Microsecond) {
+        Ok(time64)
+    } else {
+        Ok(private_cast(time64, target_type))
+    }
+}
+
 fn convert_tz(
     from_tz: BoundExpr,
     to_tz: BoundExpr,
@@ -1141,12 +1189,12 @@ fn utc_ntz_timestamp_and_unit(
     let (ts, unit) = match ts.data_type()? {
         DataType::Timestamp(unit, Some(_)) => (ts, unit),
         DataType::Timestamp(unit, None) => {
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
+            let ts = private_cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
             (ts, unit)
         }
         DataType::Date32 | DataType::Date64 => {
             let unit = TimeUnit::Microsecond;
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
+            let ts = private_cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
             (ts, unit)
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -1167,7 +1215,7 @@ fn utc_ntz_timestamp_and_unit(
             )));
         }
     };
-    let ts = cast(ts, DataType::Timestamp(unit, None));
+    let ts = private_cast(ts, DataType::Timestamp(unit, None));
     Ok((ts, unit))
 }
 
@@ -1533,7 +1581,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ("convert_timezone", F::custom(convert_timezone)),
         ("curdate", F::custom(current_date_in_session_timezone)),
         ("current_date", F::custom(current_date_in_session_timezone)),
-        ("current_time", F::nullary(udf_fn::current_time)),
+        ("current_time", F::custom(current_time_operation)),
         (
             "current_timestamp",
             F::custom(current_timestamp_microseconds),

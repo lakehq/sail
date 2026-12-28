@@ -31,7 +31,7 @@ use crate::builtin::datetime_utils::{
 use crate::builtin::is_spark_compatible_arrow_fixed_offset;
 use crate::error::{PlanError, PlanResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, cast, is_null, lit, not, or, udf_fn, when,
+    BoundExpr, call_higher_order, call_udf, cast, is_null, lit, not, or, private_cast, udf_fn, when,
 };
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
@@ -318,16 +318,16 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 }
 
 fn sequence_timestamp_ltz_cast(argument: BoundExpr, timezone: &Arc<str>) -> BoundExpr {
-    let timestamp_ntz = cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let timestamp_ntz = private_cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
     let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(timezone)));
     if is_spark_compatible_arrow_fixed_offset(timezone.as_ref()) {
-        return cast(timestamp_ntz, timestamp_ltz);
+        return private_cast(timestamp_ntz, timestamp_ltz);
     }
     let instant = call_udf(
         ScalarUDF::from(ConvertTz::new(false)),
         vec![lit(timezone.to_string()), lit("UTC"), timestamp_ntz],
     );
-    cast(cast(instant, DataType::Int64), timestamp_ltz)
+    private_cast(private_cast(instant, DataType::Int64), timestamp_ltz)
 }
 
 fn sequence_trim_string(argument: BoundExpr) -> BoundExpr {

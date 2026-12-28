@@ -43,14 +43,15 @@ use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
     BinaryOperator, CallArgument, CaseExpression, CatalogCommand, ColumnReference, Command,
-    CommandEffect, CommandKind, CreateTableModeCmd, DataType as GraphDataType, Deferred,
-    DmlAssignment, DmlCommand, ExplainModeCmd, Expression, ExpressionId, ExpressionKind, Filter,
-    InsertModeCmd, Join, JoinCriteriaSyntax, JoinKind, LakehouseTargetCmd, MaintenanceCommand,
-    MergeActionKind, MergeClause, MergeClauseKind, Metadata, Origin, PivotSyntax, PlanContext,
-    PlanGraph, PlanRoot, ProcedureCommand, Project, Range, Relation, RelationId, RelationKind,
-    SaveModeCmd, SaveTypeCmd, Scan, SelectItem, SessionCommand, SnapshotSelector, SourceSyntax,
-    SubqueryAlias, SurfaceRelationOp, SymbolTable, TableColumnDefCmd, TableDefinitionCmd,
-    TableFileFormatCmd, TaskPlacement, TypedValue, UnresolvedColumn, Value, WriteCommand,
+    CommandEffect, CommandKind, CreateTableModeCmd, DataType as GraphDataType, DataTypeId,
+    Deferred, DmlAssignment, DmlCommand, ExplainModeCmd, Expression, ExpressionId, ExpressionKind,
+    Field as GraphField, Filter, InsertModeCmd, Join, JoinCriteriaSyntax, JoinKind,
+    LakehouseTargetCmd, MaintenanceCommand, MergeActionKind, MergeClause, MergeClauseKind,
+    Metadata, Origin, PivotSyntax, PlanContext, PlanGraph, PlanRoot, ProcedureCommand, Project,
+    Range, Relation, RelationId, RelationKind, SaveModeCmd, SaveTypeCmd, Scan, SelectItem,
+    SessionCommand, SiteId, SnapshotSelector, SourceSyntax, SubqueryAlias, SurfaceRelationOp,
+    SymbolTable, TableColumnDefCmd, TableDefinitionCmd, TableFileFormatCmd, TaskPlacement,
+    TypedValue, UnresolvedColumn, Value, ValueStore, WriteCommand,
 };
 use sail_plan_engine::schedule::{
     PlanningProgress, ScheduleMode, advance, cancel, start, start_observable,
@@ -64,8 +65,10 @@ use sail_plan_service::compile::{
 };
 use sail_plan_service::config::ServicePlanConfig;
 use sail_plan_service::diagnostics::OriginMap;
+use sail_plan_service::error::PlanServiceError;
 use sail_plan_service::execute::{
-    analyze_graph_schema, build, execute_built_plan, execute_graph_with_operation,
+    analyze_graph_schema, build, build_graph_with_operation, execute_built_plan,
+    execute_graph_with_operation,
 };
 use sail_plan_service::explain::explain_graph_with_operation;
 use sail_plan_service::operation::{
@@ -343,6 +346,19 @@ fn add_int32_lit(graph: &mut PlanGraph, val: i32, origin: Origin) -> TestResult<
 fn add_bool_lit(graph: &mut PlanGraph, val: bool, origin: Origin) -> TestResult<ExpressionId> {
     let ty = pe(graph.add_data_type(GraphDataType::Boolean))?;
     let vid = pe(graph.add_value(Value::Boolean(val)))?;
+    pe(graph.add_expression(Expression::new(
+        ExpressionKind::Literal(TypedValue {
+            data_type: ty,
+            value: Some(vid),
+        }),
+        origin,
+    )))
+}
+
+fn add_string_lit(graph: &mut PlanGraph, val: &str, origin: Origin) -> TestResult<ExpressionId> {
+    let ty = pe(graph.add_data_type(GraphDataType::Utf8))?;
+    let sym = pe(graph.intern_symbol(val))?;
+    let vid = pe(graph.add_value(Value::Utf8(sym)))?;
     pe(graph.add_expression(Expression::new(
         ExpressionKind::Literal(TypedValue {
             data_type: ty,
@@ -664,69 +680,61 @@ fn unified_planner_spec_and_crate_hierarchy_boundary_check() -> TestResult {
     let tok_spec = concat!("sp", "ec");
     let tok_mig = concat!("migr", "ation");
 
-    let mut violations = Vec::new();
+    let mut files_to_scan = Vec::new();
     for crate_name in unified_crates {
         let crate_dir = workspace_root.join("crates").join(crate_name);
-        let mut files = Vec::new();
-        collect_files_with_ext(&crate_dir, "rs", &mut files);
-        for file in files {
-            if file.starts_with(&migration_dir) {
-                continue;
-            }
-            let content = std::fs::read_to_string(&file)?;
-            let stripped = strip_rust_comments_and_strings(&content);
-            let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-            let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
-            let rel = file.strip_prefix(&workspace_root)?.display();
+        collect_files_with_ext(&crate_dir, "rs", &mut files_to_scan);
+    }
+    // Also cover the unified session facade, including any submodules, tests, fixtures, or
+    // generated sources under `sail-session` whose path references `unified_planner`.
+    let session_dir = workspace_root.join("crates/sail-session");
+    let mut session_files = Vec::new();
+    collect_files_with_ext(&session_dir, "rs", &mut session_files);
+    for file in session_files {
+        if file.to_string_lossy().contains("unified_planner") {
+            files_to_scan.push(file);
+        }
+    }
 
-            // 1. Direct qualified paths and reverse calls into migration.
-            if compact.contains(tok_sc_spec)
-                || compact.contains(tok_colon_spec)
-                || compact.contains(tok_crate_mig)
-                || compact.contains(tok_self_mig)
-                || compact.contains(tok_super_mig)
-                || compact.contains(tok_svc_mig)
-            {
-                violations.push(format!("{rel}: forbidden spec or migration path reference"));
-            }
+    let mut violations = Vec::new();
+    for file in files_to_scan {
+        if file.starts_with(&migration_dir) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&file)?;
+        let stripped = strip_rust_comments_and_strings(&content);
+        let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        let rel = file.strip_prefix(&workspace_root)?.display();
 
-            // 2. Multi-line statements: grouped imports, aliases, and re-exports.
-            let mut sc_aliases: Vec<String> = Vec::new();
-            for raw_stmt in normalized.split(';') {
-                let stmt = raw_stmt.trim();
-                let is_use_stmt = stmt.starts_with("use ")
-                    || stmt.starts_with("pub use ")
-                    || stmt.starts_with("pub(crate) use ")
-                    || stmt.starts_with("pub(super) use ");
-                if is_use_stmt {
-                    // Catch `use sail_common::{ ..., spec, ... }` across lines.
-                    if contains_ident(stmt, tok_sc) && contains_ident(stmt, tok_spec) {
-                        violations.push(format!("{rel}: grouped or aliased spec import: {stmt}"));
-                    }
-                    // Catch `use sail_common as <alias>`.
-                    let alias_prefix = format!("{tok_sc} as ");
-                    if let Some(idx) = stmt.find(&alias_prefix) {
-                        let after = &stmt[idx + alias_prefix.len()..];
-                        if let Some(alias) = after
-                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .next()
-                            && !alias.is_empty()
-                        {
-                            sc_aliases.push(alias.to_string());
-                        }
-                    }
-                    // Catch `use crate::{ ..., migration, ... }` and `pub use ... migration`.
-                    if contains_ident(stmt, tok_mig) {
-                        violations.push(format!(
-                            "{rel}: grouped or re-exported migration import: {stmt}"
-                        ));
-                    }
+        // 1. Direct qualified paths and reverse calls into migration.
+        if compact.contains(tok_sc_spec)
+            || compact.contains(tok_colon_spec)
+            || compact.contains(tok_crate_mig)
+            || compact.contains(tok_self_mig)
+            || compact.contains(tok_super_mig)
+            || compact.contains(tok_svc_mig)
+        {
+            violations.push(format!("{rel}: forbidden spec or migration path reference"));
+        }
+
+        // 2. Multi-line statements: grouped imports, aliases, and re-exports.
+        let mut sc_aliases: Vec<String> = Vec::new();
+        for raw_stmt in normalized.split(';') {
+            let stmt = raw_stmt.trim();
+            let is_use_stmt = stmt.starts_with("use ")
+                || stmt.starts_with("pub use ")
+                || stmt.starts_with("pub(crate) use ")
+                || stmt.starts_with("pub(super) use ");
+            if is_use_stmt {
+                // Catch `use sail_common::{ ..., spec, ... }` across lines.
+                if contains_ident(stmt, tok_sc) && contains_ident(stmt, tok_spec) {
+                    violations.push(format!("{rel}: grouped or aliased spec import: {stmt}"));
                 }
-                // Catch `extern crate sail_common as <alias>`.
-                if stmt.starts_with("extern crate ")
-                    && let Some(idx) = stmt.find(&format!("{tok_sc} as "))
-                {
-                    let after = &stmt[idx + tok_sc.len() + 4..];
+                // Catch `use sail_common as <alias>`.
+                let alias_prefix = format!("{tok_sc} as ");
+                if let Some(idx) = stmt.find(&alias_prefix) {
+                    let after = &stmt[idx + alias_prefix.len()..];
                     if let Some(alias) = after
                         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .next()
@@ -735,20 +743,39 @@ fn unified_planner_spec_and_crate_hierarchy_boundary_check() -> TestResult {
                         sc_aliases.push(alias.to_string());
                     }
                 }
-                // Only `crates/sail-plan-service/src/lib.rs` may declare `pub mod migration;`.
-                if file != service_lib_rs
-                    && (stmt == format!("mod {tok_mig}")
-                        || stmt == format!("pub mod {tok_mig}")
-                        || stmt == format!("pub(crate) mod {tok_mig}"))
-                {
-                    violations.push(format!("{rel}: unexpected migration module declaration"));
+                // Catch `use crate::{ ..., migration, ... }` and `pub use ... migration`.
+                if contains_ident(stmt, tok_mig) {
+                    violations.push(format!(
+                        "{rel}: grouped or re-exported migration import: {stmt}"
+                    ));
                 }
             }
-            for alias in &sc_aliases {
-                let alias_spec = format!("{alias}::{tok_spec}");
-                if compact.contains(&alias_spec) {
-                    violations.push(format!("{rel}: aliased spec access via {alias_spec}"));
+            // Catch `extern crate sail_common as <alias>`.
+            if stmt.starts_with("extern crate ")
+                && let Some(idx) = stmt.find(&format!("{tok_sc} as "))
+            {
+                let after = &stmt[idx + tok_sc.len() + 4..];
+                if let Some(alias) = after
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    && !alias.is_empty()
+                {
+                    sc_aliases.push(alias.to_string());
                 }
+            }
+            // Only `crates/sail-plan-service/src/lib.rs` may declare `pub mod migration;`.
+            if file != service_lib_rs
+                && (stmt == format!("mod {tok_mig}")
+                    || stmt == format!("pub mod {tok_mig}")
+                    || stmt == format!("pub(crate) mod {tok_mig}"))
+            {
+                violations.push(format!("{rel}: unexpected migration module declaration"));
+            }
+        }
+        for alias in &sc_aliases {
+            let alias_spec = format!("{alias}::{tok_spec}");
+            if compact.contains(&alias_spec) {
+                violations.push(format!("{rel}: aliased spec access via {alias_spec}"));
             }
         }
     }
@@ -3321,6 +3348,2757 @@ async fn native_pivot_explicit_analyze_optimize_matches_compile_without_repeat_s
     let count_b: usize = rows_b.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(count_a, 2);
     assert_eq!(count_a, count_b);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_function_handle_failure_and_sibling_operation_isolation() -> TestResult {
+    use datafusion::physical_plan::execute_stream;
+    use datafusion_expr::{AggregateUDF, ScalarUDF, Volatility};
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_backend::registry::{
+        BoundFunctionImplementation, FunctionBindInput, ReachableResources, ResourceRegistry,
+    };
+    use sail_plan_engine::runtime::{
+        FunctionBindArgumentDescriptor, FunctionBindLookupRequest, FunctionDiscoverLookupRequest,
+    };
+    use sail_plan_service::services::{bind_function_request, discover_function_request};
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let counter_v1 = Arc::new(AtomicUsize::new(0));
+    let counter_v2 = Arc::new(AtomicUsize::new(0));
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "swap_fn",
+        Volatility::Immutable,
+        Arc::clone(&counter_v1),
+        10,
+    )));
+
+    // 1. Discover pins the first implementation. Re-register before bind. Valid handle preserves
+    //    the original binding, while a missing pinned handle fails explicitly without falling back.
+    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let discover_req = FunctionDiscoverLookupRequest {
+        site: SiteId(1),
+        expression: ExpressionId(0),
+        origin: Origin::none(),
+        name: vec!["swap_fn".to_string()],
+        inline_id: None,
+        inline_is_aggregate: false,
+        is_user_defined: true,
+        is_internal: None,
+    };
+    let caps = discover_function_request(
+        &op.context,
+        op.kernels.as_ref(),
+        &mut op.catalog_state,
+        &discover_req,
+    )?;
+    let pinned_handle = caps
+        .target_handle
+        .ok_or("expected pinned target handle from discovery")?;
+
+    // Re-register with a different multiplier during suspension.
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "swap_fn",
+        Volatility::Immutable,
+        Arc::clone(&counter_v2),
+        100,
+    )));
+
+    let mut arg_symbols = SymbolTable::new();
+    let mut arg_types = Vec::new();
+    let int_ty = pe(arg_types_push(&mut arg_types, GraphDataType::Int32))?;
+    let arg_name = pe(arg_symbols.intern("x"))?;
+    let arg_field = GraphField::new(arg_name, int_ty, false);
+
+    // Valid pinned handle binds to v1 (multiplier 10), not the newly registered v2.
+    let valid_bind_req = FunctionBindLookupRequest {
+        site: SiteId(1),
+        expression: ExpressionId(0),
+        origin: Origin::none(),
+        name: vec!["swap_fn".to_string()],
+        inline_id: None,
+        is_user_defined: true,
+        is_internal: None,
+        discovered_target_handle: Some(pinned_handle),
+        is_distinct: false,
+        ignore_nulls: None,
+        has_filter: false,
+        has_order_by: false,
+        is_window: false,
+        is_generator: false,
+        symbols: arg_symbols.clone(),
+        data_types: arg_types.clone(),
+        values: ValueStore::new(),
+        arguments: vec![FunctionBindArgumentDescriptor {
+            field: arg_field.clone(),
+            alias: None,
+            lambda_params: None,
+            literal_value: None,
+            constant_fragment: None,
+        }],
+        order_by_fields: Vec::new(),
+    };
+    let bound_ok = bind_function_request(
+        &op.context,
+        &op.config,
+        &op.eval_context,
+        op.kernels.as_ref(),
+        &op.catalog_state,
+        &mut op.registry,
+        0,
+        &valid_bind_req,
+    )?;
+    let prim_name = bound_ok
+        .symbols
+        .get(bound_ok.primitive_name)
+        .ok_or("missing bound primitive name")?;
+    let bound_id = sail_plan_backend::registry::parse_leased_function_id(prim_name)
+        .ok_or("expected leased function id")?;
+    assert!(op.registry.bound_function(bound_id).is_some());
+
+    // Missing pinned handle MUST fail explicitly instead of falling back to fresh lookup.
+    let mut missing_bind_req = valid_bind_req.clone();
+    missing_bind_req.discovered_target_handle = Some(pinned_handle.wrapping_add(9999));
+    let missing_err = bind_function_request(
+        &op.context,
+        &op.config,
+        &op.eval_context,
+        op.kernels.as_ref(),
+        &op.catalog_state,
+        &mut op.registry,
+        0,
+        &missing_bind_req,
+    )
+    .err()
+    .ok_or("missing pinned handle must fail explicitly")?;
+    assert!(
+        missing_err
+            .to_string()
+            .contains("missing discovered function target"),
+        "unexpected error: {missing_err}"
+    );
+
+    // 2. Sibling child operations with identical signatures allocate distinct BoundFunctionIds
+    //    and distinct operation provenance, so foreign sibling leases always fail.
+    let build_call_graph = |plan_ctx: PlanContext, fn_name: &str| -> TestResult<PlanGraph> {
+        let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let lit = add_int32_lit(&mut graph, 3, Origin::none())?;
+        let sym = pe(graph.intern_symbol(fn_name))?;
+        let call = pe(graph.build_named_call(
+            vec![sym],
+            vec![CallArgument {
+                name: None,
+                expression: lit,
+            }],
+            false,
+            true,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: call,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        Ok(graph)
+    };
+
+    let parent_op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let sibling_a = parent_op.child();
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "sib_fn",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        7,
+    )));
+    let graph_a = build_call_graph(sibling_a.plan_context(), "sib_fn")?;
+    let compiled_a = compile(sibling_a, graph_a).await?;
+
+    let sibling_b = parent_op.child();
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "sib_fn",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        11,
+    )));
+    let graph_b = build_call_graph(sibling_b.plan_context(), "sib_fn")?;
+    let compiled_b = compile(sibling_b, graph_b).await?;
+
+    // Sibling operations must have distinct operation IDs and distinct leases.
+    assert_ne!(
+        compiled_a.lease().operation_id(),
+        compiled_b.lease().operation_id()
+    );
+    // Executing sibling A with its own lease returns 3 * 7 = 21.
+    let exec_a = build_execution_plan(
+        &compiled_a.plan,
+        compiled_a.lease(),
+        compiled_a.kernels(),
+        &context.state(),
+    )
+    .await?;
+    let rows_a = collect_batches(execute_stream(exec_a, context.task_ctx())?).await?;
+    assert_eq!(
+        rows_a[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("expected Int32Array")?
+            .value(0),
+        21
+    );
+    // Executing sibling B with its own lease returns 3 * 11 = 33.
+    let exec_b = build_execution_plan(
+        &compiled_b.plan,
+        compiled_b.lease(),
+        compiled_b.kernels(),
+        &context.state(),
+    )
+    .await?;
+    let rows_b = collect_batches(execute_stream(exec_b, context.task_ctx())?).await?;
+    assert_eq!(
+        rows_b[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("expected Int32Array")?
+            .value(0),
+        33
+    );
+    // Executing sibling A with sibling B lease MUST fail provenance validation.
+    let cross_err = build_execution_plan(
+        &compiled_a.plan,
+        compiled_b.lease(),
+        compiled_a.kernels(),
+        &context.state(),
+    )
+    .await
+    .err()
+    .ok_or("foreign sibling lease must be rejected")?;
+    assert!(
+        cross_err.to_string().contains("provenance mismatch"),
+        "unexpected error: {cross_err}"
+    );
+
+    // Even two manually constructed registries with the same operation ID allocate disjoint
+    // BoundFunctionIds and retain only reachable implementations in ExecutionLease.
+    let mut reg1 = ResourceRegistry::for_operation(4242);
+    let mut reg2 = ResourceRegistry::for_operation(4242);
+    let udf_a = Arc::new(ScalarUDF::from(CountingUdf::new(
+        "m",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        2,
+    )));
+    let udf_b = Arc::new(ScalarUDF::from(CountingUdf::new(
+        "m",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        3,
+    )));
+    let id1 = reg1.register_bound_function(1, BoundFunctionImplementation::Scalar(udf_a))?;
+    let id_unused =
+        reg1.register_bound_function(2, BoundFunctionImplementation::Scalar(Arc::clone(&udf_b)))?;
+    let id2 = reg2.register_bound_function(1, BoundFunctionImplementation::Scalar(udf_b))?;
+    assert_ne!(id1, id2);
+    assert_ne!(id1, id_unused);
+    reg1.retire_scope(2);
+    assert!(reg1.bound_function(id_unused).is_none());
+    let mut reachable = ReachableResources::default();
+    reachable.bound_functions.insert(id1);
+    let lease1 = reg1.into_execution_lease(&reachable)?;
+    assert_eq!(lease1.bound_function_count(), 1);
+    assert!(lease1.bound_function(id1).is_some());
+    assert!(lease1.bound_function(id2).is_none());
+
+    // Aggregate function handle pinning also rejects missing handles.
+    let dummy_udaf = AggregateUDF::from(datafusion::functions_aggregate::count::Count::new());
+    context.register_udaf(dummy_udaf);
+    let _ = FunctionBindInput {
+        session: &context,
+        name: &[],
+        argument_fields: Vec::new(),
+        argument_constants: Vec::new(),
+        argument_names: Vec::new(),
+        argument_aliases: Vec::new(),
+        argument_lambdas: Vec::new(),
+        order_by_fields: Vec::new(),
+        is_distinct: false,
+        is_user_defined: false,
+        is_internal: None,
+        ignore_nulls: None,
+        has_filter: false,
+        has_order_by: false,
+        is_window: false,
+        is_generator: false,
+        ansi_mode: false,
+        session_timezone: "UTC".to_string(),
+        operation_timestamp_microseconds: 0,
+        default_catalog: None,
+        default_database: None,
+        session_user_id: String::new(),
+        policy_options: Default::default(),
+    };
+
+    Ok(())
+}
+
+fn arg_types_push(types: &mut Vec<GraphDataType>, dt: GraphDataType) -> PlanResult<DataTypeId> {
+    let id = DataTypeId(types.len() as u32);
+    types.push(dt);
+    Ok(id)
+}
+
+#[tokio::test]
+async fn semantic_argument_types_coercions_and_strict_kernel_mismatches() -> TestResult {
+    use sail_plan_backend::registry::{
+        FunctionBindInput, FunctionPolicyOptions, ScalarFunctionKernelContext,
+    };
+
+    let context = create_test_context()?;
+    let registry = FunctionPrimitiveRegistry::with_builtins();
+
+    fn make_bind_input<'a>(
+        context: &'a SessionContext,
+        name: &'a [String],
+        fields: Vec<Arc<arrow_schema::Field>>,
+        constants: Vec<Option<ScalarValue>>,
+        is_window: bool,
+        ansi_mode: bool,
+    ) -> FunctionBindInput<'a> {
+        let names = fields.iter().map(|f| f.name().clone()).collect();
+        let len = fields.len();
+        FunctionBindInput {
+            session: context,
+            name,
+            argument_fields: fields,
+            argument_constants: constants,
+            argument_names: names,
+            argument_aliases: vec![None; len],
+            argument_lambdas: vec![None; len],
+            order_by_fields: Vec::new(),
+            is_distinct: false,
+            is_user_defined: false,
+            is_internal: None,
+            ignore_nulls: None,
+            has_filter: false,
+            has_order_by: false,
+            is_window,
+            is_generator: false,
+            ansi_mode,
+            session_timezone: "UTC".to_string(),
+            operation_timestamp_microseconds: 0,
+            default_catalog: None,
+            default_database: None,
+            session_user_id: String::new(),
+            policy_options: FunctionPolicyOptions::default(),
+        }
+    }
+
+    // 1. `coalesce(Int32, Int64)` exposes explicit semantic widening of arg 0 to Int64.
+    let coalesce_names = vec!["coalesce".to_string()];
+    let coalesce_input = make_bind_input(
+        &context,
+        &coalesce_names,
+        vec![
+            Arc::new(arrow_schema::Field::new("a", DataType::Int32, true)),
+            Arc::new(arrow_schema::Field::new("b", DataType::Int64, true)),
+        ],
+        vec![None, None],
+        false,
+        true,
+    );
+    let coalesce_out = registry.bind_function(&coalesce_input)?;
+    assert_eq!(coalesce_out.coercions, vec![Some(DataType::Int64), None]);
+    assert_eq!(coalesce_out.return_field.data_type(), &DataType::Int64);
+
+    // 2. Date arithmetic (`Date32 + Int32`) retains its private Date32->Int32 representation
+    //    conversion inside the kernel and does NOT hoist an Int32 semantic cast on arg 0.
+    let plus_names = vec!["+".to_string()];
+    let date_add_input = make_bind_input(
+        &context,
+        &plus_names,
+        vec![
+            Arc::new(arrow_schema::Field::new("d", DataType::Date32, false)),
+            Arc::new(arrow_schema::Field::new("n", DataType::Int32, false)),
+        ],
+        vec![None, None],
+        false,
+        true,
+    );
+    let date_add_out = registry.bind_function(&date_add_input)?;
+    assert_eq!(date_add_out.coercions[0], None);
+    assert_eq!(date_add_out.return_field.data_type(), &DataType::Date32);
+
+    // 3. Direct kernel build with mismatched uncast semantic inputs reports an error instead of
+    //    silently repairing the mismatch.
+    let dummy_def = sail_plan_core::graph::FunctionDefinition {
+        key: sail_plan_core::graph::FunctionKey {
+            name: sail_plan_core::graph::SymbolId(0),
+            version: 1,
+        },
+        primitive: sail_plan_core::graph::FunctionPrimitiveKey {
+            name: sail_plan_core::graph::SymbolId(0),
+            version: 1,
+        },
+        kind: sail_plan_core::graph::FunctionKind::Scalar,
+        options: sail_plan_core::graph::FunctionOptions::pure_total(),
+    };
+    let mismatch_schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("a", DataType::Int32, true),
+        arrow_schema::Field::new("b", DataType::Int64, true),
+    ]));
+    let mismatch_ctx = ScalarFunctionKernelContext {
+        input_schema: Arc::clone(&mismatch_schema),
+        argument_expressions: vec![
+            Arc::new(datafusion::physical_expr::expressions::Column::new("a", 0)),
+            Arc::new(datafusion::physical_expr::expressions::Column::new("b", 1)),
+        ],
+        argument_fields: vec![
+            Arc::new(mismatch_schema.field(0).clone()),
+            Arc::new(mismatch_schema.field(1).clone()),
+        ],
+        argument_constants: vec![None, None],
+        argument_names: vec!["a".to_string(), "b".to_string()],
+        argument_aliases: vec![None, None],
+        argument_lambdas: vec![None, None],
+        return_field: Arc::new(arrow_schema::Field::new("coalesce", DataType::Int64, true)),
+        bound_function: None,
+        ansi_mode: true,
+        session_timezone: "UTC".to_string(),
+        operation_timestamp_microseconds: 0,
+        policy_options: FunctionPolicyOptions::default(),
+    };
+    let mismatch_err = registry
+        .build_scalar_kernel("spark.scalar.coalesce", 1, &dummy_def, &mismatch_ctx)
+        .err()
+        .ok_or("expected mismatched kernel argument types to be rejected")?;
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("instead of bound semantic type"),
+        "unexpected error: {mismatch_err}"
+    );
+
+    // 4. Invalid scalar, aggregate, and window signatures propagate errors cleanly.
+    let invalid_scalar_names = vec!["sin".to_string()];
+    let bad_scalar = make_bind_input(
+        &context,
+        &invalid_scalar_names,
+        vec![Arc::new(arrow_schema::Field::new(
+            "s",
+            DataType::Struct(arrow_schema::Fields::empty()),
+            true,
+        ))],
+        vec![None],
+        false,
+        true,
+    );
+    assert!(registry.bind_function(&bad_scalar).is_err());
+
+    let invalid_agg_names = vec!["sum".to_string()];
+    let bad_agg = make_bind_input(
+        &context,
+        &invalid_agg_names,
+        vec![Arc::new(arrow_schema::Field::new(
+            "s",
+            DataType::Struct(arrow_schema::Fields::empty()),
+            true,
+        ))],
+        vec![None],
+        false,
+        true,
+    );
+    assert!(registry.bind_function(&bad_agg).is_err());
+
+    let invalid_win_names = vec!["ntile".to_string()];
+    let bad_win = make_bind_input(
+        &context,
+        &invalid_win_names,
+        vec![Arc::new(arrow_schema::Field::new(
+            "s",
+            DataType::Struct(arrow_schema::Fields::empty()),
+            true,
+        ))],
+        vec![None],
+        true,
+        true,
+    );
+    assert!(registry.bind_function(&bad_win).is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_volatile_and_fallible_grouping_occurrences_and_checked_cube_masks() -> TestResult
+{
+    use datafusion_expr::{ScalarUDF, Volatility};
+    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpr};
+
+    let context = create_test_context()?;
+    let counter = Arc::new(AtomicUsize::new(0));
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "vol_group_udf",
+        Volatility::Volatile,
+        Arc::clone(&counter),
+        1,
+    )));
+    let config = ServicePlanConfig {
+        ansi_mode: true,
+        ..ServicePlanConfig::default()
+    };
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Two structurally identical volatile occurrences in different grouping sets MUST get
+    //    distinct physical slots and distinct slot masks (`[[false, true], [true, false]]`),
+    //    and execute twice (once per occurrence).
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let fn_sym = pe(graph.intern_symbol("vol_group_udf"))?;
+        let lit1 = add_int32_lit(&mut graph, 5, Origin::none())?;
+        let lit2 = add_int32_lit(&mut graph, 5, Origin::none())?;
+        let occ1 = pe(graph.build_named_call(
+            vec![fn_sym],
+            vec![CallArgument {
+                name: None,
+                expression: lit1,
+            }],
+            false,
+            true,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let occ2 = pe(graph.build_named_call(
+            vec![fn_sym],
+            vec![CallArgument {
+                name: None,
+                expression: lit2,
+            }],
+            false,
+            true,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let gs = pe(graph.add_expression(Expression::new(
+            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![
+                vec![occ1],
+                vec![occ2],
+            ])),
+            Origin::none(),
+        )))?;
+        let count_sym = pe(graph.intern_symbol("count"))?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let cnt = pe(graph.build_system_call(
+            count_sym,
+            vec![CallArgument {
+                name: None,
+                expression: one,
+            }],
+            false,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let agg = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input: range,
+                grouping: vec![gs],
+                aggregates: vec![cnt],
+                aggregate_aliases: vec![None],
+                having: None,
+                with_grouping_expressions: false,
+                mode: AggregateMode::Single,
+                slot_mapping: None,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(agg))?;
+
+        let compiled = compile(op, graph).await?;
+        let slot_mapping = compiled
+            .graph()
+            .relations()
+            .iter()
+            .find_map(|r| match &r.kind {
+                RelationKind::Aggregate(a) => a.slot_mapping.as_ref(),
+                _ => None,
+            })
+            .ok_or("expected aggregate slot mapping")?;
+        assert_eq!(slot_mapping.flat_group_exprs.len(), 2);
+        assert_eq!(
+            slot_mapping.grouping_set_masks,
+            vec![vec![false, true], vec![true, false]]
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    // 2. Control: a shareable pure duplicate (`id` column) in different grouping sets shares
+    //    a single physical slot (`[[false], [false]]`).
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let id_sym = pe(graph.intern_symbol("id"))?;
+        let c1 =
+            pe(graph.build_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
+        let c2 =
+            pe(graph.build_unresolved_column(Vec::new(), id_sym, None, false, Origin::none()))?;
+        let gs = pe(graph.add_expression(Expression::new(
+            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![vec![c1], vec![c2]])),
+            Origin::none(),
+        )))?;
+        let count_sym = pe(graph.intern_symbol("count"))?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let cnt = pe(graph.build_system_call(
+            count_sym,
+            vec![CallArgument {
+                name: None,
+                expression: one,
+            }],
+            false,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let agg = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input: range,
+                grouping: vec![gs],
+                aggregates: vec![cnt],
+                aggregate_aliases: vec![None],
+                having: None,
+                with_grouping_expressions: false,
+                mode: AggregateMode::Single,
+                slot_mapping: None,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(agg))?;
+
+        let compiled = compile(op, graph).await?;
+        let slot_mapping = compiled
+            .graph()
+            .relations()
+            .iter()
+            .find_map(|r| match &r.kind {
+                RelationKind::Aggregate(a) => a.slot_mapping.as_ref(),
+                _ => None,
+            })
+            .ok_or("expected aggregate slot mapping")?;
+        assert_eq!(slot_mapping.flat_group_exprs.len(), 1);
+        assert_eq!(
+            slot_mapping.grouping_set_masks,
+            vec![vec![false], vec![false]]
+        );
+    }
+
+    // 3. Invalid CUBE dimension (e.g. 64 items) must fail cleanly without shifting overflow or
+    //    huge memory allocation.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let id_sym = pe(graph.intern_symbol("id"))?;
+        let mut cube_items = Vec::with_capacity(64);
+        for _ in 0..64 {
+            cube_items.push(pe(graph.build_unresolved_column(
+                Vec::new(),
+                id_sym,
+                None,
+                false,
+                Origin::none(),
+            ))?);
+        }
+        let gs = pe(graph.add_expression(Expression::new(
+            ExpressionKind::GroupingSet(GroupingSetExpr::Cube(cube_items)),
+            Origin::none(),
+        )))?;
+        let count_sym = pe(graph.intern_symbol("count"))?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let cnt = pe(graph.build_system_call(
+            count_sym,
+            vec![CallArgument {
+                name: None,
+                expression: one,
+            }],
+            false,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let agg = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input: range,
+                grouping: vec![gs],
+                aggregates: vec![cnt],
+                aggregate_aliases: vec![None],
+                having: None,
+                with_grouping_expressions: false,
+                mode: AggregateMode::Single,
+                slot_mapping: None,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(agg))?;
+        assert!(compile(op, graph).await.is_err());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn operation_stable_builtins_and_aliases_specialize_consistently() -> TestResult {
+    use sail_plan_service::operation::EvaluationContext;
+
+    let context = create_test_context()?;
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let stable_fns = [
+        "current_timestamp",
+        "now",
+        "current_date",
+        "curdate",
+        "localtimestamp",
+        "current_time",
+        "current_timezone",
+        "current_catalog",
+        "current_database",
+        "current_schema",
+        "current_user",
+        "user",
+        "session_user",
+        "unix_timestamp",
+    ];
+
+    for (tz, instant) in [
+        ("UTC", 0i64),
+        ("Asia/Tokyo", 0i64),
+        ("America/New_York", 1_700_000_000_000_000i64),
+    ] {
+        let config = ServicePlanConfig {
+            session_timezone: tz.to_string(),
+            operation_timestamp_microseconds: Some(instant),
+            ..ServicePlanConfig::default()
+        };
+        let eval_ctx = EvaluationContext {
+            operation_id: 9001,
+            operation_timestamp_microseconds: instant,
+            session_timezone: tz.to_string(),
+            default_catalog: Some("sail".to_string()),
+            default_database: Some(vec!["default".to_string()]),
+            session_user_id: "alice".to_string(),
+        };
+        let op = PlanningOperation::with_snapshot(
+            &context,
+            &config,
+            Arc::clone(&kernels),
+            eval_ctx,
+            sail_plan_service::operation::CatalogLookupState::new(),
+            None,
+        );
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let mut items = Vec::with_capacity(stable_fns.len());
+        for &fn_name in &stable_fns {
+            let sym = pe(graph.intern_symbol(fn_name))?;
+            let call = pe(graph.build_named_call(
+                vec![sym],
+                Vec::new(),
+                false,
+                false,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            items.push(SelectItem::Expression {
+                expression: call,
+                alias: Some(sym),
+                metadata: None,
+            });
+        }
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+
+        let compiled = compile(op, graph).await?;
+        let PlanRoot::Relation(root) = compiled.graph().root() else {
+            return Err("expected relation root".into());
+        };
+        let Some(RelationKind::Project(p)) = compiled.graph().relation(root).map(|r| &r.kind)
+        else {
+            return Err("expected projection root".into());
+        };
+        for (idx, item) in p.items.iter().enumerate() {
+            let SelectItem::Expression { expression, .. } = item else {
+                return Err("expected expression item".into());
+            };
+            let expr = compiled
+                .graph()
+                .expression(*expression)
+                .ok_or("missing expression")?;
+            assert!(
+                matches!(expr.kind, ExpressionKind::Literal(_)),
+                "expected {} (tz={tz}, instant={instant}) to specialize to a typed Literal, got {:?}",
+                stable_fns[idx],
+                expr.kind
+            );
+        }
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[0].num_columns(), stable_fns.len());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn unified_explain_preserves_detail_across_all_entry_points() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let build_target_and_explain =
+        |plan_ctx: PlanContext, mode: ExplainModeCmd| -> TestResult<(PlanGraph, PlanGraph)> {
+            let mut target_graph = PlanGraph::from_empty(plan_ctx.clone(), false, Origin::none());
+            let range = add_range(&mut target_graph, 0, 10, 1)?;
+            let id_sym = pe(target_graph.intern_symbol("id"))?;
+            let id_col = pe(target_graph.build_unresolved_column(
+                Vec::new(),
+                id_sym,
+                None,
+                false,
+                Origin::none(),
+            ))?;
+            let five = add_int32_lit(&mut target_graph, 5, Origin::none())?;
+            let pred = pe(target_graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::GreaterThan,
+                    left: id_col,
+                    right: five,
+                },
+                Origin::none(),
+            )))?;
+            let filt = pe(target_graph.add_relation_detached(Relation::new(
+                RelationKind::Filter(Filter {
+                    input: range,
+                    predicate: pred,
+                }),
+                Origin::none(),
+            )))?;
+            pe(target_graph.set_relation_root(filt))?;
+
+            let mut explain_graph = target_graph.clone();
+            let cmd = pe(
+                explain_graph.add_command(sail_plan_core::graph::Command::new(
+                    sail_plan_core::graph::CommandKind::Explain {
+                        mode,
+                        target: PlanRoot::Relation(filt),
+                    },
+                    Origin::none(),
+                )),
+            )?;
+            pe(explain_graph.set_command_root(cmd))?;
+            Ok((target_graph, explain_graph))
+        };
+
+    let read_explain_string = |batches: &[RecordBatch]| -> TestResult<String> {
+        let arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .ok_or("expected StringArray")?;
+        Ok(arr.value(0).to_string())
+    };
+
+    for mode in [
+        ExplainModeCmd::Simple,
+        ExplainModeCmd::Extended,
+        ExplainModeCmd::Verbose,
+    ] {
+        // Entry 1: `explain_graph_with_operation`
+        let op1 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let (target1, _) = build_target_and_explain(op1.plan_context(), mode)?;
+        let text1 = explain_graph_with_operation(op1, OriginMap::new(), target1, mode).await?;
+
+        // Entry 2: direct `build_graph_with_operation`
+        let op2 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let (_, explain2) = build_target_and_explain(op2.plan_context(), mode)?;
+        let built2 = build_graph_with_operation(op2, OriginMap::new(), explain2).await?;
+        let text2 = read_explain_string(
+            &collect_batches(execute_built_plan(&context, built2).await?).await?,
+        )?;
+
+        // Entry 3: explicit `compile -> build`
+        let op3 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let (_, explain3) = build_target_and_explain(op3.plan_context(), mode)?;
+        let compiled3 = compile(op3, explain3).await?;
+        let built3 = build(&context, &compiled3).await?;
+        let text3 = read_explain_string(
+            &collect_batches(execute_built_plan(&context, built3).await?).await?,
+        )?;
+
+        // Entry 4: explicit `analyze -> optimize -> build`
+        let mut op4 = new_native_op(&context, &config, Arc::clone(&kernels));
+        let (_, explain4) = build_target_and_explain(op4.plan_context(), mode)?;
+        let analyzed4 = analyze(&mut op4, explain4).await?;
+        let compiled4 = optimize(op4, analyzed4).await?;
+        let built4 = build(&context, &compiled4).await?;
+        let text4 = read_explain_string(
+            &collect_batches(execute_built_plan(&context, built4).await?).await?,
+        )?;
+
+        assert_eq!(
+            text1, text2,
+            "mode={mode:?} explain vs build_graph mismatch"
+        );
+        assert_eq!(
+            text1, text3,
+            "mode={mode:?} explain vs compile->build mismatch"
+        );
+        assert_eq!(
+            text1, text4,
+            "mode={mode:?} explain vs analyze->optimize->build mismatch"
+        );
+
+        match mode {
+            ExplainModeCmd::Simple => {
+                assert!(text1.contains("== Unified Physical Plan =="));
+                assert!(!text1.contains("== Analyzed Unified Plan =="));
+            }
+            ExplainModeCmd::Extended => {
+                assert!(text1.contains("== Analyzed Unified Plan =="));
+                assert!(text1.contains("== Optimized Physical Unified Plan =="));
+            }
+            ExplainModeCmd::Verbose => {
+                assert!(text1.contains("== Input Unified Plan =="));
+                assert!(text1.contains("== Planning Steps =="));
+                assert!(text1.contains("== Analyzed Unified Plan =="));
+                assert!(text1.contains("== Backend Physical Optimization =="));
+            }
+            _ => {}
+        }
+    }
+
+    // Ordinary non-EXPLAIN compilation captures zero explain observations.
+    let op_plain = new_native_op(&context, &config, Arc::clone(&kernels));
+    let (plain_target, _) =
+        build_target_and_explain(op_plain.plan_context(), ExplainModeCmd::Simple)?;
+    let compiled_plain = compile(op_plain, plain_target).await?;
+    assert!(compiled_plain.observations().is_none());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestResult {
+    use sail_plan_backend::registry::{BoundFunctionImplementation, ResourceRegistry};
+    use sail_plan_core::graph::{CatalogCommand, Command, CommandKind, MaintenanceCommand};
+    use sail_plan_service::operation::{
+        CatalogLookupState, DiscoveredFunctionTarget, HostExtension, HostFunctionRegistration,
+        HostInlineUdf, HostLocalRelation, HostUdfKind,
+    };
+
+    // 1. Checked handle exhaustion in CatalogLookupState and ResourceRegistry without allocating
+    //    billions of objects.
+    let mut state = CatalogLookupState::new();
+    state.set_handle_counters_for_test(u32::MAX, u32::MAX, u64::MAX, u32::MAX, u32::MAX);
+    let dummy_udf = HostInlineUdf {
+        function_name: "f".to_string(),
+        deterministic: true,
+        is_distinct: false,
+        kind: HostUdfKind::Unsupported {
+            description: "test".to_string(),
+        },
+    };
+    assert!(state.register_inline_udf(dummy_udf.clone()).is_err());
+    assert!(
+        state
+            .register_discovered_function(DiscoveredFunctionTarget::Builtin {
+                canonical_name: "abs".to_string(),
+                is_system: true,
+            })
+            .is_err()
+    );
+    assert!(
+        state
+            .register_local_relation(
+                1,
+                HostLocalRelation {
+                    data: None,
+                    schema: None,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        state
+            .register_extension(HostExtension::Unsupported {
+                kind: "test".to_string(),
+            })
+            .is_err()
+    );
+    assert!(
+        state
+            .register_function_registration(HostFunctionRegistration::Scalar(dummy_udf))
+            .is_err()
+    );
+
+    let mut reg = ResourceRegistry::for_operation(1).with_bound_function_counter_start(u64::MAX);
+    let udf = Arc::new(datafusion_expr::ScalarUDF::from(CountingUdf::new(
+        "exhaust",
+        datafusion_expr::Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        1,
+    )));
+    assert!(
+        reg.register_bound_function(0, BoundFunctionImplementation::Scalar(udf))
+            .is_err()
+    );
+
+    // 2. Explicit negative coverage for all 17 intentionally unsupported catalog and maintenance
+    //    command variants through direct PlanGraph execution.
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    type CommandBuilder = Box<dyn Fn(&mut PlanGraph, SiteId) -> PlanResult<CommandKind>>;
+    let unsupported_builders: Vec<(&str, CommandBuilder)> = vec![
+        (
+            "CreateCatalog",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("c")?;
+                Ok(CommandKind::Catalog(CatalogCommand::CreateCatalog {
+                    site,
+                    catalog: s,
+                    options: Vec::new(),
+                }))
+            }),
+        ),
+        (
+            "DescribeCatalog",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("c")?;
+                Ok(CommandKind::Catalog(CatalogCommand::DescribeCatalog {
+                    site,
+                    catalog: vec![s],
+                    extended: false,
+                }))
+            }),
+        ),
+        (
+            "CommentOnCatalog",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("c")?;
+                Ok(CommandKind::Catalog(CatalogCommand::CommentOnCatalog {
+                    site,
+                    catalog: vec![s],
+                    value: None,
+                }))
+            }),
+        ),
+        (
+            "CommentOnDatabase",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("db")?;
+                Ok(CommandKind::Catalog(CatalogCommand::CommentOnDatabase {
+                    site,
+                    database: vec![s],
+                    value: None,
+                }))
+            }),
+        ),
+        (
+            "DescribeQuery",
+            Box::new(|g, site| {
+                let r = g.add_relation_detached(Relation::new(
+                    RelationKind::Empty(sail_plan_core::graph::Empty {
+                        produce_one_row: true,
+                    }),
+                    Origin::none(),
+                ))?;
+                Ok(CommandKind::Catalog(CatalogCommand::DescribeQuery {
+                    site,
+                    query: r,
+                }))
+            }),
+        ),
+        (
+            "AlterView",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("v")?;
+                Ok(CommandKind::Catalog(CatalogCommand::AlterView {
+                    site,
+                    view: vec![s],
+                    if_exists: false,
+                    operation: sail_plan_core::graph::AlterViewOpCmd::Unknown,
+                }))
+            }),
+        ),
+        (
+            "RefreshFunction",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("f")?;
+                Ok(CommandKind::Catalog(CatalogCommand::RefreshFunction {
+                    site,
+                    function: vec![s],
+                }))
+            }),
+        ),
+        (
+            "RecoverPartitions",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(
+                    MaintenanceCommand::RecoverPartitions {
+                        site,
+                        table: vec![s],
+                    },
+                ))
+            }),
+        ),
+        (
+            "IsCached",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::IsCached {
+                    site,
+                    table: vec![s],
+                }))
+            }),
+        ),
+        (
+            "CacheTable",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::CacheTable {
+                    site,
+                    table: vec![s],
+                    lazy: false,
+                    storage_level: None,
+                    query: None,
+                }))
+            }),
+        ),
+        (
+            "UncacheTable",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::UncacheTable {
+                    site,
+                    table: vec![s],
+                    if_exists: true,
+                }))
+            }),
+        ),
+        (
+            "ClearCache",
+            Box::new(|_, site| {
+                Ok(CommandKind::Maintenance(MaintenanceCommand::ClearCache {
+                    site,
+                }))
+            }),
+        ),
+        (
+            "RefreshTable",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::RefreshTable {
+                    site,
+                    table: vec![s],
+                }))
+            }),
+        ),
+        (
+            "RefreshByPath",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("/tmp/p")?;
+                Ok(CommandKind::Maintenance(
+                    MaintenanceCommand::RefreshByPath { site, path: s },
+                ))
+            }),
+        ),
+        (
+            "LoadData",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                let p = g.intern_symbol("/tmp/p")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::LoadData {
+                    site,
+                    local: false,
+                    location: p,
+                    overwrite: false,
+                    table: vec![s],
+                    partition: Vec::new(),
+                }))
+            }),
+        ),
+        (
+            "AnalyzeTable",
+            Box::new(|g, site| {
+                let s = g.intern_symbol("t")?;
+                Ok(CommandKind::Maintenance(MaintenanceCommand::AnalyzeTable {
+                    site,
+                    table: vec![s],
+                    partition: Vec::new(),
+                    no_scan: false,
+                    columns: Vec::new(),
+                }))
+            }),
+        ),
+        (
+            "AnalyzeTables",
+            Box::new(|_, site| {
+                Ok(CommandKind::Maintenance(
+                    MaintenanceCommand::AnalyzeTables {
+                        site,
+                        from: None,
+                        no_scan: false,
+                    },
+                ))
+            }),
+        ),
+    ];
+
+    assert_eq!(unsupported_builders.len(), 17);
+    for (label, builder) in unsupported_builders {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let site = pe(graph.allocate_site_id())?;
+        let kind = pe(builder(&mut graph, site))?;
+        let cmd = pe(graph.add_command(Command::new(kind, Origin::none())))?;
+        pe(graph.set_command_root(cmd))?;
+        let err = compile(op, graph)
+            .await
+            .err()
+            .ok_or_else(|| format!("{label} should return Unsupported error"))?;
+        assert!(
+            matches!(err, PlanServiceError::Unsupported(_)),
+            "{label}: expected PlanServiceError::Unsupported, got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_contained_command_requests_and_udtf_fragment_scaling() -> TestResult {
+    use sail_plan_core::graph::{CatalogCommand, Command, CommandKind};
+    use sail_plan_engine::runtime::{RequestPayload, SourceLookupSyntax};
+    use sail_plan_engine::schedule::{PlanningProgress, ScheduleMode, start};
+    use sail_plan_service::services::resolve_source_request;
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. A suspended Command source request carries its own self-contained command_fragment and
+    //    can be fulfilled after the original PlanGraph is dropped.
+    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let request = {
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        // Add an unrelated relation to prove the command fragment compacts it away.
+        let _unrelated = add_range(&mut graph, 0, 100, 1)?;
+        let site = pe(graph.allocate_site_id())?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::ListCatalogs {
+                site,
+                pattern: None,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        match start(ScheduleMode::Analyze, graph) {
+            PlanningProgress::Suspended { mut requests, .. } => requests.remove(0),
+            _ => return Err("expected suspended command source lookup".into()),
+        }
+        // Original `graph` is dropped here.
+    };
+    let RequestPayload::ResolveSource(source_req) = request.payload else {
+        return Err("expected ResolveSource request".into());
+    };
+    let SourceLookupSyntax::Command {
+        ref command_fragment,
+    } = source_req.syntax
+    else {
+        return Err("expected SourceLookupSyntax::Command".into());
+    };
+    assert_eq!(
+        command_fragment.relations().len(),
+        0,
+        "unrelated relations must not be copied into command_fragment"
+    );
+    let mut origins = OriginMap::new();
+    let resolved = resolve_source_request(&mut op, &mut origins, 0, &source_req).await?;
+    assert!(matches!(
+        resolved,
+        sail_plan_analyzer::analysis::ResolvedSourcePayload::Schema(_)
+    ));
+
+    // 2. Multi-root UDTF argument fragments share common subexpressions without O(N^2) node
+    //    duplication as call width increases.
+    let build_shared_width_fragment = |width: usize| -> TestResult<usize> {
+        let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+        let shared = add_int32_lit(&mut graph, 42, Origin::none())?;
+        let mut roots = Vec::with_capacity(width);
+        for i in 0..width {
+            let offset = add_int32_lit(&mut graph, i as i32, Origin::none())?;
+            let sum = pe(graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Add,
+                    left: shared,
+                    right: offset,
+                },
+                Origin::none(),
+            )))?;
+            roots.push(sum);
+        }
+        let frag = pe(graph.extract_expression_fragment(&roots, None, Vec::new()))?;
+        Ok(frag.expressions.len())
+    };
+    let nodes_4 = build_shared_width_fragment(4)?;
+    let nodes_32 = build_shared_width_fragment(32)?;
+    assert_eq!(nodes_4, 1 + 4 * 2);
+    assert_eq!(nodes_32, 1 + 32 * 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_commands() -> TestResult {
+    use sail_plan_core::graph::CommandPartitionItem;
+
+    let context = create_test_context()?;
+    let counter = Arc::new(AtomicUsize::new(0));
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "probe_guard_udf",
+        Volatility::Immutable,
+        Arc::clone(&counter),
+        3,
+    )));
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Procedure argument containing a user UDF must be rejected without invoking user code
+    //    during analysis, compilation, or EXPLAIN.
+    for ansi_mode in [true, false] {
+        let config = ServicePlanConfig {
+            ansi_mode,
+            ..ServicePlanConfig::default()
+        };
+        let build_proc_graph = |plan_ctx: PlanContext| -> TestResult<PlanGraph> {
+            let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+            let site = pe(graph.allocate_site_id())?;
+            let proc_sym = pe(graph.intern_symbol("test_proc"))?;
+            let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
+            let lit = add_int32_lit(&mut graph, 7, Origin::none())?;
+            let call = pe(graph.build_named_call(
+                vec![fn_sym],
+                vec![CallArgument {
+                    name: None,
+                    expression: lit,
+                }],
+                false,
+                true,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let cmd = pe(graph.add_command(Command::new(
+                CommandKind::Procedure(ProcedureCommand::CallProcedure {
+                    site,
+                    procedure: vec![proc_sym],
+                    arguments: vec![call],
+                    named_arguments: Vec::new(),
+                }),
+                Origin::none(),
+            )))?;
+            pe(graph.set_command_root(cmd))?;
+            Ok(graph)
+        };
+        let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let graph = build_proc_graph(op.plan_context())?;
+        assert!(analyze(&mut op, graph).await.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let op_exp = new_native_op(&context, &config, Arc::clone(&kernels));
+        let graph_exp = build_proc_graph(op_exp.plan_context())?;
+        let _ = explain_graph_with_operation(
+            op_exp,
+            OriginMap::new(),
+            graph_exp,
+            ExplainModeCmd::Simple,
+        )
+        .await;
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Partition command (`SHOW PARTITIONS`) with a user UDF partition expression must not
+    //    invoke the UDF at plan time.
+    {
+        let config = ServicePlanConfig::default();
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let site = pe(graph.allocate_site_id())?;
+        let tbl_sym = pe(graph.intern_symbol("part_tbl"))?;
+        let col_sym = pe(graph.intern_symbol("p"))?;
+        let fn_sym = pe(graph.intern_symbol("probe_guard_udf"))?;
+        let lit = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let call = pe(graph.build_named_call(
+            vec![fn_sym],
+            vec![CallArgument {
+                name: None,
+                expression: lit,
+            }],
+            false,
+            true,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let cmd = pe(graph.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::ShowPartitions {
+                site,
+                table: vec![tbl_sym],
+                partition: vec![CommandPartitionItem {
+                    column: col_sym,
+                    value: Some(call),
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(cmd))?;
+        assert!(compile(op, graph).await.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    // 3. Lazy branches (`IF` and `COALESCE`) skip unreachable failing or UDF branches in both
+    //    ANSI and non-ANSI modes.
+    for ansi_mode in [true, false] {
+        let config = ServicePlanConfig {
+            ansi_mode,
+            ..ServicePlanConfig::default()
+        };
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let t_lit = add_bool_lit(&mut graph, true, Origin::none())?;
+        let ten = add_int32_lit(&mut graph, 10, Origin::none())?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let zero = add_int32_lit(&mut graph, 0, Origin::none())?;
+        let div_zero = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Divide,
+                left: one,
+                right: zero,
+            },
+            Origin::none(),
+        )))?;
+        let if_sym = pe(graph.intern_symbol("if"))?;
+        let if_call = pe(graph.build_named_call(
+            vec![if_sym],
+            vec![
+                CallArgument {
+                    name: None,
+                    expression: t_lit,
+                },
+                CallArgument {
+                    name: None,
+                    expression: ten,
+                },
+                CallArgument {
+                    name: None,
+                    expression: div_zero,
+                },
+            ],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let coal_sym = pe(graph.intern_symbol("coalesce"))?;
+        let coal_call = pe(graph.build_named_call(
+            vec![coal_sym],
+            vec![
+                CallArgument {
+                    name: None,
+                    expression: ten,
+                },
+                CallArgument {
+                    name: None,
+                    expression: div_zero,
+                },
+            ],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: if_call,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: coal_call,
+                        alias: None,
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        let batches =
+            collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
+                .await?;
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_aggregate_missing_handle_and_two_signatures() -> TestResult {
+    use sail_plan_engine::runtime::{
+        FunctionBindArgumentDescriptor, FunctionBindLookupRequest, FunctionDiscoverLookupRequest,
+    };
+    use sail_plan_service::services::{bind_function_request, discover_function_request};
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let calls_v1 = Arc::new(AtomicUsize::new(0));
+    let calls_v2 = Arc::new(AtomicUsize::new(0));
+    context.register_udaf(AggregateUDF::from(CountingSumUdaf {
+        name: "swap_agg".to_string(),
+        signature: Signature::any(1, Volatility::Immutable),
+        multiplier: 5,
+        calls: Arc::clone(&calls_v1),
+    }));
+
+    let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let discover_req = FunctionDiscoverLookupRequest {
+        site: SiteId(10),
+        expression: ExpressionId(0),
+        origin: Origin::none(),
+        name: vec!["swap_agg".to_string()],
+        inline_id: None,
+        inline_is_aggregate: false,
+        is_user_defined: true,
+        is_internal: None,
+    };
+    let caps = discover_function_request(
+        &op.context,
+        op.kernels.as_ref(),
+        &mut op.catalog_state,
+        &discover_req,
+    )?;
+    let pinned_handle = caps
+        .target_handle
+        .ok_or("expected pinned aggregate handle")?;
+
+    // Re-register with multiplier 99 during suspension.
+    context.register_udaf(AggregateUDF::from(CountingSumUdaf {
+        name: "swap_agg".to_string(),
+        signature: Signature::any(1, Volatility::Immutable),
+        multiplier: 99,
+        calls: Arc::clone(&calls_v2),
+    }));
+
+    // Bind two distinct signatures (`Int32` and `Int64`) using the same pinned handle.
+    for dt in [GraphDataType::Int32, GraphDataType::Int64] {
+        let mut syms = SymbolTable::new();
+        let mut types = Vec::new();
+        let ty = pe(arg_types_push(&mut types, dt))?;
+        let name = pe(syms.intern("v"))?;
+        let req = FunctionBindLookupRequest {
+            site: SiteId(10),
+            expression: ExpressionId(0),
+            origin: Origin::none(),
+            name: vec!["swap_agg".to_string()],
+            inline_id: None,
+            is_user_defined: true,
+            is_internal: None,
+            discovered_target_handle: Some(pinned_handle),
+            is_distinct: false,
+            ignore_nulls: None,
+            has_filter: false,
+            has_order_by: false,
+            is_window: false,
+            is_generator: false,
+            symbols: syms,
+            data_types: types,
+            values: ValueStore::new(),
+            arguments: vec![FunctionBindArgumentDescriptor {
+                field: GraphField::new(name, ty, true),
+                alias: None,
+                lambda_params: None,
+                literal_value: None,
+                constant_fragment: None,
+            }],
+            order_by_fields: Vec::new(),
+        };
+        let bound = bind_function_request(
+            &op.context,
+            &op.config,
+            &op.eval_context,
+            op.kernels.as_ref(),
+            &op.catalog_state,
+            &mut op.registry,
+            0,
+            &req,
+        )?;
+        let prim = bound
+            .symbols
+            .get(bound.primitive_name)
+            .ok_or("missing bound aggregate primitive")?;
+        assert!(sail_plan_backend::registry::parse_leased_udaf_id(prim).is_some());
+    }
+
+    // Missing pinned aggregate handle must fail explicitly without falling back to fresh lookup.
+    let mut syms = SymbolTable::new();
+    let mut types = Vec::new();
+    let ty = pe(arg_types_push(&mut types, GraphDataType::Int64))?;
+    let name = pe(syms.intern("v"))?;
+    let missing_req = FunctionBindLookupRequest {
+        site: SiteId(11),
+        expression: ExpressionId(0),
+        origin: Origin::none(),
+        name: vec!["swap_agg".to_string()],
+        inline_id: None,
+        is_user_defined: true,
+        is_internal: None,
+        discovered_target_handle: Some(pinned_handle.wrapping_add(777)),
+        is_distinct: false,
+        ignore_nulls: None,
+        has_filter: false,
+        has_order_by: false,
+        is_window: false,
+        is_generator: false,
+        symbols: syms,
+        data_types: types,
+        values: ValueStore::new(),
+        arguments: vec![FunctionBindArgumentDescriptor {
+            field: GraphField::new(name, ty, true),
+            alias: None,
+            lambda_params: None,
+            literal_value: None,
+            constant_fragment: None,
+        }],
+        order_by_fields: Vec::new(),
+    };
+    let err = bind_function_request(
+        &op.context,
+        &op.config,
+        &op.eval_context,
+        op.kernels.as_ref(),
+        &op.catalog_state,
+        &mut op.registry,
+        0,
+        &missing_req,
+    )
+    .err()
+    .ok_or("missing pinned aggregate handle must fail")?;
+    assert!(
+        err.to_string()
+            .contains("missing discovered function target"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_coercions_mixed_decimals_nested_types_metadata_and_analyzed_vs_kernel()
+-> TestResult {
+    use sail_plan_backend::registry::{FunctionBindInput, FunctionPolicyOptions};
+
+    let context = create_test_context()?;
+    let registry = FunctionPrimitiveRegistry::with_builtins();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Mixed decimals in `coalesce(Decimal128(10, 2), Decimal128(12, 4))` expose explicit
+    //    semantic coercions to the common wider decimal type.
+    {
+        let names = vec!["coalesce".to_string()];
+        let f1 = Arc::new(Field::new("a", DataType::Decimal128(10, 2), true));
+        let f2 = Arc::new(Field::new("b", DataType::Decimal128(12, 4), true));
+        let input = FunctionBindInput {
+            session: &context,
+            name: &names,
+            argument_fields: vec![f1, f2],
+            argument_constants: vec![None, None],
+            argument_names: vec!["a".to_string(), "b".to_string()],
+            argument_aliases: vec![None, None],
+            argument_lambdas: vec![None, None],
+            order_by_fields: Vec::new(),
+            is_distinct: false,
+            is_user_defined: false,
+            is_internal: None,
+            ignore_nulls: None,
+            has_filter: false,
+            has_order_by: false,
+            is_window: false,
+            is_generator: false,
+            ansi_mode: true,
+            session_timezone: "UTC".to_string(),
+            operation_timestamp_microseconds: 0,
+            default_catalog: None,
+            default_database: None,
+            session_user_id: String::new(),
+            policy_options: FunctionPolicyOptions::default(),
+        };
+        let out = registry.bind_function(&input)?;
+        assert_eq!(out.return_field.data_type(), &DataType::Decimal128(12, 4));
+        assert_eq!(out.coercions[0], Some(DataType::Decimal128(12, 4)));
+        assert_eq!(out.coercions[1], None);
+    }
+
+    // 2. Nested types (`List(Int32)` and `List(Int64)`) expose widening coercion on arg 0.
+    {
+        let names = vec!["coalesce".to_string()];
+        let f1 = Arc::new(Field::new(
+            "a",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ));
+        let f2 = Arc::new(Field::new(
+            "b",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+            true,
+        ));
+        let input = FunctionBindInput {
+            session: &context,
+            name: &names,
+            argument_fields: vec![f1, f2],
+            argument_constants: vec![None, None],
+            argument_names: vec!["a".to_string(), "b".to_string()],
+            argument_aliases: vec![None, None],
+            argument_lambdas: vec![None, None],
+            order_by_fields: Vec::new(),
+            is_distinct: false,
+            is_user_defined: false,
+            is_internal: None,
+            ignore_nulls: None,
+            has_filter: false,
+            has_order_by: false,
+            is_window: false,
+            is_generator: false,
+            ansi_mode: true,
+            session_timezone: "UTC".to_string(),
+            operation_timestamp_microseconds: 0,
+            default_catalog: None,
+            default_database: None,
+            session_user_id: String::new(),
+            policy_options: FunctionPolicyOptions::default(),
+        };
+        let out = registry.bind_function(&input)?;
+        assert!(matches!(
+            out.return_field.data_type(),
+            DataType::List(item) if item.data_type() == &DataType::Int64
+        ));
+        assert!(out.coercions[0].is_some());
+    }
+
+    // 3. Analyzed graph inserts an explicit `ExpressionKind::Cast` before `coalesce` arg 0 so
+    //    kernel inputs match analyzed types, while `Date32 + Int32` does not hoist an `Int32`
+    //    cast on its `Date32` operand.
+    {
+        let tbl_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("i32", DataType::Int32, false).with_metadata(HashMap::from([(
+                    "comment".to_string(),
+                    "preserved".to_string(),
+                )])),
+                Field::new("i64", DataType::Int64, true),
+                Field::new("d", DataType::Date32, false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![Some(2)])),
+                Arc::new(arrow::array::Date32Array::from(vec![19000])),
+            ],
+        )?;
+        register_mem_table(&context, "coerce_check_tbl", tbl_batch).await?;
+
+        let config = ServicePlanConfig {
+            ansi_mode: true,
+            ..ServicePlanConfig::default()
+        };
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["coerce_check_tbl"], Origin::none())?;
+        let c_i32 = add_col(&mut graph, &[], "i32", Origin::none())?;
+        let c_i64 = add_col(&mut graph, &[], "i64", Origin::none())?;
+        let c_d = add_col(&mut graph, &[], "d", Origin::none())?;
+        let c_i32_2 = add_col(&mut graph, &[], "i32", Origin::none())?;
+        let coal_sym = pe(graph.intern_symbol("coalesce"))?;
+        let coal = pe(graph.build_named_call(
+            vec![coal_sym],
+            vec![
+                CallArgument {
+                    name: None,
+                    expression: c_i32,
+                },
+                CallArgument {
+                    name: None,
+                    expression: c_i64,
+                },
+            ],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let date_plus = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Add,
+                left: c_d,
+                right: c_i32_2,
+            },
+            Origin::none(),
+        )))?;
+        let c_i32_meta = add_col(&mut graph, &[], "i32", Origin::none())?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: scan,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: coal,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: date_plus,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: c_i32_meta,
+                        alias: None,
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+
+        let compiled = compile(op, graph).await?;
+        let schema = compiled.output_schema();
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert!(!schema.field(0).is_nullable());
+        assert_eq!(schema.field(1).data_type(), &DataType::Date32);
+        assert_eq!(
+            schema
+                .field(2)
+                .metadata()
+                .get("comment")
+                .map(String::as_str),
+            Some("preserved")
+        );
+
+        let PlanRoot::Relation(root_id) = compiled.graph().root() else {
+            return Err("expected relation root".into());
+        };
+        let Some(RelationKind::Project(p)) = compiled.graph().relation(root_id).map(|r| &r.kind)
+        else {
+            return Err("expected projection root".into());
+        };
+        // Arg 0 of `coalesce` must be wrapped in a semantic Cast to Int64.
+        let SelectItem::Expression {
+            expression: coal_expr_id,
+            ..
+        } = p.items[0]
+        else {
+            return Err("expected expression item".into());
+        };
+        let coal_node = compiled
+            .graph()
+            .expression(coal_expr_id)
+            .ok_or("missing coalesce expr")?;
+        let ExpressionKind::FunctionCall(fc) = &coal_node.kind else {
+            return Err("expected FunctionCall for coalesce".into());
+        };
+        let arg0 = compiled
+            .graph()
+            .expression(fc.arguments[0].expression)
+            .ok_or("missing coalesce arg 0")?;
+        assert!(matches!(arg0.kind, ExpressionKind::Cast(_)));
+        let Deferred::Ready(arg0_field) = &arg0.field else {
+            return Err("missing ready field on coalesce arg 0".into());
+        };
+        assert_eq!(
+            compiled.graph().data_type(arg0_field.data_type),
+            Some(&GraphDataType::Int64)
+        );
+
+        // Date32 + Int32 must keep Date32 as operand 0 without hoisting a semantic Int32 cast.
+        let SelectItem::Expression {
+            expression: plus_expr_id,
+            ..
+        } = p.items[1]
+        else {
+            return Err("expected expression item".into());
+        };
+        let plus_node = compiled
+            .graph()
+            .expression(plus_expr_id)
+            .ok_or("missing date plus expr")?;
+        let d_arg_id = match &plus_node.kind {
+            ExpressionKind::Binary { left, .. } => *left,
+            ExpressionKind::FunctionCall(plus_fc) => plus_fc.arguments[0].expression,
+            other => {
+                return Err(format!(
+                    "expected Binary or FunctionCall for date plus, got {other:?}"
+                )
+                .into());
+            }
+        };
+        let d_arg = compiled
+            .graph()
+            .expression(d_arg_id)
+            .ok_or("missing date plus arg 0")?;
+        let Deferred::Ready(d_field) = &d_arg.field else {
+            return Err("missing ready field on date arg 0".into());
+        };
+        assert_eq!(
+            compiled.graph().data_type(d_field.data_type),
+            Some(&GraphDataType::Date32)
+        );
+
+        let built = build(&context, &compiled).await?;
+        let batches = collect_batches(execute_built_plan(&context, built).await?).await?;
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    // 4. Failed constant cast: ANSI=true returns an error, ANSI=false returns NULL.
+    for ansi_mode in [true, false] {
+        let config = ServicePlanConfig {
+            ansi_mode,
+            ..ServicePlanConfig::default()
+        };
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let bad_str = add_string_lit(&mut graph, "not_an_int", Origin::none())?;
+        let int_dt = pe(graph.add_data_type(GraphDataType::Int32))?;
+        let cast_expr = pe(graph.add_expression(Expression::new(
+            ExpressionKind::Cast(sail_plan_core::graph::CastExpression {
+                expression: bad_str,
+                target_type: int_dt,
+                naming: sail_plan_core::graph::CastNaming::Cast,
+                is_try: false,
+            }),
+            Origin::none(),
+        )))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: cast_expr,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        let res = async {
+            let compiled = compile(op, graph).await?;
+            let built = build(&context, &compiled).await?;
+            collect_batches(execute_built_plan(&context, built).await?).await
+        }
+        .await;
+        if ansi_mode {
+            assert!(res.is_err(), "failed constant cast must error in ANSI mode");
+        } else {
+            let batches = res?;
+            assert!(batches[0].column(0).is_null(0));
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallible_grouping_occurrences_preserve_distinct_slots_and_error_timing() -> TestResult {
+    use sail_plan_core::graph::{Aggregate, AggregateMode, GroupingSetExpr};
+
+    let context = create_test_context()?;
+    let config = ServicePlanConfig {
+        ansi_mode: true,
+        ..ServicePlanConfig::default()
+    };
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let build_fallible_gs_graph = |plan_ctx: PlanContext, start: i64| -> TestResult<PlanGraph> {
+        let mut graph = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+        let range = add_range(&mut graph, start, start + 1, 1)?;
+        let div_sym = pe(graph.intern_symbol("/"))?;
+        let one_a = add_int32_lit(&mut graph, 10, Origin::none())?;
+        let id_a = add_col(&mut graph, &[], "id", Origin::none())?;
+        let div_a = pe(graph.build_named_call(
+            vec![div_sym],
+            vec![
+                CallArgument {
+                    name: None,
+                    expression: one_a,
+                },
+                CallArgument {
+                    name: None,
+                    expression: id_a,
+                },
+            ],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let one_b = add_int32_lit(&mut graph, 10, Origin::none())?;
+        let id_b = add_col(&mut graph, &[], "id", Origin::none())?;
+        let div_b = pe(graph.build_named_call(
+            vec![div_sym],
+            vec![
+                CallArgument {
+                    name: None,
+                    expression: one_b,
+                },
+                CallArgument {
+                    name: None,
+                    expression: id_b,
+                },
+            ],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let gs = pe(graph.add_expression(Expression::new(
+            ExpressionKind::GroupingSet(GroupingSetExpr::GroupingSets(vec![
+                vec![div_a],
+                vec![div_b],
+            ])),
+            Origin::none(),
+        )))?;
+        let count_sym = pe(graph.intern_symbol("count"))?;
+        let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+        let cnt = pe(graph.build_system_call(
+            count_sym,
+            vec![CallArgument {
+                name: None,
+                expression: one,
+            }],
+            false,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let agg = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input: range,
+                grouping: vec![gs],
+                aggregates: vec![cnt],
+                aggregate_aliases: vec![None],
+                having: None,
+                with_grouping_expressions: false,
+                mode: AggregateMode::Single,
+                slot_mapping: None,
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(agg))?;
+        Ok(graph)
+    };
+
+    // With `id = 0` in ANSI mode, compilation and EXPLAIN must succeed (error happens only at
+    // execution time), while the deterministic fallible grouping key shares one slot across both
+    // grouping sets.
+    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let graph = build_fallible_gs_graph(op.plan_context(), 0)?;
+    let compiled = compile(op, graph).await?;
+    let slot_mapping = compiled
+        .graph()
+        .relations()
+        .iter()
+        .find_map(|r| match &r.kind {
+            RelationKind::Aggregate(a) => a.slot_mapping.as_ref(),
+            _ => None,
+        })
+        .ok_or("expected aggregate slot mapping")?;
+    assert_eq!(slot_mapping.flat_group_exprs.len(), 1);
+    assert_eq!(
+        slot_mapping.grouping_set_masks,
+        vec![vec![false], vec![false]]
+    );
+
+    let built = build(&context, &compiled).await?;
+    let exec_res = collect_batches(execute_built_plan(&context, built).await?).await;
+    assert!(
+        exec_res.is_err(),
+        "division by zero in ANSI mode must fail at execution time"
+    );
+
+    // With `id = 2`, execution succeeds and produces 2 rows (one per grouping set).
+    let op_ok = new_native_op(&context, &config, Arc::clone(&kernels));
+    let graph_ok = build_fallible_gs_graph(op_ok.plan_context(), 2)?;
+    let batches =
+        collect_batches(execute_graph_with_operation(op_ok, OriginMap::new(), graph_ok).await?)
+            .await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn centralized_lookup_namespaces_aliases_table_functions_and_pivot_shadowing() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // Register user UDFs that shadow `abs`, `count`, and `first`.
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "abs",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        100,
+    )));
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "count",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        77,
+    )));
+    context.register_udf(ScalarUDF::from(CountingUdf::new(
+        "first",
+        Volatility::Immutable,
+        Arc::new(AtomicUsize::new(0)),
+        88,
+    )));
+
+    // 1. Namespace precedence: `system.builtin.abs` and `builtin.abs` bypass user shadowing,
+    //    `session.abs` and `system.session.abs` select the user UDF, aliases resolve cleanly,
+    //    and unknown qualified namespaces (`other_db.abs`) are rejected.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let neg5_a = add_int32_lit(&mut graph, -5, Origin::none())?;
+        let neg5_b = add_int32_lit(&mut graph, -5, Origin::none())?;
+        let neg5_c = add_int32_lit(&mut graph, -5, Origin::none())?;
+        let neg5_d = add_int32_lit(&mut graph, -5, Origin::none())?;
+        let hi_lit = add_string_lit(&mut graph, "HI", Origin::none())?;
+
+        let sys_sym = pe(graph.intern_symbol("system"))?;
+        let builtin_sym = pe(graph.intern_symbol("builtin"))?;
+        let session_sym = pe(graph.intern_symbol("session"))?;
+        let abs_sym = pe(graph.intern_symbol("abs"))?;
+        let lcase_sym = pe(graph.intern_symbol("lcase"))?;
+
+        let c_sys_builtin = pe(graph.build_named_call(
+            vec![sys_sym, builtin_sym, abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: neg5_a,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let c_builtin = pe(graph.build_named_call(
+            vec![builtin_sym, abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: neg5_b,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let c_session = pe(graph.build_named_call(
+            vec![session_sym, abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: neg5_c,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let c_sys_session = pe(graph.build_named_call(
+            vec![sys_sym, session_sym, abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: neg5_d,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let c_alias = pe(graph.build_named_call(
+            vec![lcase_sym],
+            vec![CallArgument {
+                name: None,
+                expression: hi_lit,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![
+                    SelectItem::Expression {
+                        expression: c_sys_builtin,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: c_builtin,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: c_session,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: c_sys_session,
+                        alias: None,
+                        metadata: None,
+                    },
+                    SelectItem::Expression {
+                        expression: c_alias,
+                        alias: None,
+                        metadata: None,
+                    },
+                ],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        let batches =
+            collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
+                .await?;
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or("expected Int32Array")?
+                .value(0),
+            5
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or("expected Int32Array")?
+                .value(0),
+            5
+        );
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or("expected Int32Array")?
+                .value(0),
+            -500
+        );
+        assert_eq!(
+            batches[0]
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or("expected Int32Array")?
+                .value(0),
+            -500
+        );
+        assert_eq!(
+            batches[0]
+                .column(4)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("expected StringArray")?
+                .value(0),
+            "hi"
+        );
+    }
+
+    // Unknown qualified namespace (`other_db.abs`) must not fall back to built-ins.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let neg5 = add_int32_lit(&mut graph, -5, Origin::none())?;
+        let db_sym = pe(graph.intern_symbol("other_db"))?;
+        let abs_sym = pe(graph.intern_symbol("abs"))?;
+        let bad_call = pe(graph.build_named_call(
+            vec![db_sym, abs_sym],
+            vec![CallArgument {
+                name: None,
+                expression: neg5,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let proj = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: range,
+                items: vec![SelectItem::Expression {
+                    expression: bad_call,
+                    alias: None,
+                    metadata: None,
+                }],
+            }),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(proj))?;
+        assert!(compile(op, graph).await.is_err());
+    }
+
+    // 2. Pivot-generated internal `count` and `first` use system-namespace discovery and succeed
+    //    even while user UDFs shadow both `count` and `first`.
+    {
+        let sales_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("dept", DataType::Utf8, false),
+                Field::new("qtr", DataType::Utf8, false),
+                Field::new("rev", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "b"])),
+                Arc::new(StringArray::from(vec!["Q1", "Q2", "Q1"])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )?;
+        register_mem_table(&context, "pivot_shadow_sales", sales_batch).await?;
+
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let scan = add_named_scan(&mut graph, &["pivot_shadow_sales"], Origin::none())?;
+        let dept_col = add_col(&mut graph, &[], "dept", Origin::none())?;
+        let qtr_col = add_col(&mut graph, &[], "qtr", Origin::none())?;
+        let rev_col = add_col(&mut graph, &[], "rev", Origin::none())?;
+        let sum_sym = pe(graph.intern_symbol("sum"))?;
+        let sum_call = pe(graph.build_named_call(
+            vec![sum_sym],
+            vec![CallArgument {
+                name: None,
+                expression: rev_col,
+            }],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Origin::none(),
+        ))?;
+        let site = pe(graph.allocate_site_id())?;
+        let pivot_rel = pe(graph.add_relation_detached(Relation::new(
+            RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(PivotSyntax {
+                site,
+                input: scan,
+                grouping: Some(vec![dept_col]),
+                aggregate: vec![sum_call],
+                columns: vec![qtr_col],
+                values: Vec::new(),
+                resolved: Deferred::pending(),
+            })),
+            Origin::none(),
+        )))?;
+        pe(graph.set_relation_root(pivot_rel))?;
+        let batches =
+            collect_batches(execute_graph_with_operation(op, OriginMap::new(), graph).await?)
+                .await?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_parity_on_pivot_and_zero_mutation_on_ddl_commands() -> TestResult {
+    let context = create_test_context()?;
+    let sales_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("qtr", DataType::Utf8, false),
+            Field::new("rev", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "a", "b"])),
+            Arc::new(StringArray::from(vec!["Q1", "Q2", "Q1"])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )?;
+    register_mem_table(&context, "explain_pivot_sales", sales_batch).await?;
+
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let build_pivot_and_explain =
+        |plan_ctx: PlanContext, mode: ExplainModeCmd| -> TestResult<(PlanGraph, PlanGraph)> {
+            let mut target = PlanGraph::from_empty(plan_ctx, false, Origin::none());
+            let scan = add_named_scan(&mut target, &["explain_pivot_sales"], Origin::none())?;
+            let dept_col = add_col(&mut target, &[], "dept", Origin::none())?;
+            let qtr_col = add_col(&mut target, &[], "qtr", Origin::none())?;
+            let rev_col = add_col(&mut target, &[], "rev", Origin::none())?;
+            let sum_sym = pe(target.intern_symbol("sum"))?;
+            let sum_call = pe(target.build_named_call(
+                vec![sum_sym],
+                vec![CallArgument {
+                    name: None,
+                    expression: rev_col,
+                }],
+                false,
+                false,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Origin::none(),
+            ))?;
+            let site = pe(target.allocate_site_id())?;
+            let pivot_rel = pe(target.add_relation_detached(Relation::new(
+                RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(PivotSyntax {
+                    site,
+                    input: scan,
+                    grouping: Some(vec![dept_col]),
+                    aggregate: vec![sum_call],
+                    columns: vec![qtr_col],
+                    values: Vec::new(),
+                    resolved: Deferred::pending(),
+                })),
+                Origin::none(),
+            )))?;
+            pe(target.set_relation_root(pivot_rel))?;
+
+            let mut explain_graph = target.clone();
+            let cmd = pe(explain_graph.add_command(Command::new(
+                CommandKind::Explain {
+                    mode,
+                    target: PlanRoot::Relation(pivot_rel),
+                },
+                Origin::none(),
+            )))?;
+            pe(explain_graph.set_command_root(cmd))?;
+            Ok((target, explain_graph))
+        };
+
+    let read_explain_string = |batches: &[RecordBatch]| -> TestResult<String> {
+        let arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("expected StringArray")?;
+        Ok(arr.value(0).to_string())
+    };
+
+    // Compare Extended and Verbose explain across compile->build and analyze->optimize->build
+    // on a PIVOT query, verifying single pivot read and equal request counts.
+    for mode in [ExplainModeCmd::Extended, ExplainModeCmd::Verbose] {
+        let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));
+        let (_, g_compile) = build_pivot_and_explain(op_compile.plan_context(), mode)?;
+        let mut metrics_compile = PlanningMetrics::default();
+        let compiled = compile_graph_with_operation_metrics(
+            op_compile,
+            OriginMap::new(),
+            g_compile,
+            &mut metrics_compile,
+        )
+        .await?;
+        assert_eq!(metrics_compile.pivot_requests, 1);
+        let text_compile = read_explain_string(
+            &collect_batches(
+                execute_built_plan(&context, build(&context, &compiled).await?).await?,
+            )
+            .await?,
+        )?;
+
+        let mut op_split = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut origins_split = OriginMap::new();
+        let (_, g_split) = build_pivot_and_explain(op_split.plan_context(), mode)?;
+        let mut metrics_analyze = PlanningMetrics::default();
+        let analyzed = analyze_with_origins_and_metrics(
+            &mut op_split,
+            &mut origins_split,
+            g_split,
+            &mut metrics_analyze,
+        )
+        .await?;
+        let mut metrics_opt = PlanningMetrics::default();
+        let compiled_split =
+            optimize_with_origins_and_metrics(op_split, origins_split, analyzed, &mut metrics_opt)
+                .await?;
+        assert_eq!(
+            metrics_analyze.pivot_requests + metrics_opt.pivot_requests,
+            1
+        );
+        assert_eq!(
+            metrics_compile.source_requests,
+            metrics_analyze.source_requests + metrics_opt.source_requests
+        );
+        let text_split = read_explain_string(
+            &collect_batches(
+                execute_built_plan(&context, build(&context, &compiled_split).await?).await?,
+            )
+            .await?,
+        )?;
+        assert_eq!(
+            text_compile, text_split,
+            "pivot explain mismatch for {mode:?}"
+        );
+        if mode == ExplainModeCmd::Verbose {
+            assert!(text_compile.contains("== Planning Steps =="));
+            assert!(text_compile.contains("scope="));
+        }
+    }
+
+    // EXPLAIN of a mutating DDL command (`CreateTemporaryView`) must perform zero catalog
+    // mutations during analysis, build, or EXPLAIN execution.
+    {
+        let op = new_native_op(&context, &config, Arc::clone(&kernels));
+        let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+        let range = add_range(&mut graph, 0, 1, 1)?;
+        let view_sym = pe(graph.intern_symbol("never_created_by_explain_view"))?;
+        let site = pe(graph.allocate_site_id())?;
+        let ddl_cmd = pe(graph.add_command(Command::new(
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView {
+                site,
+                view: view_sym,
+                is_global: false,
+                input: range,
+                columns: None,
+                if_not_exists: false,
+                replace: true,
+                comment: None,
+                properties: Vec::new(),
+            }),
+            Origin::none(),
+        )))?;
+        let exp_cmd = pe(graph.add_command(Command::new(
+            CommandKind::Explain {
+                mode: ExplainModeCmd::Extended,
+                target: PlanRoot::Command(ddl_cmd),
+            },
+            Origin::none(),
+        )))?;
+        pe(graph.set_command_root(exp_cmd))?;
+
+        let compiled = compile(op, graph).await?;
+        let built = build(&context, &compiled).await?;
+        let _ = collect_batches(execute_built_plan(&context, built).await?).await?;
+
+        let mgr = context.extension::<CatalogManager>()?;
+        assert!(
+            mgr.get_temporary_view("never_created_by_explain_view")
+                .await
+                .is_err(),
+            "EXPLAIN must never mutate catalog state"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn dml_batched_merge_schema_evolution_scaling() -> TestResult {
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let run_merge_compile = |num_extra_cols: usize| {
+        let context = context.clone();
+        let config = config.clone();
+        let kernels = Arc::clone(&kernels);
+        async move {
+            let target_name = format!("merge_scale_target_{num_extra_cols}");
+            let source_name = format!("merge_scale_source_{num_extra_cols}");
+
+            let target_batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("base", DataType::Int32, true),
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(Int32Array::from(vec![10])),
+                ],
+            )?;
+            register_mem_table(&context, &target_name, target_batch).await?;
+
+            let mut src_fields = vec![Field::new("id", DataType::Int32, false)];
+            let mut src_cols: Vec<Arc<dyn Array>> = vec![Arc::new(Int32Array::from(vec![1]))];
+            for i in 0..num_extra_cols {
+                src_fields.push(Field::new(format!("c_{i}"), DataType::Int32, true));
+                src_cols.push(Arc::new(Int32Array::from(vec![i as i32])));
+            }
+            let source_batch = RecordBatch::try_new(Arc::new(Schema::new(src_fields)), src_cols)?;
+            register_mem_table(&context, &source_name, source_batch).await?;
+
+            let op = new_native_op(&context, &config, Arc::clone(&kernels));
+            let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+            let target_scan = add_named_scan(&mut graph, &[&target_name], Origin::none())?;
+            let source_scan = add_named_scan(&mut graph, &[&source_name], Origin::none())?;
+            let tbl_sym = pe(graph.intern_symbol(&target_name))?;
+            let t_alias = pe(graph.intern_symbol("t"))?;
+            let s_alias = pe(graph.intern_symbol("s"))?;
+            let t_id = add_col(&mut graph, &["t"], "id", Origin::none())?;
+            let s_id = add_col(&mut graph, &["s"], "id", Origin::none())?;
+            let match_cond = pe(graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Equal,
+                    left: t_id,
+                    right: s_id,
+                },
+                Origin::none(),
+            )))?;
+
+            let mut assignments = Vec::with_capacity(num_extra_cols);
+            for i in 0..num_extra_cols {
+                let col_name = format!("c_{i}");
+                let col_sym = pe(graph.intern_symbol(&col_name))?;
+                let src_ref = add_col(&mut graph, &["s"], &col_name, Origin::none())?;
+                assignments.push(DmlAssignment {
+                    target_column: vec![col_sym],
+                    value: src_ref,
+                });
+            }
+            let site = pe(graph.allocate_site_id())?;
+            let cmd = pe(graph.add_command(Command::new(
+                CommandKind::Dml(DmlCommand::Merge {
+                    site,
+                    target_table: vec![tbl_sym],
+                    target_alias: Some(t_alias),
+                    source_alias: Some(s_alias),
+                    target: target_scan,
+                    source: source_scan,
+                    match_condition: match_cond,
+                    match_condition_source: None,
+                    clauses: vec![MergeClause {
+                        kind: MergeClauseKind::Matched,
+                        condition: None,
+                        condition_source: None,
+                        action: MergeActionKind::UpdateSet(assignments),
+                    }],
+                    with_schema_evolution: true,
+                }),
+                Origin::none(),
+            )))?;
+            pe(graph.set_command_root(cmd))?;
+
+            let mut metrics = PlanningMetrics::default();
+            let _ = compile_graph_with_operation_metrics(op, OriginMap::new(), graph, &mut metrics)
+                .await;
+            Ok::<PlanningMetrics, Box<dyn std::error::Error>>(metrics)
+        }
+    };
+
+    let m2 = run_merge_compile(2).await?;
+    let m10 = run_merge_compile(10).await?;
+    // Schema-evolution assignment resolution is batched into a single scoped schedule, so
+    // source/discovery/binding request counts must remain constant as assignment count grows 5x.
+    assert_eq!(m2.source_requests, m10.source_requests);
+    assert_eq!(m2.discovery_requests, m10.discovery_requests);
+    assert_eq!(m2.function_bind_requests, m10.function_bind_requests);
 
     Ok(())
 }

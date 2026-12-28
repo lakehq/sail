@@ -2552,9 +2552,14 @@ fn agg_grouping_contains_expr(
     existing: &[(ExpressionId, bool)],
     target: ExpressionId,
 ) -> bool {
+    if !sail_plan_core::graph::expr_is_safe_to_share(graph, target) {
+        return false;
+    }
     let mut i = 0usize;
     while i < existing.len() {
-        if sail_plan_core::graph::exprs_equal_bound(graph, existing[i].0, target) {
+        if sail_plan_core::graph::expr_is_safe_to_share(graph, existing[i].0)
+            && sail_plan_core::graph::exprs_equal_bound(graph, existing[i].0, target)
+        {
             return true;
         }
         i += 1;

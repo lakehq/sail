@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{DataType as ArrowDataType, Field, FieldRef, Schema as ArrowSchema};
 use datafusion::config::ConfigOptions;
@@ -31,6 +31,151 @@ use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 
 use crate::error::{PlanError, PlanResult};
 
+#[derive(Debug, Clone)]
+enum RecordedCoercion {
+    Unseen,
+    Target(ArrowDataType),
+    PrivateOrMixed,
+}
+
+/// Explicitly records semantic argument target types chosen during function binding, keeping
+/// private kernel representation conversions separate without reverse-engineering physical trees.
+#[derive(Debug)]
+pub(crate) struct SemanticCoercionRecorder {
+    targets: Vec<RecordedCoercion>,
+}
+
+impl SemanticCoercionRecorder {
+    pub fn new(arg_count: usize) -> Self {
+        Self {
+            targets: vec![RecordedCoercion::Unseen; arg_count],
+        }
+    }
+
+    pub fn record_semantic(&mut self, idx: usize, from: &ArrowDataType, to: &ArrowDataType) {
+        let Some(slot) = self.targets.get_mut(idx) else {
+            return;
+        };
+        if !is_portable_semantic_coercion(from, to) {
+            *slot = RecordedCoercion::PrivateOrMixed;
+            return;
+        }
+        *slot = match slot {
+            RecordedCoercion::Unseen => RecordedCoercion::Target(to.clone()),
+            RecordedCoercion::Target(prev) if prev == to => RecordedCoercion::Target(prev.clone()),
+            RecordedCoercion::Target(_) | RecordedCoercion::PrivateOrMixed => {
+                RecordedCoercion::PrivateOrMixed
+            }
+        };
+    }
+
+    pub fn record_private_or_uncast(&mut self, idx: usize) {
+        if let Some(slot) = self.targets.get_mut(idx) {
+            *slot = RecordedCoercion::PrivateOrMixed;
+        }
+    }
+
+    pub fn finish(&self) -> Vec<Option<ArrowDataType>> {
+        self.targets
+            .iter()
+            .map(|entry| match entry {
+                RecordedCoercion::Target(dt) => Some(dt.clone()),
+                RecordedCoercion::Unseen | RecordedCoercion::PrivateOrMixed => None,
+            })
+            .collect()
+    }
+}
+
+/// Returns `true` when `a` and `b` represent the same semantic Arrow data type, differing only
+/// in nested container field names or element nullability flags (such as DataFusion normalizing
+/// `List(non-null T)` to `List(nullable T)` during UDF field coercion).
+fn same_data_type_ignoring_inner_field_flags(a: &ArrowDataType, b: &ArrowDataType) -> bool {
+    match (a, b) {
+        (ArrowDataType::List(fa), ArrowDataType::List(fb))
+        | (ArrowDataType::LargeList(fa), ArrowDataType::LargeList(fb))
+        | (ArrowDataType::ListView(fa), ArrowDataType::ListView(fb))
+        | (ArrowDataType::LargeListView(fa), ArrowDataType::LargeListView(fb)) => {
+            same_data_type_ignoring_inner_field_flags(fa.data_type(), fb.data_type())
+        }
+        (ArrowDataType::FixedSizeList(fa, la), ArrowDataType::FixedSizeList(fb, lb)) => {
+            la == lb && same_data_type_ignoring_inner_field_flags(fa.data_type(), fb.data_type())
+        }
+        (ArrowDataType::Map(fa, sa), ArrowDataType::Map(fb, sb)) => {
+            sa == sb && same_data_type_ignoring_inner_field_flags(fa.data_type(), fb.data_type())
+        }
+        (ArrowDataType::Struct(fa), ArrowDataType::Struct(fb)) => {
+            fa.len() == fb.len()
+                && fa.iter().zip(fb.iter()).all(|(a, b)| {
+                    a.name() == b.name()
+                        && same_data_type_ignoring_inner_field_flags(a.data_type(), b.data_type())
+                })
+        }
+        _ => a == b,
+    }
+}
+
+/// Returns `true` when coercing `from -> to` is a valid semantic coercion that round-trips
+/// losslessly through the portable graph data type system.
+pub(crate) fn is_portable_semantic_coercion(from: &ArrowDataType, to: &ArrowDataType) -> bool {
+    if from == to
+        || matches!(to, ArrowDataType::Null)
+        || same_data_type_ignoring_inner_field_flags(from, to)
+    {
+        return false;
+    }
+    if matches!(
+        from,
+        ArrowDataType::Date32
+            | ArrowDataType::Date64
+            | ArrowDataType::Duration(_)
+            | ArrowDataType::Interval(_)
+            | ArrowDataType::Timestamp(_, _)
+            | ArrowDataType::Time32(_)
+            | ArrowDataType::Time64(_)
+    ) && (to.is_numeric() || matches!(to, ArrowDataType::Boolean))
+    {
+        return false;
+    }
+    if from.is_numeric()
+        && matches!(
+            to,
+            ArrowDataType::Time32(_)
+                | ArrowDataType::Time64(_)
+                | ArrowDataType::Timestamp(_, _)
+                | ArrowDataType::Duration(_)
+        )
+    {
+        return false;
+    }
+    let mut syms = sail_plan_core::graph::SymbolTable::new();
+    let mut types = Vec::new();
+    let Ok(dt_id) = sail_plan_backend::arrow::data_type_from_arrow(&mut syms, &mut types, to)
+    else {
+        return false;
+    };
+    sail_plan_backend::arrow::data_type_to_arrow(&syms, &types, dt_id).is_ok_and(|rt| rt == *to)
+}
+
+/// Verifies after kernel construction that no argument required a hoisted semantic coercion that
+/// was missing from the analyzer-provided argument types.
+pub(crate) fn verify_no_uncoerced_semantic_arguments(
+    recorder: &SemanticCoercionRecorder,
+    arg_fields: &[FieldRef],
+) -> PlanResult<()> {
+    for (idx, target) in recorder.finish().into_iter().enumerate() {
+        if let Some(target_dt) = target {
+            let actual_dt = arg_fields
+                .get(idx)
+                .map(|f| f.data_type().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            return Err(PlanError::invalid(format!(
+                "kernel received argument {idx} of type {actual_dt} instead of bound semantic type {target_dt}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Lightweight environment shared by `BoundExpr` values constructed during a single bind or build.
 #[derive(Debug, Clone)]
 pub(crate) struct KernelEnv {
@@ -38,6 +183,7 @@ pub(crate) struct KernelEnv {
     pub session_timezone: Arc<str>,
     pub operation_timestamp_microseconds: i64,
     pub config_options: Arc<ConfigOptions>,
+    pub coercion_recorder: Option<Arc<Mutex<SemanticCoercionRecorder>>>,
 }
 
 impl KernelEnv {
@@ -51,12 +197,91 @@ impl KernelEnv {
             session_timezone,
             operation_timestamp_microseconds,
             config_options: Arc::new(ConfigOptions::default()),
+            coercion_recorder: None,
+        }
+    }
+
+    pub fn for_binding(
+        input_schema: Arc<ArrowSchema>,
+        session_timezone: Arc<str>,
+        operation_timestamp_microseconds: i64,
+        recorder: Arc<Mutex<SemanticCoercionRecorder>>,
+    ) -> Self {
+        Self {
+            input_schema,
+            session_timezone,
+            operation_timestamp_microseconds,
+            config_options: Arc::new(ConfigOptions::default()),
+            coercion_recorder: Some(recorder),
+        }
+    }
+
+    pub fn for_kernel_build(
+        input_schema: Arc<ArrowSchema>,
+        session_timezone: Arc<str>,
+        operation_timestamp_microseconds: i64,
+        recorder: Arc<Mutex<SemanticCoercionRecorder>>,
+    ) -> Self {
+        Self {
+            input_schema,
+            session_timezone,
+            operation_timestamp_microseconds,
+            config_options: Arc::new(ConfigOptions::default()),
+            coercion_recorder: Some(recorder),
         }
     }
 
     pub fn default_env() -> Self {
         Self::new(Arc::new(ArrowSchema::empty()), Arc::from("UTC"), 0)
     }
+}
+
+pub(crate) fn record_semantic_arg_target(
+    env: &Option<KernelEnv>,
+    arg_index: Option<usize>,
+    from: &ArrowDataType,
+    to: &ArrowDataType,
+) {
+    if let (Some(idx), Some(e)) = (arg_index, env.as_ref())
+        && let Some(rec) = &e.coercion_recorder
+        && let Ok(mut guard) = rec.lock()
+    {
+        if from == to {
+            guard.record_private_or_uncast(idx);
+        } else {
+            guard.record_semantic(idx, from, to);
+        }
+    }
+}
+
+pub(crate) fn record_private_arg_use(env: &Option<KernelEnv>, arg_index: Option<usize>) {
+    if let (Some(idx), Some(e)) = (arg_index, env.as_ref())
+        && let Some(rec) = &e.coercion_recorder
+        && let Ok(mut guard) = rec.lock()
+    {
+        guard.record_private_or_uncast(idx);
+    }
+}
+
+pub(crate) fn coerce_bound_value_expr(
+    env: &Option<KernelEnv>,
+    val: &BoundExprValue,
+    target_dt: &ArrowDataType,
+    _context_label: &str,
+) -> PlanResult<Arc<dyn PhysicalExpr>> {
+    let from = val.field.data_type();
+    if from == target_dt {
+        record_private_arg_use(env, val.arg_index);
+        return Ok(Arc::clone(&val.expr));
+    }
+    if let Some(idx) = val.arg_index {
+        record_semantic_arg_target(env, Some(idx), from, target_dt);
+    }
+    Ok(cast_physical_if_needed(
+        Arc::clone(&val.expr),
+        from,
+        target_dt,
+    ))
 }
 
 /// Concrete DataFusion `PhysicalExpr` paired with its computed Arrow `FieldRef`, optional
@@ -256,6 +481,7 @@ impl BoundExpr {
     pub fn is_not_null(self) -> Self {
         match self.into_value() {
             Ok(val) => {
+                record_private_arg_use(&val.env, val.arg_index);
                 let constant = val
                     .constant
                     .as_ref()
@@ -533,18 +759,66 @@ pub(crate) fn lit<T: Into<ScalarValue>>(value: T) -> BoundExpr {
 }
 
 pub(crate) fn cast(expr: BoundExpr, data_type: ArrowDataType) -> BoundExpr {
-    build_cast(expr, data_type, false)
+    build_cast(expr, data_type, false, false)
+}
+
+/// Private kernel-internal representation conversion (for example `Date32` to `Int32` inside date
+/// arithmetic) that must not be hoisted into the semantic analyzer graph.
+pub(crate) fn private_cast(expr: BoundExpr, data_type: ArrowDataType) -> BoundExpr {
+    build_cast(expr, data_type, false, true)
 }
 
 pub(crate) fn try_cast(expr: BoundExpr, data_type: ArrowDataType) -> BoundExpr {
-    build_cast(expr, data_type, true)
+    build_cast(expr, data_type, true, true)
 }
 
-fn build_cast(expr: BoundExpr, data_type: ArrowDataType, safe: bool) -> BoundExpr {
+fn can_semantic_cast(from: &ArrowDataType, to: &ArrowDataType) -> bool {
+    if from == to
+        || matches!(from, ArrowDataType::Null)
+        || matches!(
+            to,
+            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+        )
+    {
+        return true;
+    }
+    if datafusion_common::arrow::compute::can_cast_types(from, to) {
+        return true;
+    }
+    let is_nested = |dt: &ArrowDataType| {
+        matches!(
+            dt,
+            ArrowDataType::Struct(_)
+                | ArrowDataType::List(_)
+                | ArrowDataType::LargeList(_)
+                | ArrowDataType::FixedSizeList(_, _)
+                | ArrowDataType::Map(_, _)
+                | ArrowDataType::Union(_, _)
+        )
+    };
+    !(is_nested(from) && !is_nested(to))
+}
+
+fn build_cast(expr: BoundExpr, data_type: ArrowDataType, safe: bool, private: bool) -> BoundExpr {
     let val = match expr.into_value() {
         Ok(v) => v,
         Err(e) => return BoundExpr::err(e),
     };
+    let from = val.field.data_type();
+    if from == &data_type && !safe {
+        record_private_arg_use(&val.env, val.arg_index);
+        return BoundExpr::ok(val);
+    }
+    if !safe && !private && !can_semantic_cast(from, &data_type) {
+        return BoundExpr::err(PlanError::invalid(format!(
+            "cannot cast {from} to {data_type}"
+        )));
+    }
+    if private || safe {
+        record_private_arg_use(&val.env, val.arg_index);
+    } else if let Some(idx) = val.arg_index {
+        record_semantic_arg_target(&val.env, Some(idx), from, &data_type);
+    }
     let nullable = safe || val.field.is_nullable();
     let constant = val.constant.as_ref().and_then(|sv| {
         if sv.is_null() {
@@ -641,7 +915,10 @@ pub(crate) fn case_expr(
             Ok(dt) => dt,
             Err(e) => return BoundExpr::err(e),
         };
-        let bp = cast_physical_if_needed(bv.expr, bv.field.data_type(), &common);
+        let bp = match coerce_bound_value_expr(&env, &bv, &common, "case") {
+            Ok(expr) => expr,
+            Err(e) => return BoundExpr::err(e),
+        };
         (Some(bp), Some(common))
     } else {
         (None, None)
@@ -650,14 +927,28 @@ pub(crate) fn case_expr(
     let mut phys_pairs = Vec::with_capacity(wt_vals.len());
     for (wv, tv) in wt_vals {
         let wp = match &when_target_dt {
-            Some(dt) => cast_physical_if_needed(wv.expr, wv.field.data_type(), dt),
-            None => cast_physical_if_needed(wv.expr, wv.field.data_type(), &ArrowDataType::Boolean),
+            Some(dt) => match coerce_bound_value_expr(&env, &wv, dt, "case") {
+                Ok(expr) => expr,
+                Err(e) => return BoundExpr::err(e),
+            },
+            None => match coerce_bound_value_expr(&env, &wv, &ArrowDataType::Boolean, "case") {
+                Ok(expr) => expr,
+                Err(e) => return BoundExpr::err(e),
+            },
         };
-        let tp = cast_physical_if_needed(tv.expr, tv.field.data_type(), &target_then_dt);
+        let tp = match coerce_bound_value_expr(&env, &tv, &target_then_dt, "case") {
+            Ok(expr) => expr,
+            Err(e) => return BoundExpr::err(e),
+        };
         phys_pairs.push((wp, tp));
     }
-    let phys_else =
-        else_val.map(|ev| cast_physical_if_needed(ev.expr, ev.field.data_type(), &target_then_dt));
+    let phys_else = match else_val {
+        Some(ev) => match coerce_bound_value_expr(&env, &ev, &target_then_dt, "case") {
+            Ok(expr) => Some(expr),
+            Err(e) => return BoundExpr::err(e),
+        },
+        None => None,
+    };
     let phys = match CaseExpr::try_new(base_phys, phys_pairs, phys_else) {
         Ok(c) => Arc::new(c),
         Err(e) => return BoundExpr::err(PlanError::DataFusionError(e)),
@@ -683,20 +974,22 @@ pub(crate) fn binary(left: BoundExpr, op: Operator, right: BoundExpr) -> BoundEx
         Ok(v) => v,
         Err(e) => return BoundExpr::err(e),
     };
-    let env = merge_env(lv.env, rv.env);
+    let env = merge_env(lv.env.clone(), rv.env.clone());
     let tz = env_timezone(&env);
     let result_dt = match binary_result_type(lv.field.data_type(), op, rv.field.data_type(), tz) {
         Ok(dt) => dt,
         Err(e) => return BoundExpr::err(e),
     };
-    let (l_coerced, r_coerced) = coerce_binary_physical(
-        lv.expr,
-        lv.field.data_type(),
-        op,
-        rv.expr,
-        rv.field.data_type(),
-        tz,
-    );
+    let (l_target, r_target) =
+        binary_coercion_targets(lv.field.data_type(), op, rv.field.data_type(), tz);
+    let l_coerced = match coerce_bound_value_expr(&env, &lv, &l_target, "binary") {
+        Ok(expr) => expr,
+        Err(e) => return BoundExpr::err(e),
+    };
+    let r_coerced = match coerce_bound_value_expr(&env, &rv, &r_target, "binary") {
+        Ok(expr) => expr,
+        Err(e) => return BoundExpr::err(e),
+    };
     let nullable = if matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) {
         false
     } else if matches!(op, Operator::Divide | Operator::Modulo) {
@@ -721,6 +1014,7 @@ pub(crate) fn not(expr: BoundExpr) -> BoundExpr {
         Ok(v) => v,
         Err(e) => return BoundExpr::err(e),
     };
+    record_private_arg_use(&val.env, val.arg_index);
     let phys = cast_physical_if_needed(val.expr, val.field.data_type(), &ArrowDataType::Boolean);
     let constant = match val.constant {
         Some(ScalarValue::Boolean(b)) => Some(ScalarValue::Boolean(b.map(|v| !v))),
@@ -746,6 +1040,7 @@ pub(crate) fn is_null(expr: BoundExpr) -> BoundExpr {
         Ok(v) => v,
         Err(e) => return BoundExpr::err(e),
     };
+    record_private_arg_use(&val.env, val.arg_index);
     let constant = val
         .constant
         .as_ref()
@@ -790,6 +1085,10 @@ pub(crate) fn in_list(expr: BoundExpr, list: Vec<BoundExpr>, negated: bool) -> B
         Err(e) => return BoundExpr::err(e),
     };
     let nullable = ev.field.is_nullable() || list_vals.iter().any(|iv| iv.field.is_nullable());
+    record_private_arg_use(&env, ev.arg_index);
+    for iv in &list_vals {
+        record_private_arg_use(&env, iv.arg_index);
+    }
     let ep = cast_physical_if_needed(ev.expr, ev.field.data_type(), &target_dt);
     let phys_list: Vec<Arc<dyn PhysicalExpr>> = list_vals
         .into_iter()
@@ -830,6 +1129,8 @@ pub(crate) fn like(
         Err(e) => return BoundExpr::err(e),
     };
     let env = merge_env(ev.env, pv.env);
+    record_private_arg_use(&env, ev.arg_index);
+    record_private_arg_use(&env, pv.arg_index);
     let target_dt =
         like_coercion(ev.field.data_type(), pv.field.data_type()).unwrap_or(ArrowDataType::Utf8);
     let ep = cast_physical_if_needed(ev.expr, ev.field.data_type(), &target_dt);
@@ -868,13 +1169,18 @@ pub(crate) fn call_udf(udf: impl Into<Arc<ScalarUDF>>, args: Vec<BoundExpr>) -> 
     let mut scalar_opts = Vec::with_capacity(vals.len());
     for (idx, val) in vals.into_iter().enumerate() {
         let target_dt = coerced_fields[idx].data_type();
-        let coerced = cast_physical_if_needed(val.expr, val.field.data_type(), target_dt);
+        let coerced = match coerce_bound_value_expr(&env, &val, target_dt, udf.name()) {
+            Ok(expr) => expr,
+            Err(e) => return BoundExpr::err(e),
+        };
         phys_args.push(coerced);
-        scalar_opts.push(val.constant.map(|sv| {
+        scalar_opts.push(val.constant.and_then(|sv| {
             if sv.data_type() == *target_dt {
-                sv
+                Some(sv)
+            } else if sv.is_null() {
+                ScalarValue::try_from(target_dt).ok()
             } else {
-                sv.cast_to(target_dt).unwrap_or(sv)
+                sv.cast_to(target_dt).ok()
             }
         }));
     }
@@ -1145,10 +1451,9 @@ pub(crate) fn coerce_scalar_udf_fields(
     udf: &ScalarUDF,
     raw_fields: &[FieldRef],
 ) -> PlanResult<Vec<FieldRef>> {
-    match fields_with_udf(raw_fields, udf) {
-        Ok(coerced) => Ok(coerced),
-        Err(_) => Ok(raw_fields.to_vec()),
-    }
+    fields_with_udf(raw_fields, udf)
+        .map(|coerced| restore_unchanged_field_metadata(raw_fields, coerced))
+        .map_err(PlanError::DataFusionError)
 }
 
 fn restore_unchanged_field_metadata(
@@ -1175,20 +1480,18 @@ pub(crate) fn coerce_aggregate_udf_fields(
     udf: &AggregateUDF,
     raw_fields: &[FieldRef],
 ) -> PlanResult<Vec<FieldRef>> {
-    match fields_with_udf(raw_fields, udf) {
-        Ok(coerced) => Ok(restore_unchanged_field_metadata(raw_fields, coerced)),
-        Err(_) => Ok(raw_fields.to_vec()),
-    }
+    fields_with_udf(raw_fields, udf)
+        .map(|coerced| restore_unchanged_field_metadata(raw_fields, coerced))
+        .map_err(PlanError::DataFusionError)
 }
 
 pub(crate) fn coerce_window_udf_fields(
     udf: &datafusion_expr::WindowUDF,
     raw_fields: &[FieldRef],
 ) -> PlanResult<Vec<FieldRef>> {
-    match fields_with_udf(raw_fields, udf) {
-        Ok(coerced) => Ok(restore_unchanged_field_metadata(raw_fields, coerced)),
-        Err(_) => Ok(raw_fields.to_vec()),
-    }
+    fields_with_udf(raw_fields, udf)
+        .map(|coerced| restore_unchanged_field_metadata(raw_fields, coerced))
+        .map_err(PlanError::DataFusionError)
 }
 
 pub(crate) fn cast_physical_if_needed(
@@ -1248,31 +1551,23 @@ fn binary_result_type(
     }
 }
 
-fn coerce_binary_physical(
-    left: Arc<dyn PhysicalExpr>,
+fn binary_coercion_targets(
     left_dt: &ArrowDataType,
     op: Operator,
-    right: Arc<dyn PhysicalExpr>,
     right_dt: &ArrowDataType,
     session_timezone: &str,
-) -> (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>) {
+) -> (ArrowDataType, ArrowDataType) {
     if matches!(op, Operator::And | Operator::Or) {
-        return (
-            cast_physical_if_needed(left, left_dt, &ArrowDataType::Boolean),
-            cast_physical_if_needed(right, right_dt, &ArrowDataType::Boolean),
-        );
+        return (ArrowDataType::Boolean, ArrowDataType::Boolean);
     }
     let mut coercer = BinaryTypeCoercer::new(left_dt, &op, right_dt);
     if !session_timezone.is_empty() {
         coercer = coercer.with_session_time_zone(Some(session_timezone));
     }
     if let Ok((target_l, target_r)) = coercer.get_input_types() {
-        return (
-            cast_physical_if_needed(left, left_dt, &target_l),
-            cast_physical_if_needed(right, right_dt, &target_r),
-        );
+        return (target_l, target_r);
     }
-    (left, right)
+    (left_dt.clone(), right_dt.clone())
 }
 
 pub(crate) fn common_branch_type(
@@ -1337,6 +1632,7 @@ impl Neg for BoundExpr {
             Ok(v) => v,
             Err(e) => return BoundExpr::err(e),
         };
+        record_private_arg_use(&val.env, val.arg_index);
         let constant = val.constant.as_ref().and_then(|sv| match sv {
             ScalarValue::Int8(Some(n)) => n.checked_neg().map(|v| ScalarValue::Int8(Some(v))),
             ScalarValue::Int16(Some(n)) => n.checked_neg().map(|v| ScalarValue::Int16(Some(v))),

@@ -196,9 +196,8 @@ fn are_relations_input_syntax_valid(graph: &PlanGraph) -> bool {
 
 fn is_relation_input_syntax_valid(relation: &Relation) -> bool {
     match &relation.kind {
-        RelationKind::ExchangeWrite(_)
-        | RelationKind::ExchangeRead(_)
-        | RelationKind::FragmentInput(_) => false,
+        RelationKind::ExchangeWrite(_) | RelationKind::ExchangeRead(_) => false,
+        RelationKind::FragmentInput(_) => relation.schema.is_ready(),
         RelationKind::Scan(scan) => !scan.read.is_ready(),
         _ => true,
     }

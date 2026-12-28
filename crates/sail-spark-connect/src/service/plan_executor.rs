@@ -188,13 +188,13 @@ async fn handle_execute_plan(
                     }
                     Planner::Unified(unified) => {
                         let service_config = spark.service_plan_config(ctx)?;
-                        let built = unified
-                            .build_physical_plan_with_placement_and_config(
-                                ctx,
-                                &service_config,
-                                &plan,
-                            )
-                            .await?;
+                        let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                            ctx,
+                            &service_config,
+                            unified.kernels_for_config(&service_config),
+                            &plan,
+                        )
+                        .await?;
                         let span = Span::enter_with_parent("JobRunner::execute", &span);
                         unified.execute_built_plan(ctx, built).in_span(span).await?
                     }

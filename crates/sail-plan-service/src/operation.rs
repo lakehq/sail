@@ -84,8 +84,11 @@ pub struct HostTableUdf {
     pub eval_type: PySparkUdfType,
     pub command: Vec<u8>,
     pub python_version: String,
-    /// Portable argument expressions (each paired with an optional named-argument key).
-    pub arguments: Vec<(Option<String>, ExpressionFragment)>,
+    /// Single multi-root portable expression fragment holding all argument expressions without
+    /// duplicating shared subexpressions across arguments.
+    pub arguments: Option<Box<ExpressionFragment>>,
+    /// Optional named-argument keys aligned positionally with `arguments.roots`.
+    pub argument_names: Vec<Option<String>>,
 }
 
 /// Minimal host-owned payload for `CatalogCommand::RegisterFunction` and
@@ -432,11 +435,17 @@ impl CatalogLookupState {
     }
 
     /// Registers a minimal host-owned inline UDF definition under a typed operation-wide handle.
-    pub fn register_inline_udf(&mut self, udf: HostInlineUdf) -> InlineUdfHandle {
+    pub fn register_inline_udf(
+        &mut self,
+        udf: HostInlineUdf,
+    ) -> PlanServiceResult<InlineUdfHandle> {
+        let next = self.next_inline_udf_id.checked_add(1).ok_or_else(|| {
+            PlanServiceError::InvalidInput("inline UDF handle space exhausted".to_string())
+        })?;
         let handle = InlineUdfHandle(self.next_inline_udf_id);
-        self.next_inline_udf_id = self.next_inline_udf_id.saturating_add(1);
+        self.next_inline_udf_id = next;
         self.inline_udfs.insert(handle, udf);
-        handle
+        Ok(handle)
     }
 
     pub fn inline_udf(&self, handle: InlineUdfHandle) -> Option<&HostInlineUdf> {
@@ -447,11 +456,19 @@ impl CatalogLookupState {
     pub fn register_discovered_function(
         &mut self,
         target: DiscoveredFunctionTarget,
-    ) -> DiscoveredFunctionHandle {
+    ) -> PlanServiceResult<DiscoveredFunctionHandle> {
+        let next = self
+            .next_discovered_function_id
+            .checked_add(1)
+            .ok_or_else(|| {
+                PlanServiceError::InvalidInput(
+                    "discovered function handle space exhausted".to_string(),
+                )
+            })?;
         let handle = DiscoveredFunctionHandle(self.next_discovered_function_id);
-        self.next_discovered_function_id = self.next_discovered_function_id.saturating_add(1);
+        self.next_discovered_function_id = next;
         self.discovered_functions.insert(handle, target);
-        handle
+        Ok(handle)
     }
 
     pub fn discovered_function(
@@ -467,12 +484,15 @@ impl CatalogLookupState {
         &mut self,
         operation_id: u64,
         payload: HostLocalRelation,
-    ) -> LocalRelationHandle {
+    ) -> PlanServiceResult<LocalRelationHandle> {
+        let next = self.next_local_relation_id.checked_add(1).ok_or_else(|| {
+            PlanServiceError::InvalidInput("local relation handle space exhausted".to_string())
+        })?;
         let id = self.next_local_relation_id;
-        self.next_local_relation_id = self.next_local_relation_id.saturating_add(1);
+        self.next_local_relation_id = next;
         let handle = LocalRelationHandle(format!("local_relation_{operation_id}_{id}"));
         self.local_relations.insert(handle.clone(), payload);
-        handle
+        Ok(handle)
     }
 
     pub fn local_relation(&self, binding_id: &str) -> Option<&HostLocalRelation> {
@@ -481,11 +501,14 @@ impl CatalogLookupState {
     }
 
     /// Registers a minimal host-owned relation extension under a typed operation-wide handle.
-    pub fn register_extension(&mut self, ext: HostExtension) -> ExtensionHandle {
+    pub fn register_extension(&mut self, ext: HostExtension) -> PlanServiceResult<ExtensionHandle> {
+        let next = self.next_extension_id.checked_add(1).ok_or_else(|| {
+            PlanServiceError::InvalidInput("extension handle space exhausted".to_string())
+        })?;
         let handle = ExtensionHandle(self.next_extension_id);
-        self.next_extension_id = self.next_extension_id.saturating_add(1);
+        self.next_extension_id = next;
         self.extensions.insert(handle, ext);
-        handle
+        Ok(handle)
     }
 
     pub fn extension(&self, handle: ExtensionHandle) -> Option<&HostExtension> {
@@ -496,11 +519,34 @@ impl CatalogLookupState {
     pub fn register_function_registration(
         &mut self,
         reg: HostFunctionRegistration,
-    ) -> FunctionRegistrationHandle {
+    ) -> PlanServiceResult<FunctionRegistrationHandle> {
+        let next = self
+            .next_function_registration_id
+            .checked_add(1)
+            .ok_or_else(|| {
+                PlanServiceError::InvalidInput(
+                    "function registration handle space exhausted".to_string(),
+                )
+            })?;
         let handle = FunctionRegistrationHandle(self.next_function_registration_id);
-        self.next_function_registration_id = self.next_function_registration_id.saturating_add(1);
+        self.next_function_registration_id = next;
         self.function_registrations.insert(handle, reg);
-        handle
+        Ok(handle)
+    }
+
+    pub fn set_handle_counters_for_test(
+        &mut self,
+        inline_udf: u32,
+        discovered_function: u32,
+        local_relation: u64,
+        extension: u32,
+        function_registration: u32,
+    ) {
+        self.next_inline_udf_id = inline_udf;
+        self.next_discovered_function_id = discovered_function;
+        self.next_local_relation_id = local_relation;
+        self.next_extension_id = extension;
+        self.next_function_registration_id = function_registration;
     }
 
     pub fn function_registration(
@@ -532,19 +578,19 @@ impl CatalogLookupState {
                     let handle = ExtensionHandle(ext.payload_id);
                     if let Some(payload) = self.extensions.get(&handle) {
                         captured.extensions.insert(handle, payload.clone());
-                        if let HostExtension::InlineUdtf(udtf) = payload {
-                            for (_, fragment) in &udtf.arguments {
-                                for expr in &fragment.expressions {
-                                    if let sail_plan_core::graph::ExpressionKind::FunctionCall(call) =
-                                        &expr.kind
-                                        && let sail_plan_core::graph::Deferred::Pending(syntax) =
-                                            &call.function
-                                        && let Some(inline_id) = syntax.inline_id
-                                    {
-                                        let udf_handle = InlineUdfHandle(inline_id);
-                                        if let Some(udf) = self.inline_udfs.get(&udf_handle) {
-                                            captured.inline_udfs.insert(udf_handle, udf.clone());
-                                        }
+                        if let HostExtension::InlineUdtf(udtf) = payload
+                            && let Some(fragment) = &udtf.arguments
+                        {
+                            for expr in &fragment.expressions {
+                                if let sail_plan_core::graph::ExpressionKind::FunctionCall(call) =
+                                    &expr.kind
+                                    && let sail_plan_core::graph::Deferred::Pending(syntax) =
+                                        &call.function
+                                    && let Some(inline_id) = syntax.inline_id
+                                {
+                                    let udf_handle = InlineUdfHandle(inline_id);
+                                    if let Some(udf) = self.inline_udfs.get(&udf_handle) {
+                                        captured.inline_udfs.insert(udf_handle, udf.clone());
                                     }
                                 }
                             }
@@ -596,13 +642,13 @@ impl CatalogLookupState {
         let mut local_rel_map: HashMap<String, String> =
             HashMap::with_capacity(resources.local_relations.len());
         for (old_handle, payload) in &resources.local_relations {
-            let new_handle = self.register_local_relation(operation_id, payload.clone());
+            let new_handle = self.register_local_relation(operation_id, payload.clone())?;
             local_rel_map.insert(old_handle.0.clone(), new_handle.0);
         }
         let mut inline_udf_map: HashMap<u32, u32> =
             HashMap::with_capacity(resources.inline_udfs.len());
         for (&old_handle, udf) in &resources.inline_udfs {
-            let new_handle = self.register_inline_udf(udf.clone());
+            let new_handle = self.register_inline_udf(udf.clone())?;
             inline_udf_map.insert(old_handle.0, new_handle.0);
         }
         let mut ext_map: HashMap<u32, u32> = HashMap::with_capacity(resources.extensions.len());
@@ -610,22 +656,21 @@ impl CatalogLookupState {
             let mut ext_cloned = ext.clone();
             if let HostExtension::InlineUdtf(ref mut udtf) = ext_cloned
                 && !inline_udf_map.is_empty()
+                && let Some(fragment) = &mut udtf.arguments
             {
-                for (_, fragment) in &mut udtf.arguments {
-                    for expr in &mut fragment.expressions {
-                        if let sail_plan_core::graph::ExpressionKind::FunctionCall(ref mut call) =
-                            expr.kind
-                            && let sail_plan_core::graph::Deferred::Pending(ref mut syntax) =
-                                call.function
-                            && let Some(ref mut inline_id) = syntax.inline_id
-                            && let Some(&mapped) = inline_udf_map.get(inline_id)
-                        {
-                            *inline_id = mapped;
-                        }
+                for expr in &mut fragment.expressions {
+                    if let sail_plan_core::graph::ExpressionKind::FunctionCall(ref mut call) =
+                        expr.kind
+                        && let sail_plan_core::graph::Deferred::Pending(ref mut syntax) =
+                            call.function
+                        && let Some(ref mut inline_id) = syntax.inline_id
+                        && let Some(&mapped) = inline_udf_map.get(inline_id)
+                    {
+                        *inline_id = mapped;
                     }
                 }
             }
-            let new_handle = self.register_extension(ext_cloned);
+            let new_handle = self.register_extension(ext_cloned)?;
             ext_map.insert(old_handle.0, new_handle.0);
         }
 
@@ -753,6 +798,7 @@ pub struct PlanningOperation {
     pub registry: ResourceRegistry,
     pub catalog_state: CatalogLookupState,
     pub sql_frontend: Option<Arc<dyn SqlFrontend>>,
+    pub(crate) pending_explain_observations: Option<crate::compile::ExplainObservations>,
 }
 
 impl PlanningOperation {
@@ -776,6 +822,7 @@ impl PlanningOperation {
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state: CatalogLookupState::new(),
             sql_frontend: None,
+            pending_explain_observations: None,
         }
     }
 
@@ -786,26 +833,49 @@ impl PlanningOperation {
         self
     }
 
-    /// Creates a child planning operation that inherits the parent evaluation snapshot, catalog
-    /// lookup state, and SQL frontend while isolating its own provisional resource registry.
+    /// Creates a child planning operation that inherits the parent evaluation snapshot
+    /// (timestamp, timezone, catalog, database, user), catalog lookup state, and SQL frontend
+    /// while assigning a fresh child operation identity and an isolated provisional resource
+    /// registry sharing monotonic bound-function ID allocation.
     pub fn child(&self) -> Self {
-        Self::with_snapshot(
-            &self.context,
-            &self.config,
-            Arc::clone(&self.kernels),
-            self.eval_context.clone(),
-            self.catalog_state.clone(),
-            self.sql_frontend.clone(),
-        )
+        let child_op_id = next_operation_id();
+        let mut child_eval = self.eval_context.clone();
+        child_eval.operation_id = child_op_id;
+        let mut pinned_config = self.config.clone();
+        pinned_config.operation_timestamp_microseconds =
+            Some(child_eval.operation_timestamp_microseconds);
+        Self {
+            context: self.context.clone(),
+            config: pinned_config,
+            eval_context: child_eval,
+            kernels: Arc::clone(&self.kernels),
+            registry: self.registry.new_child(child_op_id),
+            catalog_state: self.catalog_state.clone(),
+            sql_frontend: self.sql_frontend.clone(),
+            pending_explain_observations: None,
+        }
     }
 
     /// Creates a child planning operation that also inherits already-pinned resources (sources,
-    /// local relations, site builders, and bound functions) while isolating newly allocated
-    /// provisional resources from the parent operation.
+    /// local relations, site builders, and bound functions) while assigning a fresh child
+    /// operation identity and isolating newly allocated provisional resources from the parent.
     pub fn child_with_pinned_resources(&self) -> Self {
-        let mut child = self.child();
-        child.registry = self.registry.clone();
-        child
+        let child_op_id = next_operation_id();
+        let mut child_eval = self.eval_context.clone();
+        child_eval.operation_id = child_op_id;
+        let mut pinned_config = self.config.clone();
+        pinned_config.operation_timestamp_microseconds =
+            Some(child_eval.operation_timestamp_microseconds);
+        Self {
+            context: self.context.clone(),
+            config: pinned_config,
+            eval_context: child_eval,
+            kernels: Arc::clone(&self.kernels),
+            registry: self.registry.fork_with_pinned_resources(child_op_id),
+            catalog_state: self.catalog_state.clone(),
+            sql_frontend: self.sql_frontend.clone(),
+            pending_explain_observations: None,
+        }
     }
 
     /// Creates a planning operation reusing a captured `EvaluationContext`, `CatalogLookupState`,
@@ -830,6 +900,7 @@ impl PlanningOperation {
             registry: ResourceRegistry::for_operation(operation_id),
             catalog_state,
             sql_frontend,
+            pending_explain_observations: None,
         }
     }
 

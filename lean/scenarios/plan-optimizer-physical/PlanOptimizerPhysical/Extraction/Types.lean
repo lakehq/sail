@@ -28,25 +28,25 @@ set_option maxRecDepth 2048
 namespace sail_plan_optimizer
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 56:0-56:23
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 57:0-57:23
     Visibility: public -/
 @[reducible]
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 544:0-547:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 553:0-556:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 765:0-767:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 774:0-776:1 -/
 structure physical.bind_columns.VerifySourceBoundVisitor where
   source_schema : sail_plan_core.graph.data_type.Schema
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 270:0-270:35 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 271:0-271:35 -/
 @[reducible]
 def physical.bind_columns.BindColumnsRelationRewriter := Unit
 

@@ -205,6 +205,53 @@ fn build_snapshot_lookup_selector(
     }
 }
 
+fn is_create_temp_view_root(graph: &PlanGraph) -> bool {
+    match graph.root() {
+        sail_plan_core::graph::PlanRoot::Command(cmd_id) => match graph.command(cmd_id) {
+            Some(cmd) => matches!(
+                cmd.kind,
+                sail_plan_core::graph::CommandKind::Catalog(
+                    sail_plan_core::graph::CatalogCommand::CreateTemporaryView { .. }
+                )
+            ),
+            None => false,
+        },
+        sail_plan_core::graph::PlanRoot::Relation(_) => false,
+    }
+}
+
+fn sample_input_of_relation(graph: &PlanGraph, id: RelationId) -> Option<RelationId> {
+    let rel = graph.relation(id)?;
+    match &rel.kind {
+        RelationKind::Sample(sample) => Some(sample.input),
+        _ => None,
+    }
+}
+
+fn relation_matches_scan_site(graph: &PlanGraph, id: RelationId, site: SiteId) -> bool {
+    let Some(rel) = graph.relation(id) else {
+        return false;
+    };
+    match &rel.kind {
+        RelationKind::Scan(scan) => scan.site == site,
+        _ => false,
+    }
+}
+
+fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
+    let len = graph.relations().len();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(child_id) = sample_input_of_relation(graph, RelationId(i as u32))
+            && relation_matches_scan_site(graph, child_id, site)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
@@ -220,12 +267,15 @@ fn build_source_request(
             let syntax = build_source_lookup_syntax(graph, *relation, syntax, origin)?;
             let selector = build_snapshot_lookup_selector(graph, selector, origin)?;
             let metadata_references = collect_metadata_column_references(graph);
+            let use_temp_view_schema_stub =
+                is_create_temp_view_root(graph) && !is_scan_site_sampled(graph, *site);
             Ok(SourceLookupRequest {
                 site: *site,
                 origin,
                 syntax,
                 selector,
                 metadata_references,
+                use_temp_view_schema_stub,
             })
         }
         PendingSourceItem::LocalRelation {
@@ -242,6 +292,7 @@ fn build_source_request(
                 },
                 selector: SnapshotLookupSelector::Latest,
                 metadata_references: Vec::new(),
+                use_temp_view_schema_stub: false,
             })
         }
         PendingSourceItem::Extension {
@@ -261,16 +312,19 @@ fn build_source_request(
                 },
                 selector: SnapshotLookupSelector::Latest,
                 metadata_references: Vec::new(),
+                use_temp_view_schema_stub: false,
             })
         }
         PendingSourceItem::Command { command, site } => {
             let origin = command_origin(graph, *command);
+            let command_fragment = Box::new(graph.extract_command_subgraph(*command)?);
             Ok(SourceLookupRequest {
                 site: *site,
                 origin,
-                syntax: SourceLookupSyntax::Command { command: *command },
+                syntax: SourceLookupSyntax::Command { command_fragment },
                 selector: SnapshotLookupSelector::Latest,
                 metadata_references: Vec::new(),
+                use_temp_view_schema_stub: false,
             })
         }
     }

@@ -9,9 +9,8 @@ use crate::graph::data_type::{Attribute, DataType, Field};
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     BinaryOperator, CallArgument, CaseExpression, CastExpression, CastNaming, ColumnReference,
-    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionInvocationCapabilities,
-    FunctionSyntax, InListExpression, LikeExpression, SortOrderExpr, UnaryOperator,
-    UnresolvedColumn,
+    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionSyntax,
+    InListExpression, LikeExpression, SortOrderExpr, UnaryOperator, UnresolvedColumn,
 };
 use crate::graph::id::{
     AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, RelationId, SiteId, SnapshotId,
@@ -229,6 +228,13 @@ impl PlanGraph {
     pub fn extract_relation_subgraph(&self, root: RelationId) -> PlanResult<Self> {
         let mut subgraph = self.clone();
         subgraph.set_relation_root(root)?;
+        subgraph.compact()
+    }
+
+    /// Extracts a closed, compacted subgraph rooted at command `root`.
+    pub fn extract_command_subgraph(&self, root: CommandId) -> PlanResult<Self> {
+        let mut subgraph = self.clone();
+        subgraph.set_command_root(root)?;
         subgraph.compact()
     }
 
@@ -488,41 +494,6 @@ impl PlanGraph {
             order_by,
             origin,
         )
-    }
-
-    /// Builds an unresolved internal system-generated built-in call with pre-populated invocation
-    /// capabilities (for example, generated aggregate helpers emitted during desugaring).
-    #[expect(clippy::too_many_arguments)]
-    pub fn build_system_call_with_capabilities(
-        &mut self,
-        name: SymbolId,
-        arguments: Vec<CallArgument>,
-        is_distinct: bool,
-        ignore_nulls: Option<bool>,
-        filter: Option<ExpressionId>,
-        order_by: Vec<SortOrderExpr>,
-        capabilities: FunctionInvocationCapabilities,
-        origin: Origin,
-    ) -> PlanResult<ExpressionId> {
-        let site = self.allocate_site_id()?;
-        let mut syntax = FunctionSyntax::system(name, is_distinct);
-        syntax.ignore_nulls = ignore_nulls;
-        syntax.filter = filter;
-        syntax.order_by = order_by.clone();
-        syntax.capabilities = Deferred::Ready(capabilities);
-        self.add_expression(Expression::new(
-            ExpressionKind::FunctionCall(FunctionCall {
-                site,
-                function: Deferred::Pending(syntax),
-                arguments,
-                argument_constants: Vec::new(),
-                is_distinct,
-                ignore_nulls,
-                filter,
-                order_by,
-            }),
-            origin,
-        ))
     }
 
     /// Builds an unresolved inline user-defined function call referencing an operation-wide

@@ -8,14 +8,14 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, BinaryOperator, CallArgument, CaseExpression, CastExpression,
     CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Empty,
-    Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall,
-    FunctionInvocationCapabilities, FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition,
-    JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata, Origin, PivotSyntax,
-    PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
-    RepartitionKind, ResolvedPivotData, ResolvedPivotValue, Sample, Schema, SelectItem,
-    SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod,
-    Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
-    UnresolvedColumn, Value, Values, WildcardOptions, WindowItem, WindowRelation,
+    Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax,
+    Generate, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind,
+    LateralJoin, Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation,
+    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, ResolvedPivotData,
+    ResolvedPivotValue, Sample, Schema, SelectItem, SetOperation, Sort, SortOrderExpr,
+    SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail, TemporalLiteralKind,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value,
+    Values, WildcardOptions, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, ExpressionVisitor, RelationRewriter, WalkControl,
@@ -686,7 +686,7 @@ impl DesugarPlanRelationRewriter {
                 self.scopes[index] = Some(ScopeInfo::from_names(&[id_sym]));
                 Ok(id)
             }
-            RelationKind::LocalRelation(_) => {
+            RelationKind::LocalRelation(_) | RelationKind::FragmentInput(_) => {
                 let scope = scope_from_deferred_schema(graph, &relation.schema);
                 self.scopes[index] = Some(scope);
                 Ok(id)
@@ -929,8 +929,7 @@ impl DesugarPlanRelationRewriter {
             | RelationKind::WithParameters(_)
             | RelationKind::NamedWindows(_)
             | RelationKind::ExchangeWrite(_)
-            | RelationKind::ExchangeRead(_)
-            | RelationKind::FragmentInput(_) => Err(PlanError::ConstraintViolation { origin }),
+            | RelationKind::ExchangeRead(_) => Err(PlanError::ConstraintViolation { origin }),
         }
     }
 }
@@ -5481,7 +5480,7 @@ fn build_pivot_row_present_expr(
         origin,
     ))?;
     let count_sym = graph.intern_symbol("count")?;
-    let count_call = graph.build_system_call_with_capabilities(
+    let count_call = graph.build_system_call(
         count_sym,
         vec![CallArgument {
             name: None,
@@ -5491,21 +5490,6 @@ fn build_pivot_row_present_expr(
         None,
         Some(cond),
         Vec::new(),
-        FunctionInvocationCapabilities {
-            is_scalar: false,
-            is_aggregate: true,
-            is_window: true,
-            aggregate_as_window: true,
-            is_generator: false,
-            is_outer_generator: false,
-            generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-            higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
-            is_volatile: false,
-            foldable_at_plan_time: false,
-            produces_map: false,
-            preserves_child_map_shape: false,
-            target_handle: None,
-        },
         origin,
     )?;
     graph.add_expression(Expression::new(
@@ -5696,7 +5680,7 @@ fn inject_pivot_filter_expr(
 ) -> PlanResult<ExpressionId> {
     if is_literal_expr(graph, agg_expr) {
         let first_sym = graph.intern_symbol("first")?;
-        return graph.build_system_call_with_capabilities(
+        return graph.build_system_call(
             first_sym,
             vec![CallArgument {
                 name: None,
@@ -5706,21 +5690,6 @@ fn inject_pivot_filter_expr(
             if force_ignore_nulls { Some(true) } else { None },
             Some(cond),
             Vec::new(),
-            FunctionInvocationCapabilities {
-                is_scalar: false,
-                is_aggregate: true,
-                is_window: true,
-                aggregate_as_window: true,
-                is_generator: false,
-                is_outer_generator: false,
-                generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-                higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
-                is_volatile: false,
-                foldable_at_plan_time: false,
-                produces_map: false,
-                preserves_child_map_shape: false,
-                target_handle: None,
-            },
             origin,
         );
     }

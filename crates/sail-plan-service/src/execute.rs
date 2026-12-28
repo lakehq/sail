@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::StringArray;
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
@@ -15,7 +13,6 @@ use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
 };
-use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot, TaskPlacement};
 use sail_plan_engine::schedule::AnalyzedPlan;
 
@@ -25,7 +22,6 @@ use crate::compile::{
 };
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::explain::explain_graph_with_operation;
 use crate::operation::PlanningOperation;
 
 /// Executable DataFusion physical plan paired with its authoritative portable `TaskPlacement`
@@ -161,47 +157,15 @@ pub async fn build(
     })
 }
 
-/// Compiles a native `PlanGraph` inside `op` (handling native `CommandKind::Explain` without
-/// executing side effects) and builds a `BuiltExecutionPlan`.
+/// Compiles a native `PlanGraph` inside `op` (handling native `CommandKind::Explain` through
+/// the unified compile and build path without executing side effects) and builds a
+/// `BuiltExecutionPlan`.
 pub async fn build_graph_with_operation(
     op: PlanningOperation,
     origins: OriginMap,
-    mut graph: PlanGraph,
+    graph: PlanGraph,
 ) -> PlanServiceResult<BuiltExecutionPlan> {
     let context = op.context.clone();
-    if let PlanRoot::Command(cmd_id) = graph.root()
-        && let Some(cmd) = graph.command(cmd_id)
-        && let CommandKind::Explain { mode, target } = cmd.kind
-    {
-        match target {
-            PlanRoot::Relation(rel_id) => {
-                graph
-                    .set_relation_root(rel_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
-            }
-            PlanRoot::Command(inner_cmd_id) => {
-                graph
-                    .set_command_root(inner_cmd_id)
-                    .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
-            }
-        }
-        let target_graph = graph
-            .compact()
-            .map_err(|e| PlanServiceError::from_plan_error(e, &origins))?;
-        let text = explain_graph_with_operation(op, origins, target_graph, mode).await?;
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "plan",
-            arrow_schema::DataType::Utf8,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
-            .map_err(PlanBackendError::from)?;
-        let exec = context.read_batch(batch)?.create_physical_plan().await?;
-        return Ok(BuiltExecutionPlan {
-            plan: exec,
-            placement: TaskPlacement::Driver,
-        });
-    }
     let compiled = compile_graph_with_operation(op, origins, graph).await?;
     build(&context, &compiled).await
 }

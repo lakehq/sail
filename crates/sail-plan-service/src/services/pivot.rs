@@ -62,8 +62,9 @@ pub async fn resolve_pivot_request(
     }
 
     // 1. Analyze pivot column types against `pivot.input`.
-    let pivot_col_graph = build_project_subgraph(fragment, pivot.input, &pivot.columns)?;
+    let mut pivot_col_graph = build_project_subgraph(fragment, pivot.input, &pivot.columns)?;
     let mut col_op = op.child_with_pinned_resources();
+    pivot_col_graph.set_operation_id(col_op.eval_context.operation_id);
     let pivot_col_analyzed = analyze_graph_with_operation_observed(
         &mut col_op,
         pivot_col_graph,
@@ -88,8 +89,10 @@ pub async fn resolve_pivot_request(
 
     // 2. Analyze aggregate output fields against `pivot.input` (for `pivotFirst` eligibility and
     //    multi-aggregate column naming).
-    let agg_graph = build_aggregate_subgraph(fragment, pivot.input, &[], &pivot.aggregate, false)?;
+    let mut agg_graph =
+        build_aggregate_subgraph(fragment, pivot.input, &[], &pivot.aggregate, false)?;
     let mut agg_op = op.child_with_pinned_resources();
+    agg_graph.set_operation_id(agg_op.eval_context.operation_id);
     let agg_analyzed = analyze_graph_with_operation_observed(
         &mut agg_op,
         agg_graph,
@@ -323,14 +326,16 @@ async fn discover_distinct_pivot_values(
 ) -> PlanServiceResult<Vec<(Vec<ScalarValue>, String)>> {
     let max_values = op.config.pivot_max_values;
     let column_arity = columns.len();
-    let distinct_graph = build_distinct_limit_subgraph(
+    let mut distinct_graph = build_distinct_limit_subgraph(
         fragment,
         input,
         columns,
         max_values.saturating_add(1) as i64,
     )?;
+    let distinct_op = op.child_with_pinned_resources();
+    distinct_graph.set_operation_id(distinct_op.eval_context.operation_id);
     let mut stream = execute_graph_with_operation_observed(
-        op.child_with_pinned_resources(),
+        distinct_op,
         distinct_graph,
         metrics,
         Some(pivot_scope),
@@ -473,9 +478,10 @@ async fn evaluate_explicit_pivot_values(
         eval_graph
             .set_relation_root(proj_id)
             .map_err(PlanBackendError::from)?;
-        let eval_graph = eval_graph.compact().map_err(PlanBackendError::from)?;
+        let mut eval_graph = eval_graph.compact().map_err(PlanBackendError::from)?;
 
         let mut eval_op = op.child_with_pinned_resources();
+        eval_graph.set_operation_id(eval_op.eval_context.operation_id);
         let analyzed = analyze_graph_with_operation_observed(
             &mut eval_op,
             eval_graph,

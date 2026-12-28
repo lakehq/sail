@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use sail_common_datafusion::catalog::FunctionStatus;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{
-    DiscoveredFunction, FunctionFallibility, FunctionNamespace, FunctionStability,
+    DiscoveredFunction, FunctionFallibility, FunctionLookupStep, FunctionNamespace,
+    FunctionStability,
 };
 use sail_plan_core::graph::{
     FunctionInvocationCapabilities, GeneratorOutputShape, HigherOrderSignature,
@@ -345,6 +346,84 @@ impl FunctionResolver {
             }
             _ => None,
         }
+    }
+
+    /// Returns the authoritative ordered candidate sequence for resolving a function or table
+    /// function reference under Spark-compatible namespace precedence rules:
+    /// 1. Inline UDF handles never fall back.
+    /// 2. Explicit system references (`is_internal`, `builtin.<name>`, `system.builtin.<name>`)
+    ///    resolve only against system built-ins and bypass user shadowing.
+    /// 3. Bare names check catalog registrations first, explicit user-defined session registrations
+    ///    next, built-ins next, and fallback session registrations last.
+    /// 4. Other qualified names never fall back to bare registrations or built-ins.
+    pub fn plan_lookup(
+        &self,
+        name: &[String],
+        inline_id: Option<u32>,
+        is_user_defined: bool,
+        is_internal: Option<bool>,
+    ) -> Vec<FunctionLookupStep> {
+        if let Some(id) = inline_id {
+            return vec![FunctionLookupStep::InlineUdf(id)];
+        }
+        let parsed = Self::parse_namespace(name, is_internal);
+        let explicit_system = is_internal == Some(true)
+            || matches!(parsed, Some((FunctionNamespace::SystemBuiltin, _)));
+        let discovered = self.discover(name, is_internal);
+        if explicit_system {
+            return discovered
+                .into_iter()
+                .map(FunctionLookupStep::Builtin)
+                .collect();
+        }
+        let session_leaf = match name {
+            [ns, single] if ns.eq_ignore_ascii_case("session") => Some(single),
+            [cat, ns, single]
+                if cat.eq_ignore_ascii_case("system") && ns.eq_ignore_ascii_case("session") =>
+            {
+                Some(single)
+            }
+            _ => None,
+        };
+        if let Some(raw) = session_leaf {
+            let canonical = raw.to_ascii_lowercase();
+            return vec![
+                FunctionLookupStep::CatalogFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical.clone(),
+                },
+                FunctionLookupStep::SessionFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical,
+                },
+            ];
+        }
+        let mut steps = Vec::new();
+        if let [raw] = name {
+            let canonical = raw.to_ascii_lowercase();
+            steps.push(FunctionLookupStep::CatalogFunction {
+                raw_name: raw.clone(),
+                canonical_name: canonical.clone(),
+            });
+            if is_user_defined {
+                steps.push(FunctionLookupStep::SessionFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical.clone(),
+                });
+            }
+            if let Some(d) = discovered {
+                steps.push(FunctionLookupStep::Builtin(d));
+            }
+            if !is_user_defined {
+                steps.push(FunctionLookupStep::SessionFunction {
+                    raw_name: raw.clone(),
+                    canonical_name: canonical,
+                });
+            }
+        } else if let Some(d) = discovered {
+            steps.push(FunctionLookupStep::Builtin(d));
+        }
+        steps
     }
 
     /// Discovers built-in metadata for a function reference under the namespace policy.

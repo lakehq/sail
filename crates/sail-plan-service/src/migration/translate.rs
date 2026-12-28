@@ -113,20 +113,31 @@ pub(super) fn convert_host_table_udf(
                 .map_err(PlanServiceError::from)
         })
         .transpose()?;
-    let mut arguments = Vec::with_capacity(udtf.arguments.len());
-    for arg in &udtf.arguments {
-        let (key, expr) = match arg {
-            spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
-            other => (None, other),
-        };
-        let base_graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
-        let (graph, _origins, expr_id) =
-            translate_expr_into_graph(base_graph, OriginMap::new(), catalog_state, expr, None)?;
-        let fragment = graph
-            .extract_expression_fragment(&[expr_id], None, Vec::new())
-            .map_err(|e| PlanServiceError::Backend(e.into()))?;
-        arguments.push((key, fragment));
-    }
+    let mut argument_names = Vec::with_capacity(udtf.arguments.len());
+    let arguments = if udtf.arguments.is_empty() {
+        None
+    } else {
+        let mut graph = PlanGraph::from_empty(plan_context.clone(), true, Origin::none());
+        let mut origins = OriginMap::new();
+        let mut roots = Vec::with_capacity(udtf.arguments.len());
+        for arg in &udtf.arguments {
+            let (key, expr) = match arg {
+                spec::Expr::NamedArgument { key, value } => (Some(key.clone()), value.as_ref()),
+                other => (None, other),
+            };
+            let (next_graph, next_origins, expr_id) =
+                translate_expr_into_graph(graph, origins, catalog_state, expr, None)?;
+            graph = next_graph;
+            origins = next_origins;
+            roots.push(expr_id);
+            argument_names.push(key);
+        }
+        Some(Box::new(
+            graph
+                .extract_expression_fragment(&roots, None, Vec::new())
+                .map_err(|e| PlanServiceError::Backend(e.into()))?,
+        ))
+    };
     Ok(HostTableUdf {
         function_name: udtf.function_name.as_ref().to_string(),
         deterministic: udtf.deterministic,
@@ -135,6 +146,7 @@ pub(super) fn convert_host_table_udf(
         command: command.clone(),
         python_version: python_version.clone(),
         arguments,
+        argument_names,
     })
 }
 
@@ -836,7 +848,7 @@ impl SpecTranslator<'_> {
                 let host_local = convert_host_local_relation(data, schema, self.graph.context())?;
                 let binding_handle = self
                     .catalog_state
-                    .register_local_relation(op_id, host_local);
+                    .register_local_relation(op_id, host_local)?;
                 let site = self.alloc_site()?;
                 let binding_id = self.intern(&binding_handle.0)?;
                 self.add_relation(Relation::new(
@@ -1661,7 +1673,7 @@ impl SpecTranslator<'_> {
                     self.graph.context().clone(),
                     self.catalog_state,
                 )?;
-                let ext_handle = self.catalog_state.register_extension(host_ext);
+                let ext_handle = self.catalog_state.register_extension(host_ext)?;
                 self.add_relation(Relation::new(
                     RelationKind::Extension(RelationExtension {
                         site,
@@ -2232,7 +2244,7 @@ impl SpecTranslator<'_> {
                     }
                 );
                 let host_udf = convert_host_inline_udf(udf, self.graph.context())?;
-                let inline_handle = self.catalog_state.register_inline_udf(host_udf);
+                let inline_handle = self.catalog_state.register_inline_udf(host_udf)?;
                 let display_sym = self.intern(udf.function_name.as_ref())?;
                 let arguments = udf
                     .arguments

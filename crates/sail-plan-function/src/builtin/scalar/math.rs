@@ -42,7 +42,9 @@ use crate::builtin::datetime_utils::{
     with_timestamp_ntz_coercion,
 };
 use crate::error::{PlanError, PlanResult};
-use crate::kernel::{BoundExpr, call_udf, case_expr, cast, lit, try_cast, udf_fn, when};
+use crate::kernel::{
+    BoundExpr, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn, when,
+};
 
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<BoundExpr> {
     let (left, right) = input.arguments.two()?;
@@ -154,17 +156,19 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
                 function_context.plan_config.ansi_mode,
             )?,
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left + cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
+                left + private_cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
             }
             (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(DataType::Date32)) => {
-                cast(left, DataType::Interval(IntervalUnit::MonthDayNano)) + right
+                private_cast(left, DataType::Interval(IntervalUnit::MonthDayNano)) + right
             }
-            (Ok(left_type), Ok(DataType::Date32)) if left_type.is_numeric() => {
-                cast(left + cast(right, DataType::Int32), DataType::Date32)
-            }
-            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
-                cast(cast(left, DataType::Int32) + right, DataType::Date32)
-            }
+            (Ok(left_type), Ok(DataType::Date32)) if left_type.is_numeric() => private_cast(
+                left + private_cast(right, DataType::Int32),
+                DataType::Date32,
+            ),
+            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => private_cast(
+                private_cast(left, DataType::Int32) + right,
+                DataType::Date32,
+            ),
             (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left + right,
         })
     }
@@ -213,11 +217,12 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         }
         Ok(match (left_type, right_type) {
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
+                left - private_cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
             }
-            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
-                cast(cast(left, DataType::Int32) - right, DataType::Date32)
-            }
+            (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => private_cast(
+                private_cast(left, DataType::Int32) - right,
+                DataType::Date32,
+            ),
             (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left - right,
         })
     }
@@ -234,12 +239,12 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
             .two()?;
     let (left_type, right_type) = (left.data_type(), right.data_type());
     Ok(match (left_type, right_type) {
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => cast(
-            cast(left, DataType::Int64) * right,
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => private_cast(
+            private_cast(left, DataType::Int64) * right,
             DataType::Duration(TimeUnit::Microsecond),
         ),
-        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => cast(
-            left * cast(right, DataType::Int64),
+        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => private_cast(
+            left * private_cast(right, DataType::Int64),
             DataType::Duration(TimeUnit::Microsecond),
         ),
         (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left * right,
@@ -328,8 +333,8 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
         | (Ok(_), Ok(DataType::Decimal256(_, _)))
         | (Ok(DataType::Interval(IntervalUnit::YearMonth)), Ok(_))
         | (Ok(DataType::Interval(IntervalUnit::DayTime)), Ok(_)) => dividend / divisor,
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => cast(
-            cast(dividend, DataType::Int64) / divisor,
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => private_cast(
+            private_cast(dividend, DataType::Int64) / divisor,
             DataType::Duration(TimeUnit::Microsecond),
         ),
         (Ok(_), Ok(_)) => cast(dividend, DataType::Float64) / cast(divisor, DataType::Float64),
@@ -371,7 +376,7 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
 
     let div_expr = match (&dividend_type, &divisor_type) {
         (Ok(DataType::Duration(_)), Ok(DataType::Duration(_))) => {
-            cast(dividend, DataType::Int64) / cast(divisor, DataType::Int64)
+            private_cast(dividend, DataType::Int64) / private_cast(divisor, DataType::Int64)
         }
         _ => call_udf(ScalarUDF::from(Div::new()), vec![dividend, divisor]),
     };

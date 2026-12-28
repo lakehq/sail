@@ -11,9 +11,10 @@ use sail_plan_backend::registry::{
 };
 use sail_plan_core::graph::{
     AlterTableOpCmd, CallArgument, CatalogCommand, CommandId, CommandKind, DataType, Deferred,
-    DmlCommand, Expression, ExpressionFragment, ExpressionId, ExpressionKind, FunctionSyntax,
-    InsertModeCmd, Origin, PlanContext, PlanGraph, PlanRoot, RelationId, RelationKind, SaveTypeCmd,
-    TableSaveMethodCmd, TimeUnit, TimestampZone, TypedValue, Value, WriteCommand, WriteToModeCmd,
+    DmlCommand, ExplainModeCmd, Expression, ExpressionFragment, ExpressionId, ExpressionKind,
+    FunctionSyntax, InsertModeCmd, Origin, PlanContext, PlanGraph, PlanRoot, RelationId,
+    RelationKind, SaveTypeCmd, TableSaveMethodCmd, TimeUnit, TimestampZone, TypedValue, Value,
+    WriteCommand, WriteToModeCmd,
 };
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
@@ -48,6 +49,43 @@ pub struct ExplainObservationOptions {
     pub record_steps: bool,
 }
 
+impl ExplainObservationOptions {
+    pub fn for_mode(mode: ExplainModeCmd) -> Self {
+        match mode {
+            ExplainModeCmd::Unspecified | ExplainModeCmd::Simple | ExplainModeCmd::Codegen => {
+                Self::default()
+            }
+            ExplainModeCmd::Extended
+            | ExplainModeCmd::Cost
+            | ExplainModeCmd::Formatted
+            | ExplainModeCmd::Analyze => Self {
+                capture_input: false,
+                capture_analyzed: true,
+                record_steps: false,
+            },
+            ExplainModeCmd::Verbose => Self {
+                capture_input: true,
+                capture_analyzed: true,
+                record_steps: true,
+            },
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.capture_input || self.capture_analyzed || self.record_steps
+    }
+}
+
+/// Read-only planning snapshots captured strictly when requested by an `Explain` root or
+/// explicit observed compilation. Ordinary non-explain executions keep this `None` with zero
+/// snapshot overhead.
+#[derive(Debug, Clone, Default)]
+pub struct ExplainObservations {
+    pub input_graph: Option<String>,
+    pub analyzed_graph: Option<String>,
+    pub steps: Vec<(PlanningStep, String)>,
+}
+
 /// Output of compiling a plan through one observable `PlanningOperation`.
 pub struct ObservedCompiledPlan {
     pub compiled: CompiledPlan,
@@ -65,6 +103,7 @@ pub struct CompiledPlan {
     pub kernels: Arc<dyn FunctionKernels>,
     pub output_schema: Arc<arrow_schema::Schema>,
     pub origins: OriginMap,
+    pub(crate) observations: Option<ExplainObservations>,
 }
 
 impl CompiledPlan {
@@ -82,6 +121,28 @@ impl CompiledPlan {
 
     pub fn output_schema(&self) -> &Arc<arrow_schema::Schema> {
         &self.output_schema
+    }
+
+    pub fn observations(&self) -> Option<&ExplainObservations> {
+        self.observations.as_ref()
+    }
+}
+
+pub(crate) fn explain_root_mode(graph: &PlanGraph) -> Option<(ExplainModeCmd, PlanRoot)> {
+    let PlanRoot::Command(cmd_id) = graph.root() else {
+        return None;
+    };
+    let command = graph.command(cmd_id)?;
+    let CommandKind::Explain { mode, target } = command.kind else {
+        return None;
+    };
+    Some((mode, target))
+}
+
+fn render_explain_target_tree(graph: &PlanGraph) -> String {
+    match explain_root_mode(graph) {
+        Some((_, target)) => crate::explain::format_root_tree(graph, target),
+        None => crate::explain::format_graph_tree(graph),
     }
 }
 
@@ -126,6 +187,7 @@ async fn finalize_compiled_plan(
     mut op: PlanningOperation,
     origins: OriginMap,
     output: PlanningOutput,
+    observations: Option<ExplainObservations>,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan: PhysicalPlan = match output {
         PlanningOutput::Physical(plan) => plan,
@@ -187,6 +249,7 @@ async fn finalize_compiled_plan(
         kernels: op.kernels,
         output_schema,
         origins,
+        observations,
     })
 }
 
@@ -211,18 +274,53 @@ pub async fn analyze_with_origins_and_metrics(
     metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<AnalyzedPlan> {
     let graph = prepare_graph_for_operation(op, graph).await?;
-    let output = drive_schedule_observed(
-        op,
-        origins,
-        ScheduleMode::Analyze,
-        graph,
-        metrics,
-        None,
-        None,
-    )
-    .await?;
+    let explain_opts = explain_root_mode(&graph)
+        .map(|(mode, _)| ExplainObservationOptions::for_mode(mode))
+        .unwrap_or_default();
+    let input_graph = explain_opts
+        .capture_input
+        .then(|| render_explain_target_tree(&graph));
+    let mut steps: Vec<(PlanningStep, String)> = Vec::new();
+    let output = if explain_opts.record_steps {
+        let mut step_cb = |step: &PlanningStep, current_graph: &PlanGraph| {
+            steps.push((step.clone(), render_explain_target_tree(current_graph)));
+        };
+        drive_schedule_observed(
+            op,
+            origins,
+            ScheduleMode::Analyze,
+            graph,
+            metrics,
+            None,
+            Some(&mut step_cb),
+        )
+        .await?
+    } else {
+        drive_schedule_observed(
+            op,
+            origins,
+            ScheduleMode::Analyze,
+            graph,
+            metrics,
+            None,
+            None,
+        )
+        .await?
+    };
     match output {
-        PlanningOutput::Analyzed(analyzed) => Ok(analyzed),
+        PlanningOutput::Analyzed(analyzed) => {
+            if explain_opts.any() {
+                let analyzed_graph = explain_opts
+                    .capture_analyzed
+                    .then(|| render_explain_target_tree(analyzed.graph()));
+                op.pending_explain_observations = Some(ExplainObservations {
+                    input_graph,
+                    analyzed_graph,
+                    steps,
+                });
+            }
+            Ok(analyzed)
+        }
         PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
             "expected analyzed output from Analyze schedule".to_string(),
         )),
@@ -248,10 +346,37 @@ pub async fn optimize_with_origins_and_metrics(
     analyzed: AnalyzedPlan,
     metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<CompiledPlan> {
-    let progress = start_from_analyzed(analyzed);
-    let output =
-        drive_progress_observed(&mut op, &mut origins, progress, metrics, None, None).await?;
-    finalize_compiled_plan(op, origins, output).await
+    let explain_opts = explain_root_mode(analyzed.graph())
+        .map(|(mode, _)| ExplainObservationOptions::for_mode(mode))
+        .unwrap_or_default();
+    let mut prior = op.pending_explain_observations.take();
+    if explain_opts.capture_analyzed {
+        let obs = prior.get_or_insert_with(ExplainObservations::default);
+        if obs.analyzed_graph.is_none() {
+            obs.analyzed_graph = Some(render_explain_target_tree(analyzed.graph()));
+        }
+    }
+    let output = if explain_opts.record_steps {
+        let obs = prior.get_or_insert_with(ExplainObservations::default);
+        let progress = start_from_analyzed_observable(analyzed);
+        let mut step_cb = |step: &PlanningStep, current_graph: &PlanGraph| {
+            obs.steps
+                .push((step.clone(), render_explain_target_tree(current_graph)));
+        };
+        drive_progress_observed(
+            &mut op,
+            &mut origins,
+            progress,
+            metrics,
+            None,
+            Some(&mut step_cb),
+        )
+        .await?
+    } else {
+        let progress = start_from_analyzed(analyzed);
+        drive_progress_observed(&mut op, &mut origins, progress, metrics, None, None).await?
+    };
+    finalize_compiled_plan(op, origins, output, prior).await
 }
 
 /// Continues observable optimization and physical planning from an `AnalyzedPlan`, driving the
@@ -295,7 +420,12 @@ where
         observer,
     )
     .await?;
-    let compiled = finalize_compiled_plan(op, origins, output).await?;
+    let obs = options.any().then(|| ExplainObservations {
+        input_graph: None,
+        analyzed_graph: analyzed_graph.clone(),
+        steps: steps.clone(),
+    });
+    let compiled = finalize_compiled_plan(op, origins, output, obs).await?;
     Ok(ObservedCompiledPlan {
         compiled,
         input_graph: None,
@@ -347,7 +477,12 @@ where
         observer,
     )
     .await?;
-    let compiled = finalize_compiled_plan(op, origins, output).await?;
+    let obs = options.any().then(|| ExplainObservations {
+        input_graph: input_graph.clone(),
+        analyzed_graph: analyzed_graph.clone(),
+        steps: steps.clone(),
+    });
+    let compiled = finalize_compiled_plan(op, origins, output, obs).await?;
     Ok(ObservedCompiledPlan {
         compiled,
         input_graph,
@@ -429,6 +564,42 @@ pub(crate) async fn compile_graph_with_operation_observed(
     observer: Option<StepObserver<'_, '_>>,
 ) -> PlanServiceResult<CompiledPlan> {
     let graph = prepare_graph_for_operation(&mut op, graph).await?;
+    if observer.is_none()
+        && let Some((mode, _)) = explain_root_mode(&graph)
+    {
+        let explain_opts = ExplainObservationOptions::for_mode(mode);
+        if explain_opts.any() {
+            let input_graph = explain_opts
+                .capture_input
+                .then(|| render_explain_target_tree(&graph));
+            let mut analyzed_graph: Option<String> = None;
+            let mut steps: Vec<(PlanningStep, String)> = Vec::new();
+            let mut step_cb = |step: &PlanningStep, current_graph: &PlanGraph| {
+                if explain_opts.capture_analyzed && step.rule == "CheckTypes" && step.scope.0 == 0 {
+                    analyzed_graph = Some(render_explain_target_tree(current_graph));
+                }
+                if explain_opts.record_steps {
+                    steps.push((step.clone(), render_explain_target_tree(current_graph)));
+                }
+            };
+            let output = drive_schedule_observed(
+                &mut op,
+                &mut origins,
+                ScheduleMode::Compile,
+                graph,
+                metrics,
+                scope_override,
+                Some(&mut step_cb),
+            )
+            .await?;
+            let observations = Some(ExplainObservations {
+                input_graph,
+                analyzed_graph,
+                steps,
+            });
+            return finalize_compiled_plan(op, origins, output, observations).await;
+        }
+    }
     let output = drive_schedule_observed(
         &mut op,
         &mut origins,
@@ -439,7 +610,7 @@ pub(crate) async fn compile_graph_with_operation_observed(
         observer,
     )
     .await?;
-    finalize_compiled_plan(op, origins, output).await
+    finalize_compiled_plan(op, origins, output, None).await
 }
 
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`,
@@ -537,7 +708,6 @@ fn drive_progress_observed<'a, 'b>(
                     }
                     let responses = fulfill_requests(
                         op,
-                        state.graph(),
                         origins,
                         requests,
                         metrics,
@@ -622,7 +792,6 @@ fn enrich_function_service_error(
 
 async fn fulfill_requests(
     op: &mut PlanningOperation,
-    graph: &PlanGraph,
     origins: &mut OriginMap,
     requests: Vec<Request>,
     metrics: &mut PlanningMetrics,
@@ -638,11 +807,15 @@ async fn fulfill_requests(
             &requests[idx].payload,
             RequestPayload::ResolveSource(req)
                 if matches!(
-                    req.syntax,
-                    sail_plan_engine::runtime::SourceLookupSyntax::Command { command }
+                    &req.syntax,
+                    sail_plan_engine::runtime::SourceLookupSyntax::Command { command_fragment }
                         if matches!(
-                            graph.command(command).map(|c| &c.kind),
-                            Some(CommandKind::Dml(_))
+                            command_fragment.root(),
+                            PlanRoot::Command(cmd_id)
+                                if matches!(
+                                    command_fragment.command(cmd_id).map(|c| &c.kind),
+                                    Some(CommandKind::Dml(_))
+                                )
                         )
                 )
         );
@@ -655,8 +828,7 @@ async fn fulfill_requests(
             RequestPayload::ResolveSource(source_request) => {
                 metrics.source_requests += 1;
                 let resolved =
-                    resolve_source_request(op, graph, origins, request.scope.0, source_request)
-                        .await?;
+                    resolve_source_request(op, origins, request.scope.0, source_request).await?;
                 ResponsePayload::SourceResolved(resolved)
             }
             RequestPayload::DiscoverFunction(discover_request) => {
@@ -757,16 +929,6 @@ pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<Reach
             ))
         )
     });
-    let scoped_dml_placeholders: (Option<RelationId>, Option<RelationId>) = if let Some(cmd_id) =
-        effective_cmd
-        && let Some(command) = graph.command(cmd_id)
-        && let CommandKind::Dml(DmlCommand::ScopedExpressions { target, source, .. }) =
-            &command.kind
-    {
-        (Some(*target), *source)
-    } else {
-        (None, None)
-    };
     if !skip_body_relations {
         for (i, is_reachable) in graph.reachable_relations().into_iter().enumerate() {
             if !is_reachable {
@@ -787,12 +949,8 @@ pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<Reach
                     }
                 }
                 RelationKind::LocalRelation(local) => {
-                    if scoped_dml_placeholders.0 != Some(rel_id)
-                        && scoped_dml_placeholders.1 != Some(rel_id)
-                    {
-                        let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
-                        reachable.local_relations.insert(binding_id);
-                    }
+                    let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
+                    reachable.local_relations.insert(binding_id);
                 }
                 RelationKind::Extension(ext) => {
                     reachable.site_builders.insert(ext.site.0);

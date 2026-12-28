@@ -106,7 +106,9 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                         })
                     }
                     RelationKind::Project(project) => {
-                        let substitution = if is_pure_total_expression(graph, filter.predicate) {
+                        let substitution = if is_pure_total_expression(graph, filter.predicate)
+                            && !project_has_volatile_expression(graph, &project)
+                        {
                             build_passthrough_substitution(
                                 graph,
                                 &project,
@@ -224,6 +226,31 @@ impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
             _ => rebuild_analyzed_expression(graph, expression, mapped),
         }
     }
+}
+
+fn expr_is_volatile(graph: &PlanGraph, id: ExpressionId) -> bool {
+    match graph.expression(id) {
+        Some(expr) => match expr.properties {
+            Deferred::Ready(props) => props.volatile,
+            Deferred::Pending(_) => true,
+        },
+        None => true,
+    }
+}
+
+fn project_has_volatile_expression(graph: &PlanGraph, project: &Project) -> bool {
+    let mut i = 0usize;
+    while i < project.items.len() {
+        let is_vol = match &project.items[i] {
+            SelectItem::Expression { expression, .. } => expr_is_volatile(graph, *expression),
+            _ => true,
+        };
+        if is_vol {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn build_passthrough_substitution(

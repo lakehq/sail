@@ -11,7 +11,7 @@ use datafusion_expr::WindowFunctionDefinition;
 
 use crate::error::PlanResult;
 use crate::kernel::scalar::{
-    BoundExpr, KernelEnv, cast_physical_if_needed, coerce_aggregate_udf_fields,
+    BoundExpr, KernelEnv, coerce_aggregate_udf_fields, coerce_bound_value_expr,
     coerce_window_udf_fields,
 };
 
@@ -61,12 +61,14 @@ impl WindowPlan {
             }
         };
         let mut physical_args = Vec::with_capacity(vals.len());
+        let label = fun.name();
         for (idx, val) in vals.into_iter().enumerate() {
-            physical_args.push(cast_physical_if_needed(
-                val.expr,
-                val.field.data_type(),
+            physical_args.push(coerce_bound_value_expr(
+                &env,
+                &val,
                 coerced_fields[idx].data_type(),
-            ));
+                label,
+            )?);
         }
         Ok(Self {
             fun: Some(fun),

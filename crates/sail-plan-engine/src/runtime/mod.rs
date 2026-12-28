@@ -9,8 +9,8 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandId, DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities,
-    Origin, PlanGraph, RelationId, Schema, SiteId, SymbolTable, TypedValue, ValueStore,
+    DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities, Origin,
+    PlanGraph, RelationId, Schema, SiteId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
@@ -84,7 +84,7 @@ pub enum SourceLookupSyntax {
         payload_id: u32,
     },
     Command {
-        command: CommandId,
+        command_fragment: Box<PlanGraph>,
     },
 }
 
@@ -114,6 +114,7 @@ pub struct SourceLookupRequest {
     pub syntax: SourceLookupSyntax,
     pub selector: SnapshotLookupSelector,
     pub metadata_references: Vec<Vec<String>>,
+    pub use_temp_view_schema_stub: bool,
 }
 
 /// Self-contained descriptor for one argument in a `FunctionBindLookupRequest`.

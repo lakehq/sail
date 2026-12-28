@@ -11,7 +11,7 @@ use datafusion_expr::AggregateUDF;
 
 use crate::error::PlanResult;
 use crate::kernel::scalar::{
-    BoundExpr, KernelEnv, cast_physical_if_needed, coerce_aggregate_udf_fields,
+    BoundExpr, KernelEnv, coerce_aggregate_udf_fields, coerce_bound_value_expr,
 };
 
 /// Direct, explicit specification of one built-in aggregate function and any optional filter or
@@ -58,11 +58,12 @@ impl AggregatePlan {
         let coerced_fields = coerce_aggregate_udf_fields(&udf, &raw_fields)?;
         let mut physical_args = Vec::with_capacity(vals.len());
         for (idx, val) in vals.into_iter().enumerate() {
-            physical_args.push(cast_physical_if_needed(
-                val.expr,
-                val.field.data_type(),
+            physical_args.push(coerce_bound_value_expr(
+                &env,
+                &val,
                 coerced_fields[idx].data_type(),
-            ));
+                udf.name(),
+            )?);
         }
         let extra_filter_phys = match extra_filter {
             Some(f) => {

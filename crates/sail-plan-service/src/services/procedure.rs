@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType, provider_as_source};
@@ -17,7 +16,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{ColumnarValue, Expr, LogicalPlanBuilder};
+use datafusion_expr::{Expr, LogicalPlanBuilder};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
@@ -40,7 +39,6 @@ use sail_plan_analyzer::analysis::ExternalSchemaDescription;
 use sail_plan_backend::arrow::{field_to_arrow, require_symbol, schema_from_arrow};
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
-use sail_plan_backend::kernel::{build_physical_cast, build_physical_expression};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
     CommandEffect, CommandId, CommandKind, Deferred, ExpressionId, LakehouseTargetCmd, Origin,
@@ -589,8 +587,9 @@ async fn plan_lake_procedure_native(
                         ));
                     }
                     let parts = parse_multipart_identifier(name)?;
+                    let child_op = op.child();
                     let mut scan_graph =
-                        PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+                        PlanGraph::from_empty(child_op.plan_context(), false, Origin::none());
                     let site = scan_graph
                         .allocate_site_id()
                         .map_err(PlanBackendError::from)?;
@@ -617,7 +616,7 @@ async fn plan_lake_procedure_native(
                         .set_relation_root(rel_id)
                         .map_err(PlanBackendError::from)?;
 
-                    let compiled = Box::pin(compile(op.child(), scan_graph)).await?;
+                    let compiled = Box::pin(compile(child_op, scan_graph)).await?;
                     let state = context.state();
                     let physical = build_execution_plan(
                         &compiled.plan,
@@ -856,56 +855,30 @@ fn evaluate_procedure_graph_argument(
         }
     }
 
-    let empty_schema = Arc::new(Schema::empty());
-    let phys = build_physical_expression(
-        graph,
-        expr_id,
-        &empty_schema,
-        op.kernels.as_ref(),
-        &op.registry,
-    )
-    .map_err(|error| {
-        PlanServiceError::InvalidInput(format!(
-            "Procedure arguments must be foldable constants: {error}"
-        ))
-    })?;
     let target_type = procedure_target_arrow_type(data_type, &op.config.session_timezone);
     let target_field = Field::new("arg", target_type, true);
-    let casted = build_physical_cast(
-        phys,
-        &target_field,
-        false,
-        op.config.ansi_mode,
-        &op.config.session_timezone,
-        &empty_schema,
-    )
-    .map_err(|error| {
-        PlanServiceError::InvalidInput(format!(
-            "Procedure arguments must be foldable constants: {error}"
-        ))
-    })?;
-    let batch = RecordBatch::try_new_with_options(
-        empty_schema,
-        vec![],
-        &RecordBatchOptions::new().with_row_count(Some(1)),
-    )
-    .map_err(PlanBackendError::from)?;
-    let value = match casted.evaluate(&batch).map_err(|error| {
-        PlanServiceError::InvalidInput(format!(
-            "Procedure arguments must be foldable constants: {error}"
-        ))
-    })? {
-        ColumnarValue::Scalar(s) => s,
-        ColumnarValue::Array(arr) if !arr.is_empty() => ScalarValue::try_from_array(&arr, 0)
-            .map_err(|error| {
-                PlanServiceError::InvalidInput(format!(
-                    "Procedure arguments must be foldable constants: {error}"
-                ))
-            })?,
-        _ => {
+    let value = match crate::services::function::evaluate_constant_expression_with_cast(
+        graph,
+        expr_id,
+        crate::services::function::ConstantCastOptions {
+            target_field: &target_field,
+            is_try: false,
+            ansi_mode: op.config.ansi_mode,
+            session_timezone: &op.config.session_timezone,
+        },
+        op.kernels.as_ref(),
+        &op.registry,
+    ) {
+        crate::services::function::ConstantEvalOutcome::Value(s) => s,
+        crate::services::function::ConstantEvalOutcome::NotFoldable => {
             return Err(PlanServiceError::InvalidInput(
-                "Procedure argument produced no value".to_string(),
+                "Procedure arguments must be foldable constants".to_string(),
             ));
+        }
+        crate::services::function::ConstantEvalOutcome::Error(error) => {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "Procedure arguments must be foldable constants: {error}"
+            )));
         }
     };
     scalar_to_procedure_value(value)

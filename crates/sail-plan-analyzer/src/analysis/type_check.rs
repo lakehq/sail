@@ -1174,7 +1174,8 @@ impl TypeCheckRelationRewriter {
             RelationKind::Scan(_)
             | RelationKind::Empty(_)
             | RelationKind::Range(_)
-            | RelationKind::LocalRelation(_) => Ok(id),
+            | RelationKind::LocalRelation(_)
+            | RelationKind::FragmentInput(_) => Ok(id),
             RelationKind::Values(values) => {
                 self.type_check_values(graph, values, relation.schema, origin)
             }
@@ -2981,7 +2982,9 @@ impl TypeCheckRelationRewriter {
         } else {
             true
         };
-        let cast_fallible = !cast.is_try && ansi_mode;
+        let cast_fallible = !cast.is_try
+            && ansi_mode
+            && !is_infallible_widening_cast(graph, child_field.data_type, cast.target_type);
         let fallible = child_properties.fallible || cast_fallible;
         let properties = ExpressionProperties {
             volatile: child_properties.volatile,
@@ -4123,41 +4126,71 @@ fn update_aggregate_schema(
     with_grouping: bool,
     existing: &[Attribute],
 ) -> Vec<Attribute> {
-    let mut exprs: Vec<(ExpressionId, bool)> = Vec::new();
-    let mut grouping_len = 0usize;
-    if with_grouping {
-        let flat = flatten_typed_grouping(graph, grouping);
-        grouping_len = flat.len();
-        let mut j = 0usize;
-        while j < flat.len() {
-            exprs.push(flat[j]);
-            j += 1;
+    let agg_len = aggregates.len();
+    let existing_group_len = if with_grouping && existing.len() >= agg_len {
+        existing.len() - agg_len
+    } else {
+        0
+    };
+    let flat = if with_grouping {
+        flatten_typed_grouping(graph, grouping)
+    } else {
+        Vec::new()
+    };
+    let mut selected_groups: Vec<(ExpressionId, bool)> = Vec::with_capacity(existing_group_len);
+    let dedup_extra_groups = flat.len() > existing_group_len;
+    let mut f = 0usize;
+    while f < flat.len() && selected_groups.len() < existing_group_len {
+        let (expr_id, force_nullable) = flat[f];
+        let skip = dedup_extra_groups
+            && has_prior_grouping_output_alias(graph, selected_groups.as_slice(), expr_id);
+        if !skip {
+            selected_groups.push((expr_id, force_nullable));
         }
+        f += 1;
     }
-    let mut k = 0usize;
-    while k < aggregates.len() {
-        exprs.push((aggregates[k], false));
-        k += 1;
-    }
+
     let mut attrs = Vec::with_capacity(existing.len());
-    let mut i = 0usize;
-    while i < existing.len() {
-        let updated = if i < exprs.len() {
-            let (expr_id, force_nullable) = exprs[i];
-            let is_grouping = i < grouping_len;
-            let mut attr =
-                update_attr_from_expr_opt(graph, &existing[i], Some(expr_id), is_grouping);
+    let mut g = 0usize;
+    while g < existing_group_len {
+        let updated = if g < selected_groups.len() {
+            let (expr_id, force_nullable) = selected_groups[g];
+            let mut attr = update_attr_from_expr_opt(graph, &existing[g], Some(expr_id), true);
             if force_nullable {
                 attr.field.nullable = true;
             }
             attr
         } else {
-            existing[i].clone()
+            existing[g].clone()
         };
         attrs.push(updated);
-        i += 1;
+        g += 1;
+    }
+    let mut a = 0usize;
+    while a < agg_len {
+        let idx = existing_group_len + a;
+        if idx < existing.len() {
+            let attr = update_attr_from_expr_opt(graph, &existing[idx], Some(aggregates[a]), false);
+            attrs.push(attr);
+        }
+        a += 1;
     }
     attrs
+}
+
+fn has_prior_grouping_output_alias(
+    graph: &PlanGraph,
+    selected: &[(ExpressionId, bool)],
+    needle: ExpressionId,
+) -> bool {
+    let mut i = 0usize;
+    while i < selected.len() {
+        if sail_plan_core::graph::exprs_equal_bound_display_key(graph, selected[i].0, needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn update_attr_from_expr_opt(
@@ -4515,6 +4548,36 @@ fn wrap_cast(
         properties: Deferred::Ready(properties),
         origin,
     })
+}
+
+fn is_infallible_widening_cast(graph: &PlanGraph, from: DataTypeId, to: DataTypeId) -> bool {
+    if from == to {
+        return true;
+    }
+    let (Some(src), Some(dst)) = (graph.data_type(from), graph.data_type(to)) else {
+        return false;
+    };
+    matches!(
+        (src, dst),
+        (DataType::Null, _)
+            | (
+                DataType::Int8,
+                DataType::Int16 | DataType::Int32 | DataType::Int64
+            )
+            | (DataType::Int16, DataType::Int32 | DataType::Int64)
+            | (DataType::Int32, DataType::Int64)
+            | (DataType::Float32, DataType::Float64)
+            | (
+                DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            )
+    )
 }
 
 fn literal_bool_state(graph: &PlanGraph, id: ExpressionId) -> Option<Option<bool>> {

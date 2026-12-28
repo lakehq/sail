@@ -68,9 +68,7 @@ use sail_plan_backend::arrow::{
     schema_from_arrow,
 };
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
-use sail_plan_backend::kernel::{
-    build_datafusion_expression, build_physical_cast, build_physical_expression,
-};
+use sail_plan_backend::kernel::{build_datafusion_expression, build_physical_cast};
 use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder};
 use sail_plan_core::graph::{
     AlterTableOpCmd, BinaryOperator, CastExpression, CastNaming,
@@ -3988,7 +3986,8 @@ async fn resolve_show_partitions_from_graph(
     let (partition_by, _) =
         validate_show_partitions_target(&op.context, &op.config, table_parts, &part_cols).await?;
 
-    let mut q = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let child_op = op.child();
+    let mut q = PlanGraph::from_empty(child_op.plan_context(), false, Origin::none());
     let scan_site = q.allocate_site_id().map_err(PlanBackendError::from)?;
     let name_syms = table_parts
         .iter()
@@ -4010,13 +4009,6 @@ async fn resolve_show_partitions_from_graph(
         ))
         .map_err(PlanBackendError::from)?;
 
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let one_row = RecordBatch::try_new_with_options(
-        Arc::clone(&empty_schema),
-        Vec::new(),
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-    )
-    .map_err(PlanBackendError::from)?;
     let mut combined_pred: Option<ExpressionId> = None;
     for (col_name, val_opt) in partition {
         let matched_part = partition_by
@@ -4038,19 +4030,19 @@ async fn resolve_show_partitions_from_graph(
                 "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{col_name}`"
             ))
         })?;
-        let phys = build_physical_expression(
+        let scalar = match crate::services::function::evaluate_constant_expression(
             source_graph,
             val_expr_id,
-            &empty_schema,
             op.kernels.as_ref(),
             &op.registry,
-        )?;
-        let scalar = match phys.evaluate(&one_row)? {
-            datafusion_expr::ColumnarValue::Scalar(s) => s,
-            datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-                ScalarValue::try_from_array(arr.as_ref(), 0)?
+        ) {
+            crate::services::function::ConstantEvalOutcome::Value(s) => s,
+            crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "SHOW PARTITIONS requires a foldable constant value for partition column `{col_name}`"
+                )));
             }
-            _ => ScalarValue::Null,
+            crate::services::function::ConstantEvalOutcome::Error(err) => return Err(err),
         };
         let col_sym = q
             .intern_symbol(matched_part)
@@ -4147,7 +4139,7 @@ async fn resolve_show_partitions_from_graph(
     q.set_relation_root(cur_rel)
         .map_err(PlanBackendError::from)?;
 
-    let compiled = Box::pin(crate::compile::compile(op.child(), q)).await?;
+    let compiled = Box::pin(crate::compile::compile(child_op, q)).await?;
     let output_schema = Arc::clone(compiled.output_schema());
     let plan = sail_plan_backend::datafusion::build_execution_plan(
         &compiled.plan,
@@ -9812,23 +9804,22 @@ fn resolve_clone_temporal_target_from_graph(
     let Some(temporal) = temporal else {
         return Ok((None, None));
     };
-    let context = &op.context;
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
     match temporal {
         CommandTemporal::Version { value } => {
-            let df_expr = build_datafusion_expression(
+            let scalar = match crate::services::function::evaluate_constant_expression(
                 graph,
                 *value,
-                &empty_schema,
                 op.kernels.as_ref(),
                 &op.registry,
-            )?
-            .ok_or_else(|| {
-                PlanServiceError::InvalidInput(
-                    "Invalid time travel spec: unable to lower version expression".to_string(),
-                )
-            })?;
-            let scalar = eval_constant_df_expr(context, df_expr)?;
+            ) {
+                crate::services::function::ConstantEvalOutcome::Value(s) => s,
+                crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "Invalid time travel spec: version must be a foldable constant".to_string(),
+                    ));
+                }
+                crate::services::function::ConstantEvalOutcome::Error(err) => return Err(err),
+            };
             let version = match scalar {
                 ScalarValue::Int8(Some(n)) => i64::from(n),
                 ScalarValue::Int16(Some(n)) => i64::from(n),
@@ -9851,20 +9842,6 @@ fn resolve_clone_temporal_target_from_graph(
             Ok((Some(version), None))
         }
         CommandTemporal::Timestamp { value } => {
-            let df_expr = build_datafusion_expression(
-                graph,
-                *value,
-                &empty_schema,
-                op.kernels.as_ref(),
-                &op.registry,
-            )?
-            .ok_or_else(|| {
-                PlanServiceError::InvalidInput(
-                    "[DELTA_TIMESTAMP_INVALID] Unable to lower timestamp expression.".to_string(),
-                )
-            })?;
-            let df_schema = datafusion_common::DFSchema::empty();
-            let raw_phys = context.state().create_physical_expr(df_expr, &df_schema)?;
             // Use Spark LTZ try_cast for DST gaps and overlaps even when the default is NTZ.
             let tz: Arc<str> = Arc::from(op.config.session_timezone.as_str());
             let target_field = arrow_schema::Field::new(
@@ -9872,28 +9849,28 @@ fn resolve_clone_temporal_target_from_graph(
                 arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(tz)),
                 true,
             );
-            let cast_phys = build_physical_cast(
-                raw_phys,
-                &target_field,
-                true,
-                op.config.ansi_mode,
-                &op.config.session_timezone,
-                empty_schema.as_ref(),
-            )
-            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-            let one_row = RecordBatch::try_new_with_options(
-                empty_schema,
-                vec![],
-                &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-            )
-            .map_err(DataFusionError::from)?;
-            let cv = cast_phys.evaluate(&one_row)?;
-            let scalar = match cv {
-                datafusion_expr::ColumnarValue::Scalar(s) => s,
-                datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-                    ScalarValue::try_from_array(&arr, 0)?
+            let scalar = match crate::services::function::evaluate_constant_expression_with_cast(
+                graph,
+                *value,
+                crate::services::function::ConstantCastOptions {
+                    target_field: &target_field,
+                    is_try: true,
+                    ansi_mode: op.config.ansi_mode,
+                    session_timezone: &op.config.session_timezone,
+                },
+                op.kernels.as_ref(),
+                &op.registry,
+            ) {
+                crate::services::function::ConstantEvalOutcome::Value(s) => s,
+                crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "[DELTA_TIMESTAMP_INVALID] Timestamp expression must be a foldable constant."
+                            .to_string(),
+                    ));
                 }
-                _ => ScalarValue::Null,
+                crate::services::function::ConstantEvalOutcome::Error(err) => {
+                    return Err(PlanServiceError::InvalidInput(err.to_string()));
+                }
             };
             if scalar.is_null() {
                 return Err(PlanServiceError::InvalidInput(
@@ -9919,33 +9896,6 @@ fn resolve_clone_temporal_target_from_graph(
             Ok((None, Some(ts_str)))
         }
     }
-}
-
-fn eval_constant_df_expr(
-    context: &SessionContext,
-    df_expr: datafusion_expr::Expr,
-) -> PlanServiceResult<ScalarValue> {
-    if let Ok(scalar) = sail_common_datafusion::literal::LiteralEvaluator::new().evaluate(&df_expr)
-    {
-        return Ok(scalar);
-    }
-    let df_schema = datafusion_common::DFSchema::empty();
-    let phys_expr = context.state().create_physical_expr(df_expr, &df_schema)?;
-    let one_row = RecordBatch::try_new_with_options(
-        Arc::new(arrow_schema::Schema::empty()),
-        vec![],
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-    )
-    .map_err(DataFusionError::from)?;
-    let cv = phys_expr.evaluate(&one_row)?;
-    let scalar = match cv {
-        datafusion_expr::ColumnarValue::Scalar(s) => s,
-        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-            ScalarValue::try_from_array(&arr, 0)?
-        }
-        _ => ScalarValue::Null,
-    };
-    Ok(scalar)
 }
 
 async fn validate_delta_add_check_constraint_stage1(
@@ -11100,38 +11050,29 @@ pub(crate) fn resolve_truncate_partition_scalar_from_graph(
     field: &arrow_schema::Field,
     is_listing: bool,
 ) -> PlanServiceResult<ScalarValue> {
-    let context = &op.context;
     let config = &op.config;
     let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let df_expr = build_datafusion_expression(
-        graph,
-        value_expr,
-        &empty_schema,
-        op.kernels.as_ref(),
-        &op.registry,
-    )?
-    .ok_or_else(|| {
-        PlanServiceError::InvalidInput("unable to lower truncate partition expression".to_string())
-    })?;
-    let df_schema = datafusion_common::DFSchema::empty();
-    let phys = context
-        .state()
-        .create_physical_expr(df_expr, &df_schema)
-        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    let one_row = RecordBatch::new_empty(Arc::clone(&empty_schema));
     let one_row = RecordBatch::try_new_with_options(
         Arc::clone(&empty_schema),
         Vec::new(),
         &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
     )
-    .unwrap_or(one_row);
-    let evaluated = phys
-        .evaluate(&one_row)
-        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    let raw_scalar = match evaluated {
-        datafusion_expr::ColumnarValue::Scalar(s) => s,
-        datafusion_expr::ColumnarValue::Array(arr) => ScalarValue::try_from_array(arr.as_ref(), 0)
-            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+    .map_err(PlanBackendError::from)?;
+    let raw_scalar = match crate::services::function::evaluate_constant_expression(
+        graph,
+        value_expr,
+        op.kernels.as_ref(),
+        &op.registry,
+    ) {
+        crate::services::function::ConstantEvalOutcome::Value(s) => s,
+        crate::services::function::ConstantEvalOutcome::NotFoldable => {
+            return Err(PlanServiceError::InvalidInput(
+                "truncate partition value must be a foldable constant".to_string(),
+            ));
+        }
+        crate::services::function::ConstantEvalOutcome::Error(e) => {
+            return Err(PlanServiceError::InvalidInput(e.to_string()));
+        }
     };
     if is_listing && raw_scalar.try_as_str() == Some(Some("")) {
         return Err(PlanServiceError::InvalidInput(format!(

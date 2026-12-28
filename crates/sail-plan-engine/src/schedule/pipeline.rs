@@ -168,6 +168,11 @@ enum EngineStage {
         pivot_scope: ScopeId,
     },
     Desugar(Plan<InputValidatedMarker>),
+    CollectDesugaredDiscoveries(Plan<DesugaredMarker>),
+    WaitDesugaredDiscoveries {
+        plan: Plan<DesugaredMarker>,
+        waits: Vec<PendingDiscoveryWait>,
+    },
     ResolveColumns(Plan<DesugaredMarker>),
     PropagateAndCollectFunctions {
         plan: Plan<ColumnsResolvedMarker>,
@@ -229,7 +234,9 @@ impl EngineStage {
             | Self::WaitPivots { plan: p, .. }
             | Self::RetirePivotScope { plan: p, .. }
             | Self::Desugar(p) => p.graph(),
-            Self::ResolveColumns(p) => p.graph(),
+            Self::CollectDesugaredDiscoveries(p)
+            | Self::WaitDesugaredDiscoveries { plan: p, .. }
+            | Self::ResolveColumns(p) => p.graph(),
             Self::PropagateAndCollectFunctions { plan: p }
             | Self::CollectReadyFunctions { plan: p, .. }
             | Self::WaitFunctions { plan: p, .. }
@@ -451,6 +458,24 @@ fn step_collect_discoveries(
         Ok(StepOutcome::Suspended(
             head.into_state(EngineStage::WaitDiscoveries { plan, waits }),
         ))
+    }
+}
+
+fn step_collect_desugared_discoveries(
+    mut head: StateHead,
+    plan: Plan<DesugaredMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_function_discoveries(plan.graph())?;
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::ResolveColumns(plan)),
+        ))
+    } else {
+        let pairs = build_function_discovery_requests(plan.graph(), items)?;
+        let waits = enqueue_discovery_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitDesugaredDiscoveries { plan, waits },
+        )))
     }
 }
 
@@ -728,6 +753,7 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         EngineStage::CollectSources(plan) => step_collect_sources(head, plan),
         EngineStage::WaitSources { .. }
         | EngineStage::WaitDiscoveries { .. }
+        | EngineStage::WaitDesugaredDiscoveries { .. }
         | EngineStage::WaitPivots { .. }
         | EngineStage::WaitFunctions { .. }
         | EngineStage::WaitPreparedSubqueryFunctions { .. }
@@ -746,9 +772,12 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         EngineStage::Desugar(plan) => {
             let plan = summarize_desugared(plan.apply(&DesugarPlan)?);
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::ResolveColumns(plan)),
+                state: head.into_state(EngineStage::CollectDesugaredDiscoveries(plan)),
                 rule: String::from("DesugarPlan"),
             })
+        }
+        EngineStage::CollectDesugaredDiscoveries(plan) => {
+            step_collect_desugared_discoveries(head, plan)
         }
         EngineStage::ResolveColumns(plan) => {
             let plan = summarize_columns_resolved(plan.apply(&ResolveColumns)?);
@@ -869,6 +898,15 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             let plan =
                 summarize_input_validated(plan.apply(&ImportDiscoveredFunctions { discovered })?);
             state.stage = EngineStage::CollectPivots(plan);
+            Ok(StepOutcome::Advanced {
+                state,
+                rule: String::from("ImportDiscoveredFunctions"),
+            })
+        }
+        EngineStage::WaitDesugaredDiscoveries { plan, waits } => {
+            let discovered = decode_discovery_responses(waits, batch)?;
+            let plan = summarize_desugared(plan.apply(&ImportDiscoveredFunctions { discovered })?);
+            state.stage = EngineStage::ResolveColumns(plan);
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportDiscoveredFunctions"),

@@ -1859,7 +1859,7 @@ impl SpecTranslator<'_> {
                 };
                 let handle = self
                     .catalog_state
-                    .register_function_registration(HostFunctionRegistration::Scalar(host_udf));
+                    .register_function_registration(HostFunctionRegistration::Scalar(host_udf))?;
                 self.set_root_command(
                     CommandKind::Catalog(CatalogCommand::RegisterFunction {
                         site,
@@ -1884,7 +1884,7 @@ impl SpecTranslator<'_> {
                     .transpose()?;
                 let handle = self
                     .catalog_state
-                    .register_function_registration(HostFunctionRegistration::Table(host_udtf));
+                    .register_function_registration(HostFunctionRegistration::Table(host_udtf))?;
                 self.set_root_command(
                     CommandKind::Catalog(CatalogCommand::RegisterTableFunction {
                         site,

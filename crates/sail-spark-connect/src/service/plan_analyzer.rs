@@ -45,9 +45,13 @@ async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc:
         let spark = ctx.extension::<SparkSession>()?;
         let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let schema = unified
-            .analyze_schema_with_config(ctx, &service_config, &spec_plan)
-            .await?;
+        let schema = sail_plan_service::migration::analyze_schema(
+            ctx,
+            &service_config,
+            unified.kernels_for_config(&service_config),
+            &spec_plan,
+        )
+        .await?;
         return to_spark_schema(schema);
     }
     let spark = ctx.extension::<SparkSession>()?;
@@ -110,9 +114,14 @@ pub(crate) async fn handle_analyze_explain(
         let spark = ctx.extension::<SparkSession>()?;
         let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
-        let output = unified
-            .explain_with_config(ctx, &service_config, &spec_plan, spec_mode)
-            .await?;
+        let output = sail_plan_service::migration::explain_plan(
+            ctx,
+            &service_config,
+            unified.kernels_for_config(&service_config),
+            &spec_plan,
+            spec_mode,
+        )
+        .await?;
         return Ok(ExplainResponse {
             explain_string: output,
         });

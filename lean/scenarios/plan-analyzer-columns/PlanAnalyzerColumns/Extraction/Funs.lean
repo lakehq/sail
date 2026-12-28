@@ -16828,9 +16828,13 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.rewrite_relation
       (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
       self, graph)
   | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-    ok (core.result.Result.Err
-      (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
-      self, graph)
+    match relation.schema with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.UnresolvedSource relation.origin),
+        self, graph)
+    | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+      ok (core.result.Result.Ok id, self, graph)
   | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),

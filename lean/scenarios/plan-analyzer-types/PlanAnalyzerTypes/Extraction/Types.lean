@@ -51,14 +51,14 @@ structure analysis.type_check.TypeCheckRelationRewriter where
     sail_plan_core.graph.data_type.Field)
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldTemplate]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4768:0-4772:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4831:0-4835:1 -/
 structure analysis.type_check.FieldTemplate where
   «name» : sail_plan_core.graph.id.SymbolId
   nullable : Bool
   metadata : sail_plan_core.graph.metadata.Metadata
 
 /-- [sail_plan_analyzer::analysis::type_check::WidenTask]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4774:0-4794:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4837:0-4857:1 -/
 @[discriminant isize]
 inductive analysis.type_check.WidenTask where
 | TypePair :
@@ -82,7 +82,7 @@ inductive analysis.type_check.WidenTask where
   analysis.type_check.WidenTask
 
 /-- [sail_plan_analyzer::analysis::type_check::StringBinaryKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5010:0-5018:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 5073:0-5081:1 -/
 @[discriminant isize]
 inductive analysis.type_check.StringBinaryKind where
 | Utf8 : analysis.type_check.StringBinaryKind
@@ -94,7 +94,7 @@ inductive analysis.type_check.StringBinaryKind where
 | Other : analysis.type_check.StringBinaryKind
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldLookupResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3825:0-3829:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3828:0-3832:1 -/
 @[discriminant isize]
 inductive analysis.type_check.FieldLookupResult where
 | NotFound : analysis.type_check.FieldLookupResult
@@ -104,7 +104,7 @@ inductive analysis.type_check.FieldLookupResult where
   analysis.type_check.FieldLookupResult
 
 /-- [sail_plan_analyzer::analysis::type_check::ListStructFieldResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3831:0-3836:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3834:0-3839:1 -/
 @[discriminant isize]
 inductive analysis.type_check.ListStructFieldResult where
 | NotStructField : analysis.type_check.ListStructFieldResult
@@ -115,7 +115,7 @@ inductive analysis.type_check.ListStructFieldResult where
   analysis.type_check.ListStructFieldResult
 
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2162:0-2165:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2163:0-2166:1 -/
 structure analysis.type_check.TypeCheckExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   types : analysis.type_check.TypeCheckRelationRewriter

@@ -1183,7 +1183,7 @@ structure graph.resources.PlanResources where
 def graph.id.CommandId := Std.U32
 
 /-- [sail_plan_core::graph::PlanRoot]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 95:0-98:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 96:0-99:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.PlanRoot where
@@ -2766,7 +2766,7 @@ structure graph.command.Command where
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::PlanGraph]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 103:0-115:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 104:0-116:1
     Visibility: public -/
 structure graph.PlanGraph where
   root : graph.PlanRoot
@@ -3018,17 +3018,18 @@ inductive graph.resources.LookupMatch (Id : Type _) where
 | Conflict : graph.resources.LookupMatch Id
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins::{closure}]
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 617:25-620:9 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 588:25-591:9 -/
 def graph.builder.PlanGraph.remap_origins.closure :=
   Std.U32 × graph.origin.Origin
 
 /-- [sail_plan_core::graph::compare::ExprComparePolicy]
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 19:0-22:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 19:0-23:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.compare.ExprComparePolicy where
 | UnresolvedSyntax : Bool → graph.compare.ExprComparePolicy
 | BoundStructure : graph.compare.ExprComparePolicy
+| BoundDisplayKey : graph.compare.ExprComparePolicy
 
 /-- [sail_plan_core::graph::expr_fragment::ExpressionFragment]
     Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 36:0-48:1

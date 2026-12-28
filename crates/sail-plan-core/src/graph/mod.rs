@@ -36,7 +36,8 @@ pub use crate::graph::command::{
     WriteToModeCmd,
 };
 pub use crate::graph::compare::{
-    ExprComparePolicy, expr_is_safe_to_share, exprs_equal, exprs_equal_bound, exprs_equal_syntax,
+    ExprComparePolicy, expr_is_deterministic_for_grouping, expr_is_safe_to_share, exprs_equal,
+    exprs_equal_bound, exprs_equal_bound_display_key, exprs_equal_syntax,
 };
 pub use crate::graph::context::{PlanContext, PlanningOptions, SemanticOptions};
 pub use crate::graph::data_type::{

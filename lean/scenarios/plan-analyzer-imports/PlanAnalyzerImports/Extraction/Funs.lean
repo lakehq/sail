@@ -4900,7 +4900,16 @@ def
   (after : sail_plan_core.graph.PlanGraph) :
   RustM Bool
   := do
-  ok true
+  let b ←
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint
+      before after
+  if b
+  then
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::ensures]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:0-85:2
@@ -4908,8 +4917,7 @@ def
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.ensures
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
+  ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::requires]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:0-85:2
@@ -4917,8 +4925,7 @@ def
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
+  ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_one_discovered_function]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 101:0-122:1 -/
@@ -5200,10 +5207,7 @@ def
 @[reducible]
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleApplicable
-  {M : Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.InputSyntaxValid) :
-  sail_plan_core.rule.Applicable
+  (M : Type _) : sail_plan_core.rule.Applicable
   analysis.resolve_functions.ImportDiscoveredFunctions M := {
   RuleInst :=
     analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule
@@ -5214,13 +5218,32 @@ def
 @[reducible]
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid
-  (M : Type _) : sail_plan_core.rule.Provides
+  {M : Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.syntax.InputSyntaxValid) :
+  sail_plan_core.rule.Provides
   analysis.resolve_functions.ImportDiscoveredFunctions M
   sail_plan_core.constraint.syntax.InputSyntaxValid := {
   RuleInst :=
     analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:0-85:2 -/
+@[reducible]
+def
+  analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleProvidesMDesugared
+  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
+  sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared) :
+  sail_plan_core.rule.Provides
+  analysis.resolve_functions.ImportDiscoveredFunctions M
+  sail_plan_core.constraint.syntax.Desugared := {
+  RuleInst :=
+    analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::first_pending_function_origin]: loop body 0:

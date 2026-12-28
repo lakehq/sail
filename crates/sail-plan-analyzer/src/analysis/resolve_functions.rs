@@ -79,9 +79,9 @@ fn maybe_push_pending_discovery(
 /// Imports discovered invocation capabilities into pending `FunctionSyntax` nodes before desugaring.
 #[rule(
     method = run,
-    requires(InputSyntaxValid),
-    ensures(InputSyntaxValid),
-    preserves(),
+    requires(),
+    ensures(),
+    preserves(InputSyntaxValid, Desugared),
 )]
 pub struct ImportDiscoveredFunctions {
     pub discovered: Vec<DiscoveredFunctionEntry>,

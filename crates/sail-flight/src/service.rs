@@ -127,10 +127,14 @@ impl SailFlightSqlService {
                 if let Some(tz) = &time_zone {
                     unified_config.session_timezone = tz.as_str().to_string();
                 }
-                let built = unified
-                    .build_physical_plan_with_placement_and_config(&ctx, &unified_config, &plan)
-                    .await
-                    .map_err(|e| Status::internal(format!("plan error: {e}")))?;
+                let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                    &ctx,
+                    &unified_config,
+                    unified.kernels_for_config(&unified_config),
+                    &plan,
+                )
+                .await
+                .map_err(|e| Status::internal(format!("plan error: {e}")))?;
                 let schema = built.plan.schema();
                 let stream = unified
                     .execute_built_plan(&ctx, built)

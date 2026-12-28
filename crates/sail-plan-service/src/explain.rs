@@ -21,51 +21,27 @@ use sail_plan_core::graph::{
 };
 
 use crate::compile::{
-    CompiledPlan, ExplainObservationOptions, PlanningMetrics, compile_observed_with_operation,
+    CompiledPlan, ExplainObservationOptions, ExplainObservations, PlanningMetrics,
+    compile_observed_with_operation,
 };
 use crate::diagnostics::OriginMap;
 use crate::error::PlanServiceResult;
 use crate::execute::{BuiltExecutionPlan, optimize_physical_plan};
 use crate::operation::PlanningOperation;
 
-/// Renders human-readable EXPLAIN output and returns external request metrics from a single
-/// native `PlanningOperation` without duplicating analysis or executing the plan.
-pub async fn explain_graph_with_operation_and_metrics(
-    op: PlanningOperation,
-    origins: OriginMap,
-    graph: PlanGraph,
+/// Shared explain text renderer used by every entry point (`explain_graph_with_operation`,
+/// direct `build_graph_with_operation`, `compile -> build`, and `analyze -> optimize -> build`).
+fn render_explain_text(
+    context: &SessionContext,
+    compiled: &CompiledPlan,
+    target: PlanRoot,
+    raw_execution_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    exit_schema: Option<Arc<arrow_schema::Schema>>,
+    target_output_schema: &arrow_schema::Schema,
     mode: ExplainModeCmd,
-) -> PlanServiceResult<(String, PlanningMetrics)> {
-    let context = op.context.clone();
-    let options = match mode {
-        ExplainModeCmd::Unspecified | ExplainModeCmd::Simple | ExplainModeCmd::Codegen => {
-            ExplainObservationOptions::default()
-        }
-        ExplainModeCmd::Extended
-        | ExplainModeCmd::Cost
-        | ExplainModeCmd::Formatted
-        | ExplainModeCmd::Analyze => ExplainObservationOptions {
-            capture_input: false,
-            capture_analyzed: true,
-            record_steps: false,
-        },
-        ExplainModeCmd::Verbose => ExplainObservationOptions {
-            capture_input: true,
-            capture_analyzed: true,
-            record_steps: true,
-        },
-    };
-    let observed =
-        compile_observed_with_operation(op, origins, graph, options, format_graph_tree).await?;
-    let compiled = observed.compiled;
+    observations: Option<&ExplainObservations>,
+) -> PlanServiceResult<String> {
     let state = context.state();
-    let (raw_execution_plan, exit_schema) = build_execution_plan_for_optimization(
-        &compiled.plan,
-        compiled.lease(),
-        compiled.kernels(),
-        &state,
-    )
-    .await?;
     let backend_rule_names: Vec<String> = if matches!(mode, ExplainModeCmd::Verbose) {
         if raw_execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
             Vec::new()
@@ -82,26 +58,27 @@ pub async fn explain_graph_with_operation_and_metrics(
     let execution_plan = optimize_physical_plan(raw_execution_plan, &state)?;
     let execution_plan = finalize_execution_plan_output(
         &compiled.plan,
-        compiled.output_schema().as_ref(),
+        target_output_schema,
         execution_plan,
         exit_schema.as_deref(),
     )?;
     let physical_display = displayable(execution_plan.as_ref())
         .indent(true)
         .to_string();
+    let target_tree = format_root_tree(compiled.graph(), target);
 
     let mut output = String::new();
     match mode {
         ExplainModeCmd::Unspecified | ExplainModeCmd::Simple => {
             let _ = writeln!(output, "== Unified Physical Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
+            let _ = write!(output, "{target_tree}");
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
         ExplainModeCmd::Codegen => {
             let _ = writeln!(output, "Whole-stage codegen is not supported.\n");
             let _ = writeln!(output, "== Unified Physical Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
+            let _ = write!(output, "{target_tree}");
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
             if let Ok(service) = context.extension::<JobService>() {
@@ -117,33 +94,35 @@ pub async fn explain_graph_with_operation_and_metrics(
         | ExplainModeCmd::Cost
         | ExplainModeCmd::Formatted
         | ExplainModeCmd::Analyze => {
-            let analyzed_display = observed
-                .analyzed_graph
-                .unwrap_or_else(|| format_graph_tree(compiled.graph()));
+            let analyzed_display = observations
+                .and_then(|o| o.analyzed_graph.as_deref())
+                .unwrap_or(target_tree.as_str());
             let _ = writeln!(output, "== Analyzed Unified Plan ==");
             let _ = write!(output, "{analyzed_display}");
             let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
+            let _ = write!(output, "{target_tree}");
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
         ExplainModeCmd::Verbose => {
-            if let Some(input_display) = observed.input_graph {
+            if let Some(input_display) = observations.and_then(|o| o.input_graph.as_deref()) {
                 let _ = writeln!(output, "== Input Unified Plan ==");
                 let _ = write!(output, "{input_display}");
             }
             let _ = writeln!(output, "\n== Planning Steps ==");
-            for (step, rendered) in &observed.steps {
-                let _ = writeln!(output, "-- {} (scope={}) --", step.rule, step.scope.0);
-                let _ = write!(output, "{rendered}");
+            if let Some(obs) = observations {
+                for (step, rendered) in &obs.steps {
+                    let _ = writeln!(output, "-- {} (scope={}) --", step.rule, step.scope.0);
+                    let _ = write!(output, "{rendered}");
+                }
             }
-            let analyzed_display = observed
-                .analyzed_graph
-                .unwrap_or_else(|| format_graph_tree(compiled.graph()));
+            let analyzed_display = observations
+                .and_then(|o| o.analyzed_graph.as_deref())
+                .unwrap_or(target_tree.as_str());
             let _ = writeln!(output, "\n== Analyzed Unified Plan ==");
             let _ = write!(output, "{analyzed_display}");
             let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
+            let _ = write!(output, "{target_tree}");
             let _ = writeln!(output, "\n== Backend Physical Optimization ==");
             if backend_rule_names.is_empty() {
                 let _ = writeln!(output, "(none)");
@@ -156,6 +135,45 @@ pub async fn explain_graph_with_operation_and_metrics(
             let _ = write!(output, "{physical_display}");
         }
     }
+    Ok(output)
+}
+
+/// Renders human-readable EXPLAIN output and returns external request metrics from a single
+/// native `PlanningOperation` without duplicating analysis or executing the plan.
+pub async fn explain_graph_with_operation_and_metrics(
+    op: PlanningOperation,
+    origins: OriginMap,
+    graph: PlanGraph,
+    mode: ExplainModeCmd,
+) -> PlanServiceResult<(String, PlanningMetrics)> {
+    let context = op.context.clone();
+    let options = ExplainObservationOptions::for_mode(mode);
+    let observed =
+        compile_observed_with_operation(op, origins, graph, options, format_graph_tree).await?;
+    let compiled = observed.compiled;
+    let state = context.state();
+    let (raw_execution_plan, exit_schema) = build_execution_plan_for_optimization(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &state,
+    )
+    .await?;
+    let obs = ExplainObservations {
+        input_graph: observed.input_graph,
+        analyzed_graph: observed.analyzed_graph,
+        steps: observed.steps,
+    };
+    let output = render_explain_text(
+        &context,
+        &compiled,
+        compiled.graph().root(),
+        raw_execution_plan,
+        exit_schema,
+        compiled.output_schema().as_ref(),
+        mode,
+        Some(&obs),
+    )?;
     Ok((output, observed.metrics))
 }
 
@@ -174,8 +192,8 @@ pub async fn explain_graph_with_operation(
 }
 
 /// Builds a non-executing explain `BuiltExecutionPlan` directly from an already-compiled
-/// `CommandKind::Explain` plan without re-running analysis, optimization, or external side
-/// effects.
+/// `CommandKind::Explain` plan using the same unified renderer as `explain_graph_with_operation`,
+/// without re-running analysis, optimization, or external side effects.
 pub(crate) async fn build_compiled_explain_execution_plan(
     context: &SessionContext,
     compiled: &CompiledPlan,
@@ -191,51 +209,16 @@ pub(crate) async fn build_compiled_explain_execution_plan(
             &state,
         )
         .await?;
-    let execution_plan = optimize_physical_plan(raw_execution_plan, &state)?;
-    let execution_plan = finalize_execution_plan_output(
-        &compiled.plan,
+    let text = render_explain_text(
+        context,
+        compiled,
+        target,
+        raw_execution_plan,
+        exit_schema,
         target_output_schema.as_ref(),
-        execution_plan,
-        exit_schema.as_deref(),
+        mode,
+        compiled.observations(),
     )?;
-    let physical_display = displayable(execution_plan.as_ref())
-        .indent(true)
-        .to_string();
-    let target_tree = format_root_tree(compiled.graph(), target);
-    let mut text = String::new();
-    match mode {
-        ExplainModeCmd::Unspecified | ExplainModeCmd::Simple => {
-            let _ = writeln!(text, "== Unified Physical Plan ==");
-            let _ = write!(text, "{target_tree}");
-            let _ = writeln!(text, "\n== Execution Plan ==");
-            let _ = write!(text, "{physical_display}");
-        }
-        ExplainModeCmd::Codegen => {
-            let _ = writeln!(text, "Whole-stage codegen is not supported.\n");
-            let _ = writeln!(text, "== Unified Physical Plan ==");
-            let _ = write!(text, "{target_tree}");
-            let _ = writeln!(text, "\n== Execution Plan ==");
-            let _ = write!(text, "{physical_display}");
-            if let Ok(service) = context.extension::<JobService>() {
-                let distributed = match service.runner().explain(Arc::clone(&execution_plan)) {
-                    Ok(plan) => plan,
-                    Err(err) => format!("Distributed plan error: {err}"),
-                };
-                let _ = writeln!(text, "\n== Distributed Plan ==");
-                let _ = write!(text, "{distributed}");
-            }
-        }
-        ExplainModeCmd::Extended
-        | ExplainModeCmd::Cost
-        | ExplainModeCmd::Formatted
-        | ExplainModeCmd::Analyze
-        | ExplainModeCmd::Verbose => {
-            let _ = writeln!(text, "== Optimized Physical Unified Plan ==");
-            let _ = write!(text, "{target_tree}");
-            let _ = writeln!(text, "\n== Execution Plan ==");
-            let _ = write!(text, "{physical_display}");
-        }
-    }
     let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
         "plan",
         arrow_schema::DataType::Utf8,
@@ -254,7 +237,7 @@ pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
     format_root_tree(graph, graph.root())
 }
 
-fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
+pub(crate) fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {
     let mut output = String::new();
     match root {
         PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),

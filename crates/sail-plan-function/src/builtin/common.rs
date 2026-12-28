@@ -18,7 +18,9 @@ use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIE
 
 use crate::context::FunctionContext;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
-use crate::kernel::{AggregatePlan, BoundExpr, WindowPlan, binary, call_udf, cast, lit};
+use crate::kernel::{
+    AggregatePlan, BoundExpr, WindowPlan, binary, call_udf, cast, lit, private_cast,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct FunctionContextInput<'a> {
@@ -147,7 +149,7 @@ impl ScalarFunctionBuilder {
             move |ScalarFunctionInput {
                       arguments,
                       function_context: _,
-                  }| { Ok(cast(arguments.one()?, data_type.clone())) },
+                  }| { Ok(private_cast(arguments.one()?, data_type.clone())) },
         )
     }
 

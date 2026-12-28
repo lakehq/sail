@@ -309,7 +309,7 @@ def graph.validate.PlanGraph.is_valid_schema
   else ok false
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::expressions]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 114:4-116:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 119:4-121:5
     Visibility: public -/
 def graph.access.PlanGraph.expressions
   (self : graph.PlanGraph) : RustM (Slice graph.expression.Expression) := do
@@ -335,7 +335,7 @@ def graph.command.ops.opt_expr_ok
   | core.option.Option.Some e => graph.command.ops.expr_ok graph1 e
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::symbols]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 98:4-100:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 103:4-105:5
     Visibility: public -/
 def graph.access.PlanGraph.symbols
   (self : graph.PlanGraph) : RustM graph.symbol.SymbolTable := do
@@ -396,7 +396,7 @@ def graph.command.ops.partition_items_ok
   graph.command.ops.partition_items_ok_loop iter graph1
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::relations]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 118:4-120:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 123:4-125:5
     Visibility: public -/
 def graph.access.PlanGraph.relations
   (self : graph.PlanGraph) : RustM (Slice graph.relation.Relation) := do
@@ -1279,7 +1279,7 @@ def graph.command.ops.column_position_ok
     graph.command.ops.sym_ok graph1 sym
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::data_types]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 106:4-108:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 111:4-113:5
     Visibility: public -/
 def graph.access.PlanGraph.data_types
   (self : graph.PlanGraph) : RustM (Slice graph.data_type.DataType) := do
@@ -9471,7 +9471,7 @@ def graph.command.ops.Command.push_nested_commands
   graph.command.ops.CommandKind.push_nested_commands self.kind stack
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::command]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 238:4-240:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 243:4-245:5
     Visibility: public -/
 def graph.access.PlanGraph.command
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
@@ -10538,7 +10538,7 @@ def graph.command.ops.Command.push_input_relations
   graph.command.ops.CommandKind.push_input_relations self.kind stack
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::relation]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 197:4-199:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 202:4-204:5
     Visibility: public -/
 def graph.access.PlanGraph.relation
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
@@ -10550,7 +10550,7 @@ def graph.access.PlanGraph.relation
     graph.relation.Relation) s i
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::expression]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 162:4-164:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 167:4-169:5
     Visibility: public -/
 def graph.access.PlanGraph.expression
   (self : graph.PlanGraph) (id : graph.id.ExpressionId) :
@@ -11743,7 +11743,7 @@ def graph.compact.PlanGraph.reachable_expressions
     self.next_site_id reachable_expressions
 
 /-- [sail_plan_core::constraint::syntax::is_bound_column_expression]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 217:0-222:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 216:0-221:1 -/
 def constraint.syntax.is_bound_column_expression
   (expression : graph.expression.Expression) : RustM Bool := do
   match expression.kind with
@@ -11786,7 +11786,7 @@ def constraint.syntax.is_bound_column_expression
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 209:4-215:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 208:4-214:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_input_syntax_valid_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -11819,7 +11819,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 209:4-215:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 208:4-214:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_input_syntax_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -11833,7 +11833,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 207:0-215:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 206:0-214:1 -/
 def constraint.syntax.are_expressions_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_expressions graph1
@@ -11857,7 +11857,7 @@ def graph.deferred.Deferred.is_ready
   | graph.deferred.Deferred.Ready _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::is_relation_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 197:0-205:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 197:0-204:1 -/
 def constraint.syntax.is_relation_input_syntax_valid
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -11889,7 +11889,8 @@ def constraint.syntax.is_relation_input_syntax_valid
   | graph.relation.RelationKind.Extension _ => ok true
   | graph.relation.RelationKind.ExchangeWrite _ => ok false
   | graph.relation.RelationKind.ExchangeRead _ => ok false
-  | graph.relation.RelationKind.FragmentInput _ => ok false
+  | graph.relation.RelationKind.FragmentInput _ =>
+    graph.deferred.Deferred.is_ready relation.schema
   | graph.relation.RelationKind.SubqueryAlias _ => ok true
   | graph.relation.RelationKind.WithCtes _ => ok true
   | graph.relation.RelationKind.WithRelations _ => ok true
@@ -12313,7 +12314,7 @@ def graph.data_type.Schema.Insts.CoreCmpPartialEqSchema.eq
   else ok false
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::relation_schema]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 205:4-208:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 210:4-213:5
     Visibility: public -/
 def graph.access.PlanGraph.relation_schema
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
@@ -12329,7 +12330,7 @@ def graph.access.PlanGraph.relation_schema
       graph.data_type.RelationSchema residual
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::resources]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 126:4-128:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 131:4-133:5
     Visibility: public -/
 def graph.access.PlanGraph.resources
   (self : graph.PlanGraph) : RustM graph.resources.PlanResources := do
@@ -12509,7 +12510,7 @@ def constraint.typing.are_schema_fields_matching
         source_schema indices
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::expression_field]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 170:4-173:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 175:4-178:5
     Visibility: public -/
 def graph.access.PlanGraph.expression_field
   (self : graph.PlanGraph) (id : graph.id.ExpressionId) :
@@ -12608,7 +12609,7 @@ def constraint.typing.are_project_items_well_typed
       schema.attributes
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::data_type]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 154:4-156:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 159:4-161:5
     Visibility: public -/
 def graph.access.PlanGraph.data_type
   (self : graph.PlanGraph) (id : graph.id.DataTypeId) :
@@ -14922,7 +14923,7 @@ def constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
   constraint.typing.are_columns_resolved graph1
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::commands]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 122:4-124:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 127:4-129:5
     Visibility: public -/
 def graph.access.PlanGraph.commands
   (self : graph.PlanGraph) : RustM (Slice graph.command.Command) := do
@@ -15430,7 +15431,7 @@ def constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
   constraint.syntax.is_decorrelated graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_function_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 276:0-284:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 275:0-283:1 -/
 def constraint.syntax.is_expression_function_resolved
   (graph1 : graph.PlanGraph) (expression : graph.expression.Expression) :
   RustM Bool
@@ -15554,7 +15555,7 @@ def
   constraint.syntax.are_functions_resolved graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 264:0-274:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 263:0-273:1 -/
 def constraint.syntax.is_expression_desugared
   (expression : graph.expression.Expression) : RustM Bool := do
   let b ← graph.expression.Expression.is_surface_syntax expression
@@ -15604,7 +15605,7 @@ def constraint.syntax.is_expression_desugared
     | graph.expression.ExpressionKind.SortOrder _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 256:4-262:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 255:4-261:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -15637,7 +15638,7 @@ def constraint.syntax.are_expressions_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 256:4-262:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 255:4-261:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -15650,7 +15651,7 @@ def constraint.syntax.are_expressions_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 254:0-262:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 253:0-261:1 -/
 def constraint.syntax.are_expressions_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -15664,7 +15665,7 @@ def constraint.syntax.are_expressions_desugared
   constraint.syntax.are_expressions_desugared_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 246:4-252:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 245:4-251:1 -/
 @[rust_loop_body]
 def constraint.syntax.has_no_wildcard_items_loop.body
   (iter : core.slice.iter.Iter graph.expression.SelectItem) :
@@ -15685,7 +15686,7 @@ def constraint.syntax.has_no_wildcard_items_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 246:4-252:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 245:4-251:1 -/
 @[rust_loop]
 def constraint.syntax.has_no_wildcard_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem) : RustM Bool := do
@@ -15694,7 +15695,7 @@ def constraint.syntax.has_no_wildcard_items_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 245:0-252:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 244:0-251:1 -/
 def constraint.syntax.has_no_wildcard_items
   (items : Slice graph.expression.SelectItem) : RustM Bool := do
   let iter ←
@@ -15703,7 +15704,7 @@ def constraint.syntax.has_no_wildcard_items
   constraint.syntax.has_no_wildcard_items_loop iter
 
 /-- [sail_plan_core::constraint::syntax::is_relation_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 234:0-243:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 233:0-242:1 -/
 def constraint.syntax.is_relation_desugared
   (relation : graph.relation.Relation) : RustM Bool := do
   let b ← graph.relation.RelationKind.is_surface_syntax relation.kind
@@ -15751,7 +15752,7 @@ def constraint.syntax.is_relation_desugared
     | graph.relation.RelationKind.SurfaceOp _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:4-232:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 225:4-231:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -15784,7 +15785,7 @@ def constraint.syntax.are_relations_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:4-232:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 225:4-231:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -15797,7 +15798,7 @@ def constraint.syntax.are_relations_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 224:0-232:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 223:0-231:1 -/
 def constraint.syntax.are_relations_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -19499,8 +19500,17 @@ def graph.access.PlanGraph.context
   (self : graph.PlanGraph) : RustM graph.context.PlanContext := do
   ok self.context
 
+/-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::set_operation_id]:
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 99:4-101:5
+    Visibility: public -/
+def graph.access.PlanGraph.set_operation_id
+  (self : graph.PlanGraph) (operation_id : Std.U64) :
+  RustM graph.PlanGraph
+  := do
+  ok { self with context := { self.context with operation_id } }
+
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::symbols_mut]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 102:4-104:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 107:4-109:5
     Visibility: public -/
 def graph.access.PlanGraph.symbols_mut
   (self : graph.PlanGraph) :
@@ -19511,14 +19521,14 @@ def graph.access.PlanGraph.symbols_mut
   ok (self.symbols, back)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::values]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 110:4-112:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 115:4-117:5
     Visibility: public -/
 def graph.access.PlanGraph.values
   (self : graph.PlanGraph) : RustM graph.value.ValueStore := do
   ok self.values
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::resources_mut]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 130:4-132:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 135:4-137:5
     Visibility: public -/
 def graph.access.PlanGraph.resources_mut
   (self : graph.PlanGraph) :
@@ -19529,14 +19539,14 @@ def graph.access.PlanGraph.resources_mut
   ok (self.resources, back)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::next_attribute_id]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 134:4-136:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 139:4-141:5
     Visibility: public -/
 def graph.access.PlanGraph.next_attribute_id
   (self : graph.PlanGraph) : RustM Std.U32 := do
   ok self.next_attribute_id
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::next_site_id]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 138:4-140:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 143:4-145:5
     Visibility: public -/
 def graph.access.PlanGraph.next_site_id
   (self : graph.PlanGraph) : RustM Std.U32 := do
@@ -19564,7 +19574,7 @@ def graph.symbol.SymbolTable.get
       Str residual
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_symbol]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 142:4-147:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 147:4-152:5
     Visibility: public -/
 def graph.access.PlanGraph.require_symbol
   (self : graph.PlanGraph) (id : graph.id.SymbolId)
@@ -19578,7 +19588,7 @@ def graph.access.PlanGraph.require_symbol
   | core.option.Option.Some text => ok (core.result.Result.Ok text)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_symbol_owned]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 149:4-152:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 154:4-157:5
     Visibility: public -/
 def graph.access.PlanGraph.require_symbol_owned
   (self : graph.PlanGraph) (id : graph.id.SymbolId)
@@ -19596,7 +19606,7 @@ def graph.access.PlanGraph.require_symbol_owned
       alloc.string.String (core.convert.From.Blanket error.PlanError) residual
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::value]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 158:4-160:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 163:4-165:5
     Visibility: public -/
 def graph.access.PlanGraph.value
   (self : graph.PlanGraph) (id : graph.id.ValueId) :
@@ -19605,7 +19615,7 @@ def graph.access.PlanGraph.value
   graph.value.ValueStore.get self.values id
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::expression_mut]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 166:4-168:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 171:4-173:5
     Visibility: public -/
 def graph.access.PlanGraph.expression_mut
   (self : graph.PlanGraph) (id : graph.id.ExpressionId) :
@@ -19626,7 +19636,7 @@ def graph.access.PlanGraph.expression_mut
   ok (o, back)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_expression]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 175:4-180:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 180:4-185:5
     Visibility: public -/
 def graph.access.PlanGraph.require_expression
   (self : graph.PlanGraph) (id : graph.id.ExpressionId)
@@ -19640,7 +19650,7 @@ def graph.access.PlanGraph.require_expression
   | core.option.Option.Some expression => ok (core.result.Result.Ok expression)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_expression_field_and_properties]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 182:4-195:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 187:4-200:5
     Visibility: public -/
 def graph.access.PlanGraph.require_expression_field_and_properties
   (self : graph.PlanGraph) (id : graph.id.ExpressionId)
@@ -19669,7 +19679,7 @@ def graph.access.PlanGraph.require_expression_field_and_properties
       (core.convert.From.Blanket error.PlanError) residual
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::relation_mut]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 201:4-203:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 206:4-208:5
     Visibility: public -/
 def graph.access.PlanGraph.relation_mut
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
@@ -19690,7 +19700,7 @@ def graph.access.PlanGraph.relation_mut
   ok (o, back)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_relation]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 210:4-215:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 215:4-220:5
     Visibility: public -/
 def graph.access.PlanGraph.require_relation
   (self : graph.PlanGraph) (id : graph.id.RelationId)
@@ -19704,7 +19714,7 @@ def graph.access.PlanGraph.require_relation
   | core.option.Option.Some relation => ok (core.result.Result.Ok relation)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_relation_schema]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 217:4-229:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 222:4-234:5
     Visibility: public -/
 def graph.access.PlanGraph.require_relation_schema
   (self : graph.PlanGraph) (id : graph.id.RelationId)
@@ -19723,7 +19733,7 @@ def graph.access.PlanGraph.require_relation_schema
     | core.option.Option.Some schema => ok (core.result.Result.Ok schema)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::require_source]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 231:4-236:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 236:4-241:5
     Visibility: public -/
 def graph.access.PlanGraph.require_source
   (self : graph.PlanGraph) (id : graph.id.SourceId)
@@ -19786,7 +19796,7 @@ impl_def graph.data_type.RelationSchema.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::command_expression_target_schema]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 242:4-245:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 247:4-250:5
     Visibility: public -/
 def graph.access.PlanGraph.command_expression_target_schema
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
@@ -19804,7 +19814,7 @@ def graph.access.PlanGraph.command_expression_target_schema
       graph.data_type.RelationSchema residual
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::command_mut]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 247:4-249:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 252:4-254:5
     Visibility: public -/
 def graph.access.PlanGraph.command_mut
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
@@ -19825,7 +19835,7 @@ def graph.access.PlanGraph.command_mut
   ok (o, back)
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::function]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 251:4-253:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 256:4-258:5
     Visibility: public -/
 def graph.access.PlanGraph.function
   (self : graph.PlanGraph) (id : graph.id.FunctionId) :
@@ -19834,7 +19844,7 @@ def graph.access.PlanGraph.function
   graph.resources.PlanResources.function self.resources id
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::root_placement]:
-    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 257:4-290:5
+    Source: 'crates/sail-plan-core/src/graph/access.rs', lines 262:4-295:5
     Visibility: public -/
 def graph.access.PlanGraph.root_placement
   (self : graph.PlanGraph) : RustM graph.relation.exchange.TaskPlacement := do
@@ -19897,7 +19907,7 @@ def graph.access.PlanGraph.root_placement
       | graph.deferred.Deferred.Ready placement => ok placement
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attribute_id]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 28:4-37:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 27:4-36:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_attribute_id
   (self : graph.PlanGraph) :
@@ -19914,7 +19924,7 @@ def graph.builder.PlanGraph.allocate_attribute_id
       { self with next_attribute_id := next })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 41:8-49:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 40:8-48:5
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.allocate_attributes_loop.body
@@ -19948,7 +19958,7 @@ def graph.builder.PlanGraph.allocate_attributes_loop.body
       ok (done (r1, self1))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 41:8-49:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 40:8-48:5
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.allocate_attributes_loop
@@ -19964,7 +19974,7 @@ def graph.builder.PlanGraph.allocate_attributes_loop
     (iter, self, attributes)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 39:4-49:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 38:4-48:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_attributes
   (self : graph.PlanGraph) (fields : Slice graph.data_type.Field) :
@@ -19979,7 +19989,7 @@ def graph.builder.PlanGraph.allocate_attributes
   graph.builder.PlanGraph.allocate_attributes_loop iter self attributes
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_site_id]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 51:4-60:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 50:4-59:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_site_id
   (self : graph.PlanGraph) :
@@ -20074,7 +20084,7 @@ def graph.symbol.SymbolTable.intern
     ok (core.result.Result.Ok existing, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_symbol]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 62:4-64:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 61:4-63:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_symbol
   (self : graph.PlanGraph) (value : Str) :
@@ -20110,7 +20120,7 @@ def graph.symbol.SymbolTable.intern_owned
     ok (core.result.Result.Ok existing, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_symbol_owned]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 66:4-68:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 65:4-67:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_symbol_owned
   (self : graph.PlanGraph) (value : alloc.string.String) :
@@ -20201,7 +20211,7 @@ def graph.symbol.format_generated_column_name
     graph.symbol.format_generated_column_name_loop1 digits1 «name»
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_generated_column_name]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 70:4-73:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 69:4-72:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_generated_column_name
   (self : graph.PlanGraph) (position : Std.Usize) :
@@ -20212,7 +20222,7 @@ def graph.builder.PlanGraph.intern_generated_column_name
   graph.builder.PlanGraph.intern_symbol_owned self «name»
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 205:8-211:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 204:8-210:5 -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.find_data_type_loop.body
   (data_type : graph.data_type.DataType)
@@ -20240,7 +20250,7 @@ def graph.builder.PlanGraph.find_data_type_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 205:8-211:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 204:8-210:5 -/
 @[rust_loop]
 def graph.builder.PlanGraph.find_data_type_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -20253,7 +20263,7 @@ def graph.builder.PlanGraph.find_data_type_loop
     iter
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 204:4-211:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 203:4-210:5 -/
 def graph.builder.PlanGraph.find_data_type
   (self : graph.PlanGraph) (data_type : graph.data_type.DataType) :
   RustM (core.option.Option graph.id.DataTypeId)
@@ -20267,7 +20277,7 @@ def graph.builder.PlanGraph.find_data_type
   graph.builder.PlanGraph.find_data_type_loop iter data_type
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_data_type]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 75:4-92:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 74:4-91:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_data_type
   (self : graph.PlanGraph) (data_type : graph.data_type.DataType) :
@@ -20318,7 +20328,7 @@ def graph.value.ValueStore.add
     ok (core.result.Result.Ok i1, { values := v })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_value]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 94:4-107:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 93:4-106:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_value
   (self : graph.PlanGraph) (value : graph.value.Value) :
@@ -20343,7 +20353,7 @@ def graph.builder.PlanGraph.add_value
     ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_expression]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 110:4-124:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 109:4-123:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_expression
   (self : graph.PlanGraph) (expression : graph.expression.Expression) :
@@ -20369,7 +20379,7 @@ def graph.builder.PlanGraph.add_expression
         expression.origin), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::prepare_relation]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 213:4-226:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 212:4-225:5 -/
 def graph.builder.PlanGraph.prepare_relation
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM (core.result.Result Std.Usize error.PlanError)
@@ -20389,7 +20399,7 @@ def graph.builder.PlanGraph.prepare_relation
         relation.origin))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_relation]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 127:4-133:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 126:4-132:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_relation
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
@@ -20412,7 +20422,7 @@ def graph.builder.PlanGraph.add_relation
     ok (r1, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_relation_detached]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 136:4-140:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 135:4-139:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_relation_detached
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
@@ -20434,7 +20444,7 @@ def graph.builder.PlanGraph.add_relation_detached
     ok (r1, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_command]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 143:4-159:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 142:4-158:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_command
   (self : graph.PlanGraph) (command : graph.command.Command) :
@@ -20461,7 +20471,7 @@ def graph.builder.PlanGraph.add_command
         self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_relation_root]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 162:4-170:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 161:4-169:5
     Visibility: public -/
 def graph.builder.PlanGraph.set_relation_root
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
@@ -20478,7 +20488,7 @@ def graph.builder.PlanGraph.set_relation_root
       { self with root := (graph.PlanRoot.Relation id) })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_command_root]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 173:4-181:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 172:4-180:5
     Visibility: public -/
 def graph.builder.PlanGraph.set_command_root
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
@@ -20645,7 +20655,7 @@ def graph.resources.PlanResources.add_source
     ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_source]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 183:4-193:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 182:4-192:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_source
   (self : graph.PlanGraph) (definition : graph.resources.SourceDefinition) :
@@ -20823,7 +20833,7 @@ def graph.resources.PlanResources.add_snapshot
       ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_snapshot]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 195:4-202:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 194:4-201:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_snapshot
   (self : graph.PlanGraph) (definition : graph.resources.SnapshotDefinition) :
@@ -22920,7 +22930,7 @@ impl_def graph.relation.Relation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 93:9-93:14
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 94:9-94:14
     Visibility: public -/
 def graph.PlanRoot.Insts.CoreCloneClone.clone
   (self : graph.PlanRoot) : RustM graph.PlanRoot := do
@@ -25749,7 +25759,7 @@ impl_def graph.command.Command.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 101:9-101:14
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 102:9-102:14
     Visibility: public -/
 def graph.PlanGraph.Insts.CoreCloneClone.clone
   (self : graph.PlanGraph) : RustM graph.PlanGraph := do
@@ -32328,7 +32338,7 @@ def graph.compact.PlanGraph.compact
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::extract_relation_subgraph]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 229:4-233:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 228:4-232:5
     Visibility: public -/
 def graph.builder.PlanGraph.extract_relation_subgraph
   (self : graph.PlanGraph) (root : graph.id.RelationId) :
@@ -32337,6 +32347,23 @@ def graph.builder.PlanGraph.extract_relation_subgraph
   let subgraph ← graph.PlanGraph.Insts.CoreCloneClone.clone self
   let (r, subgraph1) ←
     graph.builder.PlanGraph.set_relation_root subgraph root
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    graph.compact.PlanGraph.compact subgraph1
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      graph.PlanGraph (core.convert.From.Blanket error.PlanError) residual
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::extract_command_subgraph]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 235:4-239:5
+    Visibility: public -/
+def graph.builder.PlanGraph.extract_command_subgraph
+  (self : graph.PlanGraph) (root : graph.id.CommandId) :
+  RustM (core.result.Result graph.PlanGraph error.PlanError)
+  := do
+  let subgraph ← graph.PlanGraph.Insts.CoreCloneClone.clone self
+  let (r, subgraph1) ← graph.builder.PlanGraph.set_command_root subgraph root
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -32364,7 +32391,7 @@ def graph.data_type.Field.new
   ok { «name», data_type, nullable, metadata := m }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_literal]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 238:4-251:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 244:4-257:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_literal
   (self : graph.PlanGraph) (typed_value : graph.value.TypedValue)
@@ -32396,7 +32423,7 @@ def graph.expression.Expression.new
   ok { kind, field := d, properties := d1, origin }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_unresolved_column]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 254:4-272:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 260:4-278:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_unresolved_column
   (self : graph.PlanGraph) (qualifier : alloc.vec.Vec graph.id.SymbolId)
@@ -32418,7 +32445,7 @@ def graph.builder.PlanGraph.build_unresolved_column
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_column]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 275:4-288:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 281:4-294:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_column
   (self : graph.PlanGraph) (reference : graph.expression.ColumnReference)
@@ -32437,7 +32464,7 @@ def graph.builder.PlanGraph.build_column
     }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_unary]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 291:4-304:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 297:4-310:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_unary
   (self : graph.PlanGraph) (operator : graph.expression.UnaryOperator)
@@ -32451,7 +32478,7 @@ def graph.builder.PlanGraph.build_unary
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_binary]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 307:4-322:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 313:4-328:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_binary
   (self : graph.PlanGraph) (operator : graph.expression.BinaryOperator)
@@ -32466,7 +32493,7 @@ def graph.builder.PlanGraph.build_binary
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_cast]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 325:4-342:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 331:4-348:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_cast
   (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
@@ -32481,7 +32508,7 @@ def graph.builder.PlanGraph.build_cast
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_typed_cast]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 345:4-366:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 351:4-372:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_typed_cast
   (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
@@ -32503,7 +32530,7 @@ def graph.builder.PlanGraph.build_typed_cast
     }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_case]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 369:4-384:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 375:4-390:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_case
   (self : graph.PlanGraph) (operand : core.option.Option graph.id.ExpressionId)
@@ -32519,7 +32546,7 @@ def graph.builder.PlanGraph.build_case
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_in_list]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 387:4-402:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 393:4-408:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_in_list
   (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
@@ -32534,7 +32561,7 @@ def graph.builder.PlanGraph.build_in_list
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_like]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 405:4-426:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 411:4-432:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_like
   (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
@@ -32557,7 +32584,7 @@ def graph.builder.PlanGraph.build_like
   graph.builder.PlanGraph.add_expression self e
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_named_call]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 430:4-467:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 436:4-473:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_named_call
   (self : graph.PlanGraph) («name» : alloc.vec.Vec graph.id.SymbolId)
@@ -32617,7 +32644,7 @@ def graph.builder.PlanGraph.build_named_call
     ok (r1, self1)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_system_call]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 470:4-491:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 476:4-497:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_system_call
   (self : graph.PlanGraph) («name» : graph.id.SymbolId)
@@ -32636,91 +32663,8 @@ def graph.builder.PlanGraph.build_system_call
   graph.builder.PlanGraph.build_named_call self ret arguments is_distinct false
     (core.option.Option.Some true) ignore_nulls filter order_by origin
 
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::system]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 314:4-327:5
-    Visibility: public -/
-def graph.expression.FunctionSyntax.system
-  («name» : graph.id.SymbolId) (is_distinct : Bool) :
-  RustM graph.expression.FunctionSyntax
-  := do
-  let y ←
-    lift (Std.Array.to_slice (Array.make 1#usize [ «name» ] : Array
-      graph.id.SymbolId 1#usize))
-  let ret ← alloc.slice.Slice.into_vec y
-  let v ← alloc.vec.Vec.new graph.expression.SortOrderExpr
-  let d ←
-    graph.deferred.DeferredTTuple.pending
-      graph.expression.FunctionInvocationCapabilities
-  ok
-    {
-      «name» := ret,
-      inline_id := core.option.Option.None,
-      inline_is_aggregate := false,
-      is_distinct,
-      is_user_defined := false,
-      is_internal := (core.option.Option.Some true),
-      ignore_nulls := core.option.Option.None,
-      filter := core.option.Option.None,
-      order_by := v,
-      capabilities := d
-    }
-
-/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_system_call_with_capabilities]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 496:4-526:5
-    Visibility: public -/
-def graph.builder.PlanGraph.build_system_call_with_capabilities
-  (self : graph.PlanGraph) («name» : graph.id.SymbolId)
-  (arguments : alloc.vec.Vec graph.expression.CallArgument)
-  (is_distinct : Bool) (ignore_nulls : core.option.Option Bool)
-  (filter : core.option.Option graph.id.ExpressionId)
-  (order_by : alloc.vec.Vec graph.expression.SortOrderExpr)
-  (capabilities : graph.expression.FunctionInvocationCapabilities)
-  (origin : graph.origin.Origin) :
-  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
-    graph.PlanGraph)
-  := do
-  let (r, self1) ← graph.builder.PlanGraph.allocate_site_id self
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let «syntax» ←
-      graph.expression.FunctionSyntax.system «name» is_distinct
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.expression.SortOrderExpr.Insts.CoreCloneClone order_by
-    let v1 ← alloc.vec.Vec.new (core.option.Option graph.value.TypedValue)
-    let e ←
-      graph.expression.Expression.new
-        (graph.expression.ExpressionKind.FunctionCall
-        {
-          site := val,
-          function :=
-            (graph.deferred.Deferred.Pending
-              {
-                «syntax»
-                  with
-                  ignore_nulls,
-                  filter,
-                  order_by := v,
-                  capabilities := (graph.deferred.Deferred.Ready capabilities)
-              }),
-          arguments,
-          argument_constants := v1,
-          is_distinct,
-          ignore_nulls,
-          filter,
-          order_by
-        }) origin
-    graph.builder.PlanGraph.add_expression self1 e
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
-        residual
-    ok (r1, self1)
-
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_inline_call]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 530:4-564:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 501:4-535:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_inline_call
   (self : graph.PlanGraph) (display_name : graph.id.SymbolId)
@@ -32778,7 +32722,7 @@ def graph.builder.PlanGraph.build_inline_call
     ok (r1, self1)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_bound_call]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 568:4-596:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 539:4-567:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_bound_call
   (self : graph.PlanGraph) (function_id : graph.id.FunctionId)
@@ -32830,7 +32774,7 @@ def graph.expression.ExpressionProperties.pure_total
   ok { volatile := false, fallible := false, constant := false }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_argument_slot]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 599:4-611:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 570:4-582:5
     Visibility: public -/
 def graph.builder.PlanGraph.build_argument_slot
   (self : graph.PlanGraph) (index : Std.U32) (field : graph.data_type.Field)
@@ -32855,7 +32799,7 @@ def graph.origin.Origin.new
   ok { id := (core.option.Option.Some id) }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins::{impl core::ops::function::Fn<(sail_plan_core::graph::origin::Origin,), sail_plan_core::graph::origin::Origin> for sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins::{closure}<'_0, '_1>}::call]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 617:25-620:9 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 588:25-591:9 -/
 def
   graph.builder.PlanGraph.remap_origins.closure.Insts.CoreOpsFunctionFnTupleOriginOrigin.call
   (c : graph.builder.PlanGraph.remap_origins.closure)
@@ -32870,7 +32814,7 @@ def
     graph.origin.Origin.new i1
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 622:8-625:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 593:8-596:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.remap_origins_loop0.body
@@ -32906,7 +32850,7 @@ def graph.builder.PlanGraph.remap_origins_loop0.body
       self.resources, self.next_attribute_id, self.next_site_id))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 622:8-625:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 593:8-596:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.remap_origins_loop0
@@ -32925,7 +32869,7 @@ def graph.builder.PlanGraph.remap_origins_loop0
     (self, r)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 627:8-630:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 598:8-601:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.remap_origins_loop1.body
@@ -32954,7 +32898,7 @@ def graph.builder.PlanGraph.remap_origins_loop1.body
   else ok (done v)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 627:8-630:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 598:8-601:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.remap_origins_loop1
@@ -32968,7 +32912,7 @@ def graph.builder.PlanGraph.remap_origins_loop1
     (v, e)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 632:8-635:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 603:8-606:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.remap_origins_loop2.body
@@ -32997,7 +32941,7 @@ def graph.builder.PlanGraph.remap_origins_loop2.body
   else ok (done v)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 632:8-635:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 603:8-606:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.remap_origins_loop2
@@ -33011,7 +32955,7 @@ def graph.builder.PlanGraph.remap_origins_loop2
     (v, c)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::remap_origins]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 616:4-636:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 587:4-607:5
     Visibility: public -/
 def graph.builder.PlanGraph.remap_origins
   (self : graph.PlanGraph) (offset : Std.U32) (fallback : graph.origin.Origin)
@@ -33040,7 +32984,7 @@ def graph.builder.PlanGraph.remap_origins
     }
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 642:8-645:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 613:8-616:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.reset_origins_loop0.body
@@ -33068,7 +33012,7 @@ def graph.builder.PlanGraph.reset_origins_loop0.body
       self.resources, self.next_attribute_id, self.next_site_id))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 642:8-645:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 613:8-616:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.reset_origins_loop0
@@ -33086,7 +33030,7 @@ def graph.builder.PlanGraph.reset_origins_loop0
     (self, r)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 647:8-650:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 618:8-621:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.reset_origins_loop1.body
@@ -33108,7 +33052,7 @@ def graph.builder.PlanGraph.reset_origins_loop1.body
   else ok (done v)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 647:8-650:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 618:8-621:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.reset_origins_loop1
@@ -33122,7 +33066,7 @@ def graph.builder.PlanGraph.reset_origins_loop1
     (v, e)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 652:8-655:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 623:8-626:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.reset_origins_loop2.body
@@ -33144,7 +33088,7 @@ def graph.builder.PlanGraph.reset_origins_loop2.body
   else ok (done v)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 652:8-655:9
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 623:8-626:9
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.reset_origins_loop2
@@ -33158,7 +33102,7 @@ def graph.builder.PlanGraph.reset_origins_loop2
     (v, c)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::reset_origins]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 640:4-656:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 611:4-627:5
     Visibility: public -/
 def graph.builder.PlanGraph.reset_origins
   (self : graph.PlanGraph) (fallback : graph.origin.Origin) :
@@ -34974,7 +34918,7 @@ def graph.symbol.SymbolTable.matches
       else core.str.Str.eq_ignore_ascii_case left_text right_text
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 677:4-684:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 741:4-748:1 -/
 @[rust_loop_body]
 def graph.compare.symbol_slices_match_loop.body
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -34995,7 +34939,7 @@ def graph.compare.symbol_slices_match_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 677:4-684:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 741:4-748:1 -/
 @[rust_loop]
 def graph.compare.symbol_slices_match_loop
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -35008,7 +34952,7 @@ def graph.compare.symbol_slices_match_loop
     i
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 667:0-684:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 731:0-748:1 -/
 def graph.compare.symbol_slices_match
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
   (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) :
@@ -35022,7 +34966,7 @@ def graph.compare.symbol_slices_match
     graph.compare.symbol_slices_match_loop graph1 qa qb case_sensitive 0#usize
 
 /-- [sail_plan_core::graph::compare::compare_lambda_var_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 645:0-665:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 707:0-729:1 -/
 def graph.compare.compare_lambda_var_rhs
   (graph1 : graph.PlanGraph) (name_a : Slice graph.id.SymbolId)
   (id_a : core.option.Option graph.id.LambdaId)
@@ -35067,6 +35011,16 @@ def graph.compare.compare_lambda_var_rhs
         core.Slice.Insts.CoreCmpPartialEqSlice.eq
           graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId name_a s
       else ok false
+    | graph.compare.ExprComparePolicy.BoundDisplayKey =>
+      let b1 ←
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId id_a id_b
+      if b1
+      then
+        let s ← alloc.vec.Vec.as_slice name_b
+        core.Slice.Insts.CoreCmpPartialEqSlice.eq
+          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId name_a s
+      else ok false
   | graph.expression.ExpressionKind.GroupingSet _ => ok false
   | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
   | graph.expression.ExpressionKind.Exists _ _ => ok false
@@ -35086,7 +35040,7 @@ def graph.compare.compare_lambda_var_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 635:4-643:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 697:4-705:1 -/
 @[rust_loop_body]
 def graph.compare.push_sort_order_pairs_loop.body
   (a : Slice graph.expression.SortOrderExpr)
@@ -35115,7 +35069,7 @@ def graph.compare.push_sort_order_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 635:4-643:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 697:4-705:1 -/
 @[rust_loop]
 def graph.compare.push_sort_order_pairs_loop
   (a : Slice graph.expression.SortOrderExpr)
@@ -35131,7 +35085,7 @@ def graph.compare.push_sort_order_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 626:0-643:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 688:0-705:1 -/
 def graph.compare.push_sort_order_pairs
   (a : Slice graph.expression.SortOrderExpr)
   (b : Slice graph.expression.SortOrderExpr)
@@ -35251,7 +35205,7 @@ impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
 }
 
 /-- [sail_plan_core::graph::compare::compare_optional_window_frame]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 607:0-609:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 669:0-671:1 -/
 def graph.compare.compare_optional_window_frame
   (a : core.option.Option graph.expression.WindowFrame)
   (b : core.option.Option graph.expression.WindowFrame) :
@@ -35261,7 +35215,7 @@ def graph.compare.compare_optional_window_frame
     graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame a b
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 593:12-596:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 655:12-658:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop0.body
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -35289,7 +35243,7 @@ def graph.compare.compare_window_spec_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 593:12-596:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 655:12-658:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop0
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -35304,7 +35258,7 @@ def graph.compare.compare_window_spec_loop0
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 598:12-601:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 660:12-663:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop1.body
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -35332,7 +35286,7 @@ def graph.compare.compare_window_spec_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 598:12-601:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 660:12-663:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop1
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -35347,7 +35301,7 @@ def graph.compare.compare_window_spec_loop1
     (stack, j)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 563:0-605:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 625:0-667:1 -/
 def graph.compare.compare_window_spec
   (sa : graph.expression.WindowSpec) (sb : graph.expression.WindowSpec)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -35395,7 +35349,7 @@ def graph.compare.compare_window_spec
             else ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 548:0-561:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 610:0-623:1 -/
 def graph.compare.compare_window_rhs
   (wa : graph.expression.WindowExpression)
   (b : graph.expression.ExpressionKind)
@@ -35446,7 +35400,7 @@ def graph.compare.compare_window_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::push_optional_expr_pair]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 611:0-624:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 673:0-686:1 -/
 def graph.compare.push_optional_expr_pair
   (a : core.option.Option graph.id.ExpressionId)
   (b : core.option.Option graph.id.ExpressionId)
@@ -35467,7 +35421,7 @@ def graph.compare.push_optional_expr_pair
       ok (true, stack1)
 
 /-- [sail_plan_core::graph::compare::optional_symbol_matches]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 530:0-546:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 592:0-608:1 -/
 def graph.compare.optional_symbol_matches
   (graph1 : graph.PlanGraph) (a : core.option.Option graph.id.SymbolId)
   (b : core.option.Option graph.id.SymbolId)
@@ -35489,9 +35443,11 @@ def graph.compare.optional_symbol_matches
         graph.symbol.SymbolTable.matches st sa sb case_sensitive
       | graph.compare.ExprComparePolicy.BoundStructure =>
         graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq sa sb
+      | graph.compare.ExprComparePolicy.BoundDisplayKey =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq sa sb
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 520:4-528:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 582:4-590:1 -/
 @[rust_loop_body]
 def graph.compare.push_call_argument_pairs_loop.body
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -35519,7 +35475,7 @@ def graph.compare.push_call_argument_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 520:4-528:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 582:4-590:1 -/
 @[rust_loop]
 def graph.compare.push_call_argument_pairs_loop
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -35536,7 +35492,7 @@ def graph.compare.push_call_argument_pairs_loop
     (stack, k)
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 509:0-528:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 571:0-590:1 -/
 def graph.compare.push_call_argument_pairs
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
   (args_b : Slice graph.expression.CallArgument)
@@ -35633,10 +35589,10 @@ def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::compare::function_definitions_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 493:0-507:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 547:0-569:1 -/
 def graph.compare.function_definitions_match
   (graph1 : graph.PlanGraph) (ida : graph.id.FunctionId)
-  (idb : graph.id.FunctionId) :
+  (idb : graph.id.FunctionId) (policy : graph.compare.ExprComparePolicy) :
   RustM Bool
   := do
   let b ← graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq ida idb
@@ -35652,29 +35608,42 @@ def graph.compare.function_definitions_match
       match o1 with
       | core.option.Option.None => ok false
       | core.option.Option.Some db =>
+        let (da1, db1, primitive_ok) ←
+          match policy with
+          | graph.compare.ExprComparePolicy.UnresolvedSyntax _ =>
+            do
+            let primitive_ok1 ←
+              graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+                da.primitive db.primitive
+            ok (da, db, primitive_ok1)
+          | graph.compare.ExprComparePolicy.BoundStructure =>
+            do
+            let primitive_ok1 ←
+              graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+                da.primitive db.primitive
+            ok (da, db, primitive_ok1)
+          | graph.compare.ExprComparePolicy.BoundDisplayKey =>
+            ok (da, db, true)
         let b1 ←
           graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
-            da.key db.key
+            da1.key db1.key
         if b1
         then
-          let b2 ←
-            graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
-              da.primitive db.primitive
-          if b2
+          if primitive_ok
           then
-            let b3 ←
+            let b2 ←
               graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
-                da.kind db.kind
-            if b3
+                da1.kind db1.kind
+            if b2
             then
               graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
-                da.options db.options
+                da1.options db1.options
             else ok false
           else ok false
         else ok false
 
 /-- [sail_plan_core::graph::compare::compare_function_targets]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 459:0-491:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 513:0-545:1 -/
 def graph.compare.compare_function_targets
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (fb : graph.expression.FunctionCall)
@@ -35752,15 +35721,48 @@ def graph.compare.compare_function_targets
             else ok false
           else ok false
         else ok false
+      | graph.compare.ExprComparePolicy.BoundDisplayKey =>
+        if sa.is_distinct = sb.is_distinct
+        then
+          let b ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.Bool.Insts.CoreCmpPartialEqBool sa.ignore_nulls
+              sb.ignore_nulls
+          if b
+          then
+            let b1 ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                core.U32.Insts.CoreCmpPartialEqU32 sa.inline_id sb.inline_id
+            if b1
+            then
+              if sa.inline_is_aggregate = sb.inline_is_aggregate
+              then
+                if sa.is_user_defined = sb.is_user_defined
+                then
+                  let b2 ←
+                    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                      core.Bool.Insts.CoreCmpPartialEqBool sa.is_internal
+                      sb.is_internal
+                  if b2
+                  then
+                    let s ← alloc.vec.Vec.as_slice sa.name
+                    let s1 ← alloc.vec.Vec.as_slice sb.name
+                    graph.compare.symbol_slices_match graph1 s s1 false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
     | graph.deferred.Deferred.Ready _ => ok false
   | graph.deferred.Deferred.Ready ida =>
     match fb.function with
     | graph.deferred.Deferred.Pending _ => ok false
     | graph.deferred.Deferred.Ready idb =>
-      graph.compare.function_definitions_match graph1 ida idb
+      graph.compare.function_definitions_match graph1 ida idb policy
 
 /-- [sail_plan_core::graph::compare::compare_function_call_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 424:0-457:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 478:0-511:1 -/
 def graph.compare.compare_function_call_rhs
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (b : graph.expression.ExpressionKind)
@@ -35846,7 +35848,7 @@ def graph.compare.compare_function_call_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_extract_value_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 406:0-422:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 460:0-476:1 -/
 def graph.compare.compare_extract_value_rhs
   (child_a : graph.id.ExpressionId) (ext_a : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -35893,7 +35895,7 @@ def graph.compare.compare_extract_value_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_get_struct_field_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 381:0-404:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 433:0-458:1 -/
 def graph.compare.compare_get_struct_field_rhs
   (graph1 : graph.PlanGraph) (ga : graph.expression.GetStructField)
   (b : graph.expression.ExpressionKind)
@@ -35921,6 +35923,9 @@ def graph.compare.compare_get_struct_field_rhs
         graph.symbol.SymbolTable.matches st ga.field_name gb.field_name
           case_sensitive
       | graph.compare.ExprComparePolicy.BoundStructure =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq ga.field_name
+          gb.field_name
+      | graph.compare.ExprComparePolicy.BoundDisplayKey =>
         graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq ga.field_name
           gb.field_name
     if name_matches
@@ -35953,7 +35958,7 @@ def graph.compare.compare_get_struct_field_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_like_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 361:0-379:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 413:0-431:1 -/
 def graph.compare.compare_like_rhs
   (la : graph.expression.LikeExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36016,7 +36021,7 @@ def graph.compare.compare_like_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 354:4-357:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 406:4-409:5 -/
 @[rust_loop_body]
 def graph.compare.compare_in_list_rhs_loop.body
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -36044,7 +36049,7 @@ def graph.compare.compare_in_list_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 354:4-357:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 406:4-409:5 -/
 @[rust_loop]
 def graph.compare.compare_in_list_rhs_loop
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -36058,7 +36063,7 @@ def graph.compare.compare_in_list_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 341:0-359:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 393:0-411:1 -/
 def graph.compare.compare_in_list_rhs
   (ia : graph.expression.InListExpression)
   (b : graph.expression.ExpressionKind)
@@ -36114,7 +36119,7 @@ def graph.compare.compare_in_list_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 333:4-337:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 385:4-389:5 -/
 @[rust_loop_body]
 def graph.compare.compare_case_rhs_loop.body
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36143,7 +36148,7 @@ def graph.compare.compare_case_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 333:4-337:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 385:4-389:5 -/
 @[rust_loop]
 def graph.compare.compare_case_rhs_loop
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36158,7 +36163,7 @@ def graph.compare.compare_case_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 315:0-339:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 367:0-391:1 -/
 def graph.compare.compare_case_rhs
   (ca : graph.expression.CaseExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36221,7 +36226,7 @@ def graph.compare.compare_case_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_cast_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 300:0-313:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 352:0-365:1 -/
 def graph.compare.compare_cast_rhs
   (ca : graph.expression.CastExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -36287,7 +36292,7 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_binary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 277:0-298:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 329:0-350:1 -/
 def graph.compare.compare_binary_rhs
   (oa : graph.expression.BinaryOperator) (la : graph.id.ExpressionId)
   (ra : graph.id.ExpressionId) (b : graph.expression.ExpressionKind)
@@ -36352,7 +36357,7 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_unary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 257:0-275:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 309:0-327:1 -/
 def graph.compare.compare_unary_rhs
   (oa : graph.expression.UnaryOperator) (ea : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -36535,7 +36540,7 @@ impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
 /-- [sail_plan_core::graph::compare::compare_unresolved_columns]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 228:0-255:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 280:0-307:1 -/
 def graph.compare.compare_unresolved_columns
   (graph1 : graph.PlanGraph) (ua : graph.expression.UnresolvedColumn)
   (ub : graph.expression.UnresolvedColumn) (case_sensitive : Bool) :
@@ -36610,7 +36615,7 @@ def graph.compare.compare_unresolved_columns
   else ok false
 
 /-- [sail_plan_core::graph::compare::compare_column_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 211:0-226:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 263:0-278:1 -/
 def graph.compare.compare_column_syntax
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (cb : graph.expression.ColumnReference) (case_sensitive : Bool) :
@@ -36631,7 +36636,7 @@ def graph.compare.compare_column_syntax
       ca cb
 
 /-- [sail_plan_core::graph::compare::compare_column_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 194:0-209:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 246:0-261:1 -/
 def graph.compare.compare_column_rhs
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (b : graph.expression.ExpressionKind)
@@ -36645,6 +36650,9 @@ def graph.compare.compare_column_rhs
     | graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive =>
       graph.compare.compare_column_syntax graph1 ca cb case_sensitive
     | graph.compare.ExprComparePolicy.BoundStructure =>
+      graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+        ca cb
+    | graph.compare.ExprComparePolicy.BoundDisplayKey =>
       graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
         ca cb
   | graph.expression.ExpressionKind.OuterReference _ => ok false
@@ -36690,7 +36698,7 @@ impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
 }
 
 /-- [sail_plan_core::graph::compare::compare_literal_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 180:0-192:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 232:0-244:1 -/
 def graph.compare.compare_literal_rhs
   (graph1 : graph.PlanGraph) (la : graph.value.TypedValue)
   (b : graph.expression.ExpressionKind) :
@@ -36753,7 +36761,7 @@ def graph.compare.compare_literal_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::compare_expression_kinds]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 136:0-178:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 188:0-230:1 -/
 def graph.compare.compare_expression_kinds
   (graph1 : graph.PlanGraph) (a : graph.expression.ExpressionKind)
   (b : graph.expression.ExpressionKind)
@@ -36894,7 +36902,7 @@ def graph.compare.compare_expression_kinds
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::push_compare_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 72:4-75:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 73:4-76:5 -/
 @[rust_loop_body]
 def graph.compare.push_compare_pairs_loop.body
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36914,7 +36922,7 @@ def graph.compare.push_compare_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::push_compare_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 72:4-75:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 73:4-76:5 -/
 @[rust_loop]
 def graph.compare.push_compare_pairs_loop
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36929,7 +36937,7 @@ def graph.compare.push_compare_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::push_compare_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 67:0-76:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 68:0-77:1 -/
 @[reducible]
 def graph.compare.push_compare_pairs
   (pairs : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -36941,7 +36949,7 @@ def graph.compare.push_compare_pairs
   graph.compare.push_compare_pairs_loop pairs stack 0#usize
 
 /-- [sail_plan_core::graph::compare::exprs_equal]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 36:4-65:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 37:4-66:1
     Visibility: public -/
 @[rust_loop_body]
 def graph.compare.exprs_equal_loop.body
@@ -37014,7 +37022,7 @@ def graph.compare.exprs_equal_loop.body
                 else ok (done false)
 
 /-- [sail_plan_core::graph::compare::exprs_equal]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 36:4-65:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 37:4-66:1
     Visibility: public -/
 @[rust_loop]
 def graph.compare.exprs_equal_loop
@@ -37029,7 +37037,7 @@ def graph.compare.exprs_equal_loop
     (stack, active_left)
 
 /-- [sail_plan_core::graph::compare::exprs_equal]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 25:0-65:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 26:0-66:1
     Visibility: public -/
 def graph.compare.exprs_equal
   (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
@@ -37053,7 +37061,7 @@ def graph.compare.exprs_equal
     graph.compare.exprs_equal_loop ret graph1 policy active_left
 
 /-- [sail_plan_core::graph::compare::exprs_equal_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 79:0-91:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 80:0-92:1
     Visibility: public -/
 def graph.compare.exprs_equal_syntax
   (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
@@ -37064,7 +37072,7 @@ def graph.compare.exprs_equal_syntax
     (graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive)
 
 /-- [sail_plan_core::graph::compare::exprs_equal_bound]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 94:0-96:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 95:0-97:1
     Visibility: public -/
 def graph.compare.exprs_equal_bound
   (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
@@ -37074,8 +37082,197 @@ def graph.compare.exprs_equal_bound
   graph.compare.exprs_equal graph1 left right
     graph.compare.ExprComparePolicy.BoundStructure
 
+/-- [sail_plan_core::graph::compare::exprs_equal_bound_display_key]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 101:0-107:1
+    Visibility: public -/
+def graph.compare.exprs_equal_bound_display_key
+  (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
+  (right : graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  graph.compare.exprs_equal graph1 left right
+    graph.compare.ExprComparePolicy.BoundDisplayKey
+
+/-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 118:4-148:1
+    Visibility: public -/
+@[rust_loop_body]
+def graph.compare.expr_is_deterministic_for_grouping_loop.body
+  (graph1 : graph.PlanGraph) (stack : alloc.vec.Vec graph.id.ExpressionId)
+  (visited : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ExpressionId) × (alloc.vec.Vec
+    Bool)) Bool)
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done true)
+  | core.option.Option.Some id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← alloc.vec.Vec.len visited
+    if idx >= i
+    then ok (done false)
+    else
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+      if b
+      then ok (cont (stack1, visited))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+        let o1 ← graph.access.PlanGraph.expression graph1 id
+        match o1 with
+        | core.option.Option.None => ok (done false)
+        | core.option.Option.Some expr =>
+          match expr.properties with
+          | graph.deferred.Deferred.Pending _ => ok (done false)
+          | graph.deferred.Deferred.Ready props =>
+            if props.volatile
+            then ok (done false)
+            else
+              let (visited1, ek, b1) ←
+                match expr.kind with
+                | graph.expression.ExpressionKind.Literal _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Column _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.OuterReference _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Unary _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Binary _ _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Cast _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Case _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.InList _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Like _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.GetStructField _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.ExtractValue _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.UpdateFields _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.FunctionCall _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Window _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, true)
+                | graph.expression.ExpressionKind.Lambda _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.LambdaVariable _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.GroupingSet _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.ScalarSubquery _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, true)
+                | graph.expression.ExpressionKind.Exists _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, true)
+                | graph.expression.ExpressionKind.InSubquery _ _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, true)
+                | graph.expression.ExpressionKind.Wildcard _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.TableArgument _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.ArgumentSlot _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Alias _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.MultiAlias _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Between _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.Placeholder _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.DefaultColumnValue =>
+                  let visited2 := index_mut_back true
+                  ok (visited2,
+                    graph.expression.ExpressionKind.DefaultColumnValue, false)
+                | graph.expression.ExpressionKind.IdentifierClause _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+                | graph.expression.ExpressionKind.SortOrder _ =>
+                  let visited2 := index_mut_back true
+                  ok (visited2, expr.kind, false)
+              if b1
+              then ok (done false)
+              else
+                let stack2 ←
+                  graph.expression.Expression.push_children
+                    { expr with kind := ek } stack1
+                ok (cont (stack2, visited1))
+
+/-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 118:4-148:1
+    Visibility: public -/
+@[rust_loop]
+def graph.compare.expr_is_deterministic_for_grouping_loop
+  (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
+  (visited : alloc.vec.Vec Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, visited1) =>
+      graph.compare.expr_is_deterministic_for_grouping_loop.body graph1 stack1
+      visited1)
+    (stack, visited)
+
+/-- [sail_plan_core::graph::compare::expr_is_deterministic_for_grouping]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 114:0-148:1
+    Visibility: public -/
+def graph.compare.expr_is_deterministic_for_grouping
+  (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do
+  let s ← graph.access.PlanGraph.expressions graph1
+  let count ← core.slice.Slice.len s
+  let visited ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false count
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      graph.id.ExpressionId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  graph.compare.expr_is_deterministic_for_grouping_loop ret graph1 visited
+
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 104:4-134:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 156:4-186:1
     Visibility: public -/
 @[rust_loop_body]
 def graph.compare.expr_is_safe_to_share_loop.body
@@ -37227,7 +37424,7 @@ def graph.compare.expr_is_safe_to_share_loop.body
                   ok (cont (stack2, visited1))
 
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 104:4-134:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 156:4-186:1
     Visibility: public -/
 @[rust_loop]
 def graph.compare.expr_is_safe_to_share_loop
@@ -37241,7 +37438,7 @@ def graph.compare.expr_is_safe_to_share_loop
     (stack, visited)
 
 /-- [sail_plan_core::graph::compare::expr_is_safe_to_share]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 100:0-134:1
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 152:0-186:1
     Visibility: public -/
 def graph.compare.expr_is_safe_to_share
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do
@@ -48131,6 +48328,35 @@ def graph.expression.FunctionSyntax.simple
       capabilities := d
     }
 
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::system]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 314:4-327:5
+    Visibility: public -/
+def graph.expression.FunctionSyntax.system
+  («name» : graph.id.SymbolId) (is_distinct : Bool) :
+  RustM graph.expression.FunctionSyntax
+  := do
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ «name» ] : Array
+      graph.id.SymbolId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  let v ← alloc.vec.Vec.new graph.expression.SortOrderExpr
+  let d ←
+    graph.deferred.DeferredTTuple.pending
+      graph.expression.FunctionInvocationCapabilities
+  ok
+    {
+      «name» := ret,
+      inline_id := core.option.Option.None,
+      inline_is_aggregate := false,
+      is_distinct,
+      is_user_defined := false,
+      is_internal := (core.option.Option.Some true),
+      ignore_nulls := core.option.Option.None,
+      filter := core.option.Option.None,
+      order_by := v,
+      capabilities := d
+    }
+
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}::eq]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 331:16-331:25
     Visibility: public -/
@@ -50805,7 +51031,7 @@ def graph.metadata.Metadata.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 93:9-93:14 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 94:9-94:14 -/
 @[reducible]
 impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
   := {
@@ -50815,7 +51041,7 @@ impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 101:9-101:14 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 102:9-102:14 -/
 @[reducible]
 impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
   graph.PlanGraph := {

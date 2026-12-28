@@ -19,6 +19,7 @@ use crate::graph::value::TypedValue;
 pub enum ExprComparePolicy {
     UnresolvedSyntax { case_sensitive: bool },
     BoundStructure,
+    BoundDisplayKey,
 }
 
 /// Compares two expressions in `graph` according to `policy`, independent of arena positions.
@@ -95,8 +96,59 @@ pub fn exprs_equal_bound(graph: &PlanGraph, left: ExpressionId, right: Expressio
     exprs_equal(graph, left, right, ExprComparePolicy::BoundStructure)
 }
 
+/// Compares two bound expressions by structure and logical function key, ignoring per-site
+/// leased primitive identifiers.
+pub fn exprs_equal_bound_display_key(
+    graph: &PlanGraph,
+    left: ExpressionId,
+    right: ExpressionId,
+) -> bool {
+    exprs_equal(graph, left, right, ExprComparePolicy::BoundDisplayKey)
+}
+
 /// Returns `true` when evaluating `root` once and sharing the result preserves semantics
 /// (non-volatile, non-fallible, and containing no subqueries or windows).
+/// Returns `true` when `root` is deterministic and free of windows or subqueries, so repeated
+/// occurrences across grouping sets refer to the same grouping key slot. Volatile occurrences
+/// always return `false` and preserve distinct physical grouping slots and evaluations.
+pub fn expr_is_deterministic_for_grouping(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let count = graph.expressions().len();
+    let mut visited = vec![false; count];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() {
+            return false;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            return false;
+        };
+        let Deferred::Ready(props) = expr.properties else {
+            return false;
+        };
+        if props.volatile {
+            return false;
+        }
+        if matches!(
+            expr.kind,
+            ExpressionKind::Window(_)
+                | ExpressionKind::ScalarSubquery { .. }
+                | ExpressionKind::Exists { .. }
+                | ExpressionKind::InSubquery { .. }
+        ) {
+            return false;
+        }
+        expr.push_children(&mut stack);
+    }
+    true
+}
+
+/// Returns `true` when `root` is deterministic, total (non-fallible), and free of windows or
+/// subqueries so distinct occurrences may safely share one evaluation.
 pub fn expr_is_safe_to_share(graph: &PlanGraph, root: ExpressionId) -> bool {
     let count = graph.expressions().len();
     let mut visited = vec![false; count];
@@ -204,7 +256,7 @@ fn compare_column_rhs(
         ExprComparePolicy::UnresolvedSyntax { case_sensitive } => {
             compare_column_syntax(graph, ca, cb, case_sensitive)
         }
-        ExprComparePolicy::BoundStructure => ca == cb,
+        ExprComparePolicy::BoundStructure | ExprComparePolicy::BoundDisplayKey => ca == cb,
     }
 }
 
@@ -394,7 +446,9 @@ fn compare_get_struct_field_rhs(
                 .symbols()
                 .matches(ga.field_name, gb.field_name, case_sensitive)
         }
-        ExprComparePolicy::BoundStructure => ga.field_name == gb.field_name,
+        ExprComparePolicy::BoundStructure | ExprComparePolicy::BoundDisplayKey => {
+            ga.field_name == gb.field_name
+        }
     };
     if !name_matches {
         return false;
@@ -464,7 +518,7 @@ fn compare_function_targets(
 ) -> bool {
     match (&fa.function, &fb.function) {
         (Deferred::Ready(ida), Deferred::Ready(idb)) => {
-            function_definitions_match(graph, *ida, *idb)
+            function_definitions_match(graph, *ida, *idb, policy)
         }
         (Deferred::Pending(sa), Deferred::Pending(sb)) => match policy {
             ExprComparePolicy::UnresolvedSyntax { .. } => {
@@ -476,7 +530,7 @@ fn compare_function_targets(
                     && sa.is_internal == sb.is_internal
                     && symbol_slices_match(graph, sa.name.as_slice(), sb.name.as_slice(), false)
             }
-            ExprComparePolicy::BoundStructure => {
+            ExprComparePolicy::BoundStructure | ExprComparePolicy::BoundDisplayKey => {
                 sa.is_distinct == sb.is_distinct
                     && sa.ignore_nulls == sb.ignore_nulls
                     && sa.inline_id == sb.inline_id
@@ -490,7 +544,12 @@ fn compare_function_targets(
     }
 }
 
-fn function_definitions_match(graph: &PlanGraph, ida: FunctionId, idb: FunctionId) -> bool {
+fn function_definitions_match(
+    graph: &PlanGraph,
+    ida: FunctionId,
+    idb: FunctionId,
+    policy: ExprComparePolicy,
+) -> bool {
     if ida == idb {
         return true;
     }
@@ -500,10 +559,13 @@ fn function_definitions_match(graph: &PlanGraph, ida: FunctionId, idb: FunctionI
     let Some(db) = graph.resources().function(idb) else {
         return false;
     };
-    da.key == db.key
-        && da.primitive == db.primitive
-        && da.kind == db.kind
-        && da.options == db.options
+    let primitive_ok = match policy {
+        ExprComparePolicy::BoundDisplayKey => true,
+        ExprComparePolicy::UnresolvedSyntax { .. } | ExprComparePolicy::BoundStructure => {
+            da.primitive == db.primitive
+        }
+    };
+    da.key == db.key && primitive_ok && da.kind == db.kind && da.options == db.options
 }
 
 fn push_call_argument_pairs(
@@ -539,7 +601,7 @@ fn optional_symbol_matches(
             ExprComparePolicy::UnresolvedSyntax { case_sensitive } => {
                 graph.symbols().matches(sa, sb, case_sensitive)
             }
-            ExprComparePolicy::BoundStructure => sa == sb,
+            ExprComparePolicy::BoundStructure | ExprComparePolicy::BoundDisplayKey => sa == sb,
         },
         _ => false,
     }
@@ -657,7 +719,9 @@ fn compare_lambda_var_rhs(
         return false;
     };
     match policy {
-        ExprComparePolicy::BoundStructure => id_a == *id_b && name_a == name_b.as_slice(),
+        ExprComparePolicy::BoundStructure | ExprComparePolicy::BoundDisplayKey => {
+            id_a == *id_b && name_a == name_b.as_slice()
+        }
         ExprComparePolicy::UnresolvedSyntax { case_sensitive } => {
             id_a == *id_b && symbol_slices_match(graph, name_a, name_b.as_slice(), case_sensitive)
         }

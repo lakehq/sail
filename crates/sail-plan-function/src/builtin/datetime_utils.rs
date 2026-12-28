@@ -11,7 +11,7 @@ use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterva
 
 use crate::builtin::common::ScalarFunctionInput;
 use crate::error::PlanResult;
-use crate::kernel::{BoundExpr, call_udf, cast, lit};
+use crate::kernel::{BoundExpr, call_udf, cast, lit, private_cast};
 
 /// Spark cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
 /// `timezone` and resolves DST gaps and overlaps like Spark.
@@ -23,11 +23,11 @@ pub(crate) fn cast_timestamp_ntz_to_ltz(
     let label: Arc<str> =
         Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
     if is_fixed_zero_offset_timezone(timezone) {
-        let micros = cast(
-            cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
+        let micros = private_cast(
+            private_cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
             DataType::Int64,
         );
-        return cast(
+        return private_cast(
             micros,
             DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
         );
@@ -37,7 +37,7 @@ pub(crate) fn cast_timestamp_ntz_to_ltz(
         vec![
             lit(timezone.to_string()),
             lit("UTC"),
-            cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
+            private_cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
         ],
     )
 }
@@ -49,7 +49,7 @@ pub(crate) fn cast_timestamp_ltz_to_ntz(
     timezone: &str,
     is_try: bool,
 ) -> BoundExpr {
-    let utc = cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let utc = private_cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None));
     if is_fixed_zero_offset_timezone(timezone) {
         return utc;
     }
@@ -391,7 +391,7 @@ fn cast_session_timestamps(
             if &target == data_type {
                 value
             } else {
-                cast(value, target)
+                private_cast(value, target)
             }
         })
         .collect()
@@ -490,7 +490,7 @@ pub(crate) fn cast_to_common_timestamp_type(
     match data_type {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
         _ if data_type == target => value,
-        _ => cast(value, target.clone()),
+        _ => private_cast(value, target.clone()),
     }
 }
 

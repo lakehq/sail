@@ -756,8 +756,8 @@ async fn test_no_unsafe_udf_evaluation_during_schema_analysis_and_scope_retireme
     let mut registry = ResourceRegistry::new();
     let udf = Arc::new(ScalarUDF::from(OffsetScalarUdf::new("tmp", 1)));
     let id1 =
-        registry.register_bound_function(10, BoundFunctionImplementation::Scalar(udf.clone()));
-    let id2 = registry.register_bound_function(20, BoundFunctionImplementation::Scalar(udf));
+        registry.register_bound_function(10, BoundFunctionImplementation::Scalar(udf.clone()))?;
+    let id2 = registry.register_bound_function(20, BoundFunctionImplementation::Scalar(udf))?;
     assert_eq!(registry.bound_function_count(), 2);
     registry.retire_scope(10);
     assert_eq!(registry.bound_function_count(), 1);
@@ -3005,7 +3005,7 @@ async fn nonempty_lease_without_operation_provenance_is_rejected()
         Arc::new(|args| Ok(args[0].clone())),
     );
     let bound_id = unowned_registry
-        .register_bound_function(0, BoundFunctionImplementation::Scalar(Arc::new(udf)));
+        .register_bound_function(0, BoundFunctionImplementation::Scalar(Arc::new(udf)))?;
     let mut reachable = ReachableResources::default();
     reachable.bound_functions.insert(bound_id);
     let unowned_lease = unowned_registry.into_execution_lease(&reachable)?;

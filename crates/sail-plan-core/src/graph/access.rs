@@ -95,6 +95,11 @@ impl PlanGraph {
         &self.context
     }
 
+    /// Updates the planning operation identifier associated with this graph.
+    pub fn set_operation_id(&mut self, operation_id: u64) {
+        self.context.operation_id = operation_id;
+    }
+
     pub fn symbols(&self) -> &SymbolTable {
         &self.symbols
     }

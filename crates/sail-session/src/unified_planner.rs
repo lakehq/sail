@@ -3,21 +3,24 @@
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::SessionContext;
 pub use sail_catalog::error::CatalogError;
 use sail_common::config::PlannerMode;
-use sail_common::spec;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 pub use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
+pub use sail_plan_core::graph::{ExplainModeCmd, PlanGraph};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
+pub use sail_plan_service::diagnostics::OriginMap;
 pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
-use sail_plan_service::execute::{BuiltExecutionPlan, execute_built_plan};
-use sail_plan_service::migration::{
-    analyze_schema, build_physical_plan, build_physical_plan_with_placement, explain_plan,
+use sail_plan_service::execute::{
+    BuiltExecutionPlan, analyze_graph_schema_with_origins, build_graph_with_operation,
+    execute_built_plan,
 };
+use sail_plan_service::explain::explain_graph_with_operation;
+pub use sail_plan_service::operation::PlanningOperation;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
 
@@ -29,6 +32,9 @@ pub fn global_function_primitives() -> Arc<FunctionPrimitiveRegistry> {
 }
 
 /// Unified planner handle installed on a session when `AppConfig.planner` is `Unified`.
+///
+/// Exposes only native portable `PlanGraph` and `ExplainModeCmd` operations. Callers translating
+/// from Sail spec use `sail_plan_service::migration` at the upstream adapter boundary.
 #[derive(Clone)]
 pub struct UnifiedPlanner {
     kernels: Arc<FunctionPrimitiveRegistry>,
@@ -49,46 +55,30 @@ impl UnifiedPlanner {
         self.kernels()
     }
 
-    pub async fn build_physical_plan(
-        &self,
-        context: &SessionContext,
-        plan: &spec::Plan,
-    ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        let configuration = ServicePlanConfig::from_session(context);
-        self.build_physical_plan_with_config(context, &configuration, plan)
-            .await
-    }
-
-    pub async fn build_physical_plan_with_config(
+    /// Creates a native `PlanningOperation` bound to this planner's immutable function registry.
+    pub fn new_operation(
         &self,
         context: &SessionContext,
         configuration: &ServicePlanConfig,
-        plan: &spec::Plan,
-    ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        build_physical_plan(
+    ) -> PlanningOperation {
+        PlanningOperation::new(
             context,
             configuration,
             self.kernels_for_config(configuration),
-            plan,
         )
-        .await
     }
 
-    pub async fn build_physical_plan_with_placement_and_config(
+    /// Compiles and builds an executable `BuiltExecutionPlan` from a native `PlanGraph`.
+    pub async fn build_graph_with_placement(
         &self,
-        context: &SessionContext,
-        configuration: &ServicePlanConfig,
-        plan: &spec::Plan,
+        op: PlanningOperation,
+        origins: OriginMap,
+        graph: PlanGraph,
     ) -> PlanServiceResult<BuiltExecutionPlan> {
-        build_physical_plan_with_placement(
-            context,
-            configuration,
-            self.kernels_for_config(configuration),
-            plan,
-        )
-        .await
+        build_graph_with_operation(op, origins, graph).await
     }
 
+    /// Executes a `BuiltExecutionPlan` respecting its authoritative `TaskPlacement`.
     pub async fn execute_built_plan(
         &self,
         context: &SessionContext,
@@ -97,57 +87,25 @@ impl UnifiedPlanner {
         execute_built_plan(context, built).await
     }
 
-    pub async fn analyze_schema(
+    /// Analyzes a native `PlanGraph` and returns its Arrow output schema without executing.
+    pub async fn analyze_graph_schema(
         &self,
-        context: &SessionContext,
-        plan: &spec::Plan,
+        op: &mut PlanningOperation,
+        origins: &mut OriginMap,
+        graph: PlanGraph,
     ) -> PlanServiceResult<SchemaRef> {
-        let configuration = ServicePlanConfig::from_session(context);
-        self.analyze_schema_with_config(context, &configuration, plan)
-            .await
+        analyze_graph_schema_with_origins(op, origins, graph).await
     }
 
-    pub async fn analyze_schema_with_config(
+    /// Explains a native `PlanGraph` under `mode` without executing side effects.
+    pub async fn explain_graph(
         &self,
-        context: &SessionContext,
-        configuration: &ServicePlanConfig,
-        plan: &spec::Plan,
-    ) -> PlanServiceResult<SchemaRef> {
-        analyze_schema(
-            context,
-            configuration,
-            self.kernels_for_config(configuration),
-            plan,
-        )
-        .await
-    }
-
-    pub async fn explain(
-        &self,
-        context: &SessionContext,
-        plan: &spec::Plan,
-        mode: spec::ExplainMode,
+        op: PlanningOperation,
+        origins: OriginMap,
+        graph: PlanGraph,
+        mode: ExplainModeCmd,
     ) -> PlanServiceResult<String> {
-        let configuration = ServicePlanConfig::from_session(context);
-        self.explain_with_config(context, &configuration, plan, mode)
-            .await
-    }
-
-    pub async fn explain_with_config(
-        &self,
-        context: &SessionContext,
-        configuration: &ServicePlanConfig,
-        plan: &spec::Plan,
-        mode: spec::ExplainMode,
-    ) -> PlanServiceResult<String> {
-        explain_plan(
-            context,
-            configuration,
-            self.kernels_for_config(configuration),
-            plan,
-            mode,
-        )
-        .await
+        explain_graph_with_operation(op, origins, graph, mode).await
     }
 }
 

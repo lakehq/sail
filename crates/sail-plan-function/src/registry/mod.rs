@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{Field, FieldRef, Schema as ArrowSchema};
 use datafusion::physical_expr::PhysicalExpr;
@@ -33,7 +33,10 @@ use crate::builtin::{
     get_built_in_window_function, is_built_in_generator_function,
 };
 use crate::context::FunctionContext;
-use crate::kernel::{BoundExpr, KernelEnv, call_udf};
+use crate::kernel::{
+    BoundExpr, KernelEnv, SemanticCoercionRecorder, call_udf,
+    verify_no_uncoerced_semantic_arguments,
+};
 use crate::resolver::FunctionResolver;
 
 const SPARK_SCALAR_PREFIX: &str = "spark.scalar.";
@@ -91,6 +94,7 @@ fn build_synthetic_arg_exprs(
     lambdas: &[Option<Vec<String>>],
     session_timezone: &Arc<str>,
     operation_timestamp_microseconds: i64,
+    coercion_recorder: Option<Arc<Mutex<SemanticCoercionRecorder>>>,
 ) -> Vec<BoundExpr> {
     let schema_fields: Vec<FieldRef> = fields
         .iter()
@@ -98,11 +102,19 @@ fn build_synthetic_arg_exprs(
         .map(|(i, f)| Arc::new(f.as_ref().clone().with_name(format!("__arg_{i}"))))
         .collect();
     let schema = Arc::new(ArrowSchema::new(schema_fields));
-    let env = KernelEnv::new(
-        schema,
-        Arc::clone(session_timezone),
-        operation_timestamp_microseconds,
-    );
+    let env = match coercion_recorder {
+        Some(rec) => KernelEnv::for_binding(
+            schema,
+            Arc::clone(session_timezone),
+            operation_timestamp_microseconds,
+            rec,
+        ),
+        None => KernelEnv::new(
+            schema,
+            Arc::clone(session_timezone),
+            operation_timestamp_microseconds,
+        ),
+    };
     fields
         .iter()
         .enumerate()
@@ -155,33 +167,15 @@ fn evaluate_constant_physical_expr(
 
 fn try_materialize_query_stable_literal(
     canonical: &str,
+    stability: FunctionStability,
     val: &crate::kernel::scalar::BoundExprValue,
     expected_field: &Field,
     arg_fields: &[FieldRef],
     arg_constants: &[Option<ScalarValue>],
 ) -> Option<ScalarValue> {
-    let is_snapshot_string = matches!(
-        canonical,
-        "current_database"
-            | "current_schema"
-            | "current_catalog"
-            | "current_user"
-            | "user"
-            | "session_user"
-    );
-    if is_snapshot_string && arg_fields.is_empty() {
-        if let Some(sv) = &val.constant
-            && sv.data_type() == *expected_field.data_type()
-        {
-            return Some(sv.clone());
-        }
-        return None;
-    }
-    let is_snapshot_temporal = matches!(
-        canonical,
-        "current_timestamp" | "now" | "current_date" | "curdate" | "localtimestamp"
-    ) || (canonical == "unix_timestamp" && arg_fields.is_empty());
-    if !is_snapshot_temporal || !arg_constants.iter().all(Option::is_some) {
+    let is_operation_stable = stability == FunctionStability::QueryStable
+        || (canonical == "unix_timestamp" && arg_fields.is_empty());
+    if !is_operation_stable || !arg_constants.iter().all(Option::is_some) {
         return None;
     }
     if let Some(sv) = &val.constant
@@ -199,6 +193,17 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         is_internal: Option<bool>,
     ) -> Option<DiscoveredFunction> {
         self.resolver.discover(name, is_internal)
+    }
+
+    fn plan_function_lookup(
+        &self,
+        name: &[String],
+        inline_id: Option<u32>,
+        is_user_defined: bool,
+        is_internal: Option<bool>,
+    ) -> Vec<sail_plan_backend::registry::FunctionLookupStep> {
+        self.resolver
+            .plan_lookup(name, inline_id, is_user_defined, is_internal)
     }
 
     fn infer_scalar_udf_field(
@@ -220,6 +225,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             &input.argument_lambdas,
             &plan_config.session_timezone,
             input.operation_timestamp_microseconds,
+            None,
         );
         let val = call_udf(udf, arg_exprs).into_value()?;
         Ok(val.field.as_ref().clone())
@@ -269,6 +275,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             all_aliases.push(None);
             all_lambdas.push(None);
         }
+        let coercion_recorder = Arc::new(Mutex::new(SemanticCoercionRecorder::new(arg_count)));
         let mut all_args = build_synthetic_arg_exprs(
             &all_fields,
             &all_constants,
@@ -276,6 +283,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             &all_lambdas,
             &plan_config.session_timezone,
             input.operation_timestamp_microseconds,
+            Some(Arc::clone(&coercion_recorder)),
         );
         let order_by_args = all_args.split_off(arg_count);
         let arg_exprs = all_args;
@@ -288,6 +296,13 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             default_database: input.default_database.as_deref(),
         };
 
+        let recorded_coercions = || -> Vec<Option<arrow_schema::DataType>> {
+            coercion_recorder
+                .lock()
+                .map(|guard| guard.finish())
+                .unwrap_or_else(|_| vec![None; arg_count])
+        };
+
         // 1. Window function binding.
         if input.is_window {
             if let Ok(win_fn) = get_built_in_window_function(&canonical) {
@@ -297,21 +312,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     distinct: input.is_distinct,
                     function_context: func_ctx,
                 })?;
-                let coercions = extract_and_verify_argument_coercions(
-                    plan.physical_args.as_slice(),
-                    plan.return_field.as_ref(),
-                    input,
-                    &plan_config,
-                    |rebound_args, _| {
-                        let rebound = win_fn(WinFunctionInput {
-                            arguments: rebound_args,
-                            ignore_nulls: input.ignore_nulls,
-                            distinct: input.is_distinct,
-                            function_context: func_ctx,
-                        })?;
-                        Ok((rebound.physical_args, rebound.return_field.as_ref().clone()))
-                    },
-                );
+                let coercions = recorded_coercions();
                 return Ok(FunctionBindOutput {
                     key_name: canonical.clone(),
                     key_version: 3,
@@ -353,20 +354,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 function_context: func_ctx,
             })?
             .into_value()?;
-            let coercions = extract_and_verify_argument_coercions(
-                std::slice::from_ref(&val.expr),
-                val.field.as_ref(),
-                input,
-                &plan_config,
-                |rebound_args, _| {
-                    let rebound = gen_fn(ScalarFunctionInput {
-                        arguments: rebound_args,
-                        function_context: func_ctx,
-                    })?
-                    .into_value()?;
-                    Ok((vec![rebound.expr], rebound.field.as_ref().clone()))
-                },
-            );
+            let coercions = recorded_coercions();
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: 4,
@@ -412,28 +400,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 plan.return_field.as_ref(),
                 &input.argument_fields,
             );
-            let coercions = extract_and_verify_argument_coercions(
-                plan.physical_args.as_slice(),
-                &return_field,
-                input,
-                &plan_config,
-                |rebound_args, rebound_order_by| {
-                    let rebound = agg_fn(AggFunctionInput {
-                        arguments: rebound_args,
-                        distinct: input.is_distinct,
-                        ignore_nulls: input.ignore_nulls,
-                        has_filter: input.has_filter,
-                        order_by_args: rebound_order_by,
-                        function_context: func_ctx,
-                    })?;
-                    let rebound_return = preserve_aggregate_type_metadata(
-                        &canonical,
-                        rebound.return_field.as_ref(),
-                        &input.argument_fields,
-                    );
-                    Ok((rebound.physical_args, rebound_return))
-                },
-            );
+            let coercions = recorded_coercions();
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: 2,
@@ -473,6 +440,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             );
             let folded_literal = try_materialize_query_stable_literal(
                 &canonical,
+                discovered.stability,
                 &val,
                 &return_field,
                 &input.argument_fields,
@@ -486,25 +454,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             let coercions = if folded_literal.is_some() || expansion.is_some() {
                 vec![None; input.argument_fields.len()]
             } else {
-                extract_and_verify_argument_coercions(
-                    std::slice::from_ref(&val.expr),
-                    &return_field,
-                    input,
-                    &plan_config,
-                    |rebound_args, _| {
-                        let rebound = scalar_fn(ScalarFunctionInput {
-                            arguments: rebound_args,
-                            function_context: func_ctx,
-                        })?
-                        .into_value()?;
-                        let rebound_return = preserve_scalar_type_metadata(
-                            &canonical,
-                            rebound.field.as_ref(),
-                            &input.argument_fields,
-                        );
-                        Ok((vec![rebound.expr], rebound_return))
-                    },
-                )
+                recorded_coercions()
             };
             let (options, properties) = if folded_literal.is_some() {
                 (
@@ -564,10 +514,14 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             context.operation_timestamp_microseconds,
             context.policy_options,
         ));
-        let env = KernelEnv::new(
+        let recorder = Arc::new(std::sync::Mutex::new(SemanticCoercionRecorder::new(
+            context.argument_fields.len(),
+        )));
+        let env = KernelEnv::for_kernel_build(
             Arc::clone(&context.input_schema),
             Arc::clone(&plan_config.session_timezone),
             context.operation_timestamp_microseconds,
+            Arc::clone(&recorder),
         );
         let arg_exprs: Vec<BoundExpr> = (0..context.argument_fields.len())
             .map(|i| {
@@ -630,6 +584,9 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         };
 
         let val = bound.into_value()?;
+        if let Ok(guard) = recorder.lock() {
+            verify_no_uncoerced_semantic_arguments(&guard, &context.argument_fields)?;
+        }
         Ok(ScalarFunctionKernel {
             expression: val.expr,
         })
@@ -685,10 +642,14 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             0,
             context.policy_options,
         ));
-        let env = KernelEnv::new(
+        let recorder = Arc::new(std::sync::Mutex::new(SemanticCoercionRecorder::new(
+            context.argument_fields.len(),
+        )));
+        let env = KernelEnv::for_kernel_build(
             Arc::clone(&context.input_schema),
             Arc::clone(&plan_config.session_timezone),
             0,
+            Arc::clone(&recorder),
         );
 
         let arg_exprs: Vec<BoundExpr> = (0..context.argument_fields.len())
@@ -707,18 +668,17 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         let order_by_args: Vec<BoundExpr> = context
             .order_by
             .iter()
-            .enumerate()
-            .map(|(i, sort_expr)| {
+            .map(|sort_expr| {
                 let field = sort_expr.expr.return_field(context.input_schema.as_ref())?;
-                Ok(BoundExpr::from_input_arg(
-                    context.argument_fields.len() + i,
-                    Arc::clone(&sort_expr.expr),
+                Ok(BoundExpr::ok(crate::kernel::scalar::BoundExprValue {
+                    expr: Arc::clone(&sort_expr.expr),
                     field,
-                    None,
-                    None,
-                    None,
-                    env.clone(),
-                ))
+                    constant: None,
+                    alias: None,
+                    arg_index: None,
+                    lambda_params: None,
+                    env: Some(env.clone()),
+                }))
             })
             .collect::<PlanBackendResult<Vec<_>>>()?;
 
@@ -738,6 +698,9 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             order_by_args,
             function_context: func_ctx,
         })?;
+        if let Ok(guard) = recorder.lock() {
+            verify_no_uncoerced_semantic_arguments(&guard, &context.argument_fields)?;
+        }
 
         let Some(udf) = plan.udf else {
             return Ok(AggregateFunctionKernel {
@@ -825,10 +788,14 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             0,
             context.policy_options,
         ));
-        let env = KernelEnv::new(
+        let recorder = Arc::new(std::sync::Mutex::new(SemanticCoercionRecorder::new(
+            context.argument_fields.len(),
+        )));
+        let env = KernelEnv::for_kernel_build(
             Arc::clone(&context.input_schema),
             Arc::clone(&plan_config.session_timezone),
             0,
+            Arc::clone(&recorder),
         );
 
         let arg_exprs: Vec<BoundExpr> = (0..context.argument_fields.len())
@@ -858,6 +825,9 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             distinct: context.is_distinct,
             function_context: func_ctx,
         })?;
+        if let Ok(guard) = recorder.lock() {
+            verify_no_uncoerced_semantic_arguments(&guard, &context.argument_fields)?;
+        }
 
         let Some(fun) = plan.fun else {
             return Ok(WindowFunctionKernel {
@@ -890,264 +860,4 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
     ) -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
         self.resolver.list_public_function_statuses()
     }
-}
-
-/// Extracts argument coercions and verifies that hoisting them into the analyzer graph is
-/// semantically equivalent to kernel-internal casting. A cast around `Column(i)` that acts as an
-/// internal representation conversion (for example `Date32` to `Int32` inside date arithmetic)
-/// changes dispatch when re-bound and is therefore kept private to the kernel.
-fn extract_and_verify_argument_coercions<F>(
-    original_exprs: &[Arc<dyn PhysicalExpr>],
-    original_return_field: &arrow_schema::Field,
-    input: &FunctionBindInput<'_>,
-    plan_config: &Arc<FunctionContext>,
-    rebind: F,
-) -> Vec<Option<arrow_schema::DataType>>
-where
-    F: Fn(
-        Vec<BoundExpr>,
-        Vec<BoundExpr>,
-    ) -> PlanBackendResult<(Vec<Arc<dyn PhysicalExpr>>, arrow_schema::Field)>,
-{
-    let candidates = extract_argument_coercions(original_exprs, input.argument_fields.as_slice());
-    if candidates.iter().all(Option::is_none) {
-        return candidates;
-    }
-    if verify_coercion_subset(
-        original_exprs,
-        original_return_field,
-        &candidates,
-        input,
-        plan_config,
-        &rebind,
-    ) {
-        return candidates;
-    }
-
-    let candidate_count = candidates.iter().filter(|c| c.is_some()).count();
-    if candidate_count <= 1 {
-        return vec![None; input.argument_fields.len()];
-    }
-
-    let mut verified = vec![None; input.argument_fields.len()];
-    for (idx, maybe_dt) in candidates.into_iter().enumerate() {
-        let Some(dt) = maybe_dt else {
-            continue;
-        };
-        let mut single = vec![None; input.argument_fields.len()];
-        single[idx] = Some(dt.clone());
-        if verify_coercion_subset(
-            original_exprs,
-            original_return_field,
-            &single,
-            input,
-            plan_config,
-            &rebind,
-        ) {
-            verified[idx] = Some(dt);
-        }
-    }
-    if verified.iter().any(Option::is_some)
-        && verify_coercion_subset(
-            original_exprs,
-            original_return_field,
-            &verified,
-            input,
-            plan_config,
-            &rebind,
-        )
-    {
-        verified
-    } else {
-        vec![None; input.argument_fields.len()]
-    }
-}
-
-fn verify_coercion_subset<F>(
-    original_exprs: &[Arc<dyn PhysicalExpr>],
-    original_return_field: &arrow_schema::Field,
-    coercions: &[Option<arrow_schema::DataType>],
-    input: &FunctionBindInput<'_>,
-    plan_config: &Arc<FunctionContext>,
-    rebind: &F,
-) -> bool
-where
-    F: Fn(
-        Vec<BoundExpr>,
-        Vec<BoundExpr>,
-    ) -> PlanBackendResult<(Vec<Arc<dyn PhysicalExpr>>, arrow_schema::Field)>,
-{
-    use datafusion_common::tree_node::{Transformed, TreeNode};
-    use datafusion_physical_expr::expressions::{CastExpr, Column};
-
-    let arg_count = input.argument_fields.len();
-    let mut all_fields = Vec::with_capacity(arg_count + input.order_by_fields.len());
-    let mut all_constants = Vec::with_capacity(arg_count + input.order_by_fields.len());
-    let mut all_aliases = input.argument_aliases.clone();
-    let mut all_lambdas = input.argument_lambdas.clone();
-
-    for (idx, field) in input.argument_fields.iter().enumerate() {
-        let constant = input.argument_constants.get(idx).cloned().flatten();
-        if let Some(target_dt) = coercions.get(idx).and_then(|c| c.as_ref()) {
-            let coerced_field = Arc::new(
-                arrow_schema::Field::new(field.name(), target_dt.clone(), field.is_nullable())
-                    .with_metadata(field.metadata().clone()),
-            );
-            let coerced_const = constant.and_then(|sv| {
-                if sv.is_null() {
-                    ScalarValue::try_from(target_dt).ok()
-                } else {
-                    sv.cast_to(target_dt).ok()
-                }
-            });
-            all_fields.push(coerced_field);
-            all_constants.push(coerced_const);
-        } else {
-            all_fields.push(Arc::clone(field));
-            all_constants.push(constant);
-        }
-    }
-    for f in &input.order_by_fields {
-        all_fields.push(Arc::clone(f));
-        all_constants.push(None);
-        all_aliases.push(None);
-        all_lambdas.push(None);
-    }
-
-    let mut all_args = build_synthetic_arg_exprs(
-        &all_fields,
-        &all_constants,
-        &all_aliases,
-        &all_lambdas,
-        &plan_config.session_timezone,
-        input.operation_timestamp_microseconds,
-    );
-    let rebound_order_by = all_args.split_off(arg_count);
-    let rebound_args = all_args;
-
-    let Ok((rebound_exprs, rebound_return_field)) = rebind(rebound_args, rebound_order_by) else {
-        return false;
-    };
-    if rebound_return_field.data_type() != original_return_field.data_type()
-        || rebound_return_field.is_nullable() != original_return_field.is_nullable()
-        || rebound_exprs.len() != original_exprs.len()
-    {
-        return false;
-    }
-
-    for (orig, rebound) in original_exprs.iter().zip(rebound_exprs) {
-        let Ok(transformed) = rebound.transform_up(|node| {
-            if let Some(col) = node.downcast_ref::<Column>()
-                && let Some(Some(target_dt)) = coercions.get(col.index())
-            {
-                let wrapped: Arc<dyn PhysicalExpr> =
-                    Arc::new(CastExpr::new(Arc::clone(&node), target_dt.clone(), None));
-                return Ok(Transformed::yes(wrapped));
-            }
-            Ok(Transformed::no(node))
-        }) else {
-            return false;
-        };
-        if transformed.data.as_ref() != orig.as_ref() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Extracts unambiguous semantic argument coercions from the synthetic physical expressions
-/// produced during built-in binding. Returns `Some(target_dt)` for argument `i` only when every
-/// reference to synthetic input `Column(i)` is wrapped in a `CastExpr` targeting the exact same
-/// Arrow type (different from the raw argument type) and that type is portable across the graph
-/// boundary.
-fn extract_argument_coercions(
-    phys_exprs: &[Arc<dyn PhysicalExpr>],
-    arg_fields: &[arrow_schema::FieldRef],
-) -> Vec<Option<arrow_schema::DataType>> {
-    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion_physical_expr::expressions::{CastExpr, Column, TryCastExpr};
-
-    #[derive(Clone)]
-    enum ArgCoercionState {
-        Unseen,
-        Coerced(arrow_schema::DataType),
-        UnchangedOrMixed,
-    }
-
-    let n = arg_fields.len();
-    let mut states = vec![ArgCoercionState::Unseen; n];
-
-    let is_safe_portable_coercion = |from: &arrow_schema::DataType,
-                                     to: &arrow_schema::DataType|
-     -> bool {
-        if from == to || matches!(to, arrow_schema::DataType::Null) {
-            return false;
-        }
-        // Arrow allows raw numeric casts on temporal and duration types that Spark SQL rejects
-        // or evaluates as NULL. Keep those internal representation conversions private to kernels.
-        if matches!(
-            from,
-            arrow_schema::DataType::Date32
-                | arrow_schema::DataType::Date64
-                | arrow_schema::DataType::Duration(_)
-                | arrow_schema::DataType::Interval(_)
-        ) && (to.is_numeric() || matches!(to, arrow_schema::DataType::Boolean))
-        {
-            return false;
-        }
-        // Only hoist coercions whose target type converts cleanly to the portable graph type
-        // system without losing Arrow representation details.
-        let mut syms = sail_plan_core::graph::SymbolTable::new();
-        let mut types = Vec::new();
-        let Ok(dt_id) = sail_plan_backend::arrow::data_type_from_arrow(&mut syms, &mut types, to)
-        else {
-            return false;
-        };
-        sail_plan_backend::arrow::data_type_to_arrow(&syms, &types, dt_id).is_ok_and(|rt| rt == *to)
-    };
-
-    for root in phys_exprs {
-        let _ = root.apply(|node| {
-            // Never hoist a `TryCastExpr` into a non-try `Cast`.
-            if node.is::<TryCastExpr>() {
-                return Ok(TreeNodeRecursion::Jump);
-            }
-            if let Some(cast) = node.downcast_ref::<CastExpr>()
-                && let Some(col) = cast.expr().downcast_ref::<Column>()
-            {
-                let idx = col.index();
-                if idx < n {
-                    let target = cast.cast_type();
-                    if is_safe_portable_coercion(arg_fields[idx].data_type(), target) {
-                        states[idx] = match &states[idx] {
-                            ArgCoercionState::Unseen => ArgCoercionState::Coerced(target.clone()),
-                            ArgCoercionState::Coerced(prev) if prev == target => {
-                                ArgCoercionState::Coerced(prev.clone())
-                            }
-                            _ => ArgCoercionState::UnchangedOrMixed,
-                        };
-                    } else {
-                        states[idx] = ArgCoercionState::UnchangedOrMixed;
-                    }
-                }
-                // Skip visiting the inner `Column(idx)` so it isn't recorded as uncast.
-                return Ok(TreeNodeRecursion::Jump);
-            }
-            if let Some(col) = node.downcast_ref::<Column>() {
-                let idx = col.index();
-                if idx < n {
-                    states[idx] = ArgCoercionState::UnchangedOrMixed;
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-    }
-
-    states
-        .into_iter()
-        .map(|s| match s {
-            ArgCoercionState::Coerced(dt) => Some(dt),
-            ArgCoercionState::Unseen | ArgCoercionState::UnchangedOrMixed => None,
-        })
-        .collect()
 }

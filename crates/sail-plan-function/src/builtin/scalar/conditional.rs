@@ -20,7 +20,8 @@ use crate::builtin::datetime_utils::{
 };
 use crate::error::{PlanError, PlanResult};
 use crate::kernel::{
-    BoundExpr, call_higher_order, call_udf, case_expr, cast, lit, try_cast, udf_fn, when,
+    BoundExpr, call_higher_order, call_udf, case_expr, cast, lit, private_cast, try_cast, udf_fn,
+    when,
 };
 
 fn case(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
@@ -371,7 +372,7 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<BoundExpr> {
     let condition = match arg.data_type()? {
         data_type if is_string_type(&data_type) => {
             let value = if ansi_mode {
-                cast(arg.clone(), DataType::Int64)
+                private_cast(arg.clone(), DataType::Int64)
             } else {
                 call_udf(ScalarUDF::from(CastStringToInt32::new()), vec![arg.clone()])
             };
