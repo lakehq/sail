@@ -19,11 +19,11 @@ use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, replace_children_if_necessary,
 };
 use datafusion_datasource::file_groups::FileGroup;
-use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile};
 use sail_common_datafusion::input_file::InputFileMetadataSource;
-use sail_common_datafusion::scan::ParquetScanMetadata;
+use sail_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 use sail_data_source::formats::csv::CsvSource;
 
 /// Adjust automatic parallelism for Parquet row groups and limited CSV scans.
@@ -86,12 +86,11 @@ fn rewrite(
         && let Some(source) = plan.downcast_ref::<DataSourceExec>()
         && let Some(scan) = source.data_source().downcast_ref::<FileScanConfig>()
         && scan.file_source.is::<ParquetSource>()
-        && let Some(groups) =
+        && let Some(ranges) =
             repartition_row_groups(scan, config.optimizer.repartition_file_min_size)
     {
-        let scan = FileScanConfigBuilder::from(scan.clone())
-            .with_file_groups(groups)
-            .build();
+        let mut scan = scan.clone();
+        ranges.replace_file_groups(&mut scan.file_groups)?;
         return Ok(DataSourceExec::from_data_source(scan));
     }
     if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
@@ -143,7 +142,12 @@ fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>, limited: bool) -> Option<
         .then_some(plan.output_partitioning().partition_count())
 }
 
-fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
+struct RowGroupRanges<'a> {
+    count: usize,
+    units: Vec<(u64, &'a PartitionedFile, FileRange)>,
+}
+
+fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<RowGroupRanges<'_>> {
     // Retain file-group partitioning and ordering contracts. Limit pushdown can
     // also make the identity/order of a file group observable.
     if scan.file_groups.len() <= 1
@@ -155,66 +159,183 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         return None;
     }
 
-    let mut units: Vec<(u64, PartitionedFile)> = Vec::new();
-    for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-        let metadata = file.extensions.get::<ParquetScanMetadata>()?;
-        let file_end = i64::try_from(file.object_meta.size).ok()?;
-        // Parquet range pruning uses the first column's first page, not the
-        // row group's metadata offset or the projected column's offset.
-        if metadata
-            .row_groups
-            .iter()
-            .any(|group| group.offset < 0 || group.offset >= file_end)
-            || metadata
-                .row_groups
-                .windows(2)
-                .any(|groups| groups[0].offset >= groups[1].offset)
-        {
-            return None;
-        }
-        for (index, group) in metadata.row_groups.iter().enumerate() {
-            if file
-                .range
-                .as_ref()
-                .is_some_and(|range| !range.contains(group.offset))
-            {
-                continue;
-            }
-            let mut unit = file.clone();
-            unit.range = Some(FileRange {
-                start: group.offset,
-                end: metadata
-                    .row_groups
-                    .get(index + 1)
-                    .map_or(file_end, |group| group.offset),
-            });
-            // Whole-file statistics are not valid for an individual row group.
-            // The scan's aggregate statistics remain unchanged.
-            unit.statistics = None;
-            units.push((group.compressed_size.max(1), unit));
-        }
-    }
-    if units.is_empty() {
+    plan_row_group_ranges(&scan.file_groups, min_size)
+}
+
+// Parquet range pruning uses the first column's first page. An existing
+// byte split owns precisely the groups whose first page lies in that split.
+fn selected_row_groups(file: &PartitionedFile) -> Option<(&[ParquetRowGroup], i64)> {
+    let groups = &file.extensions.get::<ParquetScanMetadata>()?.row_groups;
+    let end = i64::try_from(file.object_meta.size).ok()?;
+    if groups.first().is_some_and(|g| g.offset < 0)
+        || groups.last().is_some_and(|g| g.offset >= end)
+        || groups
+            .windows(2)
+            .any(|pair| pair[0].offset >= pair[1].offset)
+    {
         return None;
     }
-    let total_size = units
-        .iter()
-        .try_fold(0u64, |total, (size, _)| total.checked_add(*size))?;
-    let by_size = total_size.div_ceil(min_size.max(1) as u64).max(1);
-    let count = scan
-        .file_groups
-        .len()
-        .min(units.len())
-        .min(usize::try_from(by_size).unwrap_or(usize::MAX));
-    // Even when the count does not decrease, align byte ranges to row groups to
-    // eliminate empty ranges caused by unevenly sized row groups.
-    units.sort_by_key(|(size, _)| Reverse(*size));
-    let mut groups = vec![vec![]; count];
-    let mut sizes: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
-    for (size, file) in units {
-        let Reverse((used, index)) = sizes.pop()?;
-        groups[index].push(file);
-        sizes.push(Reverse((used.saturating_add(size), index)));
+    let Some(range) = &file.range else {
+        return Some((groups, end));
+    };
+    let start = groups.partition_point(|g| g.offset < range.start);
+    let stop = groups.partition_point(|g| g.offset < range.end);
+    Some((
+        groups.get(start..stop)?,
+        groups.get(stop).map_or(end, |g| g.offset),
+    ))
+}
+
+fn plan_row_group_ranges(files: &[FileGroup], min_size: usize) -> Option<RowGroupRanges<'_>> {
+    let mut inputs = Vec::new();
+    let mut total_size = 0u64;
+    let mut num_groups = 0usize;
+    for file in files.iter().flat_map(FileGroup::iter) {
+        let (groups, end) = selected_row_groups(file)?;
+        if groups.is_empty() {
+            continue;
+        }
+        for group in groups {
+            total_size = total_size.checked_add(group.compressed_size.max(1))?;
+        }
+        num_groups = num_groups.checked_add(groups.len())?;
+        inputs.push((file, groups, end));
     }
-    Some(groups.into_iter().map(FileGroup::new).collect())
+    let by_size = total_size.div_ceil(min_size.max(1) as u64);
+    let count = files
+        .len()
+        .min(num_groups)
+        .min(usize::try_from(by_size).unwrap_or(usize::MAX));
+    if count == 0 {
+        return None;
+    }
+
+    // Keep small adjacent row groups together. The byte budget leaves several
+    // units per partition for balancing. The group cap ensures that even a
+    // single oversized row group cannot starve the other partitions of work.
+    let byte_budget = total_size / count as u64 / 8;
+    let group_cap = num_groups / count;
+    let mut units = Vec::with_capacity(inputs.len());
+    for (file, mut groups, end) in inputs {
+        while let Some(first) = groups.first() {
+            let mut size = first.compressed_size.max(1);
+            let mut len = 1;
+            for group in groups.iter().take(group_cap).skip(1) {
+                let next = size + group.compressed_size.max(1);
+                if next > byte_budget {
+                    break;
+                }
+                size = next;
+                len += 1;
+            }
+            groups = &groups[len..];
+            let range = FileRange {
+                start: first.offset,
+                end: groups.first().map_or(end, |group| group.offset),
+            };
+            units.push((size, file, range));
+        }
+    }
+
+    units.sort_by_key(|(size, ..)| Reverse(*size));
+    Some(RowGroupRanges { count, units })
+}
+
+impl RowGroupRanges<'_> {
+    fn replace_file_groups(self, groups: &mut Vec<FileGroup>) -> Result<()> {
+        // Drop the cloned input list before materializing any output descriptors.
+        // The ranges borrow the original scan, which is still live during the rewrite.
+        groups.clear();
+        groups.resize(self.count, FileGroup::new(vec![]));
+        let mut sizes: BinaryHeap<_> = (0..self.count)
+            .map(|index| Reverse((0u64, index)))
+            .collect();
+        for (size, file, range) in self.units {
+            let mut unit = file.clone();
+            unit.range = Some(range);
+            // Whole-file statistics are not valid for a partial range.
+            unit.statistics = None;
+            let mut smallest = sizes.peek_mut().ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("missing scan partition")
+            })?;
+            let Reverse((used, index)) = *smallest;
+            groups[index].push(unit);
+            *smallest = Reverse((used + size, index));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn input(sizes: &[u64]) -> PartitionedFile {
+        let mut file = PartitionedFile::new("test.parquet", sizes.len() as u64 * 10 + 4);
+        let row_groups = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| ParquetRowGroup {
+                offset: 4 + index as i64 * 10,
+                compressed_size: *size,
+                num_rows: 1,
+            })
+            .collect();
+        file.extensions.insert(ParquetScanMetadata { row_groups });
+        file
+    }
+
+    #[test]
+    fn compact_ranges_cover_only_selected_row_groups() {
+        let file = input(&[1; 512]);
+        // A split inside a row group, a split exactly at a page offset,
+        // and a gap whose row groups must not be reintroduced.
+        let groups = [
+            FileGroup::new(vec![file.clone().with_range(4, 1279)]),
+            FileGroup::new(vec![
+                file.clone().with_range(1279, 2564),
+                file.with_range(3004, 5124),
+            ]),
+        ];
+        let mut output = groups.to_vec();
+        plan_row_group_ranges(&groups, 1)
+            .unwrap()
+            .replace_file_groups(&mut output)
+            .unwrap();
+        assert_eq!(output.len(), 2);
+        let mut ranges = vec![];
+        for file in output.iter().flat_map(FileGroup::iter) {
+            let range = file.range.as_ref().unwrap();
+            assert_eq!(range.start % 10, 4);
+            assert_eq!(range.end % 10, 4);
+            ranges.push((range.start, range.end));
+        }
+        assert!(ranges.len() < 32);
+        let mut offsets = ranges
+            .iter()
+            .flat_map(|&(start, end)| (start..end).step_by(10))
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            (4..2564).chain(3004..5124).step_by(10).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn skewed_row_groups_preserve_parallelism() {
+        let file = input(&[100_000, 1, 1, 1, 1, 1, 1, 1]);
+        let mut groups = vec![FileGroup::new(vec![]); 4];
+        groups[0].push(file);
+        let mut output = groups.to_vec();
+        plan_row_group_ranges(&groups, 1)
+            .unwrap()
+            .replace_file_groups(&mut output)
+            .unwrap();
+        assert_eq!(output.len(), 4);
+        assert!(output.iter().all(|group| !group.files().is_empty()));
+        let first = output[0].files()[0].range.as_ref().unwrap();
+        assert_eq!((first.start, first.end), (4, 14));
+    }
 }
