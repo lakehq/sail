@@ -158,6 +158,107 @@ def test_show_partitions_null_escaping_and_typed_values(spark: SparkSession, tmp
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_show_partitions_typed_null_marker(spark: SparkSession, tmp_path: Path) -> None:
+    table = _table_name("show_part_null")
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, n INT, dt DATE, b BINARY) USING parquet "
+        f"PARTITIONED BY (n, dt, b) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(1, NULL, NULL, NULL), (2, 1, DATE '2025-01-01', X'61'), (3, 2, DATE '2025-01-02', X'FF')"
+        )
+        marker = "__HIVE_DEFAULT_PARTITION__"
+        expected = [Row(partition=f"n={marker}/dt={marker}/b={marker}")]
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (n = '{marker}')").collect() == expected
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (dt='{marker}', n=NULL, b=NULL)").collect() == expected
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b = X'61')").collect() == [
+            Row(partition="n=1/dt=2025-01-01/b=a")
+        ]
+        for literal in ("X'FF'", "X'EDA080'", "X'E282'"):
+            assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (b = {literal})").collect() == [
+                Row(partition="n=2/dt=2025-01-02/b=\ufffd")
+            ]
+        for literal in ("''", "X''"):
+            with pytest.raises(PySparkException, match="INVALID_PARTITION_SPEC"):
+                spark.sql(f"SHOW PARTITIONS {table} PARTITION (b = {literal})").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_show_partitions_unicode_order(spark: SparkSession, tmp_path: Path) -> None:
+    table = _table_name("show_part_unicode")
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p STRING) USING parquet "
+        f"PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+    )
+    try:
+        # JVM string ordering compares UTF-16 code units, including surrogate pairs.
+        spark.sql(f"INSERT INTO {table} VALUES (1, '\ue000'), (2, '😀')")  # noqa: S608
+        assert spark.sql(f"SHOW PARTITIONS {table}").collect() == [Row(partition="p=😀"), Row(partition="p=\ue000")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_show_partitions_hive_character_keys(spark: SparkSession, moto_endpoint: str, tmp_path: Path) -> None:
+    glue = _glue_client(moto_endpoint)
+    name = f"show_char_{uuid.uuid4().hex[:8]}"
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "parquet"},
+            "StorageDescriptor": {"Location": str(tmp_path), "Columns": [{"Name": "id", "Type": "int"}]},
+            "PartitionKeys": [
+                {"Name": "c", "Type": "char(3)"},
+                {"Name": "v", "Type": "varchar(3)"},
+                {"Name": "n", "Type": "int"},
+            ],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["春  ", "b", "1"], "StorageDescriptor": {"Location": str(tmp_path / "part")}},
+        )
+        show = f"SHOW PARTITIONS test_db.{name}"
+        expected = [Row(partition="c=春  /v=b/n=1")]
+        assert spark.sql(f"{show} PARTITION (c='春', v='b', n='001')").collect() == expected
+        with pytest.raises(PySparkException, match="EXCEED_LIMIT_LENGTH"):
+            spark.sql(f"{show} PARTITION (v='long')").collect()
+        for key in ("spark.sql.legacy.skipTypeValidationOnAlterPartition", "spark.sql.legacy.charVarcharAsString"):
+            previous = spark.conf.get(key)
+            try:
+                spark.conf.set(key, "true")
+                assert spark.sql(f"{show} PARTITION (n='001')").collect() == []
+                assert spark.sql(f"{show} PARTITION (n='bad')").collect() == []
+                assert spark.sql(f"{show} PARTITION (n='1')").collect() == expected
+                padded = [] if key.endswith("charVarcharAsString") else expected
+                assert spark.sql(f"{show} PARTITION (c='春')").collect() == padded
+            finally:
+                spark.conf.set(key, previous)
+        assert spark.sql(f"{show} PARTITION (n='001')").collect() == expected
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_show_partitions_database_named_delta(spark: SparkSession, tmp_path: Path) -> None:
+    name = f"show_delta_{uuid.uuid4().hex[:8]}"
+    spark.sql("CREATE DATABASE delta")
+    try:
+        spark.sql(
+            f"CREATE TABLE sail.delta.{name} (id INT, k INT) USING delta "
+            f"PARTITIONED BY (k) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO sail.delta.{name} VALUES (1, 10)")  # noqa: S608
+        assert spark.sql(f"SHOW PARTITIONS delta.{name}").collect() == [Row(k=10)]
+    finally:
+        spark.sql("DROP DATABASE delta CASCADE")
+
+
 def test_show_partitions_errors_and_table_kinds(spark: SparkSession, tmp_path: Path) -> None:
     non_part = _table_name("show_part_plain")
     part_tbl = _table_name("show_part_err")

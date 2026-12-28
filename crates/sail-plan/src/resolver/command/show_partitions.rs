@@ -1,29 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion_common::ScalarValue;
 use datafusion_expr::LogicalPlan;
+use sail_catalog::data_type::hive::CHAR_VARCHAR_TYPE_STRING;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common::utils::hive_partition::{
     DEFAULT_PARTITION_NAME, escape_path_name, get_partition_value_string,
 };
-use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
-    CatalogPartitionField, TableColumnStatus, TableKind, TableStatus,
+    CatalogPartitionField, TableColumnStatus, TableKind, TableStatus, resolve_column_index,
+    resolve_storage_column_index,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_data_source::listing::format_partition_scalar_value;
+use sail_data_source::listing::partition_write::binary_partition_string;
+use sail_data_source::listing::{
+    cast_catalog_partition_value, cast_interval_partition_value, format_partition_scalar_value,
+};
+use sail_sql_analyzer::data_type::parse_data_type;
 use url::Url;
 
 use super::delta::is_delta_format;
-use super::insert::StaticPartitionOperation;
+use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
@@ -70,16 +75,19 @@ impl PlanResolver<'_> {
         };
         match lookup {
             Ok(lookup) => {
-                let (status, _) = lookup.as_ref();
+                let (status, resolved) = lookup.as_ref();
                 match &status.kind {
                     TableKind::Table {
                         format,
                         columns,
                         partition_by,
-                        properties,
                         ..
                     } => {
                         if is_delta_format(format) {
+                            // Keep a database named after a data source from becoming a path scan.
+                            let table = resolved.as_ref().map_or(table, |resolved| {
+                                spec::ObjectName::from(resolved.execution.catalog_table.clone())
+                            });
                             return self
                                 .resolve_delta_show_partitions(table, partition, state)
                                 .await;
@@ -94,7 +102,6 @@ impl PlanResolver<'_> {
                             status,
                             columns,
                             partition_by,
-                            properties,
                             partition,
                             state,
                         )
@@ -128,7 +135,6 @@ impl PlanResolver<'_> {
         status: &TableStatus,
         columns: &[TableColumnStatus],
         partition_by: &[CatalogPartitionField],
-        properties: &[(String, String)],
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
@@ -146,39 +152,41 @@ impl PlanResolver<'_> {
             )));
         }
 
-        let partition_columns: Vec<&str> = partition_by.iter().map(|f| f.column.as_str()).collect();
-        let partition_time_zone = properties
+        // HMS folds key names to lower case. Spark retains the original spelling
+        // in the table schema and uses it for both display and SQL resolution.
+        let partition_columns = partition_by
             .iter()
-            .rev()
-            .find_map(|(k, v)| {
-                k.eq_ignore_ascii_case("option.timeZone")
-                    .then_some(v.as_str())
+            .map(|key| {
+                resolve_storage_column_index(
+                    columns.iter().map(|c| c.name.as_str()),
+                    &key.column,
+                    false,
+                )
+                .map(|index| &columns[index])
+                .ok_or_else(|| {
+                    PlanError::internal(format!(
+                        "partition column `{}` missing from table schema",
+                        key.column
+                    ))
+                })
             })
-            .unwrap_or(&self.config.session_timezone);
-        let column_matches = |left: &str, right: &str| {
-            left == right
-                || (!self.config.case_sensitive && spark_case_insensitive_name_eq(left, right))
-        };
-
+            .collect::<PlanResult<Vec<_>>>()?;
+        let case_sensitive = self.config.case_sensitive;
         let mut filter_values: Vec<Option<String>> = vec![None; partition_columns.len()];
-        let mut seen = HashSet::new();
         for (name, value) in partition {
             let requested = name.as_ref();
-            let mut matched = partition_columns
-                .iter()
-                .enumerate()
-                .filter(|(_, col)| column_matches(col, requested));
-            let Some((index, &canonical_col)) = matched.next() else {
+            let Some(index) = resolve_column_index(
+                partition_columns.iter().map(|c| c.name.as_str()),
+                requested,
+                case_sensitive,
+            )?
+            else {
                 return Err(PlanError::analysis(format!(
                     "[PARTITIONS_NOT_FOUND] Non-partitioning column `{requested}` is specified for SHOW PARTITIONS on table `{display_name}`"
                 )));
             };
-            if matched.next().is_some() {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous partition column `{requested}`"
-                )));
-            }
-            if !seen.insert(canonical_col) {
+            let canonical_col = &partition_columns[index].name;
+            if filter_values[index].is_some() {
                 return Err(PlanError::analysis(format!(
                     "[DUPLICATE_KEY] Duplicate partition column `{canonical_col}`"
                 )));
@@ -188,40 +196,15 @@ impl PlanResolver<'_> {
                     "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{canonical_col}`"
                 )));
             };
-            let mut col_matches = columns
-                .iter()
-                .filter(|c| column_matches(&c.name, canonical_col));
-            let Some(col_status) = col_matches.next() else {
-                return Err(PlanError::internal(format!(
-                    "partition column `{canonical_col}` missing from table schema"
-                )));
+            let field = partition_columns[index].field();
+            let literal = match value_expr {
+                // Binary literals use the same replacement characters as Hive directory names.
+                spec::Expr::Literal(spec::Literal::Binary { value: Some(bytes) }) => {
+                    ScalarValue::Utf8(Some(binary_partition_string(&bytes).into_owned()))
+                }
+                expr => self.resolve_partition_literal(expr, &field, state).await?,
             };
-            if col_matches.next().is_some() {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous partition column `{canonical_col}`"
-                )));
-            }
-            let field = col_status.field();
-            let scalar = self
-                .resolve_static_partition_value(
-                    value_expr,
-                    &field,
-                    true,
-                    StaticPartitionOperation::ShowPartitions,
-                    state,
-                )
-                .await?;
-            let formatted = if scalar.is_null() {
-                DEFAULT_PARTITION_NAME.to_string()
-            } else {
-                format_partition_scalar_value(
-                    &field,
-                    &scalar,
-                    Some(partition_time_zone),
-                    self.config.ansi_mode,
-                )?
-            };
-            filter_values[index] = Some(formatted);
+            filter_values[index] = Some(self.normalize_show_partition_value(&field, literal)?);
         }
 
         let Some(partitions) = manager
@@ -253,7 +236,7 @@ impl PlanResolver<'_> {
                 .map(|(col, val)| {
                     format!(
                         "{}={}",
-                        escape_path_name(col),
+                        escape_path_name(&col.name),
                         get_partition_value_string(Some(val.as_str()))
                     )
                 })
@@ -261,7 +244,8 @@ impl PlanResolver<'_> {
                 .join("/");
             rows.push(formatted);
         }
-        rows.sort();
+        // Spark sorts the escaped names by JVM string order.
+        rows.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 
         let schema = Arc::new(Schema::new(vec![Field::new(
             "partition",
@@ -272,4 +256,92 @@ impl PlanResolver<'_> {
             RecordBatch::try_new(schema, vec![Arc::new(StringArray::from_iter_values(rows))])?;
         Ok(self.ctx.read_batch(batch)?.into_unoptimized_plan())
     }
+
+    fn normalize_show_partition_value(
+        &self,
+        field: &Field,
+        literal: ScalarValue,
+    ) -> PlanResult<String> {
+        let text = match literal {
+            ScalarValue::Utf8(Some(text))
+            | ScalarValue::Utf8View(Some(text))
+            | ScalarValue::LargeUtf8(Some(text)) => text,
+            value if value.is_null() => return Ok(DEFAULT_PARTITION_NAME.to_string()),
+            _ => return Err(PlanError::internal("expected a string partition literal")),
+        };
+        if text == DEFAULT_PARTITION_NAME {
+            return Ok(text);
+        }
+        // Spark's legacy CHAR/VARCHAR mode bypasses all partition type checks.
+        // Skipping ordinary casts still leaves CHAR padding and width checks in place.
+        if self.config.legacy_char_varchar_as_string
+            || self.config.legacy_skip_type_validation_on_alter_partition
+            || field.data_type().is_string()
+            || field.data_type().is_binary()
+        {
+            let text =
+                if field.data_type().is_string() && !self.config.legacy_char_varchar_as_string {
+                    normalize_partition_string(field, text)?
+                } else {
+                    text
+                };
+            if text.is_empty() {
+                return Err(PlanError::analysis(format!(
+                    "[INVALID_PARTITION_SPEC] Partition column {} cannot have an empty string value",
+                    field.name()
+                )));
+            }
+            return Ok(text);
+        }
+        // SHOW matches registered names. Both casts use the session zone, even
+        // when the writer generated partition names in a different time zone.
+        let zone = &self.config.session_timezone;
+        let strict = self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy;
+        let scalar = match field.data_type() {
+            DataType::Interval(_) | DataType::Duration(_) => {
+                cast_interval_partition_value(&text, field)
+            }
+            ty => cast_catalog_partition_value(text, ty, strict, zone),
+        }
+        .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?;
+        if scalar.is_null() {
+            return Ok(DEFAULT_PARTITION_NAME.to_string());
+        }
+        Ok(format_partition_scalar_value(
+            field,
+            &scalar,
+            Some(zone),
+            self.config.ansi_mode,
+        )?)
+    }
+}
+
+fn normalize_partition_string(field: &Field, mut text: String) -> PlanResult<String> {
+    let Some(raw) = field.metadata().get(CHAR_VARCHAR_TYPE_STRING) else {
+        return Ok(text);
+    };
+    let Ok(spec::DataType::ConfiguredUtf8 { utf8_type }) = parse_data_type(raw) else {
+        return Ok(text);
+    };
+    let (length, pad) = match utf8_type {
+        spec::Utf8Type::Char { length } => (length as usize, true),
+        spec::Utf8Type::VarChar { length } => (length as usize, false),
+        spec::Utf8Type::Configured => return Ok(text),
+    };
+    let count = text.chars().count();
+    if count > length {
+        let end = text
+            .char_indices()
+            .nth(length)
+            .map_or(text.len(), |(i, _)| i);
+        if !text[end..].bytes().all(|b| b == b' ') {
+            return Err(PlanError::analysis(format!(
+                "[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: {length}"
+            )));
+        }
+        text.truncate(end);
+    } else if pad {
+        text.extend(std::iter::repeat_n(' ', length - count));
+    }
+    Ok(text)
 }

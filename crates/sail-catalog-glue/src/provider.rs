@@ -574,7 +574,7 @@ impl GlueCatalogProvider {
             let type_str = pk.r#type().filter(|s| !s.is_empty()).unwrap_or("string");
             let data_type = glue_type_to_arrow(type_str)?;
             columns.push(TableColumnStatus {
-                metadata: Default::default(),
+                metadata: sail_catalog::data_type::hive::partition_column_metadata(type_str),
                 name: pk.name().to_string(),
                 data_type,
                 nullable: true,

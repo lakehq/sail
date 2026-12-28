@@ -1105,9 +1105,14 @@ fn field_schema_to_status(
         .name
         .as_ref()
         .ok_or_else(|| CatalogError::External("Field schema is missing a name".to_string()))?;
-    let data_type = hive_type_to_arrow(field.r#type.as_deref().unwrap_or("string"))?;
+    let raw_type = field.r#type.as_deref().unwrap_or("string");
+    let data_type = hive_type_to_arrow(raw_type)?;
     Ok(TableColumnStatus {
-        metadata: Default::default(),
+        metadata: if is_partition {
+            sail_catalog::data_type::hive::partition_column_metadata(raw_type)
+        } else {
+            Default::default()
+        },
         name: name.to_string(),
         data_type,
         nullable: true,
