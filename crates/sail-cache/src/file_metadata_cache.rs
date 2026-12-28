@@ -8,21 +8,61 @@ use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
+use moka::notification::RemovalCause;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::path::Path;
+use sail_telemetry::metrics::MetricRegistry;
+use sail_telemetry::telemetry::global_metrics;
 
 // Moka's weighted_size() may omit a batch of pending writes. Track their weight
 // as well, so a handful of large footers cannot sit above capacity indefinitely.
 struct CacheUsage {
     bytes: AtomicI64,
     entries: AtomicI64,
+    metrics: Option<Arc<MetricRegistry>>,
 }
 
 impl CacheUsage {
     fn update(&self, bytes: i64, entries: i64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.entries.fetch_add(entries, Ordering::Relaxed);
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .parquet_file_metadata_cache_bytes
+                .adder(bytes)
+                .emit();
+            metrics
+                .parquet_file_metadata_cache_entries
+                .adder(entries)
+                .emit();
+        }
+    }
+
+    fn evicted(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .parquet_file_metadata_cache_evictions
+                .adder(1)
+                .emit();
+        }
+    }
+}
+
+impl Drop for CacheUsage {
+    fn drop(&mut self) {
+        // Moka does not notify removals on cache destruction. Withdraw this
+        // cache's remaining contribution from the process-wide counters.
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .parquet_file_metadata_cache_bytes
+                .adder(-*self.bytes.get_mut())
+                .emit();
+            metrics
+                .parquet_file_metadata_cache_entries
+                .adder(-*self.entries.get_mut())
+                .emit();
+        }
     }
 }
 
@@ -48,11 +88,22 @@ impl MokaFileMetadataCache {
         let usage = Arc::new(CacheUsage {
             bytes: AtomicI64::new(0),
             entries: AtomicI64::new(0),
+            metrics: global_metrics().map(|manager| manager.registry),
         });
-        if size_limit.is_some() {
+        if let Some(metrics) = &usage.metrics {
+            usage.update(0, 0);
+            metrics
+                .parquet_file_metadata_cache_evictions
+                .adder(0)
+                .emit();
+        }
+        if size_limit.is_some() || usage.metrics.is_some() {
             let usage = Arc::clone(&usage);
-            builder = builder.eviction_listener(move |_, entry: MetadataEntry, _| {
+            builder = builder.eviction_listener(move |_, entry: MetadataEntry, cause| {
                 usage.update(-(entry.bytes as i64), -1);
+                if cause == RemovalCause::Size {
+                    usage.evicted();
+                }
             });
         }
 
@@ -93,13 +144,14 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
         if self.size_limit == Some(0) {
             return None;
         }
-        let bytes = if self.size_limit.is_some() {
+        let bytes = if self.size_limit.is_some() || self.usage.metrics.is_some() {
             let bytes = value.file_metadata.memory_size();
             // Moka's weigher is u32. Never truncate a large entry into a small weight.
             if self
                 .size_limit
                 .is_some_and(|limit| bytes as u64 > limit || bytes > u32::MAX as usize)
             {
+                self.usage.evicted();
                 return self.remove(key);
             }
             self.usage.update(bytes as i64, 1);

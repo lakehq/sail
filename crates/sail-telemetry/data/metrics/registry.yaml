@@ -618,3 +618,22 @@
     - session.id
     - flight.statement.type
     - flight.statement.status
+
+- name: parquet.file_metadata_cache.bytes
+  description: The estimated size of decoded Parquet metadata held in file metadata caches, excluding cache overhead.
+  unit: byte
+  type: UpDownCounter
+  value_type: i64
+  attributes: []
+
+- name: parquet.file_metadata_cache.entries
+  description: The number of entries held in Parquet file metadata caches.
+  type: UpDownCounter
+  value_type: i64
+  attributes: []
+
+- name: parquet.file_metadata_cache.evictions
+  description: The number of Parquet file metadata entries evicted or rejected due to cache size limits.
+  type: Counter
+  value_type: u64
+  attributes: []
