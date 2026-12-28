@@ -153,10 +153,11 @@ async fn handle_execute_plan(
     let span = Span::root("handle_execute_plan", SpanContext::random());
     let spark = ctx.extension::<SparkSession>()?;
     let service = ctx.extension::<JobService>()?;
+    let runtime = ctx.runtime_handle();
     let operation_id = metadata.operation_id.clone();
     let (executor, mut cancel_rx) = Executor::preparing(metadata);
     let executor = Arc::new(executor);
-    let attachment = spark.add_executor(Arc::clone(&executor))?;
+    let attachment = spark.add_executor(Arc::clone(&executor), &runtime)?;
     let guard = DropGuard::new(
         (Arc::clone(&spark), Arc::clone(&executor)),
         |(spark, executor)| {
@@ -194,7 +195,7 @@ async fn handle_execute_plan(
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        ctx.runtime_handle(),
+        runtime,
     )?;
     DropGuard::dismiss(guard);
     Ok(ExecutePlanResponseStream::new(
@@ -327,7 +328,9 @@ pub(crate) async fn handle_execute_sql_command(
                 output.push(ExecutorOutput::complete());
                 let executor = Arc::new(Executor::completed(metadata, output));
                 let rx = executor.start()?;
-                spark.add_executor(executor)?.track(rx)
+                spark
+                    .add_executor(executor, &ctx.runtime_handle())?
+                    .track(rx)
             } else {
                 stream::iter(output.into_iter().map(Ok)).boxed()
             };
@@ -687,7 +690,7 @@ pub(crate) async fn handle_reattach_execute(
     response_id: Option<String>,
 ) -> SparkResult<ExecutePlanResponseStream> {
     let spark = ctx.extension::<SparkSession>()?;
-    let (executor, attachment) = spark.reattach_executor(&operation_id)?;
+    let (executor, attachment) = spark.reattach_executor(&operation_id, &ctx.runtime_handle())?;
     executor.pause_if_running().await?;
     if let Some(response_id) = response_id {
         executor.release(response_id)?;

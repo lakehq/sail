@@ -258,10 +258,11 @@ impl SparkSession {
     pub(crate) fn add_executor(
         self: &Arc<Self>,
         executor: Arc<Executor>,
+        runtime: &RuntimeHandle,
     ) -> SparkResult<ExecutorAttachment> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
-        let attachment = ExecutorAttachment::new(self, &executor);
+        let attachment = ExecutorAttachment::new(self, &executor, runtime);
         state
             .executors
             .insert(id, SessionExecutor::new(executor, self.metrics.clone()));
@@ -279,6 +280,7 @@ impl SparkSession {
     pub(crate) fn reattach_executor(
         self: &Arc<Self>,
         id: &str,
+        runtime: &RuntimeHandle,
     ) -> SparkResult<(Arc<Executor>, ExecutorAttachment)> {
         let mut state = self.state.lock()?;
         let entry = state
@@ -293,14 +295,14 @@ impl SparkSession {
         entry.reattach();
         Ok((
             Arc::clone(&entry.executor),
-            ExecutorAttachment::new(self, &entry.executor),
+            ExecutorAttachment::new(self, &entry.executor, runtime),
         ))
     }
 
     fn detach_executor(
         self: &Arc<Self>,
         executor: &Arc<Executor>,
-        runtime: &Handle,
+        primary: &Handle,
     ) -> SparkResult<()> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.as_str();
@@ -319,11 +321,12 @@ impl SparkSession {
             state.executors.remove(id);
             return Ok(());
         }
+        let _enter = primary.enter();
         let deadline = Instant::now() + DETACHED_EXECUTOR_TIMEOUT;
         entry.detach_until(deadline);
         if !state.cleanup_scheduled {
             state.cleanup_scheduled = true;
-            runtime.spawn(Self::cleanup_executors(Arc::downgrade(self), deadline));
+            primary.spawn(Self::cleanup_executors(Arc::downgrade(self), deadline));
         }
         Ok(())
     }
@@ -551,15 +554,15 @@ impl Drop for SessionExecutor {
 pub(crate) struct ExecutorAttachment {
     session: Weak<SparkSession>,
     executor: Weak<Executor>,
-    runtime: Handle,
+    primary: Handle,
 }
 
 impl ExecutorAttachment {
-    fn new(session: &Arc<SparkSession>, executor: &Arc<Executor>) -> Self {
+    fn new(session: &Arc<SparkSession>, executor: &Arc<Executor>, runtime: &RuntimeHandle) -> Self {
         Self {
             session: Arc::downgrade(session),
             executor: Arc::downgrade(executor),
-            runtime: Handle::current(),
+            primary: runtime.primary().clone(),
         }
     }
 }
@@ -567,7 +570,7 @@ impl ExecutorAttachment {
 impl Drop for ExecutorAttachment {
     fn drop(&mut self) {
         if let (Some(session), Some(executor)) = (self.session.upgrade(), self.executor.upgrade()) {
-            let _ = session.detach_executor(&executor, &self.runtime);
+            let _ = session.detach_executor(&executor, &self.primary);
         }
     }
 }
@@ -623,18 +626,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_detached_executors_expire() -> SparkResult<()> {
+        let runtime = RuntimeHandle::current();
         let session = session()?;
-        let first = session.add_executor(completed("a", true))?;
-        let second = session.reattach_executor("a")?;
+        let first = session.add_executor(completed("a", true), &runtime)?;
+        let second = session.reattach_executor("a", &runtime)?;
         drop(first);
-        drop(session.add_executor(completed("b", true))?);
+        drop(session.add_executor(completed("b", true), &runtime)?);
         tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT + Duration::from_secs(1)).await;
         assert!(session.get_executor("a")?.is_some());
         assert!(session.get_executor("b")?.is_none());
 
         drop(second);
         tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
-        drop(session.reattach_executor("a")?);
+        drop(session.reattach_executor("a", &runtime)?);
         tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2 + Duration::from_secs(1)).await;
         assert!(session.get_executor("a")?.is_some());
         tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
@@ -644,14 +648,53 @@ mod tests {
 
     #[tokio::test]
     async fn detach_only_removes_the_matching_non_reattachable_executor() -> SparkResult<()> {
+        let runtime = RuntimeHandle::current();
         let session = session()?;
         let original = completed("a", false);
-        let previous = session.add_executor(Arc::clone(&original))?;
-        let current = session.add_executor(completed("a", false))?;
+        let previous = session.add_executor(Arc::clone(&original), &runtime)?;
+        let current = session.add_executor(completed("a", false), &runtime)?;
         drop(previous);
         assert!(session.get_executor("a")?.is_some());
         drop(current);
         assert!(session.get_executor("a")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn detached_executors_expire_while_compute_is_blocked() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let primary = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let compute = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()?;
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+        let session = session()?;
+
+        let attachment = {
+            let session = Arc::clone(&session);
+            let runtime = runtime.clone();
+            compute.block_on(async move { session.add_executor(completed("a", true), &runtime) })?
+        };
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = compute.spawn(async move {
+            let _ = started.send(());
+            blocked.recv_timeout(Duration::from_secs(10))
+        });
+        primary.block_on(ready)?;
+
+        let expired = primary.block_on(async {
+            drop(attachment);
+            tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT + Duration::from_secs(1)).await;
+            session.get_executor("a").map(|executor| executor.is_none())
+        })?;
+        release.send(())?;
+        primary.block_on(busy)??;
+        assert!(expired);
         Ok(())
     }
 }
