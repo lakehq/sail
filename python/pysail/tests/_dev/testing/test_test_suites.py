@@ -152,6 +152,79 @@ def test_explicit_suite_is_preserved(suite_tests):
     result.assert_outcomes(passed=1, deselected=4)
 
 
+def test_explicit_suite_preserves_inferred_integration_marker(suite_tests):
+    catalog = suite_tests.path / "catalog" / "glue"
+    catalog.mkdir(parents=True)
+    (catalog / "test_catalog.py").write_text(
+        """
+import pytest
+
+@pytest.mark.suite(name="slow")
+def test_slow_catalog(): pass
+"""
+    )
+    non_integration = suite_tests.runpytest("-m", "suite(name='slow') and not integration")
+    non_integration.assert_outcomes(deselected=5)
+    assert non_integration.ret == pytest.ExitCode.NO_TESTS_COLLECTED
+
+    integration = suite_tests.runpytest("-m", "suite(name='slow') and integration")
+    integration.assert_outcomes(passed=1, deselected=4)
+
+
+def test_bdd_slow_tag_overrides_inferred_suite(suite_tests):
+    suite_tests.makeconftest(
+        """
+        from pysail.tests._dev.spark.conftest import pytest_bdd_apply_tag
+
+        pytest_plugins = ["pysail.testing.suites", "pysail.testing.spark.markers"]
+        """
+    )
+    func_dir = suite_tests.path / "spark" / "function"
+    func_dir.mkdir(parents=True)
+    suite_tests.makefile(
+        ".feature",
+        slow="""
+        Feature: Slow BDD tag
+          @function(nullability) @slow
+          Scenario: Slow function scenario
+            Then it passes
+
+          @function(nullability)
+          Scenario: Fast function scenario
+            Then it passes
+        """,
+    ).rename(func_dir / "slow.feature")
+    suite_tests.makepyfile(
+        test_slow_features="""
+        from pytest_bdd import scenarios, then
+
+        scenarios("slow.feature")
+
+        @then("it passes")
+        def it_passes():
+            pass
+        """
+    ).rename(func_dir / "test_slow_features.py")
+    slow_result = suite_tests.runpytest(
+        "-p",
+        "pytest_bdd.plugin",
+        "--strict-markers",
+        "-m",
+        "suite(name='slow')",
+        "spark/function/test_slow_features.py",
+    )
+    slow_result.assert_outcomes(passed=1, deselected=1)
+    func_result = suite_tests.runpytest(
+        "-p",
+        "pytest_bdd.plugin",
+        "--strict-markers",
+        "-m",
+        "suite(name='function-nullability')",
+        "spark/function/test_slow_features.py",
+    )
+    func_result.assert_outcomes(passed=1, deselected=1)
+
+
 @pytest.mark.parametrize(
     "source",
     [

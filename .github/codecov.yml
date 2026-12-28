@@ -14,6 +14,8 @@ ignore:
 flags:
   rust-unit-tests:
     carryforward: true
+  rust-ignored-unit-tests:
+    carryforward: true
   python-partial-tests:
     carryforward: false
   python-tests:

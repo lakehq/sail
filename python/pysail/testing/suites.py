@@ -169,11 +169,15 @@ def validate_suite_name(name: str) -> None:
         raise pytest.UsageError(msg)
 
 
-def infer_suite(item: pytest.Item, path: Path) -> str:
+def ensure_integration_marker(item: pytest.Item, path: Path) -> None:
     if item.get_closest_marker("integration") is None and any(
         path.is_relative_to(prefix) for prefix in INTEGRATION_PATHS
     ):
         item.add_marker(pytest.mark.integration)
+
+
+def infer_suite(item: pytest.Item, path: Path) -> str:
+    ensure_integration_marker(item, path)
     if item.get_closest_marker("integration") is not None:
         return "integration-" + (marker_group(item, "integration") or path_group(path, INTEGRATION_GROUPS, "other"))
     if item.get_closest_marker("function") is not None:
@@ -186,6 +190,8 @@ def infer_suite(item: pytest.Item, path: Path) -> str:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
     # The pre-yield phase runs before the pytest -m and -k selection hooks.
     for item in items:
+        path = relative_test_path(item.path.resolve())
+        ensure_integration_marker(item, path)
         names = set()
         for marker in item.iter_markers("suite"):
             name = marker.kwargs.get("name")
@@ -195,7 +201,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             msg = f"{item.nodeid}: conflicting suite markers: {', '.join(sorted(names))}"
             raise pytest.UsageError(msg)
         if not names:
-            name = infer_suite(item, relative_test_path(item.path.resolve()))
+            name = infer_suite(item, path)
             validate_suite_name(name)
             item.add_marker(pytest.mark.suite(name=name))
 

@@ -48,36 +48,41 @@ def replace_with_query_over_itself(spark, kind, view):
         spark.table(view).selectExpr("id + 1 AS id").createOrReplaceTempView(view)
 
 
-@pytest.mark.suite(name="slow")
+@pytest.mark.parametrize("count", [5, pytest.param(150, marks=pytest.mark.suite(name="slow"))])
 @pytest.mark.parametrize("kind", ["sv", "dv"])
-def test_view_replaced_many_times_by_a_query_over_itself(spark, names, kind):
+def test_view_replaced_many_times_by_a_query_over_itself(spark, names, kind, count):
     view = names()
     spark.sql(f"CREATE TEMPORARY VIEW {view} AS SELECT 0L AS id")
-    for _ in range(150):
+    for _ in range(count):
         replace_with_query_over_itself(spark, kind, view)
-    assert rows(spark, f"SELECT * FROM {view}") == [(150,)]
+    assert rows(spark, f"SELECT * FROM {view}") == [(count,)]
 
 
-@pytest.mark.suite(name="slow")
+@pytest.mark.parametrize(
+    ("count", "step"),
+    [(6, 2), pytest.param(150, 50, marks=pytest.mark.suite(name="slow"))],
+)
 @pytest.mark.parametrize("fmt", LAKE_FORMATS)
 @pytest.mark.parametrize("kind", ["sv", "dv"])
-def test_view_replaced_many_times_by_a_query_over_itself_reads_the_current_rows(spark, tables, names, kind, fmt):
+def test_view_replaced_many_times_by_a_query_over_itself_reads_the_current_rows(
+    spark, tables, names, kind, fmt, count, step
+):
     table = tables(fmt)
     values = [0]
     table.insert("(0)")
     view = names()
     spark.sql(f"CREATE TEMPORARY VIEW {view} AS SELECT * FROM {table.name}")
-    for i in range(1, 151):
+    for i in range(1, count + 1):
         replace_with_query_over_itself(spark, kind, view)
-        if i % 50 == 0:
+        if i % step == 0:
             # Each definition of the view reads the rows committed after it was replaced.
             values.append(1000 * i)
             table.insert(f"({values[-1]})")
             assert rows(spark, f"SELECT * FROM {view}") == [(x + i,) for x in values]
 
 
-@pytest.mark.suite(name="slow")
-def test_views_that_read_each_other(spark, names):
+@pytest.mark.parametrize("count", [6, pytest.param(150, marks=pytest.mark.suite(name="slow"))])
+def test_views_that_read_each_other(spark, names, count):
     a, b = names("a"), names("b")
     spark.sql(f"CREATE TEMPORARY VIEW {b} AS SELECT 1 AS id")
     spark.sql(f"CREATE TEMPORARY VIEW {a} AS SELECT id + 10 AS id FROM {b}")
@@ -86,7 +91,7 @@ def test_views_that_read_each_other(spark, names):
     assert rows(spark, f"SELECT * FROM {a}") == [(11,)]
     # Each view is replaced in turn by a query over the other one.
     values = {a: 11, b: 111}
-    for i in range(150):
+    for i in range(count):
         view, other = (a, b) if i % 2 == 0 else (b, a)
         spark.sql(f"CREATE OR REPLACE TEMPORARY VIEW {view} AS SELECT id + 1 AS id FROM {other}")
         values[view] = values[other] + 1
