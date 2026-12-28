@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use sail_common::actor::ActorTimer;
 use tokio::time::Instant;
 
 use crate::id::WorkerId;
@@ -28,6 +29,8 @@ pub enum WorkerState {
         port: u16,
         updated_at: Instant,
         heartbeat_at: Instant,
+        idle_timer: ActorTimer,
+        heartbeat_timer: ActorTimer,
         /// The gRPC client to communicate with the worker if the connection is established.
         client: Option<WorkerClientSet>,
     },

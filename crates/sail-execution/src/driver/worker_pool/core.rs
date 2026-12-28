@@ -134,6 +134,8 @@ impl WorkerPool {
                     port,
                     updated_at: Instant::now(),
                     heartbeat_at: Instant::now(),
+                    idle_timer: Default::default(),
+                    heartbeat_timer: Default::default(),
                     client: None,
                 };
                 Self::schedule_lost_worker_probe(ctx, worker_id, worker, &self.options);
@@ -577,16 +579,24 @@ impl WorkerPool {
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
     ) {
-        let WorkerState::Running { updated_at, .. } = &worker.state else {
+        let WorkerState::Running {
+            updated_at,
+            idle_timer,
+            ..
+        } = &mut worker.state
+        else {
             warn!("worker {worker_id} is not running");
             return;
         };
-        ctx.send_with_delay(
+        idle_timer.reset(
+            ctx,
             DriverMessage::ProbeIdleWorker {
                 worker_id,
                 instant: *updated_at,
             },
-            options.worker_max_idle_time,
+            options
+                .worker_max_idle_time
+                .saturating_sub(updated_at.elapsed()),
         );
     }
 
@@ -596,11 +606,17 @@ impl WorkerPool {
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
     ) {
-        let WorkerState::Running { heartbeat_at, .. } = &worker.state else {
+        let WorkerState::Running {
+            heartbeat_at,
+            heartbeat_timer,
+            ..
+        } = &mut worker.state
+        else {
             warn!("worker {worker_id} is not running");
             return;
         };
-        ctx.send_with_delay(
+        heartbeat_timer.reset(
+            ctx,
             DriverMessage::ProbeLostWorker {
                 worker_id,
                 instant: *heartbeat_at,
