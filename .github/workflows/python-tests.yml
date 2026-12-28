@@ -42,6 +42,7 @@ jobs:
       PYSAIL_TEST_SPARK_VERSIONS: ${{ inputs.spark_versions }}
       PYSAIL_TEST_SUITE_CHOICES: ${{ inputs.suite_choices }}
       # Coverage environment variables
+      COVERAGE_SUFFIX: ${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
       LLVM_PROFILE_FILE: ${{ github.workspace }}/target/sail-python-${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}-%p-%m.profraw
     steps:
@@ -163,15 +164,15 @@ jobs:
           grcov target --binary-path "$BINARY_PATH" -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-python-${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}.info
+            -o "coverage-python-${COVERAGE_SUFFIX}.info"
 
       - name: Upload Python coverage to Codecov
         if: ${{ github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-python-${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}.info
+          files: coverage-python-${{ env.COVERAGE_SUFFIX }}.info
           flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
-          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}
+          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ env.COVERAGE_SUFFIX }}
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS

@@ -58,10 +58,20 @@ runs:
 
     - name: Configure cache
       id: config
-      # In the script below, the outer heredoc is interpreted by the shell,
-      # while the inner heredoc is interpreted by the `GITHUB_OUTPUT` file.
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+        LABEL: ${{ steps.versions.outputs.rust_release }}-${{ runner.os }}-${{ runner.arch }}
+        HASH: ${{ hashFiles('**/Cargo.toml', 'Cargo.lock') }}
+        SHA: ${{ github.sha }}
+        BASELINE_SHA: ${{ steps.baseline.outputs.sha }}
+        SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       run: |
-        cat <<EOF >> "$GITHUB_OUTPUT"
+        prefix="${CACHE_KEY}-${LABEL}"
+        hash_prefix="${prefix}-${HASH}"
+        {
+          echo "save=${SAVE_CACHE}"
+          echo "key=${hash_prefix}-${SHA}"
+          cat <<'EOF'
         path<<TEXT
         ~/.cargo/bin/
         ~/.cargo/registry/index/
@@ -74,19 +84,25 @@ runs:
         tmp/mtime.jsonl
         TEXT
         EOF
-        echo "label=${{ steps.versions.outputs.rust_release }}-${{ runner.os }}-${{ runner.arch }}" >> "$GITHUB_OUTPUT"
-        echo "hash=${{ hashFiles('**/Cargo.toml', 'Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "restore_keys<<TEXT"
+          if [[ -n "$BASELINE_SHA" && "$BASELINE_SHA" != "$SHA" && ! "$BASELINE_SHA" =~ ^0+$ ]]; then
+            echo "${hash_prefix}-${BASELINE_SHA}"
+          fi
+          echo "${hash_prefix}-"
+          if [[ "$SAVE_CACHE" != "true" ]]; then
+            echo "${prefix}-"
+          fi
+          echo "TEXT"
+        } >> "$GITHUB_OUTPUT"
       shell: bash
 
     - uses: actions/cache@v6
       id: cache
-      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      if: ${{ steps.config.outputs.save == 'true' }}
       with:
         path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ github.sha }}
-        restore-keys: |
-          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.baseline.outputs.sha }}
-          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-
+        key: ${{ steps.config.outputs.key }}
+        restore-keys: ${{ steps.config.outputs.restore_keys }}
 
     # We save the cache only for push events on `main`, so that more cache space can be reserved
     # for the default branch and cache eviction is less likely to happen.
@@ -94,14 +110,11 @@ runs:
     # The cache is still useful if the dependencies do not differ too much between the default
     # branch and the feature branch.
     - uses: actions/cache/restore@v6
-      if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      if: ${{ steps.config.outputs.save != 'true' }}
       with:
         path: ${{ steps.config.outputs.path }}
-        key: ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ github.sha }}
-        restore-keys: |
-          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-${{ steps.baseline.outputs.sha }}
-          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-${{ steps.config.outputs.hash }}-
-          ${{ inputs.cache-key }}-${{ steps.config.outputs.label }}-
+        key: ${{ steps.config.outputs.key }}
+        restore-keys: ${{ steps.config.outputs.restore_keys }}
 
     # Fetch unpacks registry crates so their original timestamps can be saved or
     # restored before Cargo checks the cached build artifacts for freshness.
@@ -124,7 +137,7 @@ runs:
     # unchanged files keep their cached timestamps while modified files record
     # their new checkout timestamps for the upcoming build.
     - name: Save mtime
-      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+      if: ${{ steps.config.outputs.save == 'true' && steps.cache.outputs.cache-hit != 'true' }}
       run: |
         mkdir -p tmp
         .github/workflows/mtime/save_mtime.py > tmp/mtime.jsonl

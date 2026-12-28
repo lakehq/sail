@@ -235,7 +235,7 @@ function parsePullRequestRules(body) {
   return { rules, error: null };
 }
 
-function resolvePullRequestOverrides(suites, rules) {
+function applySuiteRules(suites, rules) {
   const overrides = {};
   for (const { name } of suites) {
     for (const { pattern, enabled } of rules) {
@@ -282,31 +282,17 @@ function parseDispatchRules(input) {
   return rules;
 }
 
-function resolveSuiteChoices(
-  suites,
-  event,
-  overrides = {},
-  { rules = [] } = {},
-) {
+function resolveSuiteChoices(suites, event, overrides = {}) {
   if (
     !["pull_request", "push", "schedule", "workflow_dispatch"].includes(event)
   ) {
     throw new Error(`Unsupported Python test event: ${event}`);
   }
-  if (event === "workflow_dispatch") {
-    const unmatched = findUnmatchedPatterns(suites, rules);
-    if (unmatched.length > 0) {
-      throw new Error(
-        `Python test suite ${unmatched.length === 1 ? "pattern" : "patterns"} did not match any discovered suites: ${unmatched.join(", ")}.`,
-      );
-    }
-    const selected = resolvePullRequestOverrides(suites, rules);
-    return suites
-      .filter(({ name }) => selected[name] === true)
-      .map(({ name }) => name);
-  }
   return suites
     .filter(({ name }) => {
+      if (event === "workflow_dispatch") {
+        return Object.hasOwn(overrides, name) && overrides[name] === true;
+      }
       if (event === "pull_request" && Object.hasOwn(overrides, name)) {
         return overrides[name];
       }
@@ -505,32 +491,40 @@ async function preparePythonTestSuites({
     readPullRequestRules({ github, context }),
   ]);
   const pullRequestOverrides =
-    context.eventName === "pull_request"
-      ? resolvePullRequestOverrides(suites, rules)
-      : {};
+    context.eventName === "pull_request" ? applySuiteRules(suites, rules) : {};
   const unmatchedPatterns =
     context.eventName === "pull_request"
       ? findUnmatchedPatterns(suites, rules)
       : [];
-  const dispatchRules =
-    context.eventName === "workflow_dispatch"
-      ? parseDispatchRules(suiteInput)
-      : [];
+  let dispatchOverrides = {};
+  if (context.eventName === "workflow_dispatch") {
+    const dispatchRules = parseDispatchRules(suiteInput);
+    const unmatchedDispatchPatterns = findUnmatchedPatterns(
+      suites,
+      dispatchRules,
+    );
+    if (unmatchedDispatchPatterns.length > 0) {
+      throw new Error(
+        `Python test suite ${unmatchedDispatchPatterns.length === 1 ? "pattern" : "patterns"} did not match any discovered suites: ${unmatchedDispatchPatterns.join(", ")}.`,
+      );
+    }
+    dispatchOverrides = applySuiteRules(suites, dispatchRules);
+  }
   const choices = resolveSuiteChoices(
     suites,
     context.eventName,
-    {
-      ...commentOverrides,
-      ...pullRequestOverrides,
-    },
-    { rules: dispatchRules },
+    context.eventName === "workflow_dispatch"
+      ? dispatchOverrides
+      : {
+          ...commentOverrides,
+          ...pullRequestOverrides,
+        },
   );
-  const partial =
-    context.eventName !== "schedule" &&
-    !(
-      context.eventName === "workflow_dispatch" &&
-      choices.length === suites.length
-    );
+  const isFullRun =
+    context.eventName === "schedule" ||
+    (context.eventName === "workflow_dispatch" &&
+      choices.length === suites.length);
+  const partial = !isFullRun;
   writeSuiteReport({
     context,
     suites,
@@ -548,7 +542,7 @@ module.exports = {
   matchSuitePattern,
   parsePullRequestRules,
   parseDispatchRules,
-  resolvePullRequestOverrides,
+  applySuiteRules,
   findUnmatchedPatterns,
   resolveSuiteChoices,
   validateInventory,
