@@ -40,8 +40,9 @@ For example, the following section runs only `udf` and `integration-*` suites ex
 
 Backticks around suite patterns are optional.
 Rules from the pull request description override the choices in the **Python Test Selection** comment, and overridden suites are marked with a lock emoji (`:lock:`) in the comment.
-To change a locked suite, update or remove the rule in the pull request description before editing the comment, then **re-run all jobs** or push another commit.
-The comment shows the number of rules discovered in the pull request description, or reports any parsing error and ignores the pull request description rules for that build.
+Removing a rule from the pull request description unlocks the affected suites without resetting their checkboxes in the comment.
+To change a locked suite, update the rule in the pull request description, or remove the rule and edit the comment, then **re-run all jobs** or push another commit.
+The comment shows the number of rules discovered in the pull request description, warns if any pattern matches no discovered test suites, or reports any parsing error and ignores the pull request description rules for that build.
 
 ### Sticky Comment
 

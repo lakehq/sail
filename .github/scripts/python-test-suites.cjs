@@ -12,7 +12,7 @@ const PR_CHECKLIST_ITEM =
   /^ {0,3}[-*+][ \t]+\[([ xX])\][ \t]+(?:`([^`]+)`|([^\s`]+))[ \t]*$/;
 
 function formatInlineCode(text) {
-  const clean = text.replace(/[\r\n\t]+/g, " ");
+  const clean = text.replace(/[\r\n\t\u2028\u2029]+/g, " ");
   const snippet = clean.length > 80 ? `${clean.slice(0, 77)}...` : clean;
   const longestRun = Math.max(
     0,
@@ -59,18 +59,74 @@ function matchSuitePattern(pattern, name) {
   return pi === pattern.length;
 }
 
-function stripHtmlComments(line, inComment) {
-  let rest = line;
-  if (inComment) {
-    const end = rest.indexOf("-->");
-    if (end === -1) return { text: "", inComment: true };
-    rest = rest.slice(end + 3);
+function findClosingBackticks(line, from, count) {
+  let i = from;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let end = i;
+    while (end < line.length && line[end] === "`") {
+      end += 1;
+    }
+    if (end - i === count) {
+      return end;
+    }
+    i = end;
   }
-  rest = rest.replace(/<!--.*?-->/g, "");
-  const start = rest.indexOf("<!--");
-  return start === -1
-    ? { text: rest, inComment: false }
-    : { text: rest.slice(0, start), inComment: true };
+  return -1;
+}
+
+function stripHtmlComments(line, inComment) {
+  let result = "";
+  let i = 0;
+  let active = inComment;
+
+  while (i < line.length) {
+    if (active) {
+      const end = line.indexOf("-->", i);
+      if (end === -1) {
+        return { text: result, inComment: true };
+      }
+      i = end + 3;
+      active = false;
+      continue;
+    }
+
+    if (line[i] === "\\" && i + 1 < line.length) {
+      result += line.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+
+    if (line[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") {
+        tickEnd += 1;
+      }
+      const closeEnd = findClosingBackticks(line, tickEnd, tickEnd - i);
+      if (closeEnd !== -1) {
+        result += line.slice(i, closeEnd);
+        i = closeEnd;
+        continue;
+      }
+      result += line.slice(i, tickEnd);
+      i = tickEnd;
+      continue;
+    }
+
+    if (line.startsWith("<!--", i)) {
+      active = true;
+      i += 4;
+      continue;
+    }
+
+    result += line[i];
+    i += 1;
+  }
+
+  return { text: result, inComment: active };
 }
 
 function matchHeading(line) {
@@ -191,6 +247,19 @@ function resolvePullRequestOverrides(suites, rules) {
   return overrides;
 }
 
+function findUnmatchedPatterns(suites, rules) {
+  const unmatched = [];
+  const seen = new Set();
+  for (const { pattern } of rules) {
+    if (seen.has(pattern)) continue;
+    seen.add(pattern);
+    if (!suites.some(({ name }) => matchSuitePattern(pattern, name))) {
+      unmatched.push(pattern);
+    }
+  }
+  return unmatched;
+}
+
 function resolveSuiteChoices(suites, event, overrides = {}) {
   if (!["pull_request", "push", "schedule"].includes(event)) {
     throw new Error(`Unsupported Python test event: ${event}`);
@@ -210,9 +279,12 @@ function resolveSuiteChoices(suites, event, overrides = {}) {
 
 function parseSuiteChoices(body) {
   const choices = {};
-  const checkboxes = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(?:\s|$)/gm;
-  for (const [, checked, name] of body.matchAll(checkboxes)) {
-    choices[name] = checked.toLowerCase() === "x";
+  const checkbox = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(?:\s|$)/;
+  for (const line of body.split(/\r?\n/)) {
+    const match = line.match(checkbox);
+    if (match) {
+      choices[match[2]] = match[1].toLowerCase() === "x";
+    }
   }
   return choices;
 }
@@ -274,6 +346,7 @@ function writeSuiteReport({
   choices,
   lockedSuites = [],
   ruleCount = 0,
+  unmatchedPatterns = [],
   error = null,
   reportPath,
 }) {
@@ -286,7 +359,7 @@ function writeSuiteReport({
       repository: { full_name: `${context.repo.owner}/${context.repo.repo}` },
     },
     choices,
-    { lockedSuites, ruleCount, error },
+    { lockedSuites, ruleCount, unmatchedPatterns, error },
   );
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.writeFileSync(reportPath, report);
@@ -296,7 +369,12 @@ function renderSuiteChecklist(
   suites,
   run,
   selectedSuites,
-  { lockedSuites = [], ruleCount = 0, error = null } = {},
+  {
+    lockedSuites = [],
+    ruleCount = 0,
+    unmatchedPatterns = [],
+    error = null,
+  } = {},
 ) {
   const enabled = new Set(selectedSuites);
   const locked = new Set(lockedSuites);
@@ -312,7 +390,7 @@ function renderSuiteChecklist(
     ? null
     : ruleCount === 0
       ? "No test selection rules were discovered in the pull request description."
-      : `${ruleCount} test selection ${ruleCount === 1 ? "rule was" : "rules were"} discovered in the pull request description.`;
+      : `There ${ruleCount === 1 ? "was" : "were"} ${ruleCount} test selection ${ruleCount === 1 ? "rule" : "rules"} discovered in the pull request description.`;
   return [
     CHECKLIST_MARKER,
     "",
@@ -336,7 +414,8 @@ function renderSuiteChecklist(
     "",
     [
       ":lock: Suites marked with a lock are overridden by rules in the pull request description.",
-      "Update the pull request description before editing this comment to change those suites.",
+      "Removing a rule unlocks the affected suites without resetting their checkboxes.",
+      "Update the pull request description, or remove the rule and edit this comment, to change those suites.",
     ].join(" "),
     "",
     ...lines,
@@ -350,6 +429,12 @@ function renderSuiteChecklist(
             error,
             "Pull request description rules were ignored for this build.",
           ].join(" "),
+        ]
+      : []),
+    ...(!error && unmatchedPatterns.length > 0
+      ? [
+          "",
+          `:warning: The following test selection ${unmatchedPatterns.length === 1 ? "pattern" : "patterns"} in the pull request description did not match any discovered test suites: ${unmatchedPatterns.map(formatInlineCode).join(", ")}.`,
         ]
       : []),
     "",
@@ -381,6 +466,10 @@ async function preparePythonTestSuites({
     context.eventName === "pull_request"
       ? resolvePullRequestOverrides(suites, rules)
       : {};
+  const unmatchedPatterns =
+    context.eventName === "pull_request"
+      ? findUnmatchedPatterns(suites, rules)
+      : [];
   const choices = resolveSuiteChoices(suites, context.eventName, {
     ...commentOverrides,
     ...pullRequestOverrides,
@@ -391,6 +480,7 @@ async function preparePythonTestSuites({
     choices,
     lockedSuites: Object.keys(pullRequestOverrides),
     ruleCount: rules.length,
+    unmatchedPatterns,
     error,
     reportPath,
   });
@@ -401,6 +491,7 @@ module.exports = {
   matchSuitePattern,
   parsePullRequestRules,
   resolvePullRequestOverrides,
+  findUnmatchedPatterns,
   resolveSuiteChoices,
   validateInventory,
   parseSuiteChoices,
