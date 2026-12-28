@@ -801,6 +801,78 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn parquet_planning_caches_only_the_footer_and_scan_prunes_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use sail_common_datafusion::extension::SessionExtensionAccessor;
+        use sail_data_source::formats::parquet::ParquetDataSource;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("indexed.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..100)) as datafusion::arrow::array::ArrayRef,
+        )])?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .extension::<DataSourceRegistry>()?
+            .register_data_source(Arc::new(ParquetDataSource::default()))?;
+        let sql = format!("SELECT id FROM parquet.`{}` WHERE id >= 95", path.display());
+        let plan = plan_with_shared_ctes(&session, &sql).await?;
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let entries = cache.list_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = entries.values().next().ok_or("missing footer")?;
+        assert_eq!(
+            entry
+                .value
+                .file_metadata
+                .extra_info()
+                .get("page_index")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        let result = datafusion::arrow::compute::concat_batches(&plan.schema(), &batches)?;
+        assert_eq!(
+            result.column(0).as_ref(),
+            &Int64Array::from_iter_values(95..100)
+        );
+
+        fn pruned(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            if let Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) = plan
+                .metrics()
+                .and_then(|m| m.sum_by_name("page_index_rows_pruned"))
+            {
+                return pruning_metrics.pruned();
+            }
+            plan.children().into_iter().map(pruned).sum()
+        }
+        assert_eq!(pruned(&plan), 90);
+        Ok(())
+    }
+
     /// Plans a query whose CTE definitions are shared, as the session does.
     async fn plan_with_shared_ctes(
         session: &SessionContext,
