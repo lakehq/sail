@@ -376,6 +376,7 @@ def test_optimize_zorder_history_quotes_only_dotted_segments(spark, tmp_path):
     assert spark.table(table).collect() == before
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.parametrize(
     ("x_type", "prefix"),
     [

@@ -31,7 +31,7 @@ def names(spark):
         spark.sql(f"DROP VIEW IF EXISTS {name}")
 
 
-@pytest.mark.parametrize("depth", [101, 300])
+@pytest.mark.parametrize("depth", [101, pytest.param(300, marks=pytest.mark.suite(name="slow"))])
 def test_chain_of_views(spark, names, depth):
     views = [names()]
     spark.sql(f"CREATE TEMPORARY VIEW {views[0]} AS SELECT 0L AS id")
@@ -48,6 +48,7 @@ def replace_with_query_over_itself(spark, kind, view):
         spark.table(view).selectExpr("id + 1 AS id").createOrReplaceTempView(view)
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.parametrize("kind", ["sv", "dv"])
 def test_view_replaced_many_times_by_a_query_over_itself(spark, names, kind):
     view = names()
@@ -57,6 +58,7 @@ def test_view_replaced_many_times_by_a_query_over_itself(spark, names, kind):
     assert rows(spark, f"SELECT * FROM {view}") == [(150,)]
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.parametrize("fmt", LAKE_FORMATS)
 @pytest.mark.parametrize("kind", ["sv", "dv"])
 def test_view_replaced_many_times_by_a_query_over_itself_reads_the_current_rows(spark, tables, names, kind, fmt):
@@ -74,6 +76,7 @@ def test_view_replaced_many_times_by_a_query_over_itself_reads_the_current_rows(
             assert rows(spark, f"SELECT * FROM {view}") == [(x + i,) for x in values]
 
 
+@pytest.mark.suite(name="slow")
 def test_views_that_read_each_other(spark, names):
     a, b = names("a"), names("b")
     spark.sql(f"CREATE TEMPORARY VIEW {b} AS SELECT 1 AS id")

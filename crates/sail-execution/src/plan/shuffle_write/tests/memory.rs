@@ -288,6 +288,7 @@ async fn shuffle_memory_of_few_rows_per_channel_does_not_grow_with_the_batch_siz
 /// A consumer that falls behind holds on to what was written, which for many channels is
 /// many small batches.
 #[tokio::test]
+#[ignore = "slow test"]
 async fn shuffle_output_of_few_rows_per_channel_holds_little_memory() -> Result<()> {
     let mut failures = vec![];
     for scheme in ["hash", "range", "round_robin_batch", "round_robin_row"] {
