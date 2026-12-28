@@ -9,7 +9,7 @@ const ATX_HEADING = /^ {0,3}#{1,6}(?:[ \t]+(.*)|[ \t]*)$/;
 const THEMATIC_BREAK =
   /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const PR_CHECKLIST_ITEM =
-  /^ {0,3}[-*+][ \t]+\[([ xX])\][ \t]+(?:`([^`]+)`|([^\s`]+))(?:[ \t]+\(\d+[ \t]+tests?\))?(?:[ \t]+(?::lock:|🔒))?[ \t]*$/;
+  /^ {0,3}[-*+][ \t]+\[([ xX])\][ \t]+(?:`([^`]+)`|([^\s`]+))[ \t]*$/;
 
 function formatInlineCode(text) {
   const clean = text.replace(/[\r\n\t]+/g, " ");
