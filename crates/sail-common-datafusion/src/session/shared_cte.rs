@@ -6,21 +6,20 @@ use crate::extension::SessionExtension;
 #[derive(Debug)]
 pub struct SharedCteConfig {
     enabled: bool,
-    spills_kept_rows: bool,
+    cluster_mode: bool,
 }
 
 impl SharedCteConfig {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            spills_kept_rows: true,
+            cluster_mode: false,
         }
     }
 
-    /// Sets whether the rows that a shared CTE keeps for its references can be written
-    /// to temporary files. They cannot in cluster mode, where the task streams keep them.
-    pub fn with_spills_kept_rows(mut self, spills_kept_rows: bool) -> Self {
-        self.spills_kept_rows = spills_kept_rows;
+    /// In cluster mode, worker task streams retain the rows for CTE references.
+    pub fn with_cluster_mode(mut self, cluster_mode: bool) -> Self {
+        self.cluster_mode = cluster_mode;
         self
     }
 
@@ -28,8 +27,8 @@ impl SharedCteConfig {
         self.enabled
     }
 
-    pub fn spills_kept_rows(&self) -> bool {
-        self.spills_kept_rows
+    pub fn cluster_mode(&self) -> bool {
+        self.cluster_mode
     }
 }
 

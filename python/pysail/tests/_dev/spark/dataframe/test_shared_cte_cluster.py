@@ -4,6 +4,8 @@ import os
 import random
 from collections import defaultdict
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyspark.errors import PySparkException
 
@@ -200,24 +202,35 @@ def test_shared_cte_error_reaches_the_query(spark):
     assert spark.sql("SELECT 1").collect() == [(1,)]
 
 
-def test_memory_limit_shares_only_the_ctes_that_must_be_evaluated_once():
-    """The task streams keep the rows of a shared CTE in memory outside the memory pool."""
+@pytest.mark.parametrize("pool", ["fair", "greedy", "unbounded"])
+def test_server_memory_pool_preserves_shared_ctes(tmp_path, pool):
     envs = {
         "SAIL_MODE": "local-cluster",
-        "SAIL_RUNTIME__MEMORY_POOL__TYPE": "greedy",
-        "SAIL_RUNTIME__MEMORY_POOL__GREEDY__MAX_SIZE": str(1024 * 1024 * 1024),
+        "SAIL_RUNTIME__MEMORY_POOL__TYPE": pool,
+        "SAIL_EXECUTION__DEFAULT_PARALLELISM": "2",
     }
+    if pool != "unbounded":
+        envs[f"SAIL_RUNTIME__MEMORY_POOL__{pool.upper()}__MAX_SIZE"] = str(128 << 20)
+    path = tmp_path / "part-0.parquet"
+    pq.write_table(pa.table({"id": range(1000), "v": range(1000)}), path)
     with spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
         spark = sessions.create()
-        query = "WITH c AS ({}) SELECT count(*), count_if(a.n = b.n) FROM c a JOIN c b ON a.k = b.k"
-        for body, shared in [
-            ("SELECT id % 7 AS k, count(*) AS n FROM range(1000) GROUP BY 1", False),
-            ("SELECT id AS k, rand() AS n FROM range(0, 7, 1, 2)", True),
-        ]:
-            sql = query.format(body)
-            assert spark.sql(sql).collect() == [(7, 7)]
-            plan = spark.sql(f"EXPLAIN {sql}").collect()[0][0]
-            assert ("SharedCteExec" in plan) == shared, plan
+        spark.read.parquet(str(path)).createOrReplaceTempView("cte_input")
+        query = """
+            WITH c AS (SELECT id, sum(v) AS n FROM cte_input GROUP BY id)
+            SELECT a.id, b.n FROM c a JOIN c b ON a.id = b.id
+        """
+        plan = spark.sql(f"EXPLAIN {query}").collect()[0][0]
+        assert "SharedCteExec" in plan, plan
+        assert plan.count("DataSourceExec:") == 1, plan
+        assert sorted(spark.sql(query).collect()) == [(i, i) for i in range(1000)]
+
+        volatile = """
+            WITH c AS (SELECT id AS k, rand() AS n FROM range(0, 7, 1, 2))
+            SELECT count(*), count_if(a.n = b.n) FROM c a JOIN c b ON a.k = b.k
+        """
+        assert spark.sql(volatile).collect() == [(7, 7)]
+        assert "SharedCteExec" in spark.sql(f"EXPLAIN {volatile}").collect()[0][0]
 
 
 @pytest.fixture(scope="module")

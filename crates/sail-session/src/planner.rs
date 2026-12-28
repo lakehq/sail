@@ -163,17 +163,15 @@ fn decline_shared_ctes(
     bodies: &[(Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
 ) -> bool {
     let runtime = session.runtime_env();
-    let limited = matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
+    // In cluster mode the workers retain and reread the rows, so the driver's
+    // memory limit governs neither CTE buffering nor nested loop join spilling.
+    let cluster = session
+        .extension::<SharedCteConfig>()
+        .is_ok_and(|config| config.cluster_mode());
+    let limited = !cluster && matches!(runtime.memory_pool.memory_limit(), MemoryLimit::Finite(_));
     let spills = runtime.disk_manager.tmp_files_enabled();
-    // Without temporary files, a shared CTE keeps its rows in memory outside the memory
-    // pool, so with a memory limit only the CTEs that must be evaluated once are shared.
-    // This is also the case in cluster mode, where the task streams keep the rows.
-    let spills_kept_rows = spills
-        && session
-            .extension::<SharedCteConfig>()
-            .map(|x| x.spills_kept_rows())
-            .unwrap_or(true);
-    let retains_within_limit = !limited || spills_kept_rows;
+    // Without temporary files, a local shared CTE keeps its rows outside the pool.
+    let retains_within_limit = !limited || spills;
     // With a memory limit and temporary files, a nested loop join executes its build
     // side again to spill it, and a shared CTE that it reads keeps all its rows and
     // its evaluation for that.
