@@ -218,6 +218,11 @@ impl Actor for DriverActor {
                 self.handle_celeborn_get_lifecycle_manager(result)
             }
             DriverMessage::Shutdown { result } => self.handle_shutdown(ctx, result),
+            #[cfg(test)]
+            DriverMessage::Inspect { callback } => {
+                callback(self, ctx);
+                ActorAction::Continue
+            }
         }
     }
 

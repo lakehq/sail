@@ -492,10 +492,6 @@ impl WorkerPool {
             debug!("clean up job: worker {worker_id} was already inactive");
             return None;
         }
-        // Cleanup is not new work: preserve the activity timestamp so broadcasts do not
-        // postpone existing idle probes. Schedule another probe in case an earlier one
-        // ran while the worker still owned streams that this cleanup releases.
-        Self::schedule_idle_worker_probe(ctx, worker_id, worker, &self.options);
         Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options)
     }
 
@@ -594,9 +590,7 @@ impl WorkerPool {
                 worker_id,
                 instant: *updated_at,
             },
-            options
-                .worker_max_idle_time
-                .saturating_sub(updated_at.elapsed()),
+            options.worker_max_idle_time,
         );
     }
 

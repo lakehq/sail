@@ -724,6 +724,11 @@ impl DriverActor {
                             if stage.is_some() {
                                 self.worker_pool.clean_up_job(ctx, worker_id, job_id, stage);
                             }
+                            if self.task_assigner.is_worker_idle(worker_id) {
+                                // A worker holding local streams may outlive earlier idle probes.
+                                // Start a fresh idle window once its last streams are released.
+                                self.worker_pool.mark_worker_idle(ctx, worker_id);
+                            }
                         }
                     }
                 }
@@ -1458,5 +1463,377 @@ mod tests {
             store.list_count()
         );
         Ok(())
+    }
+
+    struct NoopWorkerManager;
+
+    #[tonic::async_trait]
+    impl crate::worker_manager::WorkerManager for NoopWorkerManager {
+        fn launch_worker(
+            &self,
+            _system: &mut ActorSystem,
+            _id: crate::id::WorkerId,
+            _options: crate::worker_manager::WorkerLaunchOptions,
+        ) -> futures::future::BoxFuture<'static, crate::error::ExecutionResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn stop(&self) -> crate::error::ExecutionResult<()> {
+            Ok(())
+        }
+    }
+
+    struct IdleTimerTestDriver {
+        system: ActorSystem,
+        handle: sail_common::actor::ActorHandle<DriverActor>,
+    }
+
+    impl IdleTimerTestDriver {
+        async fn start(
+            session_id: &str,
+            worker_max_idle_time_secs: u64,
+        ) -> Result<(Self, crate::id::WorkerId), Box<dyn std::error::Error>> {
+            use sail_common::config::{AppConfig, SystemCatalogStore};
+            use sail_common::runtime::RuntimeHandle;
+
+            use crate::driver::job_scheduler::event_reporter;
+            use crate::driver::{DriverComponents, DriverMessage, DriverOptions};
+            use crate::id::{DriverId, WorkerId};
+
+            let mut config = AppConfig::load()?;
+            config.catalog.system.store = SystemCatalogStore::Memory;
+            config.telemetry.disable();
+            config.cluster.worker_initial_count = 1;
+            config.cluster.worker_max_count = 2;
+            config.cluster.worker_task_slots = 4;
+            config.cluster.worker_max_idle_time_secs = worker_max_idle_time_secs;
+            config.cluster.worker_heartbeat_timeout_secs = 3600;
+            config.cluster.worker_launch_timeout_secs = 3600;
+            config.cluster.task_launch_timeout_secs = 3600;
+
+            let reporter = event_reporter(&config)?;
+            let runtime = RuntimeHandle::current();
+            let options = DriverOptions::try_new(
+                &config,
+                runtime,
+                session_id.to_string(),
+                DriverId::from(1),
+                0,
+            )?;
+            let components = DriverComponents {
+                worker_manager: Box::new(NoopWorkerManager),
+                event_reporter: reporter,
+            };
+
+            let mut system = ActorSystem::new();
+            let handle = system.spawn::<DriverActor>((
+                options,
+                components,
+                Arc::new(std::sync::OnceLock::new()),
+            ));
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle
+                .send(DriverMessage::Activate { result: tx })
+                .await
+                .map_err(|e| e.to_string())?;
+            rx.await??;
+
+            let worker_id = WorkerId::from(1);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle
+                .send(DriverMessage::RegisterWorker {
+                    worker_id,
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    result: tx,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            rx.await??;
+
+            Ok((Self { system, handle }, worker_id))
+        }
+
+        async fn inspect<R, F>(&self, f: F) -> Result<R, Box<dyn std::error::Error>>
+        where
+            R: Send + 'static,
+            F: FnOnce(&mut DriverActor, &mut ActorContext<DriverActor>) -> R + Send + 'static,
+        {
+            use crate::driver::DriverMessage;
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.handle
+                .send(DriverMessage::Inspect {
+                    callback: Box::new(move |actor, ctx| {
+                        let _ = tx.send(f(actor, ctx));
+                    }),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(rx.await?)
+        }
+
+        async fn is_worker_running(
+            &self,
+            worker_id: crate::id::WorkerId,
+        ) -> Result<bool, Box<dyn std::error::Error>> {
+            self.inspect(move |actor, _| {
+                actor
+                    .worker_pool
+                    .get_worker_last_update(worker_id)
+                    .is_some()
+            })
+            .await
+        }
+
+        async fn is_worker_idle(
+            &self,
+            worker_id: crate::id::WorkerId,
+        ) -> Result<bool, Box<dyn std::error::Error>> {
+            self.inspect(move |actor, _| actor.task_assigner.is_worker_idle(worker_id))
+                .await
+        }
+
+        async fn assign_local_stream_task(
+            &self,
+            worker_id: crate::id::WorkerId,
+            key: TaskKey,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            use crate::job_graph::TaskPlacement;
+            use crate::task::scheduling::{TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry};
+
+            self.inspect(move |actor, ctx| {
+                let region = TaskRegion {
+                    tasks: vec![(
+                        TaskPlacement::Worker,
+                        TaskSet {
+                            entries: vec![TaskSetEntry {
+                                key,
+                                output: TaskOutputKind::Local,
+                            }],
+                        },
+                    )],
+                };
+                actor.task_assigner.enqueue_tasks(&region)?;
+                let assignments = actor.task_assigner.assign_tasks();
+                assert_eq!(assignments.len(), 1);
+                actor.task_assigner.track_streams(&assignments);
+                // Match `run_task_batch` activity tracking without issuing a network RPC.
+                actor.worker_pool.mark_worker_idle(ctx, worker_id);
+                Ok::<_, crate::error::ExecutionError>(())
+            })
+            .await??;
+            Ok(())
+        }
+
+        async fn unassign_task(&self, key: TaskKey) -> Result<(), Box<dyn std::error::Error>> {
+            self.inspect(move |actor, ctx| {
+                assert!(actor.unassign_task(ctx, &key).is_some());
+            })
+            .await
+        }
+
+        async fn clean_up_job(
+            &self,
+            job_id: crate::id::JobId,
+            stage: Option<usize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            use crate::driver::job_scheduler::JobAction;
+
+            let context = SessionContext::new().task_ctx();
+            self.inspect(move |actor, ctx| {
+                actor.run_job_action(
+                    ctx,
+                    JobAction::CleanUpJob {
+                        job_id,
+                        stage,
+                        context,
+                        abort_cleanups: vec![],
+                    },
+                );
+            })
+            .await
+        }
+
+        async fn advance(&self, duration: Duration) {
+            tokio::time::advance(duration).await;
+            crate::test_utils::yield_tasks().await;
+        }
+
+        async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
+            use crate::driver::DriverMessage;
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = self
+                .handle
+                .send(DriverMessage::Shutdown { result: Some(tx) })
+                .await;
+            let _ = rx.await;
+            self.system.join().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_stream_cleanup_gives_full_idle_window_after_long_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::JobId;
+
+        let (driver, worker_id) =
+            IdleTimerTestDriver::start("idle-after-long-local-stream", 10).await?;
+        let job_id = JobId::from(1);
+        let key = TaskKey {
+            job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        driver
+            .assign_local_stream_task(worker_id, key.clone())
+            .await?;
+        assert!(!driver.is_worker_idle(worker_id).await?);
+
+        // Exceed worker_max_idle_time while the task is running; initial probe must not stop it.
+        driver.advance(Duration::from_secs(12)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // Task finishes while local streams are still tracked; worker is not idle yet.
+        driver.unassign_task(key).await?;
+        assert!(!driver.is_worker_idle(worker_id).await?);
+        driver.advance(Duration::from_secs(1)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // Releasing local streams makes the worker idle and must arm a full 10s grace window.
+        driver.clean_up_job(job_id, None).await?;
+        assert!(driver.is_worker_idle(worker_id).await?);
+
+        driver.advance(Duration::from_millis(1)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        driver
+            .advance(Duration::from_secs(9) - Duration::from_millis(1))
+            .await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // After a full 10s of genuine idleness, the idle probe stops the worker.
+        driver.advance(Duration::from_secs(1)).await;
+        assert!(!driver.is_worker_running(worker_id).await?);
+
+        driver.shutdown().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_clean_up_job_broadcast_does_not_extend_idle_worker_timer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::JobId;
+
+        let (driver, worker_id) =
+            IdleTimerTestDriver::start("unrelated-cleanup-no-extend", 10).await?;
+        assert!(driver.is_worker_running(worker_id).await?);
+        assert!(driver.is_worker_idle(worker_id).await?);
+
+        // Advance 7s into the 10s idle window, then broadcast an unrelated job close.
+        driver.advance(Duration::from_secs(7)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+        driver.clean_up_job(JobId::from(99), None).await?;
+
+        // 2s later (9s total idle): worker is still running.
+        driver.advance(Duration::from_secs(2)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // 1s later (10s total idle, only 3s after the broadcast): worker must stop on schedule.
+        driver.advance(Duration::from_secs(1)).await;
+        assert!(!driver.is_worker_running(worker_id).await?);
+
+        driver.shutdown().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stage_local_stream_cleanup_gives_full_idle_window_after_medium_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::JobId;
+
+        let (driver, worker_id) =
+            IdleTimerTestDriver::start("idle-after-medium-stage-cleanup", 10).await?;
+        let job_id = JobId::from(1);
+        let key = TaskKey {
+            job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        driver
+            .assign_local_stream_task(worker_id, key.clone())
+            .await?;
+        driver.advance(Duration::from_secs(6)).await;
+        driver.unassign_task(key).await?;
+        driver.clean_up_job(job_id, Some(0)).await?;
+        assert!(driver.is_worker_idle(worker_id).await?);
+
+        // 5s later (11s since task launch, 5s since becoming idle): worker must stay running.
+        driver.advance(Duration::from_secs(5)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // 4s later (9s since becoming idle): still running.
+        driver.advance(Duration::from_secs(4)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // 1s later (10s since becoming idle): stopped.
+        driver.advance(Duration::from_secs(1)).await;
+        assert!(!driver.is_worker_running(worker_id).await?);
+
+        driver.shutdown().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_stream_cleanup_waits_until_last_stream_is_released()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::id::JobId;
+
+        let (driver, worker_id) = IdleTimerTestDriver::start("partial-stream-cleanup", 10).await?;
+        let key1 = TaskKey {
+            job_id: JobId::from(1),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+        let key2 = TaskKey {
+            job_id: JobId::from(2),
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
+
+        driver
+            .assign_local_stream_task(worker_id, key1.clone())
+            .await?;
+        driver
+            .assign_local_stream_task(worker_id, key2.clone())
+            .await?;
+        driver.unassign_task(key1).await?;
+        driver.unassign_task(key2).await?;
+
+        driver.advance(Duration::from_secs(12)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // Cleaning up job 1 leaves job 2's stream tracked; worker must remain busy and running.
+        driver.clean_up_job(JobId::from(1), None).await?;
+        assert!(!driver.is_worker_idle(worker_id).await?);
+        driver.advance(Duration::from_secs(12)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        // Cleaning up job 2 releases the last stream and starts the full 10s idle window.
+        driver.clean_up_job(JobId::from(2), None).await?;
+        assert!(driver.is_worker_idle(worker_id).await?);
+        driver.advance(Duration::from_secs(9)).await;
+        assert!(driver.is_worker_running(worker_id).await?);
+
+        driver.advance(Duration::from_secs(1)).await;
+        assert!(!driver.is_worker_running(worker_id).await?);
+
+        driver.shutdown().await
     }
 }
