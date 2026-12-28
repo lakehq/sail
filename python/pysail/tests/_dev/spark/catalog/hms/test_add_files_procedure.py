@@ -594,8 +594,8 @@ def test_hive_source_file_options(spark, jvm_spark, database, option):
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestMigrateTableProcedure.java#L313-L348
-# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSnapshotTableProcedure.java#L433-L469
+# SPDX-SnippetAttributionText: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestMigrateTableProcedure.java#L313-L348
+# SPDX-SnippetAttributionText: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSnapshotTableProcedure.java#L433-L469
 @pytest.mark.parametrize("procedure", ["migrate", "snapshot"])
 @pytest.mark.parametrize("ignore_missing", [False, True])
 def test_import_registered_missing_partition(spark, jvm_spark, database, hms_warehouse_dir, procedure, ignore_missing):

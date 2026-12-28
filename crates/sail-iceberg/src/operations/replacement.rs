@@ -744,7 +744,7 @@ fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/2234c549de60/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/2234c549de60ae6bb9cf6f319dff0f6f94df76e3/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
 fn rest_replacement_changes(
     replacement: &IcebergTableReplacement,
     base: &TableMetadata,

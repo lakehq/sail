@@ -178,9 +178,9 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L23-L79
-# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala#L54-L139
-# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaProtocolVersionSuite.scala#L3134-L3190
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L23-L79
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala#L54-L139
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaProtocolVersionSuite.scala#L3134-L3190
 @pytest.mark.parametrize(
     "command",
     [

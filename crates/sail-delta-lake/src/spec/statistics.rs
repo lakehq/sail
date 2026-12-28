@@ -600,8 +600,6 @@ impl<'s> BaseStatsSelector<'_, 's> {
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/stats/StatisticsCollection.scala#L514-L623
-// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L909
-// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
 pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
     let Some(value) = metadata
         .configuration()
@@ -629,6 +627,9 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 "Empty column in delta.dataSkippingStatsColumns",
             ));
         }
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L909
         // Only struct fields use the case-insensitive resolver. Collection
         // accessors are literal path components, even when backtick quoted.
         let mut after_collection = 0;
@@ -679,6 +680,10 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 }
             };
         }
+        // SPDX-SnippetEnd
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L1273-L1311
         // After case-insensitive resolution, Delta's transformSchema visits
         // only exact struct field paths for both type and duplicate checks.
         if !exact || after_collection == column.len() {
@@ -695,6 +700,7 @@ pub(crate) fn validate_stats_columns(metadata: &Metadata) -> DeltaResult<()> {
                 column.join(".")
             )));
         }
+        // SPDX-SnippetEnd
     }
     // A selected struct includes its children up to each collection boundary.
     visited.sort_unstable();

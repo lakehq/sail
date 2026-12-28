@@ -131,7 +131,7 @@ pub(super) async fn execute(
 
     // SPDX-SnippetBegin
     // SPDX-License-Identifier: Apache-2.0
-    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
     let current_cm_mode = current_snapshot.effective_column_mapping_mode();
     let target_cm_mode = target_snapshot.effective_column_mapping_mode();
     if current_cm_mode != ColumnMappingMode::None && target_cm_mode != current_cm_mode {
@@ -247,7 +247,7 @@ pub(super) async fn execute(
 
     // SPDX-SnippetBegin
     // SPDX-License-Identifier: Apache-2.0
-    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a187/spark/src/main/scala/org/apache/spark/sql/delta/commands/RestoreTableCommand.scala#L217-L225
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/commands/RestoreTableCommand.scala#L217-L225
     let restored_metadata = merge_identity_high_water_marks(
         target_snapshot.metadata(),
         target_cm_mode,
@@ -284,7 +284,7 @@ pub(super) async fn execute(
 
     // SPDX-SnippetBegin
     // SPDX-License-Identifier: Apache-2.0
-    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a187/spark/src/main/scala/org/apache/spark/sql/delta/DomainMetadataUtils.scala#L113-L145
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/DomainMetadataUtils.scala#L113-L145
     // Restore clustering only. CommitBuilder maintains row tracking, and unrelated domains
     // must retain their current state.
     if merged_protocol.supports_domain_metadata() {
