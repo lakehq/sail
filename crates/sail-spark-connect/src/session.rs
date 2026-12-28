@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
@@ -13,6 +13,8 @@ use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
 use sail_plan::config::PlanConfig;
+use tokio::runtime::Handle;
+use tokio::time::Instant;
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
 use crate::error::{SparkError, SparkResult, SparkThrowable};
@@ -242,24 +244,117 @@ impl SparkSession {
         Ok(state.config.is_modifiable(key))
     }
 
-    pub(crate) fn add_executor(&self, executor: Arc<Executor>) -> SparkResult<()> {
+    pub(crate) fn add_executor(
+        self: &Arc<Self>,
+        executor: Arc<Executor>,
+    ) -> SparkResult<ExecutorAttachment> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
-        state.executors.insert(id, executor);
-        Ok(())
+        let attachment = ExecutorAttachment::new(self, &executor);
+        state.executors.insert(
+            id,
+            SessionExecutor {
+                executor,
+                attachments: 1,
+                expires_at: None,
+            },
+        );
+        Ok(attachment)
     }
 
     pub(crate) fn get_executor(&self, id: &str) -> SparkResult<Option<Arc<Executor>>> {
         let state = self.state.lock()?;
-        Ok(state.executors.get(id).cloned())
+        Ok(state
+            .executors
+            .get(id)
+            .map(|entry| Arc::clone(&entry.executor)))
+    }
+
+    pub(crate) fn reattach_executor(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> SparkResult<(Arc<Executor>, ExecutorAttachment)> {
+        let mut state = self.state.lock()?;
+        let entry = state
+            .executors
+            .get_mut(id)
+            .ok_or_else(|| SparkError::invalid(format!("operation not found: {id}")))?;
+        if !entry.executor.metadata.reattachable {
+            return Err(SparkError::invalid(format!(
+                "operation not reattachable: {id}"
+            )));
+        }
+        entry.attachments += 1;
+        entry.expires_at = None;
+        Ok((
+            Arc::clone(&entry.executor),
+            ExecutorAttachment::new(self, &entry.executor),
+        ))
+    }
+
+    fn detach_executor(
+        self: &Arc<Self>,
+        executor: &Arc<Executor>,
+        runtime: &Handle,
+    ) -> SparkResult<()> {
+        let mut state = self.state.lock()?;
+        let id = executor.metadata.operation_id.as_str();
+        let Some(entry) = state
+            .executors
+            .get_mut(id)
+            .filter(|entry| Arc::ptr_eq(&entry.executor, executor))
+        else {
+            return Ok(());
+        };
+        entry.attachments -= 1;
+        if entry.attachments > 0 {
+            return Ok(());
+        }
+        if !executor.metadata.reattachable {
+            state.executors.remove(id);
+            return Ok(());
+        }
+        let deadline = Instant::now() + DETACHED_EXECUTOR_TIMEOUT;
+        entry.expires_at = Some(deadline);
+        if !state.cleanup_scheduled {
+            state.cleanup_scheduled = true;
+            runtime.spawn(Self::cleanup_executors(Arc::downgrade(self), deadline));
+        }
+        Ok(())
+    }
+
+    async fn cleanup_executors(session: Weak<Self>, mut deadline: Instant) {
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            let Some(spark) = session.upgrade() else {
+                return;
+            };
+            let Ok(mut state) = spark.state.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let expired = state
+                .executors
+                .extract_if(|_, entry| entry.expires_at.is_some_and(|at| at <= now))
+                .collect::<Vec<_>>();
+            let next = state
+                .executors
+                .values()
+                .filter_map(|entry| entry.expires_at)
+                .min();
+            state.cleanup_scheduled = next.is_some();
+            drop(state);
+            // Dropping buffered responses and paused streams can be expensive.
+            drop(expired);
+            let Some(next) = next else { return };
+            // Batch closely spaced expirations into a single scan.
+            deadline = next.max(now + Duration::from_secs(1));
+        }
     }
 
     pub(crate) fn remove_executor(&self, id: &str) -> SparkResult<Option<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        Ok(state
-            .executors
-            .remove_entry(id)
-            .map(|(_, executor)| executor))
+        Ok(state.executors.remove(id).map(|entry| entry.executor))
     }
 
     pub(crate) fn remove_executor_if_same(&self, executor: &Arc<Executor>) -> SparkResult<bool> {
@@ -268,7 +363,7 @@ impl SparkSession {
         if state
             .executors
             .get(id)
-            .is_some_and(|current| Arc::ptr_eq(current, executor))
+            .is_some_and(|entry| Arc::ptr_eq(&entry.executor, executor))
         {
             state.executors.remove(id);
             Ok(true)
@@ -279,29 +374,20 @@ impl SparkSession {
 
     pub(crate) fn remove_all_executors(&self) -> SparkResult<Vec<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        let mut out = Vec::new();
-        for (_, executor) in state.executors.drain() {
-            out.push(executor);
-        }
-        Ok(out)
+        Ok(state
+            .executors
+            .drain()
+            .map(|(_, entry)| entry.executor)
+            .collect())
     }
 
     pub(crate) fn remove_executors_by_tag(&self, tag: &str) -> SparkResult<Vec<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        let tag = tag.to_string();
-        let mut ids = Vec::new();
-        let mut removed = Vec::new();
-        for (key, executor) in &state.executors {
-            if executor.metadata.tags.contains(&tag) {
-                ids.push(key.clone());
-            }
-        }
-        for key in ids.iter() {
-            if let Some(executor) = state.executors.remove(key) {
-                removed.push(executor);
-            }
-        }
-        Ok(removed)
+        Ok(state
+            .executors
+            .extract_if(|_, entry| entry.executor.metadata.tags.iter().any(|t| t == tag))
+            .map(|(_, entry)| entry.executor)
+            .collect())
     }
 
     pub(crate) fn start_streaming_query(
@@ -396,10 +482,46 @@ impl SparkSession {
     }
 }
 
+// Match Spark Connect's default spark.connect.execute.manager.detachedTimeout.
+const DETACHED_EXECUTOR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+struct SessionExecutor {
+    executor: Arc<Executor>,
+    attachments: usize,
+    expires_at: Option<Instant>,
+}
+
+/// Keeps the operation available until the last response stream closes, including
+/// when a reattachment overlaps the previous RPC.
+pub(crate) struct ExecutorAttachment {
+    session: Weak<SparkSession>,
+    executor: Weak<Executor>,
+    runtime: Handle,
+}
+
+impl ExecutorAttachment {
+    fn new(session: &Arc<SparkSession>, executor: &Arc<Executor>) -> Self {
+        Self {
+            session: Arc::downgrade(session),
+            executor: Arc::downgrade(executor),
+            runtime: Handle::current(),
+        }
+    }
+}
+
+impl Drop for ExecutorAttachment {
+    fn drop(&mut self) {
+        if let (Some(session), Some(executor)) = (self.session.upgrade(), self.executor.upgrade()) {
+            let _ = session.detach_executor(&executor, &self.runtime);
+        }
+    }
+}
+
 struct SparkSessionState {
     config: SparkRuntimeConfig,
     native_config_keys: BTreeSet<String>,
-    executors: HashMap<String, Arc<Executor>>,
+    executors: HashMap<String, SessionExecutor>,
+    cleanup_scheduled: bool,
     streaming_queries: StreamingQueryManager,
 }
 
@@ -409,7 +531,72 @@ impl SparkSessionState {
             config: SparkRuntimeConfig::try_new()?,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
+            cleanup_scheduled: false,
             streaming_queries: StreamingQueryManager::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::{ExecutorMetadata, ExecutorOutput};
+
+    fn session() -> SparkResult<Arc<SparkSession>> {
+        pyo3::Python::initialize();
+        Ok(Arc::new(SparkSession::try_new(
+            "server".into(),
+            "session".into(),
+            "user".into(),
+            SparkSessionOptions {
+                execution_heartbeat_interval: Duration::from_secs(15),
+                parquet_binary_as_string: false,
+            },
+        )?))
+    }
+
+    fn completed(id: &str, reattachable: bool) -> Arc<Executor> {
+        Arc::new(Executor::completed(
+            ExecutorMetadata {
+                operation_id: id.into(),
+                tags: vec![],
+                reattachable,
+            },
+            vec![ExecutorOutput::complete()],
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_detached_executors_expire() -> SparkResult<()> {
+        let session = session()?;
+        let first = session.add_executor(completed("a", true))?;
+        let second = session.reattach_executor("a")?;
+        drop(first);
+        drop(session.add_executor(completed("b", true))?);
+        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(session.get_executor("a")?.is_some());
+        assert!(session.get_executor("b")?.is_none());
+
+        drop(second);
+        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
+        drop(session.reattach_executor("a")?);
+        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        assert!(session.get_executor("a")?.is_some());
+        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
+        assert!(session.get_executor("a")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detach_only_removes_the_matching_non_reattachable_executor() -> SparkResult<()> {
+        let session = session()?;
+        let original = completed("a", false);
+        let previous = session.add_executor(Arc::clone(&original))?;
+        let current = session.add_executor(completed("a", false))?;
+        drop(previous);
+        assert!(session.get_executor("a")?.is_some());
+        drop(current);
+        assert!(session.get_executor("a")?.is_none());
+        Ok(())
     }
 }
