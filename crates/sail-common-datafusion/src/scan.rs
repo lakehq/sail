@@ -105,12 +105,12 @@ pub fn with_parquet_options(source: ParquetSource, options: TableParquetOptions)
 /// File repartitioning clones these extensions. The optimizer uses the offsets
 /// to replace byte splits with whole row groups, then emits ordinary file ranges.
 /// Workers do not need this metadata or a custom scan codec.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParquetRowGroup {
     /// The first column's dictionary/data page offset, as used by Parquet range pruning.
     pub offset: i64,

@@ -307,7 +307,7 @@ impl ExtensionQueryPlanner {
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),
             Arc::new(SystemTablePhysicalPlanner),
-            Arc::new(ListingPhysicalPlanner),
+            Arc::new(ListingPhysicalPlanner::default()),
             Arc::new(ConsolePhysicalPlanner),
             Arc::new(NoopPhysicalPlanner),
             Arc::new(PythonPhysicalPlanner),
