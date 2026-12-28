@@ -21,7 +21,6 @@ Follow the general prose guidelines in [Writing Style](./writing) when writing c
 ### Rust
 
 - Place a <code><SyntaxText raw="'// SAFETY: '<justification>" /></code> comment immediately above every `unsafe` block or `unsafe impl` to explain why the invariants hold.
-  See `crates/sail-mimalloc/src/lib.rs` for an example.
 - Include a `reason` argument on `#[expect(...)]` attributes when the justification for the suppression is not obvious.
 
 ### Python

@@ -22,7 +22,7 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Respect crate dependency boundaries.
   For example, keep DataFusion out of `sail-common` and place shared DataFusion utilities in `sail-common-datafusion`.
 
-## Imports, Re-exports, and Constants
+## Imports and Re-exports
 
 - Avoid `pub use` re-exports in `lib.rs` so callers import types through explicit module paths.
   A cohesive parent module, such as a core data model module, may re-export types from its submodules so downstream code can use one module path for that vocabulary.
@@ -32,7 +32,6 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Do not rename imported external structs or enums with library-prefixed aliases.
   For example, avoid `use datafusion::arrow::datatypes::Schema as ArrowSchema` or `use datafusion_expr::Expr as DfExpr`.
   Keep original type names and qualify them by module path when two types share a name, such as `datatypes::Schema` and `spec::Schema` or `expr::Expr` and `spec::Expr`.
-- Define string identifiers or constants shared across multiple crates in a common crate instead of duplicating literals.
 
 ## Naming Conventions
 
@@ -48,7 +47,7 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Name a single ID parameter `id` when the entity is already clear from the receiver or function name, and qualify it as <code><SyntaxText raw="<entity>'_id'" /></code> when multiple IDs appear or the entity is not obvious.
 - Start every boolean predicate with `is_`, `are_`, or `has_`.
 - Use plain singular and plural names for single-item and collection helpers instead of inserting `_one_`.
-- Use bare nouns for O(1) indexed or keyed lookups returning `Option`, <code><SyntaxText raw="'require_'<name>" /></code> for lookups returning `Result`, <code><SyntaxText raw="'find_'<name>" /></code> rather than <code><SyntaxText raw="'lookup_'<name>" /></code> for linear or predicate searches, and `get` only on simple single-entity collection wrappers.
+- Use bare nouns for $O(1)$ indexed or keyed lookups returning `Option`, <code><SyntaxText raw="'require_'<name>" /></code> for lookups returning `Result`, <code><SyntaxText raw="'find_'<name>" /></code> rather than <code><SyntaxText raw="'lookup_'<name>" /></code> for linear or predicate searches, and `get` only on simple single-entity collection wrappers.
 - Use <code><SyntaxText raw="'add_'<name>" /></code> when inserting into arenas or tables, <code><SyntaxText raw="'intern_'<name>" /></code> when deduplicating symbols, and a <code><SyntaxText raw="<name>'_owned'" /></code> suffix for owned and borrowed method pairs.
 - Use `new` for infallible constructors, `try_new` for fallible constructors, <code><SyntaxText raw="'build_'<name>" /></code> when constructing complex runtime objects, and <code><SyntaxText raw="'with_'<field>" /></code> taking `mut self` and returning `Self` for fluent builders.
 - Use <code><SyntaxText raw="'to_'<name>" /></code> and <code><SyntaxText raw="'from_'<name>" /></code> for isomorphic conversions and <code><SyntaxText raw="'translate_'<name>" /></code> when translating between representations.
@@ -78,9 +77,10 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Use `educe::Educe` when only selected fields need custom derive behavior rather than writing full manual trait implementations.
 - Annotate public <code><SyntaxText raw="<Name>'Options'" /></code> structs with `#[readonly::make]` so callers can read fields directly while mutations stay encapsulated in builder methods inside the defining module.
 - Use `#[async_trait::async_trait]` only for object-safe (`dyn`) async traits such as `CatalogProvider`, `TableProvider`, and `DataSource`.
-  Use native `impl Future<Output = ...> + Send` return types for non-`dyn` generic traits such as `Actor` and `Mailbox` in `crates/sail-common/src/actor.rs`.
+  Use native <code><SyntaxText raw="'impl Future<Output = '<type>'> + Send'" /></code> return types for non-`dyn` generic traits such as `Actor` and `Mailbox` in `crates/sail-common/src/actor.rs`.
 - Seal public traits that should not be implemented outside the defining crate with a private `Sealed` supertrait.
 - Replace repetitive unit structs, uniform newtype wrappers, or Arrow primitive-type dispatch with a parameterized struct or a small module-local `macro_rules!` macro when doing so removes boilerplate cleanly.
+- Define string identifiers or constants shared across multiple crates in a common crate instead of duplicating literals.
 
 ## Domain-Specific Patterns
 
@@ -107,13 +107,13 @@ This page documents implicit Rust coding conventions followed across the reposit
 - Own child tasks through `JoinSet` in actors implementing `sail_common::actor::Actor`.
 - Offload non-sequential async work via `ActorContext::spawn` so the mailbox loop is never blocked.
 
-### Logging and Tracing
+## Logging and Tracing
 
 - Use the `log` crate (`log::trace!`, `log::debug!`, `log::info!`, `log::warn!`, and `log::error!`) for application logging, which `crates/sail-telemetry/src/telemetry.rs` routes to `env_logger`, OpenTelemetry logs, and active span events.
 - Use `fastrace` (`fastrace::Span`, `#[fastrace::trace]`, and `FutureExt::in_span`) for distributed tracing spans.
 - Do not use the `tracing` crate for application logging, because it is reserved solely for suppressing verbose AWS SDK diagnostics.
 
-### Lean-Extracted Crates
+## Lean-Extracted Crates
 
 - Declare `#![no_std]` with `extern crate alloc` in crates targeted for formal verification with [Lean](../recipes/lean-verification) to prevent accidental `std` I/O or non-deterministic collections from entering verified code.
 - Use explicit `for` loops rather than iterator combinator chains in extracted crates.
