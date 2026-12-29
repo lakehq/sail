@@ -349,6 +349,8 @@ async fn resolve_path_or_sink_insert(
     output_schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
     let options = cmd_options(graph, &cmd.input.options.options)?;
+    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let _ = parse_cluster_by_identifiers(&clustering_columns)?;
     let (path, provider_sym, is_sink) = match &cmd.target {
         WriteTarget::Path(p) => (
             sym_opt(graph, p.location)?.unwrap_or_default(),
@@ -539,6 +541,8 @@ async fn resolve_table_insert(
     output_schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
     let options = cmd_options(graph, &cmd.input.options.options)?;
+    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let _ = parse_cluster_by_identifiers(&clustering_columns)?;
     let requested_format = sym_opt(graph, cmd.input.options.provider)?;
     let mut qualified_parts = table_parts.to_vec();
     let mut table_action = CommandResolutionAction::Keep;
@@ -559,8 +563,10 @@ async fn resolve_table_insert(
                                 .ok()
                         })
                         .is_some());
-            if !is_path_table
-                && let Some(fqn) = op
+            let existing_table = if is_path_table {
+                None
+            } else {
+                if let Some(fqn) = op
                     .eval_context
                     .qualify_object_name(table_parts)
                     .or_else(|| {
@@ -568,13 +574,14 @@ async fn resolve_table_insert(
                             .resolve_fully_qualified_object_name(table_parts)
                             .ok()
                     })
-            {
-                qualified_parts = fqn;
-            }
-            let existing_table = match manager.get_table(&qualified_parts).await {
-                Ok(status) => Some(status),
-                Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
-                Err(err) => return Err(err.into()),
+                {
+                    qualified_parts = fqn;
+                }
+                match manager.get_table(&qualified_parts).await {
+                    Ok(status) => Some(status),
+                    Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+                    Err(err) => return Err(err.into()),
+                }
             };
             if matches!(save_mode, Some(WriteSaveMode::IgnoreIfExists)) && existing_table.is_some()
             {
@@ -666,8 +673,10 @@ async fn resolve_table_insert(
                 };
                 return Ok(desc);
             }
-            effects = if existing_table.is_some()
-                && (matches!(save_mode, Some(WriteSaveMode::Append)) || existing_in_place_overwrite)
+            effects = if is_path_table
+                || (existing_table.is_some()
+                    && (matches!(save_mode, Some(WriteSaveMode::Append))
+                        || existing_in_place_overwrite))
             {
                 CommandEffects::data_only()
             } else {

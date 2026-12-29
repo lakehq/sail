@@ -52,7 +52,7 @@ pub(crate) async fn resolve(
         CommandKind::Cache(cmd) => cache::resolve(cmd),
         CommandKind::Session(cmd) => session::resolve(op, graph, site, scope_id, cmd),
         CommandKind::Procedure(cmd) => procedure::resolve(op, graph, cmd).await,
-        CommandKind::Streaming(cmd) => streaming::resolve(op, graph, site, scope_id, cmd),
+        CommandKind::Streaming(cmd) => streaming::resolve(op, graph, site, scope_id, cmd).await,
         CommandKind::Display(_) | CommandKind::Explain(_) | CommandKind::Noop => {
             Err(PlanServiceError::InvalidInput(
                 "unexpected source lookup for non-site command".to_string(),

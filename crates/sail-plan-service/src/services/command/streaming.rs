@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use sail_common_datafusion::catalog::CatalogPartitionField;
-use sail_common_datafusion::datasource::SinkMode;
+use sail_catalog::manager::CatalogManager;
+use sail_common_datafusion::catalog::{CatalogPartitionField, TableKind};
+use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::ExternalSchemaDescription;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, PlanGraph, StreamingCommand, StreamingSink};
@@ -13,11 +15,14 @@ use crate::operation::PlanningOperation;
 use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::insert::{
     DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
-    PreparedWritePlan, TableDataSemantics, find_option_ci,
+    PreparedWritePlan, TableDataSemantics, find_option_ci, parse_cluster_by_identifiers,
+};
+use crate::services::command::write::target::{
+    WritableTargetLookup, lookup_writable_table_or_lake_relation,
 };
 use crate::services::command::{cmd_options, make_schema_desc, name_parts, sym_str, sym_vec};
 
-pub(crate) fn resolve(
+pub(crate) async fn resolve(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
     site: u32,
@@ -55,6 +60,7 @@ pub(crate) fn resolve(
         })
         .collect();
     let cluster_cols = sym_vec(graph, &stream.clustering_columns)?;
+    let _ = parse_cluster_by_identifiers(&cluster_cols)?;
     let plan = match &stream.sink {
         StreamingSink::Default => {
             let path = find_option_ci(&opts, &["path", "location"])
@@ -87,17 +93,69 @@ pub(crate) fn resolve(
                 is_directory_insert: false,
             })
         }
-        StreamingSink::Table(t) => PreparedWritePlan::TableData(PreparedTableDataWrite {
-            table: name_parts(graph, t)?,
-            mode: PlannedInsertMode::InsertByPosition { overwrite: false },
-            base_sink_mode: SinkMode::Append,
-            semantics: TableDataSemantics::PositionalInsert,
-            partition_by: part_cols,
-            clustering_columns: cluster_cols,
-            options: opts,
-            table_properties: Vec::new(),
-            defer_until_execute: false,
-        }),
+        StreamingSink::Table(t) => {
+            let table_parts = name_parts(graph, t)?;
+            let is_format_path = table_parts.len() == 2
+                && op
+                    .context
+                    .extension::<DataSourceRegistry>()
+                    .ok()
+                    .is_some_and(|reg| {
+                        reg.get_data_source(&table_parts[0].to_ascii_lowercase())
+                            .is_ok()
+                    });
+            if !is_format_path && let Ok(manager) = op.context.extension::<CatalogManager>() {
+                match lookup_writable_table_or_lake_relation(
+                    &op.context,
+                    manager.as_ref(),
+                    &table_parts,
+                    true,
+                )
+                .await?
+                {
+                    WritableTargetLookup::NotFound(error) => {
+                        return Err(PlanServiceError::InvalidInput(error.to_string()));
+                    }
+                    WritableTargetLookup::Found { status, .. } => match status.kind {
+                        TableKind::Table {
+                            location: Some(_), ..
+                        } => {}
+                        TableKind::TemporaryView {
+                            source: Some(src), ..
+                        }
+                        | TableKind::GlobalTemporaryView {
+                            source: Some(src), ..
+                        } => {
+                            let has_path = src
+                                .options
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("path"));
+                            if !has_path {
+                                return Err(PlanServiceError::InvalidInput(
+                                    "temporary view source has no path option".to_string(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(PlanServiceError::InvalidInput(
+                                "table does not have a writable location".to_string(),
+                            ));
+                        }
+                    },
+                }
+            }
+            PreparedWritePlan::TableData(PreparedTableDataWrite {
+                table: table_parts,
+                mode: PlannedInsertMode::InsertByPosition { overwrite: false },
+                base_sink_mode: SinkMode::Append,
+                semantics: TableDataSemantics::PositionalInsert,
+                partition_by: part_cols,
+                clustering_columns: cluster_cols,
+                options: opts,
+                table_properties: Vec::new(),
+                defer_until_execute: false,
+            })
+        }
     };
     let schema = Arc::new(arrow_schema::Schema::empty());
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {

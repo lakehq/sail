@@ -132,10 +132,23 @@ pub(super) async fn analyze_lake_procedure(
             LakeProcedureDataType::RelationName | LakeProcedureDataType::SqlPredicate
         )
     });
-    let invocation = LakeProcedureInvocation {
+    let mut invocation = LakeProcedureInvocation {
         arguments: values,
         procedure,
     };
+
+    if lake_caps.staged_table_replace
+        && matches!(
+            invocation.procedure.name.as_str(),
+            "migrate" | "snapshot" | "register_table"
+        )
+    {
+        let _ = validate_and_qualify_catalog_procedure_tables(
+            &manager,
+            &procedure_catalog,
+            &mut invocation,
+        )?;
+    }
 
     let mut cached_table_info: Option<SourceInfo> = None;
     if let LakeProcedureTarget::Table {
@@ -905,13 +918,11 @@ impl PinnedPlanBuilder for LakeProcedureBuilder {
     }
 }
 
-async fn bind_iceberg_catalog_procedure_tables(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
+fn validate_and_qualify_catalog_procedure_tables(
     manager: &CatalogManager,
     procedure_catalog: &str,
     invocation: &mut LakeProcedureInvocation,
-) -> PlanServiceResult<Option<ManagedLocationReservation>> {
+) -> PlanServiceResult<Option<Vec<String>>> {
     let register = invocation.procedure.name == "register_table";
     let mut destination = None;
     for (parameter, value) in invocation
@@ -953,6 +964,18 @@ async fn bind_iceberg_catalog_procedure_tables(
             }
         }
     }
+    Ok(destination)
+}
+
+async fn bind_iceberg_catalog_procedure_tables(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    manager: &CatalogManager,
+    procedure_catalog: &str,
+    invocation: &mut LakeProcedureInvocation,
+) -> PlanServiceResult<Option<ManagedLocationReservation>> {
+    let destination =
+        validate_and_qualify_catalog_procedure_tables(manager, procedure_catalog, invocation)?;
     if !matches!(
         invocation.argument("location"),
         Some(LakeProcedureValue::Null)
