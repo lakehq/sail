@@ -11,16 +11,14 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABL
 use indexmap::IndexMap;
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    cast_output_nullable, cast_with_type_metadata, fields_have_same_logical_type,
+    cast_output_nullable, field_has_type_metadata, field_with_type_metadata,
+    fields_have_same_logical_type,
 };
 use sail_common_datafusion::time_truncate::{
-    field_needs_time_truncation, truncate_time_expr_if_needed,
+    field_needs_time_truncation_by_name, truncate_time_expr_by_name_if_needed,
+    truncate_time_expr_if_needed,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::r#struct::struct_rename::{
-    all_nested_structs_coercible_by_name, can_cast_struct_for_coercion,
-    cast_struct_for_coercion_to_field,
-};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -83,8 +81,10 @@ impl PlanResolver<'_> {
             };
             let (input_qualifier, input_field) = input.schema().qualified_field(input_idx);
             let expr = Expr::Column(Column::from((input_qualifier, input_field)));
-            let needs_truncation =
-                field_needs_time_truncation(Some(input_field.as_ref()), target_field.as_ref());
+            let needs_truncation = field_needs_time_truncation_by_name(
+                Some(input_field.as_ref()),
+                target_field.as_ref(),
+            );
             let expr = if input_field.data_type() == target_field.data_type()
                 && input_field.metadata() == target_field.metadata()
                 && !needs_truncation
@@ -98,20 +98,7 @@ impl PlanResolver<'_> {
                     Field::new("cast", target_field.data_type().clone(), out_nullable)
                         .with_metadata(target_field.metadata().clone()),
                 );
-                let casted = if !all_nested_structs_coercible_by_name(
-                    input_field.data_type(),
-                    target_field.data_type(),
-                ) && can_cast_struct_for_coercion(
-                    input_field.data_type(),
-                    target_field.data_type(),
-                ) {
-                    cast_struct_for_coercion_to_field(
-                        expr,
-                        input_field.data_type(),
-                        Arc::clone(&cast_field),
-                        false,
-                    )
-                } else if input_field.data_type() != target_field.data_type()
+                let casted = if input_field.data_type() != target_field.data_type()
                     && !can_cast_types(input_field.data_type(), target_field.data_type())
                 {
                     expr.cast_to(target_field.data_type(), &input.schema())?
@@ -121,7 +108,7 @@ impl PlanResolver<'_> {
                         Arc::clone(&cast_field),
                     ))
                 };
-                let truncated = truncate_time_expr_if_needed(
+                let truncated = truncate_time_expr_by_name_if_needed(
                     casted,
                     Some(input_field.as_ref()),
                     target_field.as_ref(),
@@ -400,8 +387,8 @@ impl PlanResolver<'_> {
             .into_iter()
             .map(|r| {
                 Ok((
-                    lit(self.resolve_literal(r.old_value, state)?),
-                    lit(self.resolve_literal(r.new_value, state)?),
+                    self.resolve_expression_literal(r.old_value, state)?.expr,
+                    self.resolve_expression_literal(r.new_value, state)?.expr,
                 ))
             })
             .collect::<PlanResult<_>>()?;
@@ -459,18 +446,24 @@ impl PlanResolver<'_> {
                             })
                         })
                         .map(|(old, new)| {
+                            let cast_to_column = |e: Expr, src: Option<&Field>| -> Expr {
+                                let nullable = column_field.is_nullable()
+                                    || src.is_some_and(Field::is_nullable);
+                                let target = Arc::new(field_with_type_metadata(
+                                    "cast",
+                                    column_field.as_ref(),
+                                    nullable,
+                                ));
+                                truncate_time_expr_if_needed(
+                                    Expr::Cast(Cast::new_from_field(Box::new(e), target)),
+                                    src,
+                                    column_field.as_ref(),
+                                )
+                            };
                             let old_src = old.to_field(schema).ok().map(|(_, f)| f);
                             let new_src = new.to_field(schema).ok().map(|(_, f)| f);
-                            let old = truncate_time_expr_if_needed(
-                                cast_with_type_metadata(old.clone(), column_field.as_ref()),
-                                old_src.as_deref(),
-                                column_field.as_ref(),
-                            );
-                            let new = truncate_time_expr_if_needed(
-                                cast_with_type_metadata(new.clone(), column_field.as_ref()),
-                                new_src.as_deref(),
-                                column_field.as_ref(),
-                            );
+                            let old = cast_to_column(old.clone(), old_src.as_deref());
+                            let new = cast_to_column(new.clone(), new_src.as_deref());
                             (Box::new(column_expr.clone().eq(old)), Box::new(new))
                         })
                         .collect::<Vec<_>>();
@@ -478,11 +471,23 @@ impl PlanResolver<'_> {
                     if when_then_expr.is_empty() {
                         column_expr
                     } else {
-                        Expr::Case(datafusion_expr::Case {
+                        let case_expr = Expr::Case(datafusion_expr::Case {
                             expr: None,
                             when_then_expr,
                             else_expr: Some(Box::new(column_expr)),
-                        })
+                        });
+                        if field_has_type_metadata(column_field.as_ref()) {
+                            let nullable =
+                                column_field.is_nullable() || case_expr.nullable(schema)?;
+                            let target = Arc::new(field_with_type_metadata(
+                                "cast",
+                                column_field.as_ref(),
+                                nullable,
+                            ));
+                            Expr::Cast(Cast::new_from_field(Box::new(case_expr), target))
+                        } else {
+                            case_expr
+                        }
                     }
                 } else {
                     column_expr

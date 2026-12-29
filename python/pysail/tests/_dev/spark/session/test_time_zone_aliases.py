@@ -109,6 +109,26 @@ def test_sql_set_of_the_datafusion_time_zone_rejects_a_zone_spark_cannot_resolve
 
 @pytest.mark.spark(skip_if_jvm=True, reason="the DataFusion time zone is specific to Sail")
 @pytest.mark.usefixtures("restore_time_zone")
+def test_sql_set_of_mixed_case_datafusion_time_zone_is_rejected_without_split_brain(spark):
+    spark.sql("SET TIME ZONE 'Europe/London'").collect()
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        spark.sql("SET datafusion.EXECUTION.TIME_ZONE = 'Asia/Tokyo'").collect()
+    assert spark.conf.get(KEY) == "Europe/London"
+    assert current_time_zone(spark) == "Europe/London"
+    assert_time_zones_agree(spark)
+    assert (
+        spark.sql(
+            "SELECT count(*) AS c FROM (SELECT TIMESTAMP_NTZ '2024-07-01 01:00:00' AS ntz) "
+            "WHERE ntz = timestamp_seconds(1719792000)"
+        )
+        .first()
+        .c
+        == 1
+    )
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="the DataFusion time zone is specific to Sail")
+@pytest.mark.usefixtures("restore_time_zone")
 def test_sql_set_of_the_datafusion_time_zone_returns_the_key_and_the_value(spark):
     result = spark.sql(f"SET datafusion.execution.time_zone = '{ZONE}'").collect()
     assert result == [Row(key="datafusion.execution.time_zone", value=ZONE)]

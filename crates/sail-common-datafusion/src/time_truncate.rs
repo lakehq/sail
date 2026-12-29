@@ -56,11 +56,18 @@ pub fn time_truncation_scale(field: &Field) -> Option<i64> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructMatchMode {
+    Positional,
+    Coercion,
+    ByName,
+}
+
 /// Returns `true` when converting values from `src_field` (if known) into `target_field`
 /// can leave non-zero fractional-second digits narrower than `target_field`'s `TIME(p)`
 /// precision at the top level or inside any nested `Struct`/`List`/`Map`/`Union` child.
 pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Field) -> bool {
-    field_needs_time_truncation_inner(src_field, target_field, false)
+    field_needs_time_truncation_inner(src_field, target_field, StructMatchMode::Positional)
 }
 
 /// Coercion-aware variant of [`field_needs_time_truncation`] that matches reordered unique-field
@@ -69,13 +76,22 @@ pub fn field_needs_time_truncation_for_coercion(
     src_field: Option<&Field>,
     target_field: &Field,
 ) -> bool {
-    field_needs_time_truncation_inner(src_field, target_field, true)
+    field_needs_time_truncation_inner(src_field, target_field, StructMatchMode::Coercion)
+}
+
+/// Name-projected variant of [`field_needs_time_truncation`] that matches struct fields strictly
+/// by name (without falling back to positional indices when names differ or arities change).
+pub fn field_needs_time_truncation_by_name(
+    src_field: Option<&Field>,
+    target_field: &Field,
+) -> bool {
+    field_needs_time_truncation_inner(src_field, target_field, StructMatchMode::ByName)
 }
 
 fn field_needs_time_truncation_inner(
     src_field: Option<&Field>,
     target_field: &Field,
-    coercion_mode: bool,
+    mode: StructMatchMode,
 ) -> bool {
     let target_leaf = unwrap_encoded_field(target_field);
     let src_leaf = src_field.map(unwrap_encoded_field);
@@ -105,23 +121,53 @@ fn field_needs_time_truncation_inner(
     }
 
     match target_leaf.data_type() {
-        DataType::Struct(target_fields) => {
-            let src_fields = match src_leaf.as_ref().map(Field::data_type) {
-                Some(DataType::Struct(sf)) if sf.len() == target_fields.len() => Some(sf),
-                _ => None,
-            };
-            let by_name = src_fields.filter(|_| coercion_mode).and_then(|sf| {
-                struct_fields_by_name(target_fields, sf, has_unique_field_names(target_fields))
-            });
-            target_fields.iter().enumerate().any(|(idx, tf)| {
-                let sf = match (&by_name, src_fields) {
-                    (Some(map), _) => map.get(tf.name().as_str()).copied().map(AsRef::as_ref),
-                    (None, Some(sf)) => sf.get(idx).map(AsRef::as_ref),
-                    (None, None) => None,
+        DataType::Struct(target_fields) => match mode {
+            StructMatchMode::ByName => {
+                let src_fields = match src_leaf.as_ref().map(Field::data_type) {
+                    Some(DataType::Struct(sf)) => Some(sf),
+                    _ => None,
                 };
-                field_needs_time_truncation_inner(sf, tf.as_ref(), coercion_mode)
-            })
-        }
+                target_fields.iter().any(|tf| {
+                    let sf = match src_fields {
+                        Some(sf) => {
+                            let Some(matched) =
+                                sf.iter().find(|f| f.name() == tf.name()).map(AsRef::as_ref)
+                            else {
+                                // Missing target struct fields are filled with NULLs by
+                                // `nested_struct::cast_column`, never matched by position.
+                                return false;
+                            };
+                            Some(matched)
+                        }
+                        None => None,
+                    };
+                    field_needs_time_truncation_inner(sf, tf.as_ref(), mode)
+                })
+            }
+            StructMatchMode::Positional | StructMatchMode::Coercion => {
+                let src_fields = match src_leaf.as_ref().map(Field::data_type) {
+                    Some(DataType::Struct(sf)) if sf.len() == target_fields.len() => Some(sf),
+                    _ => None,
+                };
+                let by_name = src_fields
+                    .filter(|_| mode == StructMatchMode::Coercion)
+                    .and_then(|sf| {
+                        struct_fields_by_name(
+                            target_fields,
+                            sf,
+                            has_unique_field_names(target_fields),
+                        )
+                    });
+                target_fields.iter().enumerate().any(|(idx, tf)| {
+                    let sf = match (&by_name, src_fields) {
+                        (Some(map), _) => map.get(tf.name().as_str()).copied().map(AsRef::as_ref),
+                        (None, Some(sf)) => sf.get(idx).map(AsRef::as_ref),
+                        (None, None) => None,
+                    };
+                    field_needs_time_truncation_inner(sf, tf.as_ref(), mode)
+                })
+            }
+        },
         DataType::List(target_item)
         | DataType::LargeList(target_item)
         | DataType::FixedSizeList(target_item, _)
@@ -130,7 +176,7 @@ fn field_needs_time_truncation_inner(
             let src_item = src_leaf
                 .as_ref()
                 .and_then(|s| list_element_field(s.data_type()).map(AsRef::as_ref));
-            field_needs_time_truncation_inner(src_item, target_item.as_ref(), coercion_mode)
+            field_needs_time_truncation_inner(src_item, target_item.as_ref(), mode)
         }
         DataType::Map(target_entries, _) => {
             let src_entries = match src_leaf.as_ref().map(Field::data_type) {
@@ -142,18 +188,10 @@ fn field_needs_time_truncation_inner(
                 target_entries.data_type(),
             ) && let ([sk, sv], [tk, tv]) = (src_kv.as_ref(), tgt_kv.as_ref())
             {
-                field_needs_time_truncation_inner(Some(sk.as_ref()), tk.as_ref(), coercion_mode)
-                    || field_needs_time_truncation_inner(
-                        Some(sv.as_ref()),
-                        tv.as_ref(),
-                        coercion_mode,
-                    )
+                field_needs_time_truncation_inner(Some(sk.as_ref()), tk.as_ref(), mode)
+                    || field_needs_time_truncation_inner(Some(sv.as_ref()), tv.as_ref(), mode)
             } else {
-                field_needs_time_truncation_inner(
-                    src_entries,
-                    target_entries.as_ref(),
-                    coercion_mode,
-                )
+                field_needs_time_truncation_inner(src_entries, target_entries.as_ref(), mode)
             }
         }
         DataType::Union(target_fields, _) => {
@@ -165,7 +203,7 @@ fn field_needs_time_truncation_inner(
                 let sf = src_fields
                     .and_then(|sf| sf.iter().find(|(id, _)| *id == type_id))
                     .map(|(_, f)| f.as_ref());
-                field_needs_time_truncation_inner(sf, tf.as_ref(), coercion_mode)
+                field_needs_time_truncation_inner(sf, tf.as_ref(), mode)
             })
         }
         _ => false,
@@ -646,7 +684,7 @@ pub fn truncate_time_expr_if_needed(
     src_field: Option<&Field>,
     target_field: &Field,
 ) -> Expr {
-    truncate_time_expr_inner(expr, src_field, target_field, false)
+    truncate_time_expr_inner(expr, src_field, target_field, StructMatchMode::Positional)
 }
 
 /// Coercion-aware variant of [`truncate_time_expr_if_needed`] that matches reordered unique-field
@@ -656,16 +694,26 @@ pub fn truncate_time_expr_for_coercion_if_needed(
     src_field: Option<&Field>,
     target_field: &Field,
 ) -> Expr {
-    truncate_time_expr_inner(expr, src_field, target_field, true)
+    truncate_time_expr_inner(expr, src_field, target_field, StructMatchMode::Coercion)
+}
+
+/// Name-projected variant of [`truncate_time_expr_if_needed`] that matches struct fields strictly
+/// by name (without falling back to positional indices when names differ or arities change).
+pub fn truncate_time_expr_by_name_if_needed(
+    expr: Expr,
+    src_field: Option<&Field>,
+    target_field: &Field,
+) -> Expr {
+    truncate_time_expr_inner(expr, src_field, target_field, StructMatchMode::ByName)
 }
 
 fn truncate_time_expr_inner(
     expr: Expr,
     src_field: Option<&Field>,
     target_field: &Field,
-    coercion_mode: bool,
+    mode: StructMatchMode,
 ) -> Expr {
-    if field_needs_time_truncation_inner(src_field, target_field, coercion_mode) {
+    if field_needs_time_truncation_inner(src_field, target_field, mode) {
         let clean_target = Arc::new(merged_child_field(None, target_field));
         if is_already_time_truncated_to(&expr, &clean_target) {
             expr

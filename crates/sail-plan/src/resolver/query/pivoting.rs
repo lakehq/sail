@@ -12,7 +12,6 @@ use datafusion_expr::expr::{AggregateFunctionParams, NullTreatment};
 use datafusion_expr::{
     ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, col, expr, lit, when,
 };
-use datafusion_functions_nested::expr_fn as nested_fn;
 use sail_common::spec;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::literal::LiteralEvaluator;
@@ -24,6 +23,7 @@ use sail_common_datafusion::time_truncate::{
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::values_coercion;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
+use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::explode;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
@@ -477,10 +477,7 @@ impl PlanResolver<'_> {
                     input.schema(),
                 )?;
                 let (_, cur_field) = coerced.to_field(input.schema())?;
-                let normalized = if cur_field.data_type() == target_field.data_type()
-                    && cur_field.is_nullable() == target_field.is_nullable()
-                    && cur_field.metadata() == target_field.metadata()
-                {
+                let normalized = if cur_field.metadata() == target_field.metadata() {
                     coerced
                 } else {
                     expr::Expr::Cast(expr::Cast::new_from_field(
@@ -496,7 +493,7 @@ impl PlanResolver<'_> {
             })
             .collect::<PlanResult<Vec<_>>>()?;
 
-        let structs_arr = nested_fn::make_array(structs);
+        let structs_arr = ScalarUDF::from(ArrayFromValues::new()).call(structs);
         let inline_expr = ScalarUDF::from(explode::Explode::new(explode::ExplodeKind::Inline))
             .call(vec![structs_arr]);
         let inline_name = state.register_field_name("");

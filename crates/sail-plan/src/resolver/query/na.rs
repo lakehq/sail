@@ -5,11 +5,14 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
-    Expr, ExprSchemable, Filter, LogicalPlan, Projection, TryCast, cast, col, is_false, lit, when,
+    Cast, Expr, ExprSchemable, Filter, LogicalPlan, Projection, TryCast, cast, col, is_false, lit,
+    when,
 };
 use datafusion_functions::expr_fn::isnan;
 use sail_common::spec;
-use sail_common_datafusion::metadata::{field_with_type_metadata, fields_have_same_logical_type};
+use sail_common_datafusion::metadata::{
+    field_has_type_metadata, field_with_type_metadata, fields_have_same_logical_type,
+};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -89,7 +92,18 @@ impl PlanResolver<'_> {
                             .clone()
                             .is_null()
                             .or(self.is_nan_float(column_expr.clone(), field.data_type()));
-                        when(is_null_or_nan, value).otherwise(column_expr)?
+                        let case_expr = when(is_null_or_nan, value).otherwise(column_expr)?;
+                        if field_has_type_metadata(field.as_ref()) {
+                            let nullable = field.is_nullable() || case_expr.nullable(schema)?;
+                            let out_field = Arc::new(field_with_type_metadata(
+                                "cast",
+                                field.as_ref(),
+                                nullable,
+                            ));
+                            Expr::Cast(Cast::new_from_field(Box::new(case_expr), out_field))
+                        } else {
+                            case_expr
+                        }
                     } else {
                         column_expr
                     }

@@ -1798,3 +1798,169 @@ def test_dataframe_to_schema_time_precisions(spark):
         tuple(r)
         for r in df_narrow.selectExpr("typeof(t)", "CAST(t AS STRING)", "typeof(s)", "CAST(s AS STRING)").collect()
     ] == [("time(3)", "12:34:56.987", "struct<a:time(1),b:time(7)>", "{12:34:56.7, 01:02:03.9876543}")]
+
+    # Equal-arity nested struct drop+add projects strictly by field name rather than positionally.
+    df_struct_proj = spark.sql("SELECT named_struct('x', 100, 'a', 200) AS s").to(
+        T.StructType(
+            [
+                T.StructField(
+                    "s",
+                    T.StructType(
+                        [
+                            T.StructField("a", T.IntegerType(), True),
+                            T.StructField("y", T.IntegerType(), True),
+                        ]
+                    ),
+                    True,
+                )
+            ]
+        )
+    )
+    assert [tuple(r) for r in df_struct_proj.selectExpr("s.a", "s.y").collect()] == [(200, None)]
+
+    # Reordered nested struct fields match TIME(p) truncation by field name rather than positionally.
+    df_struct_reorder = spark.sql(
+        "SELECT named_struct('b', CAST(TIME '01:02:03' AS TIME(0)), 'a', TIME '12:34:56.789123') AS s"
+    ).to(
+        T.StructType(
+            [
+                T.StructField(
+                    "s",
+                    T.StructType(
+                        [
+                            T.StructField("a", T.TimeType(2), True),
+                            T.StructField("b", T.TimeType(6), True),
+                        ]
+                    ),
+                    True,
+                )
+            ]
+        )
+    )
+    assert [
+        tuple(r)
+        for r in df_struct_reorder.selectExpr(
+            "typeof(s)",
+            "CAST(s.a AS STRING)",
+            "CAST(s.b AS STRING)",
+            "s.a = CAST(TIME '12:34:56.78' AS TIME(2))",
+        ).collect()
+    ] == [("struct<a:time(2),b:time(6)>", "12:34:56.78", "01:02:03", True)]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Exercises raw Spark Connect NAFill and NAReplace TIME(p) literal precision metadata handling",
+)
+def test_spark_connect_na_fill_and_replace_preserve_time_precision(spark):
+    import pyspark.sql.connect.proto as pb2
+    from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
+    from pyspark.sql.connect.plan import LogicalPlan
+
+    class RawProtoPlan(LogicalPlan):
+        def __init__(self, rel):
+            super().__init__(None)
+            self._rel = rel
+
+        def plan(self, _session):
+            return self._rel
+
+    def time_lit(h, m, s, nanos_frac, precision):
+        lit = pb2.Expression.Literal()
+        lit.time.nano = (h * 3600 + m * 60 + s) * 1_000_000_000 + nanos_frac
+        lit.time.precision = precision
+        return lit
+
+    df = spark.sql(
+        """
+        SELECT * FROM VALUES
+          (1, CAST(NULL AS TIME(3)), CAST(NULL AS TIME(6)), CAST(NULL AS TIME(8))),
+          (2, CAST(TIME '12:34:56.123' AS TIME(3)), TIME '12:34:56.123456', CAST(TIME '12:34:56.12345678' AS TIME(8)))
+        AS v(id, t3, t6, t8)
+        """
+    )
+    in_rel = df._plan.plan(spark._client)  # noqa: SLF001
+
+    null_lit = pb2.Expression.Literal(null=pb2.DataType(null=pb2.DataType.NULL()))
+    t3_fill = time_lit(4, 5, 6, 789_000_000, 3)
+    t3_old = time_lit(12, 34, 56, 123_000_000, 3)
+    t8_fill = time_lit(4, 5, 6, 789_123_450, 8)
+    t8_old = time_lit(12, 34, 56, 123_456_780, 8)
+
+    fill_t3 = ConnectDataFrame(RawProtoPlan(pb2.Relation(fill_na=pb2.NAFill(input=in_rel, values=[t3_fill]))), spark)
+    assert [
+        tuple(r)
+        for r in fill_t3.selectExpr(
+            "id", "typeof(t3)", "CAST(t3 AS STRING)", "typeof(t6)", "CAST(t6 AS STRING)", "typeof(t8)"
+        )
+        .orderBy("id")
+        .collect()
+    ] == [
+        (1, "time(3)", "04:05:06.789", "time(6)", None, "time(8)"),
+        (2, "time(3)", "12:34:56.123", "time(6)", "12:34:56.123456", "time(8)"),
+    ]
+
+    fill_null = ConnectDataFrame(RawProtoPlan(pb2.Relation(fill_na=pb2.NAFill(input=in_rel, values=[null_lit]))), spark)
+    assert [
+        tuple(r) for r in fill_null.selectExpr("id", "typeof(t3)", "typeof(t6)", "typeof(t8)").orderBy("id").collect()
+    ] == [
+        (1, "time(3)", "time(6)", "time(8)"),
+        (2, "time(3)", "time(6)", "time(8)"),
+    ]
+
+    fill_t8 = ConnectDataFrame(RawProtoPlan(pb2.Relation(fill_na=pb2.NAFill(input=in_rel, values=[t8_fill]))), spark)
+    assert [
+        tuple(r)
+        for r in fill_t8.selectExpr("id", "typeof(t3)", "typeof(t8)", "CAST(t8 AS STRING)").orderBy("id").collect()
+    ] == [
+        (1, "time(3)", "time(8)", "04:05:06.78912345"),
+        (2, "time(3)", "time(8)", "12:34:56.12345678"),
+    ]
+
+    rep_t3 = ConnectDataFrame(
+        RawProtoPlan(
+            pb2.Relation(
+                replace=pb2.NAReplace(
+                    input=in_rel,
+                    replacements=[
+                        pb2.NAReplace.Replacement(old_value=t3_old, new_value=t3_fill),
+                        pb2.NAReplace.Replacement(old_value=t8_old, new_value=t8_fill),
+                    ],
+                )
+            )
+        ),
+        spark,
+    )
+    assert [
+        tuple(r)
+        for r in rep_t3.selectExpr(
+            "id",
+            "typeof(t3)",
+            "CAST(t3 AS STRING)",
+            "typeof(t6)",
+            "CAST(t6 AS STRING)",
+            "typeof(t8)",
+            "CAST(t8 AS STRING)",
+        )
+        .orderBy("id")
+        .collect()
+    ] == [
+        (1, "time(3)", None, "time(6)", None, "time(8)", None),
+        (2, "time(3)", "04:05:06.789", "time(6)", "12:34:56.123456", "time(8)", "04:05:06.78912345"),
+    ]
+
+    # Replacing a non-nullable TIME(2) column with NULL must update nullability cleanly while preserving TIME(2).
+    df_nn = spark.sql("SELECT CAST(TIME '01:02:03.45' AS TIME(2)) AS t2")
+    t2_old = time_lit(1, 2, 3, 450_000_000, 2)
+    rep_null = ConnectDataFrame(
+        RawProtoPlan(
+            pb2.Relation(
+                replace=pb2.NAReplace(
+                    input=df_nn._plan.plan(spark._client),  # noqa: SLF001
+                    replacements=[pb2.NAReplace.Replacement(old_value=t2_old, new_value=null_lit)],
+                )
+            )
+        ),
+        spark,
+    )
+    assert [tuple(r) for r in rep_null.selectExpr("typeof(t2)", "CAST(t2 AS STRING)").collect()] == [("time(2)", None)]

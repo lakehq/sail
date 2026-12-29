@@ -1023,6 +1023,48 @@ Feature: TIME data type support
         | t8  | time(8) | 01:02:03.12345678 |
 
     @spark-4.1
+    Scenario: UNPIVOT INCLUDE NULLS handles mixed NULL and non-nullable scalar and TIME(0..9) columns without losing precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT var, typeof(val) AS tp, val
+        FROM (SELECT 1 AS id, NULL AS a, 42 AS b)
+        UNPIVOT INCLUDE NULLS (val FOR var IN (a, b))
+        ORDER BY var
+        """
+      Then query result ordered
+        | var | tp  | val  |
+        | a   | int | NULL |
+        | b   | int | 42   |
+      When query
+        """
+        SELECT var, typeof(val) AS tp, CAST(val AS STRING) AS vs
+        FROM (SELECT 1 AS id, NULL AS a, CAST(TIME '12:34:56.12' AS TIME(2)) AS b)
+        UNPIVOT INCLUDE NULLS (val FOR var IN (a, b))
+        ORDER BY var
+        """
+      Then query result ordered
+        | var | tp      | vs          |
+        | a   | time(2) | NULL        |
+        | b   | time(2) | 12:34:56.12 |
+      When query
+        """
+        SELECT var, typeof(val) AS tp, CAST(val AS STRING) AS vs
+        FROM (
+          SELECT
+            1 AS id,
+            CAST(NULL AS TIME(2)) AS a,
+            CAST(TIME '01:02:03.12345678' AS TIME(8)) AS b
+        )
+        UNPIVOT INCLUDE NULLS (val FOR var IN (a, b))
+        ORDER BY var
+        """
+      Then query result ordered
+        | var | tp      | vs                |
+        | a   | time(8) | NULL              |
+        | b   | time(8) | 01:02:03.12345678 |
+
+    @spark-4.1
     Scenario: PIVOT truncates IN literal values to the pivot TIME(p) column precision
       Given config spark.sql.timeType.enabled = true
       When query

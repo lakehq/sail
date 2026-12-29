@@ -221,13 +221,18 @@ def test_flight_rejects_invalid_timezone_without_mutating_session(flight_uri):
             for bad_stmt in [
                 "SET timezone = 'ROC'",
                 "SET time.zone = '+19:00'",
-                "SET DATAFUSION.EXECUTION.TIME_ZONE = 'Factory'",
+                "SET datafusion.execution.time_zone = 'Factory'",
             ]:
                 with pytest.raises(
                     (adbc_driver_manager.ProgrammingError, adbc_driver_manager.InternalError),
                     match="INVALID_TIMEZONE",
                 ):
                     cur1.execute(bad_stmt)
+
+            with pytest.raises(
+                (adbc_driver_manager.ProgrammingError, adbc_driver_manager.InternalError),
+            ):
+                cur1.execute("SET DATAFUSION.EXECUTION.TIME_ZONE = 'Factory'")
 
             # Active session setting and subsequent queries across clients must remain healthy.
             cur1.execute("SELECT current_timezone()")
