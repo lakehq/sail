@@ -132,18 +132,204 @@ pub(super) async fn analyze_lake_procedure(
             LakeProcedureDataType::RelationName | LakeProcedureDataType::SqlPredicate
         )
     });
-    if !needs_relation_or_predicate {
-        return Ok(ExternalCommandAnalysis::done());
-    }
     let invocation = LakeProcedureInvocation {
         arguments: values,
         procedure,
     };
 
+    let mut cached_table_info: Option<SourceInfo> = None;
+    if let LakeProcedureTarget::Table {
+        parameter: target_param,
+    }
+    | LakeProcedureTarget::TableOrPath {
+        parameter: target_param,
+    } = &invocation.procedure.target
+    {
+        let Some(LakeProcedureValue::Utf8(raw_target)) = invocation.argument(target_param) else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "Procedure target argument '{target_param}' must be a non-null string"
+            )));
+        };
+        let allow_path = matches!(
+            invocation.procedure.target,
+            LakeProcedureTarget::TableOrPath { .. }
+        );
+        let path_target = if allow_path && is_procedure_path(raw_target) {
+            Some(raw_target.clone())
+        } else {
+            let table_reference = parse_multipart_identifier(raw_target)?;
+            if allow_path
+                && let [format, path] = table_reference.as_slice()
+                && format.eq_ignore_ascii_case(&lake_source_name)
+                && is_procedure_path(path)
+            {
+                Some(path.clone())
+            } else if allow_path {
+                manager
+                    .delta_table_path(&table_reference)
+                    .await?
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        };
+        if let Some(path) = path_target {
+            let mut info = procedure_path_source(path, config.case_sensitive);
+            if !config.lakehouse_options.is_empty() {
+                info.options.push(OptionLayer::OptionList {
+                    items: config.lakehouse_options.clone(),
+                });
+            }
+            cached_table_info = Some(info);
+        } else {
+            let table_reference = parse_multipart_identifier(raw_target)?;
+            let validate_procedure_catalog = |catalog: &str| {
+                if !catalog.eq_ignore_ascii_case(&procedure_catalog) {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "Cannot run procedure from catalog '{procedure_catalog}' against table '{}' in catalog '{catalog}'",
+                        table_reference.join("."),
+                    )));
+                }
+                Ok(())
+            };
+            let full_lookup = match manager
+                .resolve_table_reference_with_default_catalog(&procedure_catalog, &table_reference)
+            {
+                Ok(resolved_table) => {
+                    validate_procedure_catalog(resolved_table.catalog())?;
+                    manager
+                        .get_table_by_reference(&resolved_table)
+                        .await
+                        .map(|status| (resolved_table, status))
+                }
+                Err(error) => Err(error),
+            };
+            let (resolved_table, table_status, relation_opts) = match full_lookup {
+                Ok((resolved_table, status)) => (resolved_table, status, None),
+                Err(
+                    error @ (CatalogError::NotFound(_, _)
+                    | CatalogError::NotSupported(_)
+                    | CatalogError::InvalidNamespace(_)
+                    | CatalogError::InvalidArgument(_)),
+                ) => {
+                    let [base @ .., suffix] = table_reference.as_slice() else {
+                        return Err(error.into());
+                    };
+                    let Some(relation_write) =
+                        provider.table_relation_write(&invocation.procedure.name, suffix)
+                    else {
+                        return Err(error.into());
+                    };
+                    if base.is_empty() {
+                        return Err(error.into());
+                    }
+                    let base_table = match manager
+                        .resolve_table_reference_with_default_catalog(&procedure_catalog, base)
+                    {
+                        Ok(base_table) => base_table,
+                        Err(
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_),
+                        ) => return Err(error.into()),
+                        Err(base_error) => return Err(base_error.into()),
+                    };
+                    validate_procedure_catalog(base_table.catalog())?;
+                    match relation_write {
+                        LakeRelationWrite::Options(items) => {
+                            let status = manager.get_table_by_reference(&base_table).await?;
+                            (base_table, status, Some(items))
+                        }
+                        LakeRelationWrite::Disallowed { reason } => {
+                            let status = match manager.get_table_by_reference(&base_table).await {
+                                Ok(status) => status,
+                                Err(
+                                    CatalogError::NotFound(_, _)
+                                    | CatalogError::NotSupported(_)
+                                    | CatalogError::InvalidNamespace(_)
+                                    | CatalogError::InvalidArgument(_),
+                                ) => return Err(error.into()),
+                                Err(base_error) => return Err(base_error.into()),
+                            };
+                            if matches!(
+                                &status.kind,
+                                TableKind::Table { format, .. }
+                                    if format.eq_ignore_ascii_case(&lake_source_name)
+                            ) {
+                                return Err(PlanServiceError::InvalidInput(reason));
+                            }
+                            return Err(error.into());
+                        }
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let TableKind::Table {
+                location,
+                format,
+                properties,
+                ..
+            } = &table_status.kind
+            else {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "Lakehouse procedure target is not a table: {}",
+                    table_name_for_display(&table_status)
+                )));
+            };
+            if !format.eq_ignore_ascii_case(&lake_source_name) {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "Procedure '{}' is provided by lake source '{lake_source_name}' and cannot target table '{}' with format '{format}'",
+                    invocation.procedure.name,
+                    table_name_for_display(&table_status)
+                )));
+            }
+            if let Some(loc) = location.clone() {
+                let mut canonical_table = vec![resolved_table.catalog().to_string()];
+                canonical_table.extend(table_status.database.iter().cloned());
+                canonical_table.push(table_status.name.clone());
+                let planning = resolve_procedure_table_planning(
+                    &context,
+                    manager.as_ref(),
+                    &canonical_table,
+                    format,
+                    invocation.procedure.access,
+                )
+                .await?;
+                let mut info = SourceInfo {
+                    paths: vec![loc],
+                    lakehouse_table: Some(planning.access),
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: Vec::new(),
+                    bucket_by: None,
+                    sort_order: Vec::new(),
+                    options: vec![OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    }],
+                    read_case_sensitive: config.case_sensitive,
+                    snapshot_pins: None,
+                };
+                if !config.lakehouse_options.is_empty() {
+                    info.options.push(OptionLayer::OptionList {
+                        items: config.lakehouse_options.clone(),
+                    });
+                }
+                if let Some(items) = relation_opts {
+                    info.options.push(OptionLayer::OptionList { items });
+                }
+                cached_table_info = Some(info);
+            }
+        }
+    }
+
+    if !needs_relation_or_predicate {
+        return Ok(ExternalCommandAnalysis::done());
+    }
+
     let mut out = ExternalCommandAnalysis::done();
     let mut saw_input_rel = false;
     let mut schema_bindings: Vec<ExternalSchemaBinding> = Vec::new();
-    let mut cached_table_info: Option<SourceInfo> = None;
 
     for parameter in &invocation.procedure.parameters {
         if parameter.data_type == LakeProcedureDataType::RelationName {
@@ -193,144 +379,6 @@ pub(super) async fn analyze_lake_procedure(
         let Some(LakeProcedureValue::Utf8(sql)) = invocation.argument(&parameter.name) else {
             continue;
         };
-        if cached_table_info.is_none()
-            && let LakeProcedureTarget::Table {
-                parameter: target_param,
-            }
-            | LakeProcedureTarget::TableOrPath {
-                parameter: target_param,
-            } = &invocation.procedure.target
-            && let Some(LakeProcedureValue::Utf8(raw_target)) = invocation.argument(target_param)
-        {
-            let allow_path = matches!(
-                invocation.procedure.target,
-                LakeProcedureTarget::TableOrPath { .. }
-            );
-            let table_parts = parse_multipart_identifier(raw_target).ok();
-            let path_target = if allow_path && is_procedure_path(raw_target) {
-                Some(raw_target.clone())
-            } else if allow_path && let Some(parts) = table_parts.as_deref() {
-                manager.delta_table_path(parts).await?.map(str::to_string)
-            } else {
-                None
-            };
-            if let Some(path) = path_target {
-                let mut info = SourceInfo {
-                    paths: vec![path],
-                    lakehouse_table: None,
-                    schema: None,
-                    constraints: Default::default(),
-                    partition_by: Vec::new(),
-                    bucket_by: None,
-                    sort_order: Vec::new(),
-                    options: Vec::new(),
-                    read_case_sensitive: config.case_sensitive,
-                    snapshot_pins: None,
-                };
-                if !config.lakehouse_options.is_empty() {
-                    info.options.push(OptionLayer::OptionList {
-                        items: config.lakehouse_options.clone(),
-                    });
-                }
-                cached_table_info = Some(info);
-            } else if let Some(parts) = table_parts {
-                let resolved_opt = match manager
-                    .resolve_table_reference_with_default_catalog(&procedure_catalog, &parts)
-                {
-                    Ok(rt) => match manager.get_table_by_reference(&rt).await {
-                        Ok(st) => Some((rt, st, None)),
-                        Err(
-                            CatalogError::NotFound(_, _)
-                            | CatalogError::NotSupported(_)
-                            | CatalogError::InvalidNamespace(_)
-                            | CatalogError::InvalidArgument(_),
-                        ) => {
-                            if let [base @ .., suffix] = parts.as_slice()
-                                && !base.is_empty()
-                                && let Some(LakeRelationWrite::Options(items)) = provider
-                                    .table_relation_write(&invocation.procedure.name, suffix)
-                            {
-                                match manager.resolve_table_reference_with_default_catalog(
-                                    &procedure_catalog,
-                                    base,
-                                ) {
-                                    Ok(base_rt) => {
-                                        match manager.get_table_by_reference(&base_rt).await {
-                                            Ok(st) => Some((base_rt, st, Some(items))),
-                                            Err(
-                                                CatalogError::NotFound(_, _)
-                                                | CatalogError::NotSupported(_)
-                                                | CatalogError::InvalidNamespace(_)
-                                                | CatalogError::InvalidArgument(_),
-                                            ) => None,
-                                            Err(err) => return Err(err.into()),
-                                        }
-                                    }
-                                    Err(
-                                        CatalogError::NotFound(_, _)
-                                        | CatalogError::NotSupported(_)
-                                        | CatalogError::InvalidNamespace(_)
-                                        | CatalogError::InvalidArgument(_),
-                                    ) => None,
-                                    Err(err) => return Err(err.into()),
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        Err(err) => return Err(err.into()),
-                    },
-                    Err(
-                        CatalogError::NotFound(_, _)
-                        | CatalogError::NotSupported(_)
-                        | CatalogError::InvalidNamespace(_)
-                        | CatalogError::InvalidArgument(_),
-                    ) => None,
-                    Err(err) => return Err(err.into()),
-                };
-                if let Some((resolved_table, status, relation_opts)) = resolved_opt
-                    && let TableKind::Table {
-                        location: Some(loc),
-                        format,
-                        properties,
-                        ..
-                    } = status.kind
-                {
-                    let mut canonical_table = vec![resolved_table.catalog().to_string()];
-                    canonical_table.extend(status.database.iter().cloned());
-                    canonical_table.push(status.name.clone());
-                    let planning = resolve_procedure_table_planning(
-                        &context,
-                        manager.as_ref(),
-                        &canonical_table,
-                        &format,
-                        invocation.procedure.access,
-                    )
-                    .await?;
-                    let mut info = SourceInfo {
-                        paths: vec![loc],
-                        lakehouse_table: Some(planning.access),
-                        schema: None,
-                        constraints: Default::default(),
-                        partition_by: Vec::new(),
-                        bucket_by: None,
-                        sort_order: Vec::new(),
-                        options: vec![OptionLayer::TablePropertyList { items: properties }],
-                        read_case_sensitive: config.case_sensitive,
-                        snapshot_pins: None,
-                    };
-                    if !config.lakehouse_options.is_empty() {
-                        info.options.push(OptionLayer::OptionList {
-                            items: config.lakehouse_options.clone(),
-                        });
-                    }
-                    if let Some(items) = relation_opts {
-                        info.options.push(OptionLayer::OptionList { items });
-                    }
-                    cached_table_info = Some(info);
-                }
-            }
-        }
         let Some(info) = cached_table_info.as_ref() else {
             continue;
         };

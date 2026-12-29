@@ -36,7 +36,17 @@ pub(crate) fn resolve(
         ));
     }
     let fmt = sym_str(graph, stream.format)?;
+    let fmt_lower = fmt.to_ascii_lowercase();
     let mut opts = cmd_options(graph, &stream.options.options)?;
+    crate::services::command::write::insert::validate_write_options_before_create(
+        &op.context,
+        &op.context.state(),
+        &op.config,
+        &fmt_lower,
+        &[],
+        &opts,
+        false,
+    )?;
     let part_cols: Vec<CatalogPartitionField> = sym_vec(graph, &stream.partitioning_columns)?
         .into_iter()
         .map(|column| CatalogPartitionField {

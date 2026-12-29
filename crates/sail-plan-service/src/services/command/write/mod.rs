@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
+use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
 use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaCheckConstraintExpr};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
@@ -49,6 +50,13 @@ pub(crate) struct PreAnalyzedWriteMetadata {
     pub overwrite_schema: bool,
     pub merge_schema: bool,
     pub has_selective_overwrite: bool,
+    pub target_format: String,
+    pub target_columns: Vec<TableColumnStatus>,
+    pub target_partition_by: Vec<CatalogPartitionField>,
+    pub target_properties: Vec<(String, String)>,
+    pub has_existing_target: bool,
+    pub is_temp_view: bool,
+    pub is_format_path: bool,
 }
 
 /// Pre-analyzed `REPLACE ON` predicate expression built from the authoritative `PlanGraph`

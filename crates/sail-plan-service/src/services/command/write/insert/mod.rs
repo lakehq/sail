@@ -8,10 +8,12 @@ pub(crate) mod table;
 
 use std::sync::Arc;
 
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 pub(crate) use normalize::find_option_ci;
 use sail_catalog::manager::CatalogManager;
 use sail_common::table::SaveMode;
-use sail_common_datafusion::catalog::{TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::{
@@ -31,7 +33,7 @@ pub(crate) use sink::{
     DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
     PreparedTablePublication, PreparedWritePlan, TableDataSemantics,
     build_streaming_writer_metadata_only, filter_create_table_properties,
-    validate_write_options_before_create,
+    parse_cluster_by_identifiers, validate_write_options_before_create,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -41,15 +43,17 @@ use crate::services::command::write::constraint::{
     build_analyzed_dynamic_table_exprs_with_input, build_check_constraint_dynamic_expressions,
     collect_column_status_default_expressions, collect_table_dynamic_expressions_with_options,
 };
-use crate::services::command::write::input::compute_insert_default_fragments;
+use crate::services::command::write::input::{
+    align_delta_save_as_table_input, align_input_to_table_columns, compute_insert_default_fragments,
+};
 use crate::services::command::write::insert::normalize::{
     build_analyzed_replace_on, build_analyzed_replace_where, disambiguate_replace_on_condition,
-    has_replace_matching_options, normalize_insert_options,
+    has_replace_matching_options, normalize_insert_options, resolve_dataframe_sink_mode,
 };
 use crate::services::command::write::insert::sink::save_mode_to_sink_mode;
 use crate::services::command::write::partition::{
-    convert_partition_transform, evaluate_analyzed_insert_partitions,
-    validate_insert_partition_literals,
+    ResolvedInsertPartitions, convert_partition_transform, evaluate_analyzed_insert_partitions,
+    resolve_insert_partition_clause, validate_insert_partition_literals,
 };
 use crate::services::command::write::target::{
     WritableTargetLookup, infer_lake_path_metadata, infer_lake_path_metadata_with_ctx,
@@ -75,9 +79,13 @@ struct ResolvedInsertTargetMeta {
     format: String,
     columns: Vec<TableColumnStatus>,
     schema: Option<Arc<arrow_schema::Schema>>,
+    partition_by: Vec<CatalogPartitionField>,
     partition_columns: Vec<String>,
     live_properties: Vec<(String, String)>,
     has_existing_target: bool,
+    is_temp_view: bool,
+    unwritable_reason: Option<String>,
+    not_found_error: Option<String>,
 }
 
 async fn resolve_insert_target_meta(
@@ -104,26 +112,37 @@ async fn resolve_insert_target_meta(
                         cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
                     ))
                 });
+                let partition_columns = parts.iter().map(|p| p.column.clone()).collect();
                 return Ok(ResolvedInsertTargetMeta {
                     format,
                     columns: cols,
                     schema,
-                    partition_columns: parts.into_iter().map(|p| p.column).collect(),
+                    partition_by: parts,
+                    partition_columns,
                     live_properties: props,
                     has_existing_target: true,
+                    is_temp_view: false,
+                    unwritable_reason: None,
+                    not_found_error: None,
                 });
             }
             return Ok(ResolvedInsertTargetMeta {
                 format,
                 columns: Vec::new(),
                 schema: None,
+                partition_by: Vec::new(),
                 partition_columns: Vec::new(),
                 live_properties: Vec::new(),
                 has_existing_target: false,
+                is_temp_view: false,
+                unwritable_reason: None,
+                not_found_error: None,
             });
         }
     }
 
+    let mut unwritable_reason = None;
+    let mut not_found_error = None;
     if let Ok(manager) = context.extension::<CatalogManager>() {
         match lookup_writable_table_or_lake_relation(
             context,
@@ -188,13 +207,18 @@ async fn resolve_insert_target_meta(
                             cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
                         ))
                     });
+                    let partition_columns = parts.iter().map(|p| p.column.clone()).collect();
                     return Ok(ResolvedInsertTargetMeta {
                         format: fmt,
                         columns: cols,
                         schema,
-                        partition_columns: parts.into_iter().map(|p| p.column).collect(),
+                        partition_by: parts,
+                        partition_columns,
                         live_properties: live_props,
                         has_existing_target: true,
+                        is_temp_view: false,
+                        unwritable_reason: None,
+                        not_found_error: None,
                     });
                 }
                 TableKind::TemporaryView {
@@ -203,27 +227,61 @@ async fn resolve_insert_target_meta(
                 | TableKind::GlobalTemporaryView {
                     columns, source, ..
                 } => {
-                    let fmt = source
-                        .map(|s| s.format.to_ascii_lowercase())
-                        .or_else(|| format_hint.map(str::to_ascii_lowercase))
-                        .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase());
-                    let schema = (!columns.is_empty()).then(|| {
-                        Arc::new(arrow_schema::Schema::new(
-                            columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                        ))
-                    });
+                    if let Some(src) = source {
+                        let has_path = src
+                            .options
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("path"));
+                        if !has_path {
+                            unwritable_reason =
+                                Some("temporary view source has no path option".to_string());
+                        } else {
+                            let fmt = src.format.to_ascii_lowercase();
+                            let schema = (!columns.is_empty()).then(|| {
+                                Arc::new(arrow_schema::Schema::new(
+                                    columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                                ))
+                            });
+                            return Ok(ResolvedInsertTargetMeta {
+                                format: fmt,
+                                columns,
+                                schema,
+                                partition_by: Vec::new(),
+                                partition_columns: Vec::new(),
+                                live_properties: Vec::new(),
+                                has_existing_target: true,
+                                is_temp_view: true,
+                                unwritable_reason: None,
+                                not_found_error: None,
+                            });
+                        }
+                    } else {
+                        unwritable_reason =
+                            Some("target table does not have a writable location".to_string());
+                    }
                     return Ok(ResolvedInsertTargetMeta {
-                        format: fmt,
-                        columns,
-                        schema,
+                        format: format_hint.map(str::to_ascii_lowercase).unwrap_or_else(|| {
+                            config.default_table_file_format.to_ascii_lowercase()
+                        }),
+                        columns: Vec::new(),
+                        schema: None,
+                        partition_by: Vec::new(),
                         partition_columns: Vec::new(),
                         live_properties: Vec::new(),
-                        has_existing_target: true,
+                        has_existing_target: false,
+                        is_temp_view: true,
+                        unwritable_reason,
+                        not_found_error: None,
                     });
                 }
-                _ => {}
+                _ => {
+                    unwritable_reason =
+                        Some("target table does not have a writable location".to_string());
+                }
             },
-            WritableTargetLookup::NotFound(_) => {}
+            WritableTargetLookup::NotFound(error) => {
+                not_found_error = Some(error.to_string());
+            }
         }
     }
 
@@ -233,9 +291,13 @@ async fn resolve_insert_target_meta(
             .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase()),
         columns: Vec::new(),
         schema: None,
+        partition_by: Vec::new(),
         partition_columns: Vec::new(),
         live_properties: Vec::new(),
         has_existing_target: false,
+        is_temp_view: false,
+        unwritable_reason,
+        not_found_error,
     })
 }
 
@@ -638,6 +700,21 @@ async fn resolve_table_insert(
         cmd.is_sql_insert || is_v1_insert_into,
     )
     .await?;
+    if cmd.is_sql_insert && target_meta.is_temp_view && !cmd.partition.items.is_empty() {
+        return Err(PlanServiceError::Unsupported(
+            "PARTITION for writes to temporary views".to_string(),
+        ));
+    }
+    if matches!(cmd.existence, WriteExistencePolicy::RequireExisting) && !is_format_path {
+        if let Some(reason) = target_meta.unwritable_reason.as_deref() {
+            return Err(PlanServiceError::InvalidInput(reason.to_string()));
+        }
+        if !target_meta.has_existing_target
+            && let Some(err_msg) = target_meta.not_found_error.as_deref()
+        {
+            return Err(PlanServiceError::InvalidInput(err_msg.to_string()));
+        }
+    }
     let caps =
         crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
     if target_meta.has_existing_target || is_format_path {
@@ -834,6 +911,13 @@ async fn resolve_table_insert(
             overwrite_schema,
             merge_schema,
             has_selective_overwrite,
+            target_format: target_meta.format,
+            target_columns: target_meta.columns,
+            target_partition_by: target_meta.partition_by,
+            target_properties: target_meta.live_properties,
+            has_existing_target: target_meta.has_existing_target,
+            is_temp_view: target_meta.is_temp_view,
+            is_format_path,
             ..PreAnalyzedWriteMetadata::default()
         }),
     );
@@ -1042,9 +1126,355 @@ pub(crate) async fn analyze(
         InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
     }
 
+    if matches!(cmd.target, WriteTarget::Table(_)) {
+        validate_insert_table_semantics(op, graph, cmd, &raw_input_schema, &pre)?;
+    }
+
     op.catalog_state
         .pin_pre_analyzed_write(SiteId(site), Arc::new(pre));
     Ok(ExternalCommandAnalysis::done())
+}
+
+fn build_sql_planned_insert_mode(
+    graph: &PlanGraph,
+    cmd: &Insert,
+) -> PlanServiceResult<PlannedInsertMode> {
+    Ok(match &cmd.mode {
+        InsertMode::Append => match &cmd.input.mapping {
+            ColumnMapping::ByPosition => PlannedInsertMode::InsertByPosition { overwrite: false },
+            ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: false },
+            ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
+                columns: sym_vec(graph, cols)?,
+                overwrite: false,
+            },
+        },
+        InsertMode::Overwrite | InsertMode::OverwritePartitions => match &cmd.input.mapping {
+            ColumnMapping::ByPosition => PlannedInsertMode::InsertByPosition { overwrite: true },
+            ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: true },
+            ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
+                columns: sym_vec(graph, cols)?,
+                overwrite: true,
+            },
+        },
+        InsertMode::ReplaceWhere(_) => PlannedInsertMode::Replace,
+        InsertMode::ReplaceOn(_) => PlannedInsertMode::ReplaceOn {
+            by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
+        },
+        InsertMode::ReplaceUsing(replace) => PlannedInsertMode::ReplaceUsing {
+            columns: sym_vec(graph, &replace.columns)?,
+            by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
+        },
+    })
+}
+
+fn validate_insert_table_semantics(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    cmd: &Insert,
+    raw_input_schema: &Arc<arrow_schema::Schema>,
+    pre: &PreAnalyzedWriteMetadata,
+) -> PlanServiceResult<()> {
+    if !pre.has_existing_target || pre.target_columns.is_empty() {
+        return Ok(());
+    }
+    let context = &op.context;
+    let config = &op.config;
+    let state = context.state();
+    let format = &pre.target_format;
+    let format_caps = crate::services::command::write::lake_write_capabilities(context, format);
+    let dummy_input: Arc<dyn ExecutionPlan> =
+        Arc::new(EmptyExec::new(Arc::clone(raw_input_schema)));
+
+    if cmd.is_sql_insert {
+        if pre.is_temp_view && !pre.static_partitions.is_empty() {
+            return Err(PlanServiceError::Unsupported(
+                "PARTITION for writes to temporary views".to_string(),
+            ));
+        }
+        let mode = build_sql_planned_insert_mode(graph, cmd)?;
+        let is_listing_table = !pre.is_format_path
+            && context
+                .extension::<DataSourceRegistry>()
+                .ok()
+                .and_then(|reg| reg.get_data_source(format).ok())
+                .is_some_and(|ds| ds.supports_registered_partitions());
+        let resolved_parts = resolve_insert_partition_clause(
+            context,
+            config,
+            &pre.static_partitions,
+            format,
+            &pre.target_columns,
+            &pre.target_partition_by,
+            is_listing_table,
+        )?;
+        let (input, effective_cols) = if let PlannedInsertMode::ReplaceUsing { columns, by_name } =
+            &mode
+        {
+            if !format_caps.replace_using {
+                return Err(PlanServiceError::InvalidInput(
+                    "REPLACE USING requires a Delta table".to_string(),
+                ));
+            }
+            let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                session_ctx: context,
+                state: &state,
+                config,
+                format,
+                target_columns: &pre.target_columns,
+                table_properties: &pre.target_properties,
+                partition_by: &pre.target_partition_by,
+                columns,
+                by_name: *by_name,
+                sql_insert: true,
+                merge_schema: false,
+            };
+            crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, dummy_input)?
+        } else {
+            (dummy_input, pre.target_columns.clone())
+        };
+        let extra_tail = pre
+            .replace_on
+            .as_ref()
+            .map(|ro| ro.originals.as_slice())
+            .unwrap_or(&[]);
+        let (aligned, _) = align_input_to_table_columns(
+            context,
+            config,
+            input,
+            &effective_cols,
+            &mode,
+            &resolved_parts,
+            format,
+            config.case_sensitive,
+            config.ansi_mode,
+            &config.session_timezone,
+            extra_tail,
+            pre,
+        )?;
+        if let PlannedInsertMode::ReplaceUsing {
+            columns,
+            by_name: true,
+        } = &mode
+        {
+            let _ = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                columns,
+                raw_input_schema.as_ref(),
+                aligned.schema().as_ref(),
+                config.case_sensitive,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let has_selective = pre.has_selective_overwrite
+        || pre.replace_where.is_some()
+        || pre.replace_on.is_some()
+        || pre.replace_using.is_some();
+
+    if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
+        let _ = parse_cluster_by_identifiers(&clustering_columns)?;
+        if matches!(save_mode, Some(WriteSaveMode::Overwrite)) && format_caps.in_place_table_replace
+        {
+            if pre.overwrite_schema && !has_selective {
+                return Ok(());
+            }
+            let (effective_sink_mode, replace_on_originals) = resolve_dataframe_sink_mode(
+                SinkMode::Overwrite,
+                pre,
+                raw_input_schema.as_ref(),
+                true,
+                config.case_sensitive,
+            );
+            let (pre_input, effective_cols) =
+                if let SinkMode::OverwriteUsing { columns, .. } = &effective_sink_mode {
+                    let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                        session_ctx: context,
+                        state: &state,
+                        config,
+                        format,
+                        target_columns: &pre.target_columns,
+                        table_properties: &pre.target_properties,
+                        partition_by: &pre.target_partition_by,
+                        columns,
+                        by_name: true,
+                        sql_insert: false,
+                        merge_schema: pre.merge_schema,
+                    };
+                    crate::services::replace_matching::prepare_replace_matching_input(
+                        &rm_ctx,
+                        dummy_input,
+                    )?
+                } else {
+                    (dummy_input, pre.target_columns.clone())
+                };
+            let (aligned, _) = align_delta_save_as_table_input(
+                context,
+                config,
+                pre_input,
+                &effective_cols,
+                pre.merge_schema,
+                pre.replace_where.is_some(),
+                &replace_on_originals,
+                pre,
+            )?;
+            if let SinkMode::OverwriteUsing {
+                columns,
+                case_sensitive,
+                ..
+            } = &effective_sink_mode
+            {
+                let _ =
+                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                        columns,
+                        raw_input_schema.as_ref(),
+                        aligned.schema().as_ref(),
+                        *case_sensitive,
+                    )?;
+            }
+        } else if matches!(save_mode, Some(WriteSaveMode::Append))
+            && format_caps.staged_table_replace
+            && !pre.merge_schema
+        {
+            let empty_parts = ResolvedInsertPartitions {
+                static_values: Vec::new(),
+            };
+            let _ = align_input_to_table_columns(
+                context,
+                config,
+                dummy_input,
+                &pre.target_columns,
+                &PlannedInsertMode::InsertByName { overwrite: false },
+                &empty_parts,
+                format,
+                config.case_sensitive,
+                config.ansi_mode,
+                &config.session_timezone,
+                &[],
+                pre,
+            )?;
+        }
+        return Ok(());
+    }
+
+    if pre.is_format_path {
+        return Ok(());
+    }
+
+    let is_positional_insert = matches!(cmd.input.mapping, ColumnMapping::ByPosition)
+        && matches!(
+            cmd.mode,
+            InsertMode::Append
+                | InsertMode::Overwrite
+                | InsertMode::ReplaceOn(_)
+                | InsertMode::ReplaceUsing(_)
+        );
+    let base_sink_mode = match cmd.mode {
+        InsertMode::Append => SinkMode::Append,
+        InsertMode::OverwritePartitions => SinkMode::OverwritePartitions,
+        _ => SinkMode::Overwrite,
+    };
+    let (sink_mode, replace_on_originals) = resolve_dataframe_sink_mode(
+        base_sink_mode,
+        pre,
+        raw_input_schema.as_ref(),
+        !is_positional_insert,
+        config.case_sensitive,
+    );
+    let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
+        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+            session_ctx: context,
+            state: &state,
+            config,
+            format,
+            target_columns: &pre.target_columns,
+            table_properties: &pre.target_properties,
+            partition_by: &pre.target_partition_by,
+            columns,
+            by_name: !is_positional_insert,
+            sql_insert: false,
+            merge_schema: pre.merge_schema,
+        };
+        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, dummy_input)?
+    } else {
+        (dummy_input, pre.target_columns.clone())
+    };
+    let empty_parts = ResolvedInsertPartitions {
+        static_values: Vec::new(),
+    };
+    if is_positional_insert {
+        let _ = align_input_to_table_columns(
+            context,
+            config,
+            pre_input,
+            &effective_cols,
+            &PlannedInsertMode::InsertByPosition { overwrite: false },
+            &empty_parts,
+            format,
+            config.case_sensitive,
+            config.ansi_mode,
+            &config.session_timezone,
+            &replace_on_originals,
+            pre,
+        )?;
+    } else if format_caps.in_place_table_replace {
+        let _ = align_delta_save_as_table_input(
+            context,
+            config,
+            pre_input,
+            &effective_cols,
+            pre.merge_schema,
+            pre.replace_where.is_some(),
+            &replace_on_originals,
+            pre,
+        )?;
+    } else if crate::services::command::write::is_lakehouse_format(context, format) {
+        let _ = align_input_to_table_columns(
+            context,
+            config,
+            pre_input,
+            &effective_cols,
+            &PlannedInsertMode::InsertByName { overwrite: false },
+            &empty_parts,
+            format,
+            config.case_sensitive,
+            config.ansi_mode,
+            &config.session_timezone,
+            &replace_on_originals,
+            pre,
+        )?;
+    } else if align_input_to_table_columns(
+        context,
+        config,
+        Arc::clone(&pre_input),
+        &effective_cols,
+        &PlannedInsertMode::InsertByName { overwrite: false },
+        &empty_parts,
+        format,
+        config.case_sensitive,
+        config.ansi_mode,
+        &config.session_timezone,
+        &replace_on_originals,
+        pre,
+    )
+    .is_err()
+    {
+        let _ = align_input_to_table_columns(
+            context,
+            config,
+            pre_input,
+            &effective_cols,
+            &PlannedInsertMode::InsertByPosition { overwrite: false },
+            &empty_parts,
+            format,
+            config.case_sensitive,
+            config.ansi_mode,
+            &config.session_timezone,
+            &replace_on_originals,
+            pre,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn prepare(
@@ -1152,40 +1582,7 @@ pub(crate) async fn prepare(
         }
         WriteTarget::Table(name) if cmd.is_sql_insert => {
             let table_parts = name_parts(graph, name)?;
-            let planned_mode = match &cmd.mode {
-                InsertMode::Append => match &cmd.input.mapping {
-                    ColumnMapping::ByPosition => {
-                        PlannedInsertMode::InsertByPosition { overwrite: false }
-                    }
-                    ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: false },
-                    ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
-                        columns: sym_vec(graph, cols)?,
-                        overwrite: false,
-                    },
-                },
-                InsertMode::Overwrite | InsertMode::OverwritePartitions => {
-                    match &cmd.input.mapping {
-                        ColumnMapping::ByPosition => {
-                            PlannedInsertMode::InsertByPosition { overwrite: true }
-                        }
-                        ColumnMapping::ByName => {
-                            PlannedInsertMode::InsertByName { overwrite: true }
-                        }
-                        ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
-                            columns: sym_vec(graph, cols)?,
-                            overwrite: true,
-                        },
-                    }
-                }
-                InsertMode::ReplaceWhere(_) => PlannedInsertMode::Replace,
-                InsertMode::ReplaceOn(_) => PlannedInsertMode::ReplaceOn {
-                    by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
-                },
-                InsertMode::ReplaceUsing(replace) => PlannedInsertMode::ReplaceUsing {
-                    columns: sym_vec(graph, &replace.columns)?,
-                    by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
-                },
-            };
+            let planned_mode = build_sql_planned_insert_mode(graph, cmd)?;
             PreparedWritePlan::TableData(PreparedTableDataWrite {
                 table: table_parts,
                 mode: planned_mode,

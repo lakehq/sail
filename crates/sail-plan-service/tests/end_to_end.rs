@@ -1283,11 +1283,42 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
 
     // Write Insert with embedded expression (ReplaceWhere { condition })
     {
+        let insert_loc = temp_dir.path().join("native_insert_tbl");
+        context
+            .extension::<CatalogManager>()?
+            .create_table(
+                &["native_insert_tbl".to_string()],
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        name: "id".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: Default::default(),
+                    }],
+                    comment: None,
+                    constraints: Vec::new(),
+                    location: Some(insert_loc.to_string_lossy().to_string()),
+                    format: "parquet".to_string(),
+                    partition_by: Vec::new(),
+                    sort_by: Vec::new(),
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: Vec::new(),
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
         let range = add_range(&mut graph, 1, 3, 1)?;
         let site = pe(graph.allocate_site_id())?;
-        let tbl_sym = pe(graph.intern_symbol("native_tbl"))?;
+        let tbl_sym = pe(graph.intern_symbol("native_insert_tbl"))?;
         let id_col = add_col(&mut graph, &[], "id", Origin::none())?;
         let lit_one = add_int32_lit(&mut graph, 1, Origin::none())?;
         let cond = pe(graph.add_expression(Expression::new(

@@ -248,6 +248,60 @@ pub(crate) async fn resolve(
                 ));
             }
             let source_parts = name_parts(graph, &like.source)?;
+            let manager = op.context.extension::<CatalogManager>()?;
+            let registry = op.context.extension::<DataSourceRegistry>()?;
+            let source_kind = sail_catalog::command::resolve_table_like_source(
+                op.context.state().task_ctx().as_ref(),
+                manager.as_ref(),
+                &source_parts,
+                op.config.case_sensitive,
+            )
+            .await?;
+            let effective_format = if let Some(raw) = planned_def.file_format.as_ref() {
+                let target_fqn = manager.resolve_fully_qualified_object_name(&table_parts)?;
+                if let Some(catalog) = target_fqn.first()
+                    && manager.session_local_catalog_provider(catalog)?.is_some()
+                {
+                    let ds = registry.get_data_source(raw)?;
+                    ds.name().to_string()
+                } else {
+                    registry
+                        .get_data_source_if_registered(raw)?
+                        .map(|ds| ds.name().to_string())
+                        .unwrap_or_else(|| raw.clone())
+                }
+            } else if let Some(source_format) = source_kind.format() {
+                registry
+                    .get_data_source_if_registered(source_format)?
+                    .map(|ds| ds.name().to_string())
+                    .unwrap_or_else(|| source_format.to_ascii_lowercase())
+            } else {
+                op.config.default_table_file_format.to_ascii_lowercase()
+            };
+            if manager.delta_table_path(&table_parts).await?.is_some() {
+                if planned_def.location.is_some() {
+                    return Err(PlanServiceError::InvalidInput(
+                        "Cannot specify LOCATION when creating a path-based Delta table"
+                            .to_string(),
+                    ));
+                }
+                if !crate::services::command::write::lake_write_capabilities(
+                    &op.context,
+                    &effective_format,
+                )
+                .in_place_table_replace
+                {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "Path-based Delta table requires USING DELTA, got `{effective_format}`"
+                    )));
+                }
+                if matches!(&source_kind, TableKind::Table { constraints, .. } if !constraints.is_empty())
+                {
+                    return Err(PlanServiceError::Unsupported(
+                        "CONSTRAINTS in path-based Delta CREATE TABLE statement".to_string(),
+                    ));
+                }
+            }
             let schema = bool_result_schema();
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTableLikeBuilder {
                 context: op.context.clone(),
@@ -357,6 +411,9 @@ pub(crate) async fn resolve(
                     "CLUSTER BY is only supported for Delta Lake tables".to_string(),
                 ));
             }
+            let _ = crate::services::command::write::insert::sink::normalize_cluster_by_paths(
+                planned_def.cluster_by.clone(),
+            )?;
             let mut check_options = planned_def.options.clone();
             if planned_def.location.is_some() {
                 check_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
