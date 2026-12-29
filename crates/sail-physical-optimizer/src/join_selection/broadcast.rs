@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion::common::config::OptimizerOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::{JoinType, Result, Statistics};
@@ -13,11 +14,14 @@ use datafusion::physical_plan::joins::{
     HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec,
 };
 use datafusion::physical_plan::limit::GlobalLimitExec;
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::source::DataSourceExec;
+use sail_data_source::formats::parquet::ParquetPayloadSizes;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
 use crate::statistics::{
@@ -46,9 +50,13 @@ pub(crate) fn can_collect(
             let Some(rows) = stats.num_rows.get_value().copied().or(fallback_rows) else {
                 return false;
             };
-            if rows >= options.hash_join_single_partition_threshold_rows
-                || !fits(rows, width, max_bytes)
-            {
+            if rows >= options.hash_join_single_partition_threshold_rows {
+                return false;
+            }
+            if width.is_none() {
+                return parquet_build_bytes(plan).is_some_and(|bytes| bytes <= max_bytes);
+            }
+            if !fits(rows, width, max_bytes) {
                 return false;
             }
         }
@@ -60,6 +68,71 @@ pub(crate) fn can_collect(
     }
 
     reduction_bytes(plan, width, max_bytes, &get_stats, &mut HashMap::new()).is_some()
+}
+
+/// Bound a variable-width build using the Parquet footer *before* filtering.
+/// Only follow operators that cannot increase the row count. Trace each
+/// retained payload separately so repeated aliases count and unused columns
+/// (including filter-only columns) do not.
+fn parquet_build_bytes(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let mut width = 0usize;
+    let mut payloads = Vec::new();
+    for (index, field) in plan.schema().fields().iter().enumerate() {
+        let size = match field.data_type() {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => {
+                payloads.push(index);
+                // A 16-byte Arrow view also covers the offsets of a byte array.
+                16
+            }
+            ty => fixed_data_type_width(ty)?,
+        };
+        width = width
+            .checked_add(size)?
+            .checked_add(usize::from(field.is_nullable()))?;
+    }
+
+    let project = |indices: &mut [usize], expressions: &[ProjectionExpr]| {
+        for index in indices {
+            let expr = &expressions.get(*index)?.expr;
+            *index = expr.downcast_ref::<Column>()?.index();
+        }
+        Some(())
+    };
+    loop {
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            project(&mut payloads, projection.expr())?;
+            plan = projection.input();
+        } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+            if let Some(projection) = filter.projection() {
+                for index in &mut payloads {
+                    *index = *projection.get(*index)?;
+                }
+            }
+            plan = filter.input();
+        } else {
+            break;
+        }
+    }
+    let source = plan.downcast_ref::<DataSourceExec>()?;
+    let scan = source.data_source().downcast_ref::<FileScanConfig>()?;
+    if let Some(projection) = scan.file_source.projection() {
+        project(&mut payloads, projection.as_ref())?;
+    }
+    let mut total = 0usize;
+    for file in scan.file_groups.iter().flat_map(|group| group.iter()) {
+        let sizes = file.extensions.get::<ParquetPayloadSizes>()?;
+        total = total.checked_add(width.checked_mul(sizes.rows)?)?;
+        for &index in &payloads {
+            let field = scan.file_schema().fields().get(index)?;
+            total = total.checked_add(*sizes.bytes.get(field.name())?)?;
+        }
+    }
+    Some(total)
 }
 
 #[derive(Clone, Default)]

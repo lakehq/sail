@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
@@ -16,7 +17,7 @@ use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{
     ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
-use datafusion::parquet::file::metadata::FileMetaData;
+use datafusion::parquet::file::metadata::{FileMetaData, ParquetMetaData};
 use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::metadata::FieldMetadata;
@@ -62,6 +63,36 @@ pub struct ParquetReadFormat {
     pub(super) options: ParquetReadOptions,
     pub(super) matching: StructFieldMatching,
     pub(super) duration_hints: DurationHints,
+}
+
+/// Planning-only bounds for the decoded payloads of projected, top-level
+/// string and binary columns, keyed by the logical file field name.
+#[derive(Debug)]
+pub struct ParquetPayloadSizes {
+    pub rows: usize,
+    pub bytes: HashMap<String, usize>,
+}
+
+fn payload_bytes(footer: &ParquetMetaData, root: usize) -> Option<usize> {
+    let schema = footer.file_metadata().schema_descr();
+    let index = (0..schema.num_columns()).find(|&i| schema.get_column_root_idx(i) == root)?;
+    let column = schema.column(index);
+    if column.physical_type() != PhysicalType::BYTE_ARRAY || column.path().parts().len() != 1 {
+        return None;
+    }
+    footer.row_groups().iter().try_fold(0usize, |sum, group| {
+        let chunk = group.columns().get(index)?;
+        let bytes = match chunk.unencoded_byte_array_data_bytes() {
+            Some(bytes) => usize::try_from(bytes).ok()?,
+            // Old writers may omit the decoded size. A dictionary entry can
+            // occur in every row, so a chunk's uncompressed size alone is
+            // only a bound on one value, not on the decoded column.
+            None => usize::try_from(chunk.uncompressed_size())
+                .ok()?
+                .checked_mul(usize::try_from(group.num_rows()).ok()?)?,
+        };
+        sum.checked_add(bytes)
+    })
 }
 
 fn fail_for_encryption_factory(options: &TableParquetOptions) -> Result<()> {
@@ -763,7 +794,8 @@ impl ReadFormat for ParquetReadFormat {
             &metadata_fetcher,
             metadata_size_hint,
             ctx.config_options().execution.meta_fetch_concurrency.into(),
-            |file, metadata| {
+            |file, footer| {
+                let metadata = footer.file_metadata();
                 // Physical projection pushdown selects nested leaves after this pass.
                 // The expression adapter validates them once it has the final projection.
                 if projected.is_empty() {
@@ -784,15 +816,27 @@ impl ReadFormat for ParquetReadFormat {
                     physical = schema;
                     file.arrow_schema = Some(Arc::new(physical.clone()));
                 }
+                let mut bytes = HashMap::new();
                 for field in projected
                     .iter()
                     .filter(|field| !field.data_type().is_nested())
                 {
-                    if let Some((_, actual)) =
+                    if let Some((root, actual)) =
                         find_matching_struct_field(physical.fields(), field, self.matching)?
                     {
                         validate_parquet_field(field.name(), field, actual, self.matching)?;
+                        if (field.data_type().is_string() || field.data_type().is_binary())
+                            && (actual.data_type().is_string() || actual.data_type().is_binary())
+                            && let Some(size) = payload_bytes(footer, root)
+                        {
+                            bytes.insert(field.name().clone(), size);
+                        }
                     }
+                }
+                if !bytes.is_empty()
+                    && let Ok(rows) = usize::try_from(metadata.num_rows())
+                {
+                    file.extensions.insert(ParquetPayloadSizes { rows, bytes });
                 }
                 Ok(())
             },

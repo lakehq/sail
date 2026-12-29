@@ -289,3 +289,41 @@ def test_repeated_payload_after_join(tmp_path, limit):
             spark.conf.set(KEY, threshold)
             assert join_modes(spark, query) == [mode, "CollectLeft"]
             assert tuple(spark.sql(query).first()) == expected
+
+
+@pytest.mark.parametrize("write_statistics", [True, False])
+def test_parquet_dimension_payload(tmp_path, remote, write_statistics):
+    # A dictionary can encode many copies of a long value in a tiny file.
+    # The label fits even before filtering, but the entire payload does not.
+    for i in range(2):
+        data = pa.table({"padding": ["x" * 4096] * 16, "k": range(i * 16, i * 16 + 16), "label": ["small"] * 16})
+        pq.write_table(data, tmp_path / f"{i}.parquet", row_group_size=8, write_statistics=write_statistics)
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.read.parquet(str(tmp_path)).createOrReplaceTempView("dimension")
+        query = """
+            SELECT sum(length(d.{column}))
+            FROM range(0, 1000000, 1, 4) a
+            JOIN (SELECT k, label, padding FROM dimension WHERE length(padding) > 0) d
+            ON a.id = d.k
+        """
+        narrow = query.format(column="label")
+        wide = query.format(column="padding")
+        spark.conf.set(KEY, "96k")
+        assert join_modes(spark, narrow) == ["CollectLeft"]
+        assert join_modes(spark, wide) == ["Partitioned"]
+        assert spark.sql(narrow).first()[0] == 32 * 5
+        assert spark.sql(wide).first()[0] == 32 * 4096
+        # A single copy fits now, but two retained aliases must be charged twice.
+        spark.conf.set(KEY, "192k")
+        assert join_modes(spark, wide) == ["CollectLeft"]
+        repeated = """
+            SELECT sum(length(d.x)), sum(length(d.y)) FROM range(0, 1000000, 1, 4) a
+            JOIN (SELECT k, padding AS x, padding AS y FROM dimension WHERE length(label) > 0) d
+            ON a.id = d.k
+        """
+        assert join_modes(spark, repeated) == ["Partitioned"]
+        assert tuple(spark.sql(repeated).first()) == (32 * 4096, 32 * 4096)
+        for value in ["-1", "0", "64"]:
+            spark.conf.set(KEY, value)
+            assert join_modes(spark, narrow) == ["Partitioned"]
