@@ -2313,8 +2313,6 @@ def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
 @pytest.mark.spark(skip_if_jvm=True, reason="Inspects Sail EXPLAIN ANALYZE Parquet page-index metrics")
 def test_parquet_multi_row_group_page_index_cached_across_opens(spark, tmp_path):
     """Multi-row-group predicated scans cache the page index once instead of re-reading it per row group."""
-    import pyarrow.parquet as pq
-
     path = tmp_path / "multi_rg_page_index.parquet"
     num_rgs = 16
     rows_per_rg = 4_000
@@ -2341,6 +2339,12 @@ def test_parquet_multi_row_group_page_index_cached_across_opens(spark, tmp_path)
         scale = {"B": 1.0, "KB": 1024.0, "MB": 1024.0**2, "GB": 1024.0**3}[unit]
         return float(value) * scale
 
+    def parse_count(metric_str: str) -> float:
+        value, _, unit = metric_str.partition(" ")
+        return float(value) * {"": 1, "K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[unit]
+
+    count = r"(\d+(?:\.\d+)?(?: [KMBT])?)"
+    pruning = re.compile(rf"page_index_rows_pruned={count} total → {count} matched")
     escaped = escape_sql_identifier(str(path))
     # Unpredicated scan succeeds without loading page indexes.
     assert spark.sql(f"SELECT count(*) FROM parquet.`{escaped}`").collect()[0][0] == num_rgs * rows_per_rg  # noqa: S608
@@ -2354,9 +2358,7 @@ def test_parquet_multi_row_group_page_index_cached_across_opens(spark, tmp_path)
         matches = re.findall(r"bytes_scanned=([^,\]]+)", plan)
         assert matches, plan
         scanned.append(sum(parse_bytes(m) for m in matches))
-        pruned = re.findall(r"page_index_rows_pruned=(\d+)", plan)
-        assert pruned, plan
-        assert any(int(p) > 0 for p in pruned), plan
+        assert any(parse_count(total) > parse_count(matched) for total, matched in pruning.findall(plan)), plan
 
     assert scanned[0] < 256 * 1024, f"expected cached page index with bounded bytes_scanned, got {scanned}"
     assert scanned[1] == scanned[0], f"expected stable warm bytes_scanned, got {scanned}"
