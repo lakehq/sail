@@ -1728,6 +1728,8 @@ impl IcebergCommitExec {
                         _ => None,
                     };
                     if let Some(write_stats_mode) = write_stats_mode
+                        && let Some(sketch_schema) =
+                            commit_info.schema.as_ref().or(writer_schema.as_ref())
                         && let Some(update) =
                             crate::procedure::stats::table::stage_write_statistics(
                                 Some(&context),
@@ -1736,7 +1738,11 @@ impl IcebergCommitExec {
                                 &table_meta,
                                 new_snapshot,
                                 write_stats_mode,
-                                &commit_info.write_table_sketches,
+                                &crate::procedure::stats::table::compatible_write_sketches(
+                                    &commit_info.write_table_sketches,
+                                    sketch_schema,
+                                    &schema_iceberg,
+                                ),
                                 commit_info.row_count,
                                 min_rows,
                                 &mut prepared_snapshot,
@@ -3756,11 +3762,18 @@ mod tests {
 
             let writer_schema = IcebergSchema::builder()
                 .with_schema_id(0)
-                .with_fields([Arc::new(NestedField::optional(
-                    1,
-                    "x",
-                    Type::Primitive(PrimitiveType::Int),
-                ))])
+                .with_fields([
+                    Arc::new(NestedField::optional(
+                        1,
+                        "x",
+                        Type::Primitive(PrimitiveType::Int),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "tag",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                ])
                 .build()
                 .expect("writer schema");
             let string_schema = IcebergSchema::builder()
@@ -3782,6 +3795,11 @@ mod tests {
                     )),
                     Arc::new(NestedField::optional(
                         2,
+                        "tag_renamed",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                    Arc::new(NestedField::optional(
+                        3,
                         "extra",
                         Type::Primitive(PrimitiveType::String),
                     )),
@@ -3853,7 +3871,12 @@ mod tests {
             let table_url_ok =
                 Url::parse("file:///tmp/writer-schema-compat-ok/").expect("table URL ok");
             let store_ok: Arc<dyn ObjectStore> = memory;
-            let store_ctx_ok = StoreContext::new(store_ok, &table_url_ok).expect("store context");
+            let mut int_stats = crate::procedure::stats::alpha::AlphaSketch::default();
+            int_stats.update_u32_le(7);
+            let mut tag_stats = crate::procedure::stats::alpha::AlphaSketch::default();
+            tag_stats.update_bytes(b"tag");
+            let store_ctx_ok =
+                StoreContext::new(Arc::clone(&store_ok), &table_url_ok).expect("store context");
             let base = crate::operations::bootstrap::bootstrap_empty_table_metadata(
                 &table_url_ok,
                 &store_ctx_ok,
@@ -3872,7 +3895,13 @@ mod tests {
                 &action_schema,
                 &[
                     encode_add_data_files(vec![file]).expect("add action"),
+                    crate::physical_plan::action_schema::encode_table_stats(vec![
+                        (1, Some(int_stats.compact().0)),
+                        (2, Some(tag_stats.compact().0)),
+                    ])
+                    .expect("table statistics"),
                     encode_commit_meta(CommitMeta {
+                        write_statistics_min_rows: Some(1),
                         table_uri: table_url_ok.to_string(),
                         row_count: 1,
                         requirements: vec![TableRequirement::UuidMatch {
@@ -3887,12 +3916,38 @@ mod tests {
             .expect("action batch");
             let input = MemorySourceConfig::try_new_exec(&[vec![batch]], action_schema, None)
                 .expect("memory input");
-            IcebergCommitExec::new(input, table_url_ok, None, SnapshotUpdateKind::FastAppend)
-                .execute(0, context.task_ctx())
-                .expect("commit stream")
-                .try_collect::<Vec<_>>()
+            IcebergCommitExec::new(
+                input,
+                table_url_ok.clone(),
+                None,
+                SnapshotUpdateKind::FastAppend,
+            )
+            .execute(0, context.task_ctx())
+            .expect("commit stream")
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("compatible promotion and rename must succeed");
+
+            // The INT sketch cannot describe BIGINT values. Renaming a string keeps its encoding.
+            let latest = crate::table::find_latest_metadata_file(&store_ok, &table_url_ok)
                 .await
-                .expect("compatible promotion and rename must succeed");
+                .expect("metadata location");
+            let bytes = load_metadata_file_bytes(&store_ok, &latest)
+                .await
+                .expect("metadata");
+            let metadata = TableMetadata::from_json(&bytes).expect("table metadata");
+            let stats = metadata
+                .statistics
+                .first()
+                .expect("compatible sketch retained");
+            assert_eq!(
+                stats
+                    .blob_metadata
+                    .iter()
+                    .flat_map(|blob| blob.fields.iter().copied())
+                    .collect::<Vec<_>>(),
+                vec![2]
+            );
         });
     }
 }

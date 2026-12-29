@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
@@ -2408,6 +2409,28 @@ fn primitive_types_hash_compatibly(old: &PrimitiveType, new: &PrimitiveType) -> 
             PrimitiveType::Decimal { scale: s2, .. }
         ) if s1 == s2
     )
+}
+
+/// A concurrent promotion can preserve data-file compatibility but change the bytes
+/// hashed by the writer. Recheck each attempt without altering sketches needed on retry.
+pub(crate) fn compatible_write_sketches<'a>(
+    sketches: &'a BTreeMap<i32, Vec<u8>>,
+    writer: &Schema,
+    current: &Schema,
+) -> Cow<'a, BTreeMap<i32, Vec<u8>>> {
+    let mut compatible = Cow::Borrowed(sketches);
+    for &id in sketches.keys() {
+        if let Some(old) = writer.field_by_id(id)
+            && let Some(new) = current.field_by_id(id)
+            && let (Type::Primitive(old), Type::Primitive(new)) =
+                (old.field_type.as_ref(), new.field_type.as_ref())
+            && primitive_types_hash_compatibly(old, new)
+        {
+            continue;
+        }
+        compatible.to_mut().remove(&id);
+    }
+    compatible
 }
 
 fn field_type_compatible_for_theta_merge(
