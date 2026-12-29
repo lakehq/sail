@@ -40,7 +40,7 @@ def unity_fault_proxy(
     unity_rest_url: str,
     unity_catalog_initialized: None,
 ) -> Generator[UnityFaultProxy, None, None]:
-    """Start a thin reverse proxy over the real Unity Catalog container (both uc-0.7.0 and uc-0.4.0)."""
+    """Start a thin reverse proxy over the real Unity Catalog container (both uc-0.8.0 and uc-0.4.0)."""
     del unity_catalog_initialized
     proxy = UnityFaultProxy(unity_rest_url)
     try:
@@ -89,7 +89,7 @@ def unity_delta_rest_api_is_available(
     unity_uses_delta_api: bool,  # noqa: FBT001
 ) -> None:
     if not unity_uses_delta_api:
-        pytest.skip("Unity Catalog v0.7.0 only")
+        pytest.skip("Unity Catalog Delta REST API only")
 
 
 @then(

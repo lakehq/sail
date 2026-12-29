@@ -224,6 +224,8 @@ pub(crate) async fn execute_table_publication(
             SinkMode::ReplaceTable {
                 replacement: Box::new(replacement),
                 mode: SaveMode::Overwrite,
+                replace_metadata: definition.mode.is_replace(),
+                case_sensitive: config.case_sensitive,
             },
             properties,
             pub_options,

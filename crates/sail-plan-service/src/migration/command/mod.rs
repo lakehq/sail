@@ -256,6 +256,7 @@ impl SpecTranslator<'_> {
             | spec::CommandNode::GetDatabase { .. }
             | spec::CommandNode::DatabaseExists { .. }
             | spec::CommandNode::CreateDatabase { .. }
+            | spec::CommandNode::AlterDatabase { .. }
             | spec::CommandNode::DropDatabase { .. }
             | spec::CommandNode::DescribeDatabase { .. }
             | spec::CommandNode::CommentOnDatabase { .. }

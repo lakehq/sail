@@ -588,6 +588,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             metadata_only: _,
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             snapshot_pins: _,
             overwrite_static_partition,
             catalog_commit,
@@ -625,8 +626,12 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             | SinkMode::ReplaceTableDefinition(_) => {}
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         }
-        let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
-            if commit.is_existing_table {
+        // A replacement writes a new definition even when a table already exists.
+        let use_existing_options = catalog_commit
+            .as_ref()
+            .is_some_and(|commit| commit.is_existing_table && commit.replace_table_json.is_none());
+        let catalog_table_layers = catalog_commit.as_ref().map(|_| {
+            if use_existing_options {
                 options
                     .iter()
                     .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
@@ -686,7 +691,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                             k.eq_ignore_ascii_case("option.compression")
                                 || k.eq_ignore_ascii_case("option.codec")
                         }),
-                        OptionLayer::OptionList { items } if !commit.is_existing_table => {
+                        OptionLayer::OptionList { items } if !use_existing_options => {
                             items.iter().any(|(k, _)| {
                                 k.eq_ignore_ascii_case("compression")
                                     || k.eq_ignore_ascii_case("codec")
@@ -698,7 +703,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     if !has_explicit_compression {
                         table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
                     }
-                    if !commit.is_existing_table {
+                    if !use_existing_options {
                         validate_format_partition_options(
                             T::name(),
                             &[],

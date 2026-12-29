@@ -106,10 +106,9 @@ impl SailFlightSqlService {
             .map_err(|e| Status::internal(format!("session not found: {e}")))?;
         let (schema, stream) = match Planner::from_context(&ctx).as_ref() {
             Planner::Legacy => {
-                let plan = resolve_and_execute_plan(&ctx, config, plan)
+                let plan = resolve_and_execute_plan(&ctx, config, plan, None)
                     .await
-                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
-                    .0;
+                    .map_err(|e| Status::internal(format!("plan error: {e}")))?;
                 let schema = plan.schema();
                 let service = ctx
                     .extension::<JobService>()

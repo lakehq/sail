@@ -586,6 +586,12 @@ pub enum PropertyValue {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub enum AlterDatabaseOperation {
     SetProperties(Set, Either<Dbproperties, Properties>, PropertyList),
+    UnsetProperties(
+        Unset,
+        Either<Dbproperties, Properties>,
+        Option<(If, Exists)>,
+        PropertyKeyList,
+    ),
     SetLocation(Set, Location, StringLiteral),
 }
 

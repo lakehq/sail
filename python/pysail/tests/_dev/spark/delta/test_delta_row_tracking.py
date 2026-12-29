@@ -1870,7 +1870,9 @@ def test_row_tracking_optimize_with_deletion_vectors_preserves_row_ids(spark, tm
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingCompactionSuite.scala#L134-L219
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingCompactionSuite.scala#L134-L219
 @pytest.mark.integration
 @pytest.mark.parametrize("zorder", [False, True], ids=["compact", "zorder"])
 def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: SparkSession, tmp_path, zorder):
@@ -1910,6 +1912,9 @@ def test_row_tracking_optimize_delta_spark_interop(spark, delta_jvm_spark: Spark
         assert after_insert[-1].row_id == state["high_water_mark"] + 1
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("clause", ["", " ZORDER BY (id)"], ids=["compact", "zorder"])

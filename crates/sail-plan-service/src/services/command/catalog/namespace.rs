@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_catalog::command::CatalogCommand as HostCatalogCommand;
-use sail_catalog::provider::{CreateDatabaseOptions, DropDatabaseOptions};
+use sail_catalog::provider::{AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions};
 use sail_plan_analyzer::analysis::ExternalSchemaDescription;
-use sail_plan_core::graph::{CatalogCommand, CommandEffects, PlanGraph};
+use sail_plan_core::graph::{AlterDatabaseOp, CatalogCommand, CommandEffects, PlanGraph};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::{
-    cmd_options, make_schema_desc, name_parts, opt_name_parts, sym_opt,
+    cmd_options, make_schema_desc, name_parts, opt_name_parts, sym_opt, sym_str, sym_vec,
 };
 
 pub(crate) fn resolve(
@@ -78,6 +78,32 @@ pub(crate) fn resolve(
             },
             CommandEffects::catalog_only(),
         )?,
+        CatalogCommand::AlterDatabase(c) => {
+            let options = match &c.operation {
+                AlterDatabaseOp::SetProperties { properties } => {
+                    AlterDatabaseOptions::SetProperties {
+                        properties: cmd_options(graph, properties)?,
+                    }
+                }
+                AlterDatabaseOp::UnsetProperties { keys, if_exists } => {
+                    AlterDatabaseOptions::UnsetProperties {
+                        keys: sym_vec(graph, keys)?,
+                        if_exists: *if_exists,
+                    }
+                }
+                AlterDatabaseOp::SetLocation { location } => AlterDatabaseOptions::SetLocation {
+                    location: sym_str(graph, *location)?,
+                },
+            };
+            catalog_builder(
+                context,
+                HostCatalogCommand::AlterDatabase {
+                    database: name_parts(graph, &c.database)?,
+                    options,
+                },
+                CommandEffects::catalog_only(),
+            )?
+        }
         CatalogCommand::DropDatabase(c) => catalog_builder(
             context,
             HostCatalogCommand::DropDatabase {

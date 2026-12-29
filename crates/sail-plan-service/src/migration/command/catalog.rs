@@ -2,19 +2,20 @@
 
 use sail_common::spec;
 use sail_plan_core::graph::{
-    AlterTable, AlterTableOp, AlterView, AlterViewOp, BucketBy, CatalogCommand, CloneTable,
-    ColumnChange, ColumnMapping, ColumnPath, ColumnPosition, CommandKind, CommandSortOrder,
-    CommentOnCatalog, CommentOnColumn, CommentOnDatabase, CommentOnTable, ConvertTable,
-    CreateCatalog, CreateDatabase, CreateTable, CreateTableMode, CreateTemporaryView, CreateView,
-    DatabaseExists, DescribeCatalog, DescribeDatabase, DescribeFunction, DescribeQuery,
-    DescribeTable, DropDatabase, DropFunction, DropTable, DropTemporaryView, DropView,
-    FunctionExists, GetDatabase, GetFunction, GetTable, ListCatalogs, ListColumns, ListDatabases,
-    ListFunctions, ListTables, ListViews, PartitionColumn, PartitionTransform, RefreshFunction,
-    RegisterFunction, RegisterTableFunction, ShowCreateTable, ShowFunctions, ShowPartitions,
-    ShowTableExtended, ShowTableProperties, ShowTables, SnapshotReferenceCreateMode,
-    SnapshotReferenceOp, SnapshotReferenceType, SymbolId, TableColumnDef, TableColumnIdentity,
-    TableConstraint, TableContents, TableDefinition, TableExists, TableFileFormat, TableLike,
-    TableRowFormat, TableTemporal, ViewColumnDef, WriteInput, WriteOptions, WriteSortColumn,
+    AlterDatabase, AlterDatabaseOp, AlterTable, AlterTableOp, AlterView, AlterViewOp, BucketBy,
+    CatalogCommand, CloneTable, ColumnChange, ColumnMapping, ColumnPath, ColumnPosition,
+    CommandKind, CommandSortOrder, CommentOnCatalog, CommentOnColumn, CommentOnDatabase,
+    CommentOnTable, ConvertTable, CreateCatalog, CreateDatabase, CreateTable, CreateTableMode,
+    CreateTemporaryView, CreateView, DatabaseExists, DescribeCatalog, DescribeDatabase,
+    DescribeFunction, DescribeQuery, DescribeTable, DropDatabase, DropFunction, DropTable,
+    DropTemporaryView, DropView, FunctionExists, GetDatabase, GetFunction, GetTable, ListCatalogs,
+    ListColumns, ListDatabases, ListFunctions, ListTables, ListViews, PartitionColumn,
+    PartitionTransform, RefreshFunction, RegisterFunction, RegisterTableFunction, ShowCreateTable,
+    ShowFunctions, ShowPartitions, ShowTableExtended, ShowTableProperties, ShowTables,
+    SnapshotReferenceCreateMode, SnapshotReferenceOp, SnapshotReferenceType, SymbolId,
+    TableColumnDef, TableColumnIdentity, TableConstraint, TableContents, TableDefinition,
+    TableExists, TableFileFormat, TableLike, TableRowFormat, TableTemporal, ViewColumnDef,
+    WriteInput, WriteOptions, WriteSortColumn,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -733,6 +734,42 @@ impl SpecTranslator<'_> {
                     origin,
                 )
             }
+            spec::CommandNode::AlterDatabase {
+                database,
+                operation,
+            } => {
+                let origin = self.origins.record("AlterDatabase", plan_id);
+                let database = self.intern_name(database)?;
+                let operation = match operation {
+                    spec::AlterDatabaseOperation::SetProperties { properties } => {
+                        AlterDatabaseOp::SetProperties {
+                            properties: self.intern_command_options(properties)?,
+                        }
+                    }
+                    spec::AlterDatabaseOperation::UnsetProperties { keys, if_exists } => {
+                        let mut mapped = Vec::with_capacity(keys.len());
+                        for key in keys {
+                            mapped.push(self.intern(key)?);
+                        }
+                        AlterDatabaseOp::UnsetProperties {
+                            keys: mapped,
+                            if_exists: *if_exists,
+                        }
+                    }
+                    spec::AlterDatabaseOperation::SetLocation { location } => {
+                        AlterDatabaseOp::SetLocation {
+                            location: self.intern(location)?,
+                        }
+                    }
+                };
+                self.set_root_site_command(
+                    CommandKind::Catalog(CatalogCommand::AlterDatabase(AlterDatabase {
+                        database,
+                        operation,
+                    })),
+                    origin,
+                )
+            }
             spec::CommandNode::DropDatabase {
                 database,
                 if_exists,
@@ -1129,6 +1166,9 @@ impl SpecTranslator<'_> {
                 let origin = self.origins.record("AlterView", plan_id);
                 let view = self.intern_name(view)?;
                 let operation = match operation {
+                    spec::AlterViewOperation::RenameView { name } => AlterViewOp::RenameView {
+                        name: self.intern_name(name)?,
+                    },
                     spec::AlterViewOperation::Unknown => AlterViewOp::Unknown,
                 };
                 self.set_root_site_command(

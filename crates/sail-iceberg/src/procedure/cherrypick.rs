@@ -68,7 +68,9 @@ impl CherryPick {
     }
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/CherryPickOperation.java#L67-L213
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/CherryPickOperation.java#L67-L213
 pub(super) async fn prepare(
     store: &StoreContext,
     url: &Url,
@@ -253,6 +255,7 @@ pub(super) async fn prepare(
     }
     Ok(prepared)
 }
+// SPDX-SnippetEnd
 
 struct Replay<'a> {
     url: &'a Url,

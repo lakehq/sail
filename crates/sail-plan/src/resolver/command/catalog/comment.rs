@@ -3,7 +3,7 @@
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterDatabaseOptions, AlterTableOptions};
 use sail_common::spec;
 use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -12,6 +12,26 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 
 impl PlanResolver<'_> {
+    pub(in super::super) fn resolve_comment_on_database(
+        &self,
+        database: spec::ObjectName,
+        value: Option<String>,
+    ) -> PlanResult<LogicalPlan> {
+        let options = match value {
+            Some(value) => AlterDatabaseOptions::SetProperties {
+                properties: vec![("comment".into(), value)],
+            },
+            None => AlterDatabaseOptions::UnsetProperties {
+                keys: vec!["comment".into()],
+                if_exists: true,
+            },
+        };
+        self.resolve_catalog_command(CatalogCommand::AlterDatabase {
+            database: database.into(),
+            options,
+        })
+    }
+
     pub(in super::super) async fn resolve_comment_on_table(
         &self,
         table: spec::ObjectName,

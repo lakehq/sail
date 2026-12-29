@@ -271,7 +271,7 @@ impl PlanResolver<'_> {
         let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
-                "migrate" | "snapshot" | "register_table"
+                "migrate" | "snapshot" | "register_table" | "register_view" | "unregister_table"
             ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
@@ -602,7 +602,10 @@ impl PlanResolver<'_> {
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
     ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
-        let register = invocation.procedure.name == "register_table";
+        let catalog_scoped = matches!(
+            invocation.procedure.name.as_str(),
+            "register_table" | "register_view" | "unregister_table"
+        );
         let mut destination = None;
         for (parameter, value) in invocation
             .procedure
@@ -610,7 +613,7 @@ impl PlanResolver<'_> {
             .iter()
             .zip(&mut invocation.arguments)
         {
-            if matches!(parameter.name.as_str(), "source_table" | "table")
+            if matches!(parameter.name.as_str(), "source_table" | "table" | "view")
                 && let LakeProcedureValue::Utf8(name) = value
             {
                 if name.is_empty() {
@@ -623,12 +626,17 @@ impl PlanResolver<'_> {
                     sail_sql_analyzer::parser::parse_object_name(name)?,
                 )?;
                 let parts = Vec::<String>::from(parsed);
-                let parts = if register {
+                let parts = if catalog_scoped {
                     let reference = manager
                         .resolve_table_reference_with_default_catalog(procedure_catalog, &parts)?;
                     if reference.catalog() != procedure_catalog {
+                        let target_kind = if parameter.name == "view" {
+                            "view"
+                        } else {
+                            "table"
+                        };
                         return Err(PlanError::invalid(format!(
-                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{name}' in catalog '{}'",
+                            "Cannot run procedure from catalog '{procedure_catalog}' against {target_kind} '{name}' in catalog '{}'",
                             reference.catalog()
                         )));
                     }
@@ -1069,5 +1077,78 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn iceberg_catalog_procedures_report_object_kind_on_cross_catalog_target()
+    -> PlanResult<()> {
+        use std::collections::HashMap;
+
+        use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::provider::CatalogProvider;
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::lakeprocedure::LakeProcedureParameter;
+
+        use crate::config::PlanConfig;
+
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([
+                (
+                    "rest".to_string(),
+                    Arc::new(MemoryCatalogProvider::new(
+                        "rest".to_string(),
+                        vec![Arc::from("default")].try_into()?,
+                        None,
+                    )) as Arc<dyn CatalogProvider>,
+                ),
+                (
+                    "files".to_string(),
+                    Arc::new(MemoryCatalogProvider::new(
+                        "files".to_string(),
+                        vec![Arc::from("default")].try_into()?,
+                        None,
+                    )) as Arc<dyn CatalogProvider>,
+                ),
+            ]),
+            default_catalog: "files".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        let ctx = SessionContext::new();
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+
+        for (procedure_name, parameter_name, expected_kind) in [
+            ("register_table", "table", "table"),
+            ("unregister_table", "table", "table"),
+            ("register_view", "view", "view"),
+        ] {
+            let mut invocation = LakeProcedureInvocation {
+                procedure: LakeProcedure {
+                    name: procedure_name.to_string(),
+                    parameters: vec![LakeProcedureParameter::required(
+                        parameter_name,
+                        LakeProcedureDataType::Utf8,
+                    )],
+                    output: vec![],
+                    access: LakeProcedureAccess::MetadataCommit,
+                    target: LakeProcedureTarget::Catalog,
+                },
+                arguments: vec![LakeProcedureValue::Utf8(
+                    "files.default.wrong_catalog".to_string(),
+                )],
+            };
+            let actual = resolver
+                .bind_iceberg_catalog_procedure_tables(&manager, "rest", &mut invocation)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                actual,
+                Err(format!(
+                    "invalid argument: Cannot run procedure from catalog 'rest' against {expected_kind} 'files.default.wrong_catalog' in catalog 'files'"
+                ))
+            );
+        }
+        Ok(())
     }
 }

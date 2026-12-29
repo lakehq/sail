@@ -10,6 +10,7 @@
 //! dropped. The stream is dropped once every reader has finished or is dropped.
 
 use std::collections::VecDeque;
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -609,12 +610,18 @@ impl TeeReader {
         tee.wakers.register(cx.waker());
         tee.wakers.woken.store(false, Ordering::SeqCst);
         let waker = futures::task::waker(Arc::clone(&tee.wakers));
-        let mut polling = PollingGuard {
-            tee: &tee,
-            armed: true,
-        };
+        // Fails the stream if polling it panics, so that the other readers do not wait for it.
+        let polling = DropGuard::new(&tee, |tee| {
+            if let Ok(mut state) = tee.state.lock() {
+                state.source = Source::Failed(Arc::new(internal_datafusion_err!(
+                    "a shared stream panicked"
+                )));
+                drop(state);
+                tee.wakers.wake_all();
+            }
+        });
         let polled = stream.poll_next_unpin(&mut Context::from_waker(&waker));
-        polling.armed = false;
+        DropGuard::dismiss(polling);
         let mut state = tee.state()?;
         match polled {
             Poll::Pending => {
@@ -667,26 +674,6 @@ impl TeeReader {
                 tee.wakers.wake_all();
                 Ok(Step::Continue)
             }
-        }
-    }
-}
-
-/// Fails the stream if polling it panics, so that the other readers do not wait for it.
-struct PollingGuard<'a> {
-    tee: &'a Tee,
-    armed: bool,
-}
-
-impl Drop for PollingGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && let Ok(mut state) = self.tee.state.lock()
-        {
-            state.source = Source::Failed(Arc::new(internal_datafusion_err!(
-                "a shared stream panicked"
-            )));
-            drop(state);
-            self.tee.wakers.wake_all();
         }
     }
 }

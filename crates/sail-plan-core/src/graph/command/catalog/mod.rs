@@ -12,8 +12,9 @@ pub use self::function::{
     RegisterFunction, RegisterTableFunction, ShowFunctions,
 };
 pub use self::namespace::{
-    CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase, DatabaseExists,
-    DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase, ListCatalogs, ListDatabases,
+    AlterDatabase, CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase,
+    DatabaseExists, DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase, ListCatalogs,
+    ListDatabases,
 };
 pub use self::table::{
     AlterTable, CloneTable, CommentOnColumn, CommentOnTable, ConvertTable, CreateTable,
@@ -43,6 +44,7 @@ pub enum CatalogCommand {
     GetDatabase(GetDatabase),
     DatabaseExists(DatabaseExists),
     CreateDatabase(CreateDatabase),
+    AlterDatabase(AlterDatabase),
     DropDatabase(DropDatabase),
     DescribeDatabase(DescribeDatabase),
     CommentOnDatabase(CommentOnDatabase),
@@ -122,6 +124,7 @@ impl CatalogCommand {
             CatalogCommand::CreateCatalog(_)
             | CatalogCommand::CommentOnCatalog(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::AlterTable(_)
@@ -152,6 +155,7 @@ impl CatalogCommand {
             | CatalogCommand::DatabaseExists(_)
             | CatalogCommand::DescribeDatabase(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::ShowTables(_)
@@ -204,6 +208,7 @@ impl CatalogCommand {
             | CatalogCommand::DatabaseExists(_)
             | CatalogCommand::DescribeDatabase(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::ShowTables(_)
@@ -253,6 +258,7 @@ impl CatalogCommand {
             | CatalogCommand::DatabaseExists(_)
             | CatalogCommand::DescribeDatabase(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::ShowTables(_)
@@ -334,6 +340,7 @@ impl CatalogCommand {
             | CatalogCommand::DatabaseExists(_)
             | CatalogCommand::DescribeDatabase(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::ShowTables(_)
@@ -383,6 +390,7 @@ impl CatalogCommand {
             | CatalogCommand::DatabaseExists(_)
             | CatalogCommand::DescribeDatabase(_)
             | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::AlterDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
             | CatalogCommand::ShowTables(_)
@@ -463,6 +471,7 @@ impl CatalogCommand {
                 Ok(CatalogCommand::DescribeDatabase(cmd.clone()))
             }
             CatalogCommand::CreateDatabase(cmd) => Ok(CatalogCommand::CreateDatabase(cmd.clone())),
+            CatalogCommand::AlterDatabase(cmd) => Ok(CatalogCommand::AlterDatabase(cmd.clone())),
             CatalogCommand::DropDatabase(cmd) => Ok(CatalogCommand::DropDatabase(cmd.clone())),
             CatalogCommand::CommentOnDatabase(cmd) => {
                 Ok(CatalogCommand::CommentOnDatabase(cmd.clone()))
@@ -519,6 +528,7 @@ impl CatalogCommand {
             CatalogCommand::GetDatabase(cmd) => cmd.is_valid(graph),
             CatalogCommand::DatabaseExists(cmd) => cmd.is_valid(graph),
             CatalogCommand::CreateDatabase(cmd) => cmd.is_valid(graph),
+            CatalogCommand::AlterDatabase(cmd) => cmd.is_valid(graph),
             CatalogCommand::DropDatabase(cmd) => cmd.is_valid(graph),
             CatalogCommand::DescribeDatabase(cmd) => cmd.is_valid(graph),
             CatalogCommand::CommentOnDatabase(cmd) => cmd.is_valid(graph),

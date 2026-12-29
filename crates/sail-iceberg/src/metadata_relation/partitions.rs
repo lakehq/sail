@@ -109,8 +109,10 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
 
     let selection = EntrySelection::live();
     let mut groups: Vec<(Option<ScalarValue>, PartitionMetrics)> = Vec::new();
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/core/src/main/java/org/apache/iceberg/PartitionsTable.java#L279-L298
     // Missing fields project to null. Iceberg compares the projected field count before values.
-    // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/core/src/main/java/org/apache/iceberg/PartitionsTable.java#L279-L298
     let mut index_by_key: HashMap<Option<(usize, ScalarValue)>, usize> = HashMap::new();
 
     for manifest in &manifests {
@@ -204,6 +206,7 @@ pub(super) async fn batch(table: &Table, snapshots: SnapshotScope) -> Result<Rec
             metrics.update_timestamp(file.partition_spec_id, entry.snapshot_id, &snapshot_times);
         }
     }
+    // SPDX-SnippetEnd
 
     if groups.is_empty() {
         let columns = arrow_schema

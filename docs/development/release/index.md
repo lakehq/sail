@@ -1,6 +1,6 @@
 ---
 title: Release Process
-rank: 6
+rank: 7
 ---
 
 # Release Process

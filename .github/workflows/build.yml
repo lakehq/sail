@@ -3,6 +3,20 @@ name: Build
 on:
   schedule:
     - cron: "30 23 * * *"
+  workflow_dispatch:
+    inputs:
+      python_test_suites:
+        description: "Python test suite patterns (ordered, whitespace-separated, * and ? wildcards, ! prefix to exclude, or empty to skip)"
+        type: string
+        default: "*"
+      run_spark_tests:
+        description: "Run Spark tests"
+        type: boolean
+        default: false
+      run_ibis_tests:
+        description: "Run Ibis tests"
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -22,10 +36,10 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      build_package: ${{ github.event_name == 'schedule' || github.event_name == 'push' || steps.filter.outputs.package == 'true' || steps.baseline-workflow.outputs.workflow_run_id == '' }}
+      build_package: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || steps.filter.outputs.package == 'true' || steps.baseline-workflow.outputs.workflow_run_id == '' }}
       baseline_run_id: ${{ steps.baseline-workflow.outputs.workflow_run_id }}
-      run_spark_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_spark_tests == 'true' || steps.label.outputs.run_spark_tests == 'true')) || github.event_name == 'push') && 'true' || 'false' }}
-      run_ibis_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_ibis_tests == 'true' || steps.label.outputs.run_ibis_tests == 'true')) || github.event_name == 'push') && 'true' || 'false' }}
+      run_spark_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_spark_tests == 'true' || steps.label.outputs.run_spark_tests == 'true')) || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_spark_tests)) && 'true' || 'false' }}
+      run_ibis_tests: ${{ ((github.event_name == 'pull_request' && (github.event.action == 'opened' || steps.message.outputs.run_ibis_tests == 'true' || steps.label.outputs.run_ibis_tests == 'true')) || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_ibis_tests)) && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -96,7 +110,7 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
       versions: ${{ steps.versions.outputs.versions }}
       choices: ${{ steps.choices.outputs.choices }}
-      partial: ${{ github.event_name != 'schedule' }}
+      partial: ${{ steps.choices.outputs.partial }}
     steps:
       - uses: actions/checkout@v7
 
@@ -136,16 +150,20 @@ jobs:
       - name: Select test suites
         uses: actions/github-script@v9
         id: choices
+        env:
+          PYTHON_TEST_SUITES: ${{ github.event_name == 'workflow_dispatch' && inputs.python_test_suites || '' }}
         with:
           script: |
             const { preparePythonTestSuites } = require('./.github/scripts/python-test-suites.cjs');
-            const choices = await preparePythonTestSuites({
+            const { choices, partial } = await preparePythonTestSuites({
               github,
               context,
+              suiteInput: process.env.PYTHON_TEST_SUITES,
               inventoryPath: '/tmp/python-test-suites.json',
               reportPath: '/tmp/python-test-selection-report/report.md',
             });
             core.setOutput('choices', JSON.stringify(choices));
+            core.setOutput('partial', String(partial));
 
       - uses: $/.github/actions/pull-request-prepare-report
         if: github.event_name == 'pull_request'
@@ -156,8 +174,10 @@ jobs:
 
   rust-tests:
     name: Rust Tests
-    if: ${{ github.event_name != 'schedule' && needs.setup.outputs.build_package == 'true' }}
+    if: ${{ needs.setup.outputs.build_package == 'true' }}
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      run_ignored_tests: ${{ github.event_name == 'schedule' }}
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     needs:
@@ -206,7 +226,7 @@ jobs:
 
   python-tests:
     name: Python Tests
-    if: ${{ !failure() && !cancelled() && needs.setup.outputs.build_package == 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.setup.outputs.build_package == 'true' && needs.python-test-setup.outputs.choices != '[]' }}
     uses: ./.github/workflows/python-tests.yml
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

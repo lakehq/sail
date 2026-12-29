@@ -93,10 +93,13 @@ pub(super) async fn execute(
         }
     };
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L503-L533
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L503-L533
     if target_version == current_snapshot.version() {
         return Ok(RecordBatch::new_empty(invocation.procedure.schema()));
     }
+    // SPDX-SnippetEnd
 
     managed::verify_commit_sizes(&current_snapshot, &log_store).await?;
     table.load_version(target_version)
@@ -126,7 +129,9 @@ pub(super) async fn execute(
         None
     };
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L106-L139
     let current_cm_mode = current_snapshot.effective_column_mapping_mode();
     let target_cm_mode = target_snapshot.effective_column_mapping_mode();
     if current_cm_mode != ColumnMappingMode::None && target_cm_mode != current_cm_mode {
@@ -136,6 +141,7 @@ pub(super) async fn execute(
             target_cm_mode.as_ref()
         );
     }
+    // SPDX-SnippetEnd
 
     let tracked_target = target_snapshot
         .protocol()
@@ -239,7 +245,9 @@ pub(super) async fn execute(
         actions.push(CommitAction::Protocol(merged_protocol.clone()));
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/main/scala/org/apache/spark/sql/delta/commands/RestoreTableCommand.scala#L217-L225
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/commands/RestoreTableCommand.scala#L217-L225
     let restored_metadata = merge_identity_high_water_marks(
         target_snapshot.metadata(),
         target_cm_mode,
@@ -272,8 +280,11 @@ pub(super) async fn execute(
     if &restored_metadata != current_snapshot.metadata() {
         actions.push(CommitAction::Metadata(restored_metadata));
     }
+    // SPDX-SnippetEnd
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/a81a187/spark/src/main/scala/org/apache/spark/sql/delta/DomainMetadataUtils.scala#L113-L145
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/main/scala/org/apache/spark/sql/delta/DomainMetadataUtils.scala#L113-L145
     // Restore clustering only. CommitBuilder maintains row tracking, and unrelated domains
     // must retain their current state.
     if merged_protocol.supports_domain_metadata() {
@@ -298,6 +309,7 @@ pub(super) async fn execute(
             _ => {}
         }
     }
+    // SPDX-SnippetEnd
 
     let deletion_timestamp = Utc::now().timestamp_millis();
     // Delta forbids a Remove and an Add with the same (path, DV) in one

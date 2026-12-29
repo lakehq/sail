@@ -20,9 +20,10 @@ pub struct ViewColumnDef {
 }
 
 /// `ALTER VIEW` operation variants.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum AlterViewOp {
+    RenameView { name: ObjectName },
     Unknown,
 }
 
@@ -137,7 +138,13 @@ impl DropView {
 
 impl AlterView {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.view)
+        if !name_ok(graph, &self.view) {
+            return false;
+        }
+        match &self.operation {
+            AlterViewOp::RenameView { name } => name_ok(graph, name),
+            AlterViewOp::Unknown => true,
+        }
     }
 }
 

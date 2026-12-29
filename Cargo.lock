@@ -7043,10 +7043,12 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-glue",
  "aws-sdk-lakeformation",
+ "datafusion-common",
  "regex",
  "sail-catalog",
  "sail-common",
  "sail-common-datafusion",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -7067,6 +7069,7 @@ dependencies = [
  "sail-common-hms",
  "sail-thrift",
  "serde_json",
+ "thrift",
  "tokio",
 ]
 
@@ -7157,6 +7160,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "chrono",
+ "datafusion-common",
  "log",
  "percent-encoding",
  "reqwest 0.12.28",
@@ -7413,6 +7417,7 @@ dependencies = [
  "sail-logical-plan",
  "sail-object-store",
  "sail-physical-plan",
+ "sail-sql-analyzer",
  "serde",
  "serde_arrow",
  "serde_json",

@@ -3623,6 +3623,7 @@ async fn nested_sql_view_binding_error_preserves_portable_diagnostic_and_scope()
         .create_view(
             &["v_inner_diag".to_string()],
             CreateViewOptions {
+                resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
                     name: "val".to_string(),
                     data_type: DataType::Int32,
@@ -3641,6 +3642,7 @@ async fn nested_sql_view_binding_error_preserves_portable_diagnostic_and_scope()
         .create_view(
             &["v_outer_diag".to_string()],
             CreateViewOptions {
+                resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
                     name: "val".to_string(),
                     data_type: DataType::Int32,

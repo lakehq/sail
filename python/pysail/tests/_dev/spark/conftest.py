@@ -67,6 +67,10 @@ def pytest_bdd_apply_tag(tag: str, function: Callable[..., object]) -> bool | No
         pytest.mark.xfail(not is_jvm_spark(), reason="Known Sail bug", strict=True)(function)
         return True
 
+    if tag == "slow":
+        pytest.mark.suite(name="slow")(function)
+        return True
+
     if (m := SPARK_TAG_PATTERN.fullmatch(tag)) is not None:
         try:
             s = m.group(1)

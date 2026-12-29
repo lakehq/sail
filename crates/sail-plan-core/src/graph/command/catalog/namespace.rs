@@ -66,6 +66,28 @@ pub struct CreateDatabase {
 
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum AlterDatabaseOp {
+    SetProperties {
+        properties: Vec<CommandOption>,
+    },
+    UnsetProperties {
+        keys: Vec<SymbolId>,
+        if_exists: bool,
+    },
+    SetLocation {
+        location: SymbolId,
+    },
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct AlterDatabase {
+    pub database: ObjectName,
+    pub operation: AlterDatabaseOp,
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct DropDatabase {
     pub database: ObjectName,
     pub if_exists: bool,
@@ -134,6 +156,31 @@ impl CreateDatabase {
             && opt_sym_ok(graph, self.comment)
             && opt_sym_ok(graph, self.location)
             && options_ok(graph, self.properties.as_slice())
+    }
+}
+
+impl AlterDatabase {
+    pub fn is_valid(&self, graph: &PlanGraph) -> bool {
+        if !name_ok(graph, &self.database) {
+            return false;
+        }
+        match &self.operation {
+            AlterDatabaseOp::SetProperties { properties } => {
+                options_ok(graph, properties.as_slice())
+            }
+            AlterDatabaseOp::UnsetProperties { keys, .. } => {
+                let mut valid = true;
+                let mut i = 0usize;
+                while i < keys.len() {
+                    if !sym_ok(graph, keys[i]) {
+                        valid = false;
+                    }
+                    i += 1;
+                }
+                valid
+            }
+            AlterDatabaseOp::SetLocation { location } => sym_ok(graph, *location),
+        }
     }
 }
 

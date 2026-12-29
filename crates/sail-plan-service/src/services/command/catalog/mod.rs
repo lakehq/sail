@@ -43,6 +43,7 @@ pub(crate) async fn resolve(
         | CatalogCommand::GetDatabase(_)
         | CatalogCommand::DatabaseExists(_)
         | CatalogCommand::CreateDatabase(_)
+        | CatalogCommand::AlterDatabase(_)
         | CatalogCommand::DropDatabase(_)
         | CatalogCommand::DescribeDatabase(_)
         | CatalogCommand::CommentOnDatabase(_) => {
@@ -117,6 +118,7 @@ pub(crate) async fn analyze(
         | CatalogCommand::DatabaseExists(_)
         | CatalogCommand::DescribeDatabase(_)
         | CatalogCommand::CreateDatabase(_)
+        | CatalogCommand::AlterDatabase(_)
         | CatalogCommand::DropDatabase(_)
         | CatalogCommand::CommentOnDatabase(_)
         | CatalogCommand::ShowTables(_)
@@ -182,6 +184,7 @@ pub(crate) async fn prepare(
         | CatalogCommand::DatabaseExists(_)
         | CatalogCommand::DescribeDatabase(_)
         | CatalogCommand::CreateDatabase(_)
+        | CatalogCommand::AlterDatabase(_)
         | CatalogCommand::DropDatabase(_)
         | CatalogCommand::CommentOnDatabase(_)
         | CatalogCommand::ShowTables(_)

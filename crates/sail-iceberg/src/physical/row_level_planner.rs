@@ -51,7 +51,16 @@ pub(crate) async fn plan_iceberg_row_level_write(
             metadata_location_from_options(node.target_options()),
             catalog_managed_iceberg_from_options(node.target_options()),
         )?;
-        let table = Table::load_with_session(session, table_url.clone(), metadata_location).await?;
+        let catalog_table = node
+            .target_lakehouse_table()
+            .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
+        let table = Table::load_with_session_for_table(
+            session,
+            table_url.clone(),
+            metadata_location,
+            catalog_table,
+        )
+        .await?;
         let table_url = table.table_url().clone();
         return plan_metadata_delete(session, node, &table, &table_url)
             .await?
@@ -88,8 +97,16 @@ async fn plan_iceberg_merge_on_read(
         metadata_location,
         catalog_managed_table,
     )?;
-    let table =
-        Table::load_with_session(session, table_url.clone(), metadata_location_for_load).await?;
+    let catalog_table = node
+        .target_lakehouse_table()
+        .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
+    let table = Table::load_with_session_for_table(
+        session,
+        table_url.clone(),
+        metadata_location_for_load,
+        catalog_table,
+    )
+    .await?;
     let table_url = table.table_url().clone();
     ensure_current_row_level_mode(&table, node)?;
     if node.command() == RowLevelCommand::Delete

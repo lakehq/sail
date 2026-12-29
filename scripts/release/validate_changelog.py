@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: Apache-2.0
+
 """Validate release changelog entries against Git history."""
 
 import argparse

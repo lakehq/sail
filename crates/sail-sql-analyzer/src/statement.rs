@@ -18,10 +18,10 @@ use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral
 use sail_sql_parser::ast::operator::{Minus, Plus};
 use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
-    AlterColumnClause, AlterColumnOperation, AlterTableOperation, AlterViewOperation,
-    AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ClusterBySpec,
-    ColumnAlteration, ColumnAlterationList, ColumnAlterationOption, ColumnDefinition,
-    ColumnDefinitionList, ColumnDefinitionOption, ColumnDropList, ColumnPosition,
+    AlterColumnClause, AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation,
+    AlterViewOperation, AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList,
+    ClusterBySpec, ColumnAlteration, ColumnAlterationList, ColumnAlterationOption,
+    ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption, ColumnDropList, ColumnPosition,
     ColumnTypeDefinition, CommentValue, ConvertToDeltaPartitionByClause, CreateDatabaseClause,
     CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
     DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
@@ -353,7 +353,36 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::AlterDatabase { .. } => Err(SqlError::todo("ALTER DATABASE")),
+        Statement::AlterDatabase {
+            alter: _,
+            database: _,
+            name,
+            operation,
+        } => {
+            let operation = match operation {
+                AlterDatabaseOperation::SetProperties(_, _, properties) => {
+                    spec::AlterDatabaseOperation::SetProperties {
+                        properties: from_ast_property_list(properties)?,
+                    }
+                }
+                AlterDatabaseOperation::UnsetProperties(_, _, if_exists, properties) => {
+                    spec::AlterDatabaseOperation::UnsetProperties {
+                        keys: from_ast_property_key_list(properties)?,
+                        if_exists: if_exists.is_some(),
+                    }
+                }
+                AlterDatabaseOperation::SetLocation(_, _, location) => {
+                    spec::AlterDatabaseOperation::SetLocation {
+                        location: from_ast_string(location)?,
+                    }
+                }
+            };
+            let node = spec::CommandNode::AlterDatabase {
+                database: from_ast_object_name(name)?,
+                operation,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::DropDatabase {
             drop: _,
             database: _,
@@ -3238,9 +3267,20 @@ fn from_ast_reference_duration(
 }
 
 fn from_ast_alter_view_operation(
-    _operation: AlterViewOperation,
+    operation: AlterViewOperation,
 ) -> SqlResult<spec::AlterViewOperation> {
-    Ok(spec::AlterViewOperation::Unknown)
+    match operation {
+        AlterViewOperation::RenameView {
+            rename: _,
+            to: _,
+            name,
+        } => Ok(spec::AlterViewOperation::RenameView {
+            name: from_ast_object_name(name)?,
+        }),
+        AlterViewOperation::SetViewProperties { .. }
+        | AlterViewOperation::UnsetViewProperties { .. }
+        | AlterViewOperation::Query(_) => Ok(spec::AlterViewOperation::Unknown),
+    }
 }
 
 fn lakehouse_string(value: String) -> spec::Expr {
@@ -3250,7 +3290,9 @@ fn lakehouse_string(value: String) -> spec::Expr {
 const DELTA_FORMAT: &str = "delta";
 const RESTORE_PROCEDURE: &str = "restore";
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
 pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
     match &command.node {
         spec::CommandNode::WithRelations { root, .. } => omit_schema_on_empty_result(root),
@@ -3260,6 +3302,7 @@ pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
         _ => false,
     }
 }
+// SPDX-SnippetEnd
 
 fn delta_table_procedure(
     procedure: &str,

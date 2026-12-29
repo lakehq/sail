@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -129,26 +130,6 @@ impl Stream for ExecutePlanResponseStream {
     }
 }
 
-struct RegisteredExecutorGuard {
-    spark: Arc<SparkSession>,
-    executor: Arc<Executor>,
-    armed: bool,
-}
-
-impl RegisteredExecutorGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RegisteredExecutorGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.spark.remove_executor_if_same(&self.executor);
-        }
-    }
-}
-
 async fn handle_execute_plan(
     ctx: &SessionContext,
     plan: spec::Plan,
@@ -162,11 +143,12 @@ async fn handle_execute_plan(
     let (executor, mut cancel_rx) = Executor::preparing(metadata);
     let executor = Arc::new(executor);
     spark.add_executor(Arc::clone(&executor))?;
-    let mut guard = RegisteredExecutorGuard {
-        spark: Arc::clone(&spark),
-        executor: Arc::clone(&executor),
-        armed: true,
-    };
+    let guard = DropGuard::new(
+        (Arc::clone(&spark), Arc::clone(&executor)),
+        |(spark, executor)| {
+            let _ = spark.remove_executor_if_same(&executor);
+        },
+    );
     let stream = tokio::select! {
         biased;
         _ = &mut cancel_rx => {
@@ -180,9 +162,8 @@ async fn handle_execute_plan(
             } else {
                 match Planner::from_context(ctx).as_ref() {
                     Planner::Legacy => {
-                        let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-                            .await?
-                            .0;
+                        let plan =
+                            resolve_and_execute_plan(ctx, spark.plan_config()?, plan, None).await?;
                         let span = Span::enter_with_parent("JobRunner::execute", &span);
                         service.runner().execute(ctx, plan).in_span(span).await?
                     }
@@ -210,7 +191,7 @@ async fn handle_execute_plan(
         mode,
         ctx.runtime_handle(),
     )?;
-    guard.disarm();
+    DropGuard::dismiss(guard);
     Ok(ExecutePlanResponseStream::new(
         spark.session_id().to_string(),
         spark.server_session_id().to_string(),
@@ -367,7 +348,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
+    let mut info = vec![];
+    let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;

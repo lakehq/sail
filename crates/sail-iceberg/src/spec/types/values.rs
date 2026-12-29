@@ -591,11 +591,7 @@ impl Literal {
                 return Err("empty decimal".to_string());
             }
             let negative = s.starts_with('-');
-            let s = if negative || s.starts_with('+') {
-                &s[1..]
-            } else {
-                s
-            };
+            let s = s.trim_prefix(['+', '-']);
             let mut int_part: i128 = 0;
             let mut frac_part: i128 = 0;
             let mut frac_len: u32 = 0;

@@ -22,8 +22,9 @@ pub use self::catalog::function::{
     RegisterFunction, RegisterTableFunction, ShowFunctions,
 };
 pub use self::catalog::namespace::{
-    CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase, DatabaseExists,
-    DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase, ListCatalogs, ListDatabases,
+    AlterDatabase, AlterDatabaseOp, CommentOnCatalog, CommentOnDatabase, CreateCatalog,
+    CreateDatabase, DatabaseExists, DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase,
+    ListCatalogs, ListDatabases,
 };
 pub use self::catalog::table::alter::{
     AlterTable, AlterTableOp, ColumnChange, ColumnPosition, SnapshotReferenceCreateMode,
@@ -331,6 +332,7 @@ impl Command {
                 | CatalogCommand::DatabaseExists(_)
                 | CatalogCommand::DescribeDatabase(_)
                 | CatalogCommand::CreateDatabase(_)
+                | CatalogCommand::AlterDatabase(_)
                 | CatalogCommand::DropDatabase(_)
                 | CatalogCommand::CommentOnDatabase(_)
                 | CatalogCommand::ShowTables(_)

@@ -15,7 +15,7 @@ impl From<PartitionLocation> for CelebornPartitionLocation {
             push_port: u32::from(location.push_port),
             fetch_port: u32::from(location.fetch_port),
             replicate_port: u32::from(location.replicate_port),
-            peer: location.peer.map(|peer| Box::new((*peer).into())),
+            peer: location.peer.map(|peer| Box::map(peer, Into::into)),
             mode: location.mode,
         }
     }

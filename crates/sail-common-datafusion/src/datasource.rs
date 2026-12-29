@@ -209,6 +209,10 @@ pub enum SinkMode {
         replacement: Box<crate::catalog::TableReplacement>,
         /// Preserve the requested write semantics while staging the initial snapshot.
         mode: sail_common::table::SaveMode,
+        /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
+        replace_metadata: bool,
+        /// The session resolver governs matching against the prior table definition.
+        case_sensitive: bool,
     },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.
@@ -363,13 +367,13 @@ pub struct CatalogFileCommit {
     pub write_options: Vec<(String, String)>,
     /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
     pub table_options: Vec<(String, String)>,
-    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    /// Whether the catalog table existed at planning time, including before a replacement.
     pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).
     pub static_partition: Vec<Option<String>>,
-    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    /// JSON-serialized `CreateTableOptions` when creating or replacing a Hive-style table on commit.
     pub replace_table_json: Option<String>,
     /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
     pub path_glob_filter: Option<String>,
@@ -399,6 +403,8 @@ pub struct SinkInfo {
     pub metadata_only: bool,
     pub mode: SinkMode,
     pub delta_append_predicate: Option<DeltaAppendPredicate>,
+    /// A Delta overwrite must fail validation unless its transaction is already committed.
+    pub delta_retry_validation_error: Option<crate::error::WriteValidationError>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,

@@ -224,7 +224,7 @@ pub struct TaskDescriptor {
 
 impl TaskDescriptor {
     fn new_tasks(partitions: usize) -> Vec<Self> {
-        (0..partitions).map(|_| Self { attempts: vec![] }).collect()
+        Vec::from_fn(partitions, |_| Self { attempts: vec![] })
     }
 }
 

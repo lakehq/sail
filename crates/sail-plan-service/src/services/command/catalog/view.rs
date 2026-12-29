@@ -31,9 +31,9 @@ use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    CatalogCommand, CommandEffects, CreateTemporaryView, CreateView, Deferred, ExpressionId,
-    ExpressionKind, Origin, PlanGraph, PlanRoot, Relation, RelationId, RelationKind, SelectItem,
-    SiteId, SnapshotSelector, SourceSyntax, ViewColumnDef,
+    AlterViewOp, CatalogCommand, CommandEffects, CreateTemporaryView, CreateView, Deferred,
+    ExpressionId, ExpressionKind, Origin, PlanGraph, PlanRoot, Relation, RelationId, RelationKind,
+    SelectItem, SiteId, SnapshotSelector, SourceSyntax, ViewColumnDef,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
@@ -91,9 +91,26 @@ pub(crate) async fn resolve(
             op.registry.register_site_builder(scope_id, site, builder);
             make_schema_desc(&schema, None, effects, req)
         }
-        CatalogCommand::AlterView(_) => Err(PlanServiceError::Unsupported(
-            "ALTER VIEW is not yet supported in unified planner".to_string(),
-        )),
+        CatalogCommand::AlterView(c) => match &c.operation {
+            AlterViewOp::RenameView { name } => {
+                let (schema, effects, builder) = catalog_builder(
+                    context,
+                    HostCatalogCommand::RenameView {
+                        view: name_parts(graph, &c.view)?,
+                        destination: name_parts(graph, name)?,
+                        if_exists: c.if_exists,
+                        case_sensitive: op.config.case_sensitive,
+                    },
+                    CommandEffects::catalog_only(),
+                )?;
+                let req = builder.requires_driver_handle();
+                op.registry.register_site_builder(scope_id, site, builder);
+                make_schema_desc(&schema, None, effects, req)
+            }
+            AlterViewOp::Unknown => Err(PlanServiceError::Unsupported(
+                "ALTER VIEW is not yet supported in unified planner".to_string(),
+            )),
+        },
         CatalogCommand::CreateTemporaryView(c) => {
             let manager = context.extension::<CatalogManager>()?;
             let source = match graph.relation(c.input).map(|r| &r.kind) {
@@ -254,6 +271,11 @@ pub(crate) fn prepare_create_view(
         HostCatalogCommand::CreateView {
             view: name_parts(graph, &c.view)?,
             options: CreateViewOptions {
+                resolution_context: op
+                    .context
+                    .extension::<CatalogManager>()
+                    .ok()
+                    .and_then(|manager| manager.view_resolution_context().ok()),
                 definition: sym_str(graph, c.definition_sql)?,
                 columns: view_cols,
                 if_not_exists: c.if_not_exists,

@@ -468,6 +468,8 @@ pub struct LakeSourceAlterTableResult {
     pub catalog_updated: bool,
     /// Committed schema for catalogs that keep a copy of the table's columns.
     pub schema: Option<SchemaRef>,
+    /// Actual field names resolved by the format for ALTER COLUMN TYPE.
+    pub resolved_column_path: Option<Vec<String>>,
     /// Property changes implied by the alteration, such as renamed statistics columns.
     pub properties: Vec<(String, String)>,
     /// Properties removed from the previous format metadata by the alteration.
@@ -562,6 +564,9 @@ pub enum LakeSourceAlterTableOperation {
         case_sensitive: bool,
     },
 }
+
+/// Owned callback that invalidates format-specific table caches for `(provider_id, catalog_tables, locations)`.
+pub type TableCacheInvalidator = Box<dyn Fn(&str, &[Vec<String>], &[&str]) + Send + Sync>;
 
 /// Kind of write operation whose output schema is queried from a storage provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -722,6 +727,15 @@ pub trait LakeSource: DataSource {
     /// proposals given the resolved target table options/properties.
     fn pre_evolves_merge_target_schema(&self, _options: &[OptionLayer]) -> bool {
         false
+    }
+
+    /// Returns an owned cache invalidation callback bound to `ctx` for catalog-level DDL
+    /// (such as `RENAME TABLE`), or `None` when no relevant cache is active in this session.
+    fn prepare_table_cache_invalidation(
+        &self,
+        _ctx: &TaskContext,
+    ) -> Option<TableCacheInvalidator> {
+        None
     }
 
     /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
