@@ -929,15 +929,9 @@ def test_regex_expansion_ignores_ancestor_dataframe_binding(spark, operation, pa
     )
 
 
-@pytest.mark.xfail(
-    not is_jvm_spark(),
-    reason="Sail's Union output loses its left input's qualifier",
-    strict=True,
-)
 def test_filter_missing_input_union_preserves_output_qualifier(spark):
     left = spark.createDataFrame([(1, 20), (2, 10)], "key int, value int").alias("left")
     right = spark.createDataFrame([(3, 30)], "key int, value int")
-    # TODO: Preserve Union output qualifiers for name-based missing-input recovery.
     # This DataFrame scope cannot be expressed with a SQL derived table, whose
     # generated alias replaces the qualifier and forms a resolution boundary.
     result = left.union(right).select("key").where("left.value > 15")

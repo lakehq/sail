@@ -11,12 +11,15 @@ use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, WindowFrame,
-    WindowFunctionDefinition, cast, expr, lit, when,
+    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, UNNAMED_TABLE,
+    WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    set_operation_coercion, type_union_coercion,
+};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -98,6 +101,7 @@ impl PlanResolver<'_> {
     pub(super) async fn resolve_query_set_operation(
         &self,
         op: spec::SetOperation,
+        is_dataframe: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         use spec::SetOpType;
@@ -114,6 +118,7 @@ impl PlanResolver<'_> {
         let right = self.resolve_query_plan(*right, state).await?;
         match set_op_type {
             SetOpType::Union => {
+                let original = Arc::clone(left.schema());
                 let (left, right) = if by_name {
                     let left_names = Self::get_field_names(left.schema(), state)?;
                     let right_names = Self::get_field_names(right.schema(), state)?;
@@ -201,13 +206,81 @@ impl PlanResolver<'_> {
                 for field in left.schema().fields() {
                     state.clear_field_plan_ids(field.name())?;
                 }
-                if is_all {
-                    Ok(LogicalPlanBuilder::new(left).union(right)?.build()?)
-                } else {
-                    Ok(LogicalPlanBuilder::new(left)
-                        .union_distinct(right)?
-                        .build()?)
+                let build_union = |left, right| -> PlanResult<LogicalPlan> {
+                    let builder = LogicalPlanBuilder::new(left);
+                    Ok(if is_all {
+                        builder.union(right)?
+                    } else {
+                        builder.union_distinct(right)?
+                    }
+                    .build()?)
+                };
+                if !is_dataframe {
+                    return build_union(left, right);
                 }
+                // Spark keeps the left qualifier unless that column is missing or
+                // needs a cast. A change in nested nullability alone is not a cast.
+                let qualifiers = left
+                    .schema()
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| {
+                        let other = right.schema().fields().get(i)?;
+                        let source = original.fields().get(i)?;
+                        let (relation, _) = original.qualified_field(i);
+                        let relation = relation.filter(|r| r.table() != UNNAMED_TABLE)?;
+                        let target = type_union_coercion(field.data_type(), other.data_type())?;
+                        equals_structurally_ignore_nullability(source.data_type(), &target)
+                            .then(|| relation.clone())
+                    })
+                    .collect::<Vec<_>>();
+                // OptimizeUnions can distribute a parent projection to every branch
+                // without rebinding column references. Match field IDs by position.
+                let right = if left.schema().fields().len() == right.schema().fields().len()
+                    && left
+                        .schema()
+                        .fields()
+                        .iter()
+                        .zip(right.schema().fields())
+                        .any(|(l, r)| l.name() != r.name())
+                {
+                    let exprs = right
+                        .schema()
+                        .columns()
+                        .into_iter()
+                        .zip(left.schema().fields())
+                        .map(|(column, field)| Expr::Column(column).alias(field.name()))
+                        .collect::<Vec<_>>();
+                    project(right, exprs)?
+                } else {
+                    right
+                };
+                let union = build_union(left, right)?;
+                if qualifiers.iter().all(Option::is_none) {
+                    return Ok(union);
+                }
+                // Keep a single alias as a resolution boundary for missing inputs.
+                // Mixed qualifiers need a projection with separate output field IDs.
+                if let Some(Some(relation)) = qualifiers.first()
+                    && qualifiers.iter().all(|q| q.as_ref() == Some(relation))
+                {
+                    return Ok(LogicalPlanBuilder::from(union)
+                        .alias(relation.clone())?
+                        .build()?);
+                }
+                let exprs = union
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .zip(qualifiers)
+                    .map(|(column, qualifier)| {
+                        let name = state.get_field_info(column.name())?.name().to_string();
+                        let id = state.register_identity_field(name, column.name())?;
+                        Ok(Expr::Column(column).alias_qualified(qualifier, id))
+                    })
+                    .collect::<PlanResult<Vec<_>>>()?;
+                Ok(LogicalPlanBuilder::from(union).project(exprs)?.build()?)
             }
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In

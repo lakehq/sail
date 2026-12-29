@@ -843,3 +843,52 @@ def test_renamed_columns_keep_qualifier_of_others(spark, operation, kept, rename
         assert result.select(renamed).collect() == [("a",)]
         with pytest.raises(PySparkException, match=r"(?i)(cannot resolve|missing|unresolved|not found)"):
             result.select(f"t1.{renamed}").collect()
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_union_keeps_only_the_left_qualifier(spark, by_name):
+    left = spark.createDataFrame([(1, "x")], "id int, k string").alias("a")
+    right = spark.createDataFrame([(2, "y")], "id int, k string").alias("b")
+    result = left.unionByName(right.select("k", "id")) if by_name else left.union(right)
+    assert sorted(result.select("a.*").collect()) == [(1, "x"), (2, "y")]
+    assert result.filter("a.id = 2").select("a.k").collect() == [("y",)]
+    with pytest.raises(PySparkException, match=r"(?i)(cannot resolve|unresolved)"):
+        result.select("b.id").collect()
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_nested_union_keeps_left_qualifiers(spark, by_name):
+    left = spark.createDataFrame([(1, "x")], "id int, k string").alias("a")
+    middle = spark.createDataFrame([(2, "y")], "id int, k string")
+    right = spark.createDataFrame([(3, "z")], "id int, k string").alias("c")
+
+    def combine(x, y):
+        return x.unionByName(y) if by_name else x.union(y)
+
+    for result in (combine(left, combine(middle, right)), combine(combine(left, right).select("a.*"), middle)):
+        assert sorted(result.select("a.id", "a.k").collect()) == [(1, "x"), (2, "y"), (3, "z")]
+
+
+def test_union_drops_qualifiers_for_widened_and_missing_columns(spark):
+    left = spark.createDataFrame([(1, "x")], "id int, k string").alias("a")
+    right = spark.createDataFrame([(2, "y", 3)], "id bigint, k string, v int")
+    result = left.unionByName(right, allowMissingColumns=True)
+    assert sorted(result.select("a.k", "id", "v").collect()) == [("x", 1, None), ("y", 2, 3)]
+    for name in ("a.id", "a.v"):
+        with pytest.raises(PySparkException, match=r"(?i)(cannot resolve|unresolved)"):
+            result.select(name).collect()
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_union_keeps_qualifiers_when_only_nested_nullability_changes(spark, by_name):
+    left = spark.sql("SELECT array(1) AS v, named_struct('x', 1) AS s").alias("a")
+    right = spark.sql("SELECT array(2, CAST(NULL AS INT)) AS v, named_struct('x', CAST(NULL AS INT)) AS s")
+    result = left.unionByName(right) if by_name else left.union(right)
+    assert result.select("a.v", "a.s.x").orderBy("v").collect() == [([1], 1), ([2, None], None)]
+
+
+def test_projected_nested_union_uses_columns_by_position(spark):
+    left = spark.createDataFrame([(1, 10)], "id int, v int")
+    right = spark.createDataFrame([(2, 20)], "other int, n int").alias("r")
+    projected = left.union(right).select("v", "id")
+    assert sorted(projected.union(left.select("v", "id")).collect()) == [(10, 1), (10, 1), (20, 2)]
