@@ -139,6 +139,10 @@ impl Actor for TaskRunnerActor {
                 self.handle_clean_up_celeborn_streams(ctx, job_id, stage)
             }
             TaskRunnerMessage::CloseJob { job_id, drained } => {
+                // The cleanup RPC may be canceled while waiting for task monitors.
+                if matches!(self.placement, TaskRunnerPlacement::Worker { .. }) {
+                    self.handle_clean_up_celeborn_streams(ctx, job_id, None);
+                }
                 self.handle_close_job(job_id, drained)
             }
             TaskRunnerMessage::Shutdown => self.handle_shutdown(),

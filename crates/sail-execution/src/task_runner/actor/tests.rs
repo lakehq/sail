@@ -1110,6 +1110,67 @@ async fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_sta
 }
 
 #[tokio::test]
+async fn close_job_cleans_worker_celeborn_cache_even_if_the_rpc_is_dropped() -> Result<(), TestError>
+{
+    use sail_celeborn::lifecycle::{
+        LifecycleManagerActor, LifecycleManagerMessage, LifecycleManagerOptions,
+        LocalLifecycleManager,
+    };
+    use sail_celeborn::master::MasterClientOptions;
+    use sail_celeborn::shuffle::{ShuffleClient, ShuffleClientActor, ShuffleClientOptions};
+
+    use crate::stream::celeborn::CelebornStreamManager;
+
+    let mut direct = DirectWorkerHarness::new("close-celeborn")?;
+    let mut system = ActorSystem::new();
+    let manager = system.spawn::<LifecycleManagerActor>(LifecycleManagerOptions::new(
+        "test",
+        MasterClientOptions::new(vec![]),
+    ));
+    let client = ShuffleClient::new(
+        system.spawn::<ShuffleClientActor>(ShuffleClientOptions::new(
+            "test".into(),
+            Arc::new(LocalLifecycleManager::new(manager.clone())),
+            None,
+            Default::default(),
+        )),
+    );
+    direct.runner.extensions.celeborn_streams = Some(CelebornStreamManager::new(client.clone()));
+    let key = task_key(1, 0);
+    direct.admit(&key, pipelined_definition(empty_plan(), 1))?;
+    // Simulate driver unregistration, leaving only the worker's cached ID.
+    let shuffle_id = client.get_shuffle_id(1, 0).await?;
+    let (reply, rx) = oneshot::channel();
+    manager
+        .send(LifecycleManagerMessage::UnregisterShuffleComplete {
+            shuffle_id,
+            result: Ok(()),
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    rx.await??;
+    assert_eq!(client.get_job_shuffle_ids(1).await?, vec![(0, shuffle_id)]);
+
+    let (drained, rx) = oneshot::channel();
+    drop(rx);
+    direct
+        .runner
+        .receive(
+            &mut direct.ctx,
+            TaskRunnerMessage::CloseJob {
+                job_id: key.job_id,
+                drained,
+            },
+        )
+        .await;
+    yield_tasks().await;
+    assert!(direct.runner.running.contains_key(&key.job_id));
+    assert!(client.get_job_shuffle_ids(1).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn closing_a_job_waits_for_stopped_and_running_monitors() -> Result<(), TestError> {
     let mut direct = DirectWorkerHarness::new("close-drain")?;
     let first = task_key(1, 0);

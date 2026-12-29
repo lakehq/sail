@@ -186,6 +186,9 @@ impl Actor for DriverActor {
                 worker_id,
                 drained,
             } => self.handle_finish_worker_writes(ctx, job_id, worker_id, drained),
+            DriverMessage::ExpireWorkerWrites { job_id, worker_id } => {
+                self.handle_expire_worker_writes(job_id, worker_id)
+            }
             DriverMessage::UpdateTask {
                 key,
                 status,

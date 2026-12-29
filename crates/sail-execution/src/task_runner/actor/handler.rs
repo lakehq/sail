@@ -34,8 +34,6 @@ use crate::worker::{
     create_job_context_with_storage,
 };
 
-const REPORT_STATUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-
 fn flush_data_plane_timeout(task_stream_creation_timeout: Duration) -> Duration {
     if task_stream_creation_timeout.is_zero() {
         Duration::ZERO
@@ -45,6 +43,8 @@ fn flush_data_plane_timeout(task_stream_creation_timeout: Duration) -> Duration 
 }
 
 impl TaskRunnerActor {
+    pub(crate) const REPORT_STATUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
     pub(super) fn handle_run_task_batch(
         &mut self,
         ctx: &mut ActorContext<Self>,
@@ -321,7 +321,7 @@ impl TaskRunnerActor {
                         ctx.spawn(async move {
                             if let Some(mut flush_rx) = flush_rx {
                                 let _ = tokio::time::timeout(
-                                    REPORT_STATUS_FLUSH_TIMEOUT,
+                                    Self::REPORT_STATUS_FLUSH_TIMEOUT,
                                     flush_rx.wait_for(|done| *done),
                                 )
                                 .await;

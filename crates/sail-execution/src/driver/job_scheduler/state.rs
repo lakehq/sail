@@ -38,7 +38,14 @@ pub struct PendingWriter {
     pub sequence: Option<u64>,
 }
 
+#[derive(Default)]
+pub struct WorkerWriteDrain {
+    pub remaining: usize,
+    pub expiry: ActorTimer,
+}
+
 pub struct AbortedJobWrites {
+    pub workers: HashMap<WorkerId, WorkerWriteDrain>,
     pub cleanups: Vec<JobAbortCleanup>,
     pub pending: HashMap<TaskKey, PendingWriter>,
 }
