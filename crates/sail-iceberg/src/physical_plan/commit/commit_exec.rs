@@ -36,7 +36,7 @@ use crate::lake_source::{
     resolve_iceberg_metadata_location,
 };
 use crate::operations::bootstrap::{
-    NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
+    NewTableMetadataStyle, bootstrap_new_table_with_style_and_context, prepare_bootstrap_snapshot,
 };
 use crate::operations::conflict::{
     CommitRetryPolicy, OverwriteFilter, RowLevelCommitChanges, RowLevelConflictValidation,
@@ -50,7 +50,7 @@ use crate::operations::metadata_commit::{
     validate_rest_table_uuid,
 };
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
-use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
+use crate::physical_plan::action_schema::{CommitMeta, decode_writer_output_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
 use crate::procedure::RewriteStatisticsMode;
 use crate::spec::catalog::TableUpdate;
@@ -1079,6 +1079,7 @@ impl IcebergCommitExec {
             let mut data = input_stream;
             let mut added_data_files: Vec<DataFile> = Vec::new();
             let mut added_delete_files: Vec<DataFile> = Vec::new();
+            let mut stats_merger = crate::procedure::stats::table::WriteTableStatsMerger::default();
             let mut commit_meta = None;
             // Writer output may be replayed after publication. Commit attempts do not own
             // these task files, including when input consumption or publication fails.
@@ -1087,9 +1088,10 @@ impl IcebergCommitExec {
                 if batch.num_rows() == 0 {
                     continue;
                 }
-                let (adds, deletes, meta) = decode_actions_and_meta_from_batch(&batch)?;
+                let (adds, deletes, meta, table_stats) = decode_writer_output_from_batch(&batch)?;
                 added_data_files.extend(adds);
                 added_delete_files.extend(deletes);
+                stats_merger.update(table_stats);
                 for meta in meta {
                     Self::merge_writer_commit_meta(&mut commit_meta, meta)?;
                 }
@@ -1122,6 +1124,18 @@ impl IcebergCommitExec {
             referenced_data_file_paths.sort();
             referenced_data_file_paths.dedup();
 
+            let write_table_sketches =
+                if commit_meta
+                    .write_statistics_min_rows
+                    .is_some_and(|min_rows| {
+                        commit_meta.row_count > 0 && commit_meta.row_count >= min_rows
+                    })
+                {
+                    stats_merger.finish()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+
             let mut commit_info = IcebergCommitInfo {
                 table_uri: commit_meta.table_uri,
                 row_count: commit_meta.row_count,
@@ -1140,6 +1154,8 @@ impl IcebergCommitExec {
                 dynamic_partition_overwrite,
                 schema: commit_meta.schema,
                 partition_spec: commit_meta.partition_spec,
+                write_statistics_min_rows: commit_meta.write_statistics_min_rows,
+                write_table_sketches,
             };
             if let Some(replacement) = table_replacement {
                 crate::operations::replacement::commit_replacement(
@@ -1267,7 +1283,8 @@ impl IcebergCommitExec {
             } else {
                 Self::validate_requirements(None, &commit_info.requirements)?;
                 if let Some(catalog_table) = catalog_metadata_update_table {
-                    let bootstrap_result = bootstrap_new_table_with_style(
+                    let bootstrap_result = bootstrap_new_table_with_style_and_context(
+                        Some(&context),
                         &table_url,
                         &store_ctx,
                         &commit_info,
@@ -1291,7 +1308,8 @@ impl IcebergCommitExec {
                 } else {
                     // Bootstrap a new table using the Hadoop/path-table convention.
                     let base_codec = BaseMetadataCodec::capture(None)?;
-                    let bootstrap_result = bootstrap_new_table_with_style(
+                    let bootstrap_result = bootstrap_new_table_with_style_and_context(
+                        Some(&context),
                         &table_url,
                         &store_ctx,
                         &commit_info,
@@ -1533,6 +1551,8 @@ impl IcebergCommitExec {
 
                 // If metadata exists but there is no current snapshot (e.g. from a CREATE TABLE),
                 // prepare the first snapshot; otherwise build on top of the current snapshot.
+                let has_attempt_removals = !attempt_removed_data_file_paths.is_empty()
+                    || !attempt_removed_delete_files.is_empty();
                 let mut prepared_snapshot = if let Some(snapshot) = maybe_snapshot {
                     let tx = Transaction::new(
                         table_url.to_string(),
@@ -1658,6 +1678,47 @@ impl IcebergCommitExec {
                                 new_snapshot.snapshot_id()
                             );
                         }
+                    }
+                } else if let Some(min_rows) = commit_info.write_statistics_min_rows
+                    && !commit_info.write_table_sketches.is_empty()
+                    && let Some(new_snapshot) = added_snapshot.as_ref()
+                {
+                    let write_stats_mode = match snapshot_update_kind {
+                        SnapshotUpdateKind::FullOverwrite
+                            if !dynamic_partition_overwrite
+                                && !has_attempt_removals
+                                && commit_info.delete_files.is_empty() =>
+                        {
+                            Some(crate::procedure::stats::table::WriteStatisticsCommitMode::Replace)
+                        }
+                        SnapshotUpdateKind::FastAppend
+                            if !dynamic_partition_overwrite
+                                && !has_attempt_removals
+                                && commit_info.delete_files.is_empty() =>
+                        {
+                            Some(
+                                crate::procedure::stats::table::WriteStatisticsCommitMode::IncrementalAppend,
+                            )
+                        }
+                        _ => None,
+                    };
+                    if let Some(write_stats_mode) = write_stats_mode
+                        && let Some(update) =
+                            crate::procedure::stats::table::stage_write_statistics(
+                                Some(&context),
+                                &store_ctx,
+                                &table_url,
+                                &table_meta,
+                                new_snapshot,
+                                write_stats_mode,
+                                &commit_info.write_table_sketches,
+                                commit_info.row_count,
+                                min_rows,
+                                &mut prepared_snapshot,
+                            )
+                            .await
+                    {
+                        action_updates.push(update);
                     }
                 }
                 let removed_delete_files_count = action_updates
@@ -1917,7 +1978,8 @@ mod tests {
     use super::*;
     use crate::io::{load_manifest, load_manifest_list};
     use crate::physical_plan::action_schema::{
-        encode_add_data_files, encode_commit_meta, iceberg_action_schema,
+        decode_actions_and_meta_from_batch, encode_add_data_files, encode_commit_meta,
+        iceberg_action_schema,
     };
     use crate::spec::metadata::table_metadata::SnapshotLog;
     use crate::spec::transform::Transform;
@@ -2020,6 +2082,7 @@ mod tests {
                 lakehouse_table: None,
                 schema: Some(evolved_schema),
                 partition_spec: None,
+                write_statistics_min_rows: None,
             })
             .expect("commit metadata action");
             let input = MemorySourceConfig::try_new_exec(
@@ -2695,6 +2758,7 @@ mod tests {
                     lakehouse_table: None,
                     schema: None,
                     partition_spec: None,
+                    write_statistics_min_rows: None,
                 })
                 .expect("commit metadata action");
                 let input = MemorySourceConfig::try_new_exec(
@@ -3162,6 +3226,7 @@ mod tests {
                         lakehouse_table: None,
                         schema: None,
                         partition_spec: None,
+                        write_statistics_min_rows: None,
                     })
                     .expect("commit metadata action"),
                 ],

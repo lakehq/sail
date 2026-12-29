@@ -47,6 +47,8 @@ pub struct CommitMeta {
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     pub schema: Option<IcebergSchema>,
     pub partition_spec: Option<PartitionSpec>,
+    /// Minimum total rows required to commit write-time Puffin statistics, when collection is enabled.
+    pub write_statistics_min_rows: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,15 @@ pub struct CommitMetaAction {
     pub schema_json: Option<String>,
     /// Optional PartitionSpec JSON (rare) to avoid huge Arrow schema.
     pub partition_spec_json: Option<String>,
+    #[serde(default)]
+    pub write_statistics_min_rows: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableStatsAction {
+    pub field_id: i32,
+    /// `None` marks the field as disqualified on this writer partition.
+    pub sketch_bytes: Option<serde_bytes::ByteBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +136,8 @@ pub enum ExecAction {
     Delete(DeleteFileAction),
     #[serde(rename = "commit_meta")]
     CommitMeta(CommitMetaAction),
+    #[serde(rename = "table_stats")]
+    TableStats(TableStatsAction),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +338,12 @@ fn iceberg_action_tracing_options()
             opts.overwrite(
                 "action.delete.data_file.nan_value_counts",
                 Field::new("nan_value_counts", map_type_i32_u64(), false),
+            )
+        })
+        .and_then(|opts| {
+            opts.overwrite(
+                "action.table_stats.sketch_bytes",
+                Field::new("sketch_bytes", DataType::Binary, true),
             )
         })
         .map_err(|e| format!("failed to build serde_arrow tracing options: {e}"))
@@ -596,25 +615,62 @@ pub fn encode_commit_meta(meta: CommitMeta) -> Result<RecordBatch> {
             lakehouse_table_json,
             schema_json,
             partition_spec_json,
+            write_statistics_min_rows: meta.write_statistics_min_rows,
         }),
     }];
+    encode_actions(rows)
+}
+
+pub fn encode_table_stats(sketches: Vec<(i32, Option<Vec<u8>>)>) -> Result<RecordBatch> {
+    if sketches.is_empty() {
+        return Ok(RecordBatch::new_empty(iceberg_action_schema()?));
+    }
+    let rows = sketches
+        .into_iter()
+        .map(|(field_id, sketch_bytes)| ActionRow {
+            action: ExecAction::TableStats(TableStatsAction {
+                field_id,
+                sketch_bytes: sketch_bytes.map(serde_bytes::ByteBuf::from),
+            }),
+        })
+        .collect();
     encode_actions(rows)
 }
 
 pub fn decode_actions_and_meta_from_batch(
     batch: &RecordBatch,
 ) -> Result<(Vec<DataFile>, Vec<DataFile>, Vec<CommitMeta>)> {
+    let (adds, deletes, meta, _) = decode_writer_output_from_batch(batch)?;
+    Ok((adds, deletes, meta))
+}
+
+#[expect(clippy::type_complexity)]
+pub fn decode_writer_output_from_batch(
+    batch: &RecordBatch,
+) -> Result<(
+    Vec<DataFile>,
+    Vec<DataFile>,
+    Vec<CommitMeta>,
+    Vec<(i32, Option<Vec<u8>>)>,
+)> {
     let rows: Vec<ActionRow> = serde_arrow::from_record_batch(batch)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
     let mut adds: Vec<DataFile> = Vec::new();
     let mut deletes: Vec<DataFile> = Vec::new();
     let mut meta = Vec::new();
+    let mut table_stats = Vec::new();
 
     for row in rows {
         match row.action {
             ExecAction::Add(a) => adds.push(a.try_into()?),
             ExecAction::Delete(d) => deletes.push(d.data_file.try_into()?),
+            ExecAction::TableStats(s) => {
+                table_stats.push((
+                    s.field_id,
+                    s.sketch_bytes.map(serde_bytes::ByteBuf::into_vec),
+                ));
+            }
             ExecAction::CommitMeta(m) => {
                 let action_summary = m
                     .action_summary_json
@@ -661,12 +717,13 @@ pub fn decode_actions_and_meta_from_batch(
                     lakehouse_table,
                     schema,
                     partition_spec,
+                    write_statistics_min_rows: m.write_statistics_min_rows,
                 });
             }
         }
     }
 
-    Ok((adds, deletes, meta))
+    Ok((adds, deletes, meta, table_stats))
 }
 
 #[cfg(test)]
@@ -771,6 +828,7 @@ mod tests {
             lakehouse_table: None,
             schema: None,
             partition_spec: None,
+            write_statistics_min_rows: Some(10_000),
         };
 
         let schema = iceberg_action_schema()?;
@@ -802,6 +860,34 @@ mod tests {
             Some(df.file_path.as_str())
         );
         assert_eq!(decoded_meta, vec![meta]);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_table_stats_roundtrips_present_empty_and_disqualified() -> Result<()> {
+        let schema = iceberg_action_schema()?;
+        let entries = vec![
+            (1, Some(vec![1u8, 3, 3, 0, 0, 0x1e, 0, 0])),
+            (2, Some(Vec::new())),
+            (3, None),
+        ];
+        let batches = vec![
+            encode_table_stats(entries.clone())?,
+            encode_commit_meta(CommitMeta {
+                table_uri: "file:///table/".to_string(),
+                row_count: 10,
+                write_statistics_min_rows: Some(1),
+                ..Default::default()
+            })?,
+        ];
+        let merged = concat_batches(&schema, &batches)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let (adds, deletes, meta, decoded_stats) = decode_writer_output_from_batch(&merged)?;
+        assert!(adds.is_empty());
+        assert!(deletes.is_empty());
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].write_statistics_min_rows, Some(1));
+        assert_eq!(decoded_stats, entries);
         Ok(())
     }
 }

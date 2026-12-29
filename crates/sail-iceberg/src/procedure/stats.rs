@@ -32,16 +32,13 @@ use crate::spec::{
     SnapshotReference, SnapshotRetention, TableMetadata, TableRequirement, TableUpdate,
 };
 
-#[cfg(test)]
 pub(crate) mod alpha;
-#[cfg(not(test))]
-mod alpha;
 pub(crate) mod avro;
 pub(crate) mod partition;
 pub(crate) mod table;
 
 use table::{PrecomputedTableStats, table_stats_sketch_schema};
-pub use table::{TableStatsColumnSpec, TableStatsPlan};
+pub use table::{TableStatsColumnSpec, TableStatsPlan, WriteStatisticsPlan};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
 #[educe(PartialOrd)]
@@ -321,7 +318,7 @@ impl ComputeStats {
                 let filename = format!("{id}-{}.stats", uuid::Uuid::new_v4());
                 let path = metadata_path(&filename)?;
                 let (file, bytes) = stats
-                    .to_statistics_file(ctx, store, metadata, path.clone())
+                    .to_statistics_file(ctx, store, metadata, snapshot, path.clone())
                     .await?;
                 (TableUpdate::SetStatistics { statistics: file }, bytes, path)
             }

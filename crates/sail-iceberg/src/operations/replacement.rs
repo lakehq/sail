@@ -413,6 +413,42 @@ async fn validate_base(
     Ok(())
 }
 
+async fn stage_replacement_write_statistics(
+    context: &TaskContext,
+    table_url: &Url,
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot: &mut crate::operations::PreparedSnapshotCommit,
+    commit: &IcebergCommitInfo,
+) -> Option<TableUpdate> {
+    let min_rows = commit.write_statistics_min_rows?;
+    if commit.write_table_sketches.is_empty() {
+        return None;
+    }
+    let new_snapshot =
+        snapshot
+            .action_commit()
+            .updates()
+            .iter()
+            .find_map(|update| match update {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })?;
+    crate::procedure::stats::table::stage_write_statistics(
+        Some(context),
+        store,
+        table_url,
+        metadata,
+        &new_snapshot,
+        crate::procedure::stats::table::WriteStatisticsCommitMode::Replace,
+        &commit.write_table_sketches,
+        commit.row_count,
+        min_rows,
+        snapshot,
+    )
+    .await
+}
+
 pub(crate) async fn commit_replacement(
     context: &Arc<TaskContext>,
     table_url: &Url,
@@ -471,6 +507,21 @@ pub(crate) async fn commit_replacement(
             }
             _ => return plan_err!("unexpected Iceberg replacement snapshot update"),
         }
+    }
+    if let Some(TableUpdate::SetStatistics { statistics }) = stage_replacement_write_statistics(
+        context,
+        table_url,
+        store,
+        &metadata,
+        &mut snapshot,
+        commit,
+    )
+    .await
+    {
+        metadata
+            .statistics
+            .retain(|file| file.snapshot_id != statistics.snapshot_id);
+        metadata.statistics.push(statistics);
     }
     if let Some(previous) = previous {
         metadata.metadata_log.push(previous);
@@ -596,6 +647,21 @@ async fn commit_metadata_location_cas_replacement(
             }
             _ => return plan_err!("unexpected Iceberg replacement snapshot update"),
         }
+    }
+    if let Some(TableUpdate::SetStatistics { statistics }) = stage_replacement_write_statistics(
+        context,
+        table_url,
+        store,
+        &metadata,
+        &mut snapshot,
+        commit,
+    )
+    .await
+    {
+        metadata
+            .statistics
+            .retain(|file| file.snapshot_id != statistics.snapshot_id);
+        metadata.statistics.push(statistics);
     }
     if let Some(previous) = previous {
         metadata.metadata_log.push(previous);
@@ -1174,6 +1240,19 @@ async fn publish_rest_replacement_snapshot(
     )
     .await?;
     updates.extend(snapshot.action_commit().updates().iter().cloned());
+    if let Some(commit) = commit
+        && let Some(update) = stage_replacement_write_statistics(
+            context,
+            table_url,
+            store,
+            &replacement.metadata,
+            &mut snapshot,
+            commit,
+        )
+        .await
+    {
+        updates.push(update);
+    }
     let execution = replacement
         .catalog
         .authority
@@ -2301,6 +2380,8 @@ mod tests {
                     commit_target: Default::default(),
                     schema: None,
                     partition_spec: None,
+                    write_statistics_min_rows: None,
+                    write_table_sketches: Default::default(),
                 };
                 let result =
                     commit_replacement(&task, &url, &context, replacement.clone(), &commit).await;
@@ -2549,6 +2630,8 @@ mod tests {
                 commit_target: Default::default(),
                 schema: None,
                 partition_spec: None,
+                write_statistics_min_rows: None,
+                write_table_sketches: Default::default(),
             };
             let append_task = {
                 let url = url.clone();
@@ -2896,6 +2979,8 @@ mod tests {
             snapshot_update_kind: SnapshotUpdateKind::FullOverwrite,
             schema: None,
             partition_spec: None,
+            write_statistics_min_rows: None,
+            write_table_sketches: Default::default(),
         };
         commit_replacement(&task, &url, &context, replacement1, &commit1).await?;
 

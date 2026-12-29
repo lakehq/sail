@@ -39,7 +39,7 @@ use crate::operations::write::metrics::MetricsConfig;
 use crate::operations::write::table_writer::IcebergTableWriter;
 use crate::physical_plan::action_schema::{
     CommitMeta, encode_add_data_files, encode_commit_meta, encode_delete_data_files,
-    iceberg_action_schema,
+    encode_table_stats, iceberg_action_schema,
 };
 use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExpr;
@@ -623,13 +623,33 @@ impl ExecutionPlan for IcebergWriterExec {
             let data_object_store = get_object_store_from_context(&context, &data_location)?;
             let writer_root = crate::utils::url_to_object_path(&data_location)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            let (stats_accumulator, write_statistics_min_rows) = if row_level_mode.is_none()
+                && let Some(stats_plan) = write_context.collect_on_write.as_ref()
+            {
+                match crate::procedure::stats::table::WriteTableStatsAccumulator::try_new(
+                    &table_schema,
+                    stats_plan,
+                ) {
+                    Ok(accumulator) => (Some(accumulator), Some(stats_plan.min_rows)),
+                    Err(error) => {
+                        log::warn!(
+                            "Skipping write-time Puffin statistics collection for '{}': {error}",
+                            table_url
+                        );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
             let mut writer = IcebergTableWriter::new(
                 data_object_store.clone(),
                 writer_root,
                 writer_config,
                 spec_id_val,
                 data_location.clone(),
-            );
+            )
+            .with_stats_accumulator(stats_accumulator);
 
             let mut position_deletes = if writes_position_deletes {
                 let base_table_context = base_table_context.ok_or_else(|| {
@@ -762,7 +782,10 @@ impl ExecutionPlan for IcebergWriterExec {
                     .map_err(DataFusionError::Execution)?;
             }
 
-            let data_files = writer.close().await.map_err(DataFusionError::Execution)?;
+            let (data_files, table_stats) = writer
+                .close_with_stats()
+                .await
+                .map_err(DataFusionError::Execution)?;
             let referenced_data_file_paths = position_deletes
                 .as_ref()
                 .map(PositionDeleteAccumulator::referenced_data_file_paths)
@@ -818,12 +841,14 @@ impl ExecutionPlan for IcebergWriterExec {
                     .commit_writer_partition_spec
                     .then(|| write_context.writer_partition_spec.clone())
                     .flatten(),
+                write_statistics_min_rows,
             };
 
             let schema = iceberg_action_schema()?;
             let batches = vec![
                 encode_add_data_files(data_files)?,
                 encode_delete_data_files(delete_files)?,
+                encode_table_stats(table_stats)?,
                 encode_commit_meta(commit_meta)?,
             ];
             let batch = concat_batches(&schema, &batches)

@@ -282,6 +282,7 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                 lakehouse_table,
                 schema: None,
                 partition_spec: None,
+                write_statistics_min_rows: None,
             };
 
             let schema = iceberg_action_schema()?;

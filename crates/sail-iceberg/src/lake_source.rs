@@ -38,6 +38,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
     TableMetadataRequest,
 };
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 use sail_data_source::options::ResolveOptions;
@@ -1569,6 +1570,31 @@ pub(crate) async fn plan_iceberg_write(
     }
     if !defer_commit && matches!(mode, PhysicalSinkMode::Append) {
         write_context.operation = Some(crate::operation_metrics::IcebergOperation::Insert);
+    }
+    if !defer_commit
+        && (replacement.is_some()
+            || matches!(
+                mode,
+                PhysicalSinkMode::Append
+                    | PhysicalSinkMode::Overwrite
+                    | PhysicalSinkMode::ErrorIfExists
+                    | PhysicalSinkMode::IgnoreIfExists
+            ))
+    {
+        let stats_config = ctx
+            .config()
+            .get_extension::<IcebergStatisticsSessionConfig>()
+            .map(|ext| ext.config().clone())
+            .unwrap_or_default();
+        let is_full_replace =
+            replacement.is_some() || !table_exists || matches!(mode, PhysicalSinkMode::Overwrite);
+        write_context.collect_on_write = crate::procedure::stats::table::plan_write_statistics(
+            &stats_config,
+            &write_context.writer_schema,
+            table.as_ref().map(Table::metadata),
+            &resolved_write_target.commit_target,
+            is_full_replace,
+        );
     }
     let table_config = IcebergTableConfig {
         table_url,

@@ -291,10 +291,18 @@ impl AlphaSketch {
 
 const EMPTY_FLAG: u8 = 0x04;
 const BIG_ENDIAN_FLAG: u8 = 0x01;
+const COMPACT_FLAG: u8 = 0x08;
+const ORDERED_FLAG: u8 = 0x10;
 const COMPACT_FAMILY: u8 = 3;
 const COMPACT_SER_VER: u8 = 3;
 const SEED_HASH_BYTES: [u8; 2] = [0xcc, 0x93];
 
+/// Decodes a DataSketches v3 Compact Theta sketch into `(theta, strictly_ascending_hashes)`.
+///
+/// Both ordered (`ORDERED_FLAG` set) and unordered (`ORDERED_FLAG` unset) v3 compact sketches are
+/// supported: unordered sketches are sorted and validated for uniqueness, while sketches claiming
+/// `ORDERED_FLAG` are verified to be strictly ascending. Non-compact or malformed sketches return
+/// an error.
 pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), String> {
     if bytes.len() < 8 {
         return Err("Compact Theta sketch is truncated".into());
@@ -308,6 +316,9 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
             "Unsupported Compact Theta sketch header: version={ser_ver}, family={family}"
         ));
     }
+    if (flags & COMPACT_FLAG) == 0 {
+        return Err("Non-compact Theta sketch is not supported".into());
+    }
     if (flags & BIG_ENDIAN_FLAG) != 0 {
         return Err("Big-endian Compact Theta sketch is not supported".into());
     }
@@ -320,7 +331,7 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
     if bytes[6..8] != SEED_HASH_BYTES {
         return Err("Compact Theta sketch seed hash mismatch".into());
     }
-    match pre_longs {
+    let (theta, mut hashes): (u64, Vec<u64>) = match pre_longs {
         1 => {
             if bytes.len() != 16 {
                 return Err("Invalid single-item Compact Theta sketch length".into());
@@ -330,7 +341,7 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
                     .try_into()
                     .map_err(|_| "Invalid single-item Compact Theta sketch hash".to_string())?,
             );
-            Ok((MAX_THETA, vec![hash]))
+            (MAX_THETA, vec![hash])
         }
         2 => {
             if bytes.len() < 16 {
@@ -356,7 +367,7 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
             }
             let (chunks, _) = bytes[16..].as_chunks::<8>();
             let hashes = chunks.iter().map(|b| u64::from_le_bytes(*b)).collect();
-            Ok((MAX_THETA, hashes))
+            (MAX_THETA, hashes)
         }
         3 => {
             if bytes.len() < 24 {
@@ -372,6 +383,9 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
                     .try_into()
                     .map_err(|_| "Invalid Compact Theta sketch theta".to_string())?,
             );
+            if theta == 0 || theta > MAX_THETA {
+                return Err(format!("Invalid Compact Theta sketch theta: {theta}"));
+            }
             let expected_len = 24usize
                 .checked_add(
                     count
@@ -387,24 +401,41 @@ pub(crate) fn decode_compact_sketch(bytes: &[u8]) -> Result<(u64, Vec<u64>), Str
             }
             let (chunks, _) = bytes[24..].as_chunks::<8>();
             let hashes = chunks.iter().map(|b| u64::from_le_bytes(*b)).collect();
-            Ok((theta, hashes))
+            (theta, hashes)
         }
-        other => Err(format!(
-            "Unsupported Compact Theta sketch preamble words: {other}"
-        )),
+        other => {
+            return Err(format!(
+                "Unsupported Compact Theta sketch preamble words: {other}"
+            ));
+        }
+    };
+
+    if hashes.iter().any(|&hash| hash == 0 || hash >= theta) {
+        return Err("Compact Theta sketch contains out-of-range hash entry".into());
     }
+    if (flags & ORDERED_FLAG) != 0 {
+        if hashes.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("Ordered Compact Theta sketch hashes are not strictly ascending".into());
+        }
+    } else {
+        hashes.sort_unstable();
+        if hashes.windows(2).any(|w| w[0] == w[1]) {
+            return Err("Unordered Compact Theta sketch contains duplicate hash entries".into());
+        }
+    }
+    Ok((theta, hashes))
 }
 
 /// Ordered Theta union. A single non-empty partition keeps its original Alpha
 /// sketch, which can retain more than K hashes. Subsequent merges keep only the
 /// lowest K distinct hashes and use the next hash as the exclusive threshold.
 #[derive(Default)]
-pub(super) struct CompactSketchUnion {
+pub(crate) struct CompactSketchUnion {
     state: Option<(u64, Vec<u64>)>,
 }
 
 impl CompactSketchUnion {
-    pub(super) fn update(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<(), String> {
         let (theta, hashes) = decode_compact_sketch(bytes)?;
         if theta == MAX_THETA && hashes.is_empty() {
             return Ok(());
@@ -440,10 +471,15 @@ impl CompactSketchUnion {
         Ok(())
     }
 
-    pub(super) fn compact(self) -> (Vec<u8>, i64) {
+    pub(crate) fn compact(self) -> (Vec<u8>, i64) {
         let (theta, hashes) = self.state.unwrap_or_else(|| (MAX_THETA, Vec::new()));
         serialize_compact(hashes, theta)
     }
+}
+
+pub(crate) fn compact_sketch_estimate(bytes: &[u8]) -> Result<i64, String> {
+    let (theta, hashes) = decode_compact_sketch(bytes)?;
+    Ok((hashes.len() as f64 / (theta as f64 / MAX_THETA as f64)) as i64)
 }
 
 fn serialize_compact(hashes: Vec<u64>, theta: u64) -> (Vec<u8>, i64) {
@@ -607,5 +643,93 @@ mod tests {
             wire_merged.update(bytes).expect("merge compact");
         }
         assert_eq!(wire_merged.compact(), mem_merged);
+    }
+
+    #[test]
+    fn unordered_v3_compact_theta_sketch_merges_without_double_counting_and_rejects_corrupt() {
+        let mut s = AlphaSketch::default();
+        for v in 0..4i64 {
+            s.update_u64_le(v as u64);
+        }
+        let (ordered_bytes, ordered_est) = s.compact();
+        assert_eq!(ordered_est, 4);
+        let (theta, mut hashes) = decode_compact_sketch(&ordered_bytes).expect("decode ordered");
+        assert_eq!(theta, MAX_THETA);
+        assert_eq!(hashes.len(), 4);
+
+        // Build a valid unordered v3 compact sketch (ORDERED_FLAG unset, hashes reversed).
+        hashes.reverse();
+        let mut unordered_bytes = Vec::with_capacity(16 + hashes.len() * 8);
+        unordered_bytes.extend_from_slice(&[2, 3, 3, 0, 0, 0x0a, 0xcc, 0x93]);
+        unordered_bytes.extend((hashes.len() as u32).to_le_bytes());
+        unordered_bytes.extend(1_f32.to_le_bytes());
+        for h in &hashes {
+            unordered_bytes.extend(h.to_le_bytes());
+        }
+
+        // Merging unordered parent (4 values) with identical ordered delta (same 4 values) must
+        // yield exact NDV = 4 (not 8) and serialize as a valid ordered v3 compact sketch.
+        let mut union = CompactSketchUnion::default();
+        union.update(&unordered_bytes).expect("unordered parent");
+        union.update(&ordered_bytes).expect("ordered delta");
+        let (merged_bytes, merged_est) = union.compact();
+        assert_eq!(merged_est, 4);
+        assert_eq!(merged_bytes, ordered_bytes);
+
+        // Single unordered sketch passed through CompactSketchUnion must normalize to ordered.
+        let mut single_union = CompactSketchUnion::default();
+        single_union
+            .update(&unordered_bytes)
+            .expect("single unordered");
+        assert_eq!(single_union.compact(), (ordered_bytes.clone(), 4));
+
+        // Estimating unordered v3 compact sketch (pre_longs = 3, theta < MAX_THETA).
+        let est_theta = 1_000_000u64;
+        let est_hashes = [500_000u64, 100_000, 900_000, 250_000];
+        let mut est_unordered = Vec::with_capacity(24 + est_hashes.len() * 8);
+        est_unordered.extend_from_slice(&[3, 3, 3, 0, 0, 0x0a, 0xcc, 0x93]);
+        est_unordered.extend((est_hashes.len() as u32).to_le_bytes());
+        est_unordered.extend(1_f32.to_le_bytes());
+        est_unordered.extend(est_theta.to_le_bytes());
+        for h in est_hashes {
+            est_unordered.extend(h.to_le_bytes());
+        }
+        let mut est_union = CompactSketchUnion::default();
+        est_union.update(&est_unordered).expect("est unordered");
+        est_union
+            .update(&serialize_compact(vec![100_000, 250_000, 500_000, 900_000], est_theta).0)
+            .expect("est ordered");
+        let (est_merged_bytes, _) = est_union.compact();
+        let (dec_theta, dec_hashes) = decode_compact_sketch(&est_merged_bytes).expect("decode est");
+        assert_eq!(dec_theta, est_theta);
+        assert_eq!(dec_hashes, vec![100_000, 250_000, 500_000, 900_000]);
+
+        // Reject sketch claiming ORDERED_FLAG (0x10) while hashes are unsorted.
+        let mut lying_ordered = unordered_bytes.clone();
+        lying_ordered[5] = 0x1a;
+        assert!(decode_compact_sketch(&lying_ordered).is_err());
+
+        // Reject sketch missing COMPACT_FLAG (0x08).
+        let mut non_compact = ordered_bytes.clone();
+        non_compact[5] &= !COMPACT_FLAG;
+        assert!(decode_compact_sketch(&non_compact).is_err());
+
+        // Reject unordered sketch containing duplicate hashes.
+        let mut dup_unordered = Vec::with_capacity(16 + 16);
+        dup_unordered.extend_from_slice(&[2, 3, 3, 0, 0, 0x0a, 0xcc, 0x93]);
+        dup_unordered.extend(2u32.to_le_bytes());
+        dup_unordered.extend(1_f32.to_le_bytes());
+        dup_unordered.extend(42u64.to_le_bytes());
+        dup_unordered.extend(42u64.to_le_bytes());
+        assert!(decode_compact_sketch(&dup_unordered).is_err());
+
+        // Reject estimating sketch with theta == 0 or hash >= theta.
+        let mut zero_theta = est_unordered.clone();
+        zero_theta[16..24].copy_from_slice(&0u64.to_le_bytes());
+        assert!(decode_compact_sketch(&zero_theta).is_err());
+
+        let mut bad_hash = est_unordered.clone();
+        bad_hash[24..32].copy_from_slice(&est_theta.to_le_bytes());
+        assert!(decode_compact_sketch(&bad_hash).is_err());
     }
 }
