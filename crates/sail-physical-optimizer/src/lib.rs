@@ -107,7 +107,6 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(PostFilterPushdown));
     rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
     rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
-    rules.push(Arc::new(parquet_page_index::ConfigureParquetPageIndexCache));
     // Explicit repartitions are rewritten to round-robin repartitions afterwards, and they
     // define the partitions that partition-sensitive operators keep.
     rules.push(Arc::new(KeepPartitionSensitiveInputs));

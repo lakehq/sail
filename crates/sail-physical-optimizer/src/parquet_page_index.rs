@@ -3,54 +3,25 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::ParquetSource;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
 use sail_cache::scope::{PageIndexCacheMode, PageIndexParquetReaderFactory};
 use sail_common_datafusion::input_file::InputFileMetadataSource;
 
-/// Configures Parquet file reader factories after filter pushdown so predicated or row-selected
-/// scans load and cache page indexes once while unpredicated scans remain footer-only.
-#[derive(Debug, Default)]
-pub struct ConfigureParquetPageIndexCache;
-
-impl PhysicalOptimizerRule for ConfigureParquetPageIndexCache {
-    fn optimize(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|plan| {
-            let Some(scan) = plan.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(updated_source) = configure_file_source(&config.file_source)? else {
-                return Ok(Transformed::no(plan));
-            };
-            let config = FileScanConfigBuilder::from(config.clone())
-                .with_source(updated_source)
-                .build();
-            let scan = scan.clone().with_data_source(Arc::new(config));
-            Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>))
-        })
-        .map(|result| result.data)
-    }
-
-    fn name(&self) -> &str {
-        "ConfigureParquetPageIndexCache"
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
+/// Decide whether to cache page indexes once the scan predicate is final.
+pub(crate) fn configure(scan: &DataSourceExec) -> Result<Option<DataSourceExec>> {
+    let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+        return Ok(None);
+    };
+    let Some(updated_source) = configure_file_source(&config.file_source)? else {
+        return Ok(None);
+    };
+    let config = FileScanConfigBuilder::from(config.clone())
+        .with_source(updated_source)
+        .build();
+    Ok(Some(scan.clone().with_data_source(Arc::new(config))))
 }
 
 fn configure_file_source(file_source: &Arc<dyn FileSource>) -> Result<Option<Arc<dyn FileSource>>> {

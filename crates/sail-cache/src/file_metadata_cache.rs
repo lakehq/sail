@@ -3,9 +3,11 @@
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
+use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::path::Path;
@@ -60,8 +62,29 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
         if self.size_limit == Some(0) {
             return None;
         }
-        let previous = self.metadata.get(key);
-        self.metadata.insert(key.clone(), value);
+        // A cold route has no cache key until after I/O. Its late footer must
+        // not replace an index published in the meantime for the same file.
+        let mut previous = None;
+        self.metadata.entry_by_ref(key).and_compute_with(|entry| {
+            previous = entry.map(|entry| entry.into_value());
+            if let Some(old) = &previous
+                && old.meta == value.meta
+                && let Some(old) = old
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                && let Some(new) = value
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                && old.parquet_metadata().page_index().is_some()
+                && new.parquet_metadata().page_index().is_none()
+            {
+                Op::Nop
+            } else {
+                Op::Put(value)
+            }
+        });
         previous
     }
 

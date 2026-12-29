@@ -1389,7 +1389,13 @@ async fn fetch_scoped_parquet_metadata_inner(
 
         let mut in_flight_guard = None;
         if let (Some(sf), Some(scoped_key)) = (single_flight, pre_scoped_key.as_ref()) {
-            let key = InFlightMetadataKey::new(scoped_key, object_meta, pre_version);
+            // A route key already includes its sequence and credential epoch.
+            // Unrelated route changes must not create a second leader for it.
+            let version = match pre_policy {
+                RouteCachePolicy::Scoped(RouteCacheScope::Route { .. }) => 0,
+                _ => pre_version,
+            };
+            let key = InFlightMetadataKey::new(scoped_key, object_meta, version);
             match sf.acquire(key) {
                 InFlightAcquire::Leader(guard) => {
                     cached_hit =
@@ -3677,7 +3683,7 @@ mod tests {
             let gets = Arc::new(AtomicUsize::new(0));
             let release = Arc::new(Notify::new());
             let indexed_bytes = parquet_bytes(true, true);
-            let path = Path::from("indexed.parquet");
+            let path = Path::from("table/indexed.parquet");
             let inner = InMemory::new();
             inner
                 .put(&path, PutPayload::from(indexed_bytes))
@@ -3893,6 +3899,15 @@ mod tests {
 
             // A planning request finishing after an execution request must not replace
             // a cached index with a footer-only entry for the same file.
+            let bucket = Url::parse("s3://bucket").unwrap();
+            let route_url = ObjectStoreUrl::parse(bucket.as_str()).unwrap();
+            let (stores, _) = vended_stores_with_route(
+                &bucket,
+                &bucket.join("table").unwrap(),
+                &test_owner(),
+                "http://127.0.0.1:9001",
+            );
+            let routed = TestScope::with_vended("sess", Arc::clone(&stores));
             let race_cache: Arc<FileMetadataCache> =
                 Arc::new(MokaFileMetadataCache::new(None, Some(16 * 1024 * 1024)));
             let race_release = Arc::new(Notify::new());
@@ -3903,9 +3918,9 @@ mod tests {
                     release: Arc::clone(&race_release),
                     gate_on_count: Some(1),
                 }),
-                &url,
-                &scope,
-                race_cache,
+                &route_url,
+                &routed,
+                Arc::clone(&race_cache),
             );
             let optional_opts =
                 ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
@@ -3917,6 +3932,19 @@ mod tests {
                 .unwrap();
             let mut footer = planning.get_metadata(Some(&skip_opts));
             assert!(futures::poll!(&mut footer).is_pending());
+            // Installing an unrelated route bumps the session version, but both
+            // reads still publish to the same route-scoped entry.
+            let version = stores.policy_version();
+            stores
+                .install_not_issued(
+                    &TableOwnerKey::new("cat", ["db"], "other", false),
+                    StorageRouteTarget::from_url(&bucket.join("other").unwrap()).unwrap(),
+                    StorageAccess::Read,
+                    "ambient".into(),
+                    None,
+                )
+                .unwrap();
+            assert!(stores.policy_version() > version);
             let mut indexed = execution.get_metadata(Some(&optional_opts));
             assert!(futures::poll!(&mut indexed).is_pending());
             race_release.notify_one();
@@ -3925,6 +3953,24 @@ mod tests {
             assert!(indexed.page_index().is_some_and(|idx| idx.is_complete()));
             let warm = planning.get_metadata(Some(&skip_opts)).await.unwrap();
             assert!(Arc::ptr_eq(&indexed, &warm));
+
+            // A cold route can resolve only after fetching the footer, outside
+            // single-flight. Publishing it late must preserve the indexed entry.
+            let key = try_scoped_path(&route_url, &routed, &path).unwrap();
+            let late_footer = |meta| {
+                CachedFileMetadataEntry::new(
+                    meta,
+                    Arc::new(CachedParquetMetaData::new(Arc::clone(&footer_only))),
+                )
+            };
+            race_cache.put(&key, late_footer(meta.clone()));
+            let warm = planning.get_metadata(Some(&skip_opts)).await.unwrap();
+            assert!(Arc::ptr_eq(&indexed, &warm));
+
+            let mut replaced = meta.clone();
+            replaced.e_tag = Some("new".into());
+            race_cache.put(&key, late_footer(replaced.clone()));
+            assert_eq!(race_cache.get(&key).unwrap().meta, replaced);
 
             // 4. Zero-capacity cache (CacheType::None) still coalesces concurrent opens
             // and retains zero entries after completion.
