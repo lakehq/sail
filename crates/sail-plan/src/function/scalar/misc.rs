@@ -23,9 +23,10 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::theta_sketch::{
     ThetaDifference, ThetaIntersection, ThetaSketchEstimate, ThetaUnion,
 };
+use sail_function::scalar::misc::tuple_sketch::{TupleSketchOp, TupleSketchScalar};
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
-use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
+use sail_function::sketch::{DEFAULT_THETA_LG_NOM_ENTRIES, SummaryKind};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -207,7 +208,6 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("current_path", F::unknown("current_path")),
         ("current_schema", F::custom(current_database)),
         ("current_user", F::custom(current_user)),
-        ("from_avro", F::unknown("from_avro")),
         ("from_protobuf", F::unknown("from_protobuf")),
         ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
         ("hmac", F::udf(Hmac::new())),
@@ -280,69 +280,129 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("theta_union", F::custom(theta_union)),
         (
             "tuple_difference_double",
-            F::unknown("tuple_difference_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Difference,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_difference_integer",
-            F::unknown("tuple_difference_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Difference,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_difference_theta_double",
-            F::unknown("tuple_difference_theta_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::DifferenceTheta,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_difference_theta_integer",
-            F::unknown("tuple_difference_theta_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::DifferenceTheta,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_intersection_double",
-            F::unknown("tuple_intersection_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Intersection,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_intersection_integer",
-            F::unknown("tuple_intersection_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Intersection,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_intersection_theta_double",
-            F::unknown("tuple_intersection_theta_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::IntersectionTheta,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_intersection_theta_integer",
-            F::unknown("tuple_intersection_theta_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::IntersectionTheta,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_sketch_estimate_double",
-            F::unknown("tuple_sketch_estimate_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Estimate,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_sketch_estimate_integer",
-            F::unknown("tuple_sketch_estimate_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Estimate,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_sketch_summary_double",
-            F::unknown("tuple_sketch_summary_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Summary,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_sketch_summary_integer",
-            F::unknown("tuple_sketch_summary_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Summary,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "tuple_sketch_theta_double",
-            F::unknown("tuple_sketch_theta_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Theta,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_sketch_theta_integer",
-            F::unknown("tuple_sketch_theta_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Theta,
+                SummaryKind::Integer,
+            )),
         ),
-        ("tuple_union_double", F::unknown("tuple_union_double")),
-        ("tuple_union_integer", F::unknown("tuple_union_integer")),
+        (
+            "tuple_union_double",
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Union,
+                SummaryKind::Double,
+            )),
+        ),
+        (
+            "tuple_union_integer",
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::Union,
+                SummaryKind::Integer,
+            )),
+        ),
         (
             "tuple_union_theta_double",
-            F::unknown("tuple_union_theta_double"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::UnionTheta,
+                SummaryKind::Double,
+            )),
         ),
         (
             "tuple_union_theta_integer",
-            F::unknown("tuple_union_theta_integer"),
+            F::udf(TupleSketchScalar::new(
+                TupleSketchOp::UnionTheta,
+                SummaryKind::Integer,
+            )),
         ),
         (
             "input_file_block_length",
@@ -357,10 +417,8 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         ("raise_error", F::udf(RaiseError::new())),
         ("reflect", F::unknown("reflect")),
-        ("schema_of_avro", F::unknown("schema_of_avro")),
         ("session_user", F::custom(current_user)),
         ("spark_partition_id", F::udf(PartitionId::new())),
-        ("to_avro", F::unknown("to_avro")),
         ("to_protobuf", F::unknown("to_protobuf")),
         ("try_aes_encrypt", F::udf(TryAESEncrypt::new())),
         ("try_aes_decrypt", F::udf(TryAESDecrypt::new())),

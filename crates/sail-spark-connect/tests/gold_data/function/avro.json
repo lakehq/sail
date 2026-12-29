@@ -12,7 +12,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: from_avro"
+        "failure": "error in DataFusion: Optimizer rule 'simplify_expressions' failed\ncaused by\nError during planning: [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The first parameter of `from_avro` requires the \"BINARY\" type, however the argument has the type \"Struct(\"u\": non-null Struct(\"member0\": Int32, \"member1\": Utf8))\"."
       }
     },
     {
@@ -27,7 +27,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: schema_of_avro"
+        "success": "ok"
       }
     },
     {
@@ -42,7 +42,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: to_avro"
+        "failure": "error in DataFusion: Execution error: [to_avro] cannot parse the Avro schema: Unions cannot contain duplicate types, found at least two Null"
       }
     },
     {
@@ -57,7 +57,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: to_avro"
+        "failure": "error in DataFusion: Execution error: [IncompatibleSchemaException] Cannot convert SQL type VOID to Avro type {\"type\":\"record\",\"name\":\"struct\",\"fields\":[{\"name\":\"u\",\"type\":[\"int\",\"string\"]}]}."
       }
     }
   ]

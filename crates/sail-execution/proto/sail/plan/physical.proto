@@ -381,6 +381,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    SparkFromAvroUdf spark_from_avro = 47;
   }
 }
 
@@ -625,6 +626,10 @@ message SparkToCsvUdf {
 
 message SparkTimeUdf {
   bool is_try = 1;
+}
+
+message SparkFromAvroUdf {
+  string session_timezone = 1;
 }
 
 message SparkFromJsonUdf {
