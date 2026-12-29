@@ -449,7 +449,27 @@ impl LakeSource for IcebergLakeSource {
             in_place_table_replace: false,
             staged_table_replace: true,
             liquid_clustering: false,
+            convert_to_format: false,
+            shallow_clone: false,
+            empty_string_partition_to_null: false,
+            allows_nullable_column_omission: true,
+            allows_positional_omittable_columns: false,
+            requires_absolute_location_url: true,
         }
+    }
+
+    fn is_ephemeral_write_option(&self, key: &str) -> bool {
+        key.to_ascii_lowercase().starts_with("snapshot-property.")
+            || key.eq_ignore_ascii_case("delete-granularity")
+            || key.eq_ignore_ascii_case("delete_granularity")
+            || key.eq_ignore_ascii_case("deleteGranularity")
+            || key.eq_ignore_ascii_case("target-delete-file-size-bytes")
+            || key.eq_ignore_ascii_case("target_delete_file_size_bytes")
+            || key.eq_ignore_ascii_case("targetDeleteFileSizeBytes")
+    }
+
+    fn version_option_key(&self) -> &'static str {
+        "snapshotId"
     }
 
     fn pre_evolves_merge_target_schema(&self, options: &[OptionLayer]) -> bool {

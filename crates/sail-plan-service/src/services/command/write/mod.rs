@@ -16,24 +16,78 @@ pub(crate) mod update;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::Field;
-use sail_plan_analyzer::analysis::{ExternalSchemaDescription, combine_relation_schemas};
-use sail_plan_backend::kernel::{
-    build_datafusion_expression_for_schema, build_datafusion_filter_expression,
-};
-use sail_plan_core::graph::{
-    AttributeId, CommandId, DynamicExpressionRole, DynamicExpressionStatus, ExpressionFragment,
-    ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, PlanGraph, RelationSchema,
-    ScopeInput, WriteCommand,
-};
+use datafusion::prelude::SessionContext;
+use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaCheckConstraintExpr};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::{LakeSource, LakeWriteCapabilities, WriteOutputKind};
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
+use sail_plan_core::graph::{CommandId, ExpressionId, ExpressionKind, PlanGraph, WriteCommand};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 pub(crate) use target::ResolvedWriteTarget;
 
-use crate::compile::{ExpressionAnalysisItem, ExpressionSchemaBinding, analyze_expressions};
-use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::operation::{CatalogLookupState, PlanningOperation};
+use crate::error::PlanServiceResult;
+use crate::operation::PlanningOperation;
 use crate::services::command::noop_prepare_response;
-use crate::services::command::write::assignment::build_analyzed_expr_with_subqueries;
+
+/// Pre-analyzed write expressions, static partition values, and provider-declared constraints
+/// computed during scheduled analysis inside the authoritative `PlanGraph` before `PhysicalPlan`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PreAnalyzedWriteMetadata {
+    pub default_exprs: HashMap<String, datafusion_expr::Expr>,
+    pub generated_exprs: HashMap<String, datafusion_expr::Expr>,
+    pub check_constraints: Vec<DeltaCheckConstraintExpr>,
+    pub static_partitions: Vec<(String, Option<datafusion_common::ScalarValue>)>,
+    pub replace_where: Option<(datafusion_expr::Expr, Option<String>)>,
+    pub replace_on: Option<PreAnalyzedReplaceOn>,
+    pub replace_using: Option<Vec<String>>,
+    pub normalized_overwrite_mode: Option<sail_common_datafusion::datasource::SinkMode>,
+    pub partition_columns: Vec<String>,
+    pub target_format: Option<String>,
+    pub deferred_replace_where_target_alias: Option<String>,
+    pub deferred_option_check_props: Vec<(String, String)>,
+}
+
+/// Pre-analyzed `REPLACE ON` predicate expression built from the authoritative `PlanGraph`
+/// alongside any raw input column indices that must be preserved across alignment.
+#[derive(Debug, Clone)]
+pub(crate) struct PreAnalyzedReplaceOn {
+    pub expr: datafusion_expr::Expr,
+    pub source: Option<String>,
+    pub originals: Vec<(usize, String)>,
+}
+
+pub(crate) fn lake_source_for_format(
+    context: &SessionContext,
+    format: &str,
+) -> Option<Arc<dyn LakeSource>> {
+    context
+        .extension::<DataSourceRegistry>()
+        .ok()
+        .and_then(|reg| reg.get_lake_source(&format.to_ascii_lowercase()).ok())
+}
+
+pub(crate) fn lake_write_capabilities(
+    context: &SessionContext,
+    format: &str,
+) -> LakeWriteCapabilities {
+    lake_source_for_format(context, format)
+        .map(|src| src.write_capabilities())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_lakehouse_format(context: &SessionContext, format: &str) -> bool {
+    lake_source_for_format(context, format).is_some()
+}
+
+pub(crate) fn lake_output_schema(
+    context: &SessionContext,
+    format: &str,
+    kind: WriteOutputKind,
+) -> Arc<arrow_schema::Schema> {
+    lake_source_for_format(context, format)
+        .map(|src| src.write_output_schema(kind))
+        .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()))
+}
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
@@ -53,6 +107,27 @@ pub(crate) async fn resolve(
     }
 }
 
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    site: u32,
+    scope_id: u32,
+    round: u8,
+    cmd: &WriteCommand,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    match cmd {
+        WriteCommand::Insert(c) => {
+            insert::analyze(op, graph, command_id, site, scope_id, round, c).await
+        }
+        WriteCommand::Update(c) => update::analyze(op, graph, command_id, site, round, c).await,
+        WriteCommand::Merge(c) => merge::analyze(op, graph, command_id, site, round, c).await,
+        WriteCommand::Delete(_) | WriteCommand::Truncate(_) | WriteCommand::Load(_) => {
+            Ok(ExternalCommandAnalysis::done())
+        }
+    }
+}
+
 pub(crate) async fn prepare(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
@@ -67,8 +142,8 @@ pub(crate) async fn prepare(
             insert::prepare(op, graph, command_id, site, scope_id, for_explain, c).await
         }
         WriteCommand::Delete(c) => delete::prepare(op, graph, site, scope_id, c).await,
-        WriteCommand::Update(c) => update::prepare(op, graph, site, scope_id, c).await,
-        WriteCommand::Merge(c) => merge::prepare(op, graph, site, scope_id, c).await,
+        WriteCommand::Update(c) => update::prepare(op, graph, command_id, site, scope_id, c).await,
+        WriteCommand::Merge(c) => merge::prepare(op, graph, command_id, site, scope_id, c).await,
         WriteCommand::Truncate(c) => truncate::prepare(op, graph, site, scope_id, c).await,
         WriteCommand::Load(_) => Ok(noop_prepare_response()),
     }
@@ -127,150 +202,27 @@ pub(crate) fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bo
     false
 }
 
-/// Analyzes a batch of portable row-level expressions against a single schema-only target binding
-/// using the shared unified scheduler (`compile::analyze_expressions`) directly inside `op`, with
-/// no temporary compilation or synthetic scan relations.
-pub(crate) async fn analyze_row_level_expr_batch(
-    op: &mut PlanningOperation,
-    fragments: &[&ExpressionFragment],
-    catalog_override: Option<CatalogLookupState>,
-    schema: &Arc<arrow_schema::Schema>,
-    table_alias: Option<&str>,
-    table_name: Option<&str>,
-) -> PlanServiceResult<Vec<(datafusion_expr::Expr, bool)>> {
-    if fragments.is_empty() {
-        return Ok(Vec::new());
-    }
-    let saved_catalog = catalog_override.map(|cat| std::mem::replace(&mut op.catalog_state, cat));
-    let qualifier = table_alias.or(table_name);
-    let bindings = [ExpressionSchemaBinding {
-        schema: schema.as_ref(),
-        qualifier,
-        plan_id: None,
-    }];
-    let items: Vec<ExpressionAnalysisItem<'_>> = fragments
-        .iter()
-        .map(|fragment| ExpressionAnalysisItem {
-            fragment,
-            root_index: 0,
-            scope: ExpressionScope::schema(0, None),
-            context: ExpressionUseContext::scalar(),
-            role: DynamicExpressionRole::CheckConstraint,
-            required: true,
-        })
-        .collect();
-    let batch_result = analyze_expressions(op, &bindings, &items).await;
-    if let Some(prev) = saved_catalog {
-        op.catalog_state = prev;
-    }
-    let batch = batch_result?;
-    let graph = batch.graph();
-    let target_binding = batch.schema_binding(0).ok_or_else(|| {
-        PlanServiceError::InvalidInput("missing target schema binding in expression batch".into())
-    })?;
-    let rel_schema = &target_binding.schema;
-    let outer_qualifier = qualifier.map(str::to_string);
-    let mut outer_map: Option<HashMap<AttributeId, (Field, Option<String>)>> = None;
-
-    let mut out = Vec::with_capacity(batch.expressions.len());
-    for &(resolved_expr, status) in &batch.expressions {
-        if matches!(status, DynamicExpressionStatus::Failed) {
-            return Err(PlanServiceError::InvalidInput(
-                "row-level expression analysis failed".to_string(),
-            ));
-        }
-        let graph_volatile = expr_is_volatile(graph, resolved_expr);
-        let df_expr = if expr_has_subquery(graph, resolved_expr) {
-            let map = outer_map.get_or_insert_with(|| {
-                let mut m = HashMap::new();
-                for (idx, col) in rel_schema.attributes.iter().enumerate() {
-                    if let Some(field) = schema.fields().get(idx) {
-                        m.insert(col.id, (field.as_ref().clone(), outer_qualifier.clone()));
-                    }
-                }
-                m
-            });
-            let mut used_outer_refs = Vec::new();
-            build_analyzed_expr_with_subqueries(
-                &op.context,
-                graph,
-                resolved_expr,
-                schema,
-                Some(rel_schema),
-                map,
-                &op.registry,
-                op.kernels.as_ref(),
-                &mut used_outer_refs,
-            )?
-        } else if let Some(expr) = build_datafusion_expression_for_schema(
-            graph,
-            resolved_expr,
-            schema,
-            Some(rel_schema),
-            op.kernels.as_ref(),
-            &op.registry,
-        )? {
-            expr
-        } else {
-            build_datafusion_filter_expression(
-                graph,
-                resolved_expr,
-                schema.as_ref(),
-                Some(rel_schema),
-            )?
-            .ok_or_else(|| {
-                PlanServiceError::Unsupported(
-                    "row-level expression cannot be built into a DataFusion expression".to_string(),
-                )
-            })?
-        };
-        let is_volatile = graph_volatile || df_expr.is_volatile();
-        out.push((df_expr, is_volatile));
-    }
-    Ok(out)
-}
-
-pub(crate) async fn analyze_row_level_expr_fragment(
-    op: &mut PlanningOperation,
-    fragment: &ExpressionFragment,
-    catalog_override: Option<CatalogLookupState>,
-    schema: &Arc<arrow_schema::Schema>,
-    table_alias: Option<&str>,
-    table_name: Option<&str>,
-) -> PlanServiceResult<(datafusion_expr::Expr, bool)> {
-    let mut results = analyze_row_level_expr_batch(
-        op,
-        &[fragment],
-        catalog_override,
-        schema,
-        table_alias,
-        table_name,
-    )
-    .await?;
-    results.pop().ok_or_else(|| {
-        PlanServiceError::InvalidInput("empty row-level expression batch result".to_string())
-    })
-}
-
-/// Scope kind for multi-root MERGE / REPLACE ON expression batches backed by schema-only bindings
-/// (`0 = target`, `1 = source`).
+/// Scope kind for multi-root MERGE / REPLACE ON expression batches in unit tests covering the
+/// standalone `compile::analyze_expressions` convenience API.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MergeScopeKind {
     Source,
     TargetAndSource,
 }
 
+#[cfg(test)]
 impl MergeScopeKind {
-    fn to_expression_scope(self) -> ExpressionScope {
+    fn to_expression_scope(self) -> sail_plan_core::graph::ExpressionScope {
         match self {
-            MergeScopeKind::Source => ExpressionScope::schema(1, None),
-            MergeScopeKind::TargetAndSource => ExpressionScope {
+            MergeScopeKind::Source => sail_plan_core::graph::ExpressionScope::schema(1, None),
+            MergeScopeKind::TargetAndSource => sail_plan_core::graph::ExpressionScope {
                 inputs: vec![
-                    ScopeInput::Schema {
+                    sail_plan_core::graph::ScopeInput::Schema {
                         index: 0,
                         alias: None,
                     },
-                    ScopeInput::Schema {
+                    sail_plan_core::graph::ScopeInput::Schema {
                         index: 1,
                         alias: None,
                     },
@@ -280,14 +232,12 @@ impl MergeScopeKind {
     }
 }
 
-/// Analyzes a batch of portable MERGE or REPLACE ON expressions sharing one multi-root fragment
-/// directly through the unified scheduler (`compile::analyze_expressions`) with schema-only
-/// bindings, preserving occurrence isolation, Spark Connect plan IDs, and independent proposal
-/// outcomes.
+/// Test helper driving `compile::analyze_expressions` with schema-only bindings.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn analyze_scoped_merge_expr_batch(
     op: &mut PlanningOperation,
-    fragment: &ExpressionFragment,
+    fragment: &sail_plan_core::graph::ExpressionFragment,
     scopes: &[MergeScopeKind],
     required_flags: Option<&[bool]>,
     target_schema: &Arc<arrow_schema::Schema>,
@@ -297,6 +247,17 @@ pub(crate) async fn analyze_scoped_merge_expr_batch(
     source_alias: Option<&str>,
     source_plan_id: Option<i64>,
 ) -> PlanServiceResult<Vec<Option<datafusion_expr::Expr>>> {
+    use sail_plan_analyzer::analysis::combine_relation_schemas;
+    use sail_plan_backend::kernel::{
+        build_datafusion_expression_for_schema, build_datafusion_filter_expression,
+    };
+    use sail_plan_core::graph::{
+        DynamicExpressionRole, DynamicExpressionStatus, ExpressionUseContext, RelationSchema,
+    };
+
+    use crate::compile::{ExpressionAnalysisItem, ExpressionSchemaBinding, analyze_expressions};
+    use crate::error::PlanServiceError;
+
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -397,38 +358,4 @@ pub(crate) async fn analyze_scoped_merge_expr_batch(
         out.push(Some(built));
     }
     Ok(out)
-}
-
-pub(crate) async fn analyze_scoped_merge_expr_fragment(
-    op: &mut PlanningOperation,
-    fragment: &ExpressionFragment,
-    target_schema: Option<&Arc<arrow_schema::Schema>>,
-    source_schema: &Arc<arrow_schema::Schema>,
-    source_column_aliases: &[(String, String)],
-    target_alias: Option<&str>,
-    source_alias: Option<&str>,
-    source_plan_id: Option<i64>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let empty_target = Arc::new(arrow_schema::Schema::empty());
-    let (effective_target, scope) = match target_schema {
-        Some(tgt) => (tgt, MergeScopeKind::TargetAndSource),
-        None => (&empty_target, MergeScopeKind::Source),
-    };
-    let mut results = analyze_scoped_merge_expr_batch(
-        op,
-        fragment,
-        &[scope],
-        None,
-        effective_target,
-        source_schema,
-        source_column_aliases,
-        target_alias,
-        source_alias,
-        source_plan_id,
-    )
-    .await?;
-    results
-        .pop()
-        .flatten()
-        .ok_or_else(|| PlanServiceError::InvalidInput("empty MERGE expression result".to_string()))
 }

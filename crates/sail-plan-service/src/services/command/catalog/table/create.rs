@@ -29,14 +29,19 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{LakeSourceCreateTableColumn, WriteOutputKind};
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::parse_absolute_directory_url;
-use sail_plan_analyzer::analysis::{CommandResolutionAction, ExternalSchemaDescription};
-use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow};
+use sail_plan_analyzer::analysis::{
+    CommandResolutionAction, ExternalCommandAnalysis, ExternalDynamicExpression,
+    ExternalSchemaDescription,
+};
+use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
+use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    CommandEffects, CommandResultContract, CreateTable, CreateTableMode as GraphCreateTableMode,
-    InsertMode, PartitionColumn, PlanGraph, TableColumnDef, TableContents, TableDefinition,
-    TableFileFormat, WriteExistencePolicy,
+    CommandEffects, CommandId, CommandResultContract, CreateTable,
+    CreateTableMode as GraphCreateTableMode, DynamicExpressionRole, ExpressionScope,
+    ExpressionUseContext, InsertMode, PartitionColumn, PlanGraph, TableColumnDef, TableContents,
+    TableDefinition, TableFileFormat, WriteExistencePolicy,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
@@ -44,10 +49,13 @@ use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder_with_reservation;
+use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::constraint::{
-    delta_check_constraints_from_properties, resolve_delta_check_constraints,
+    DeltaCheckConstraint, validate_check_graph_expr, validate_resolved_delta_check_df_expr,
 };
-use crate::services::command::write::insert::{DeferredWriteBuilder, WriteAction};
+use crate::services::command::write::insert::{
+    DeferredWriteBuilder, PreparedTablePublication, PreparedWritePlan,
+};
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::{
     bool_result_schema, cmd_options, column_path_parts, make_schema_desc_with_contract, name_parts,
@@ -422,10 +430,50 @@ async fn resolve_empty_create_table(
         )
         .collect();
     let manager = context.extension::<CatalogManager>()?;
-    if format.eq_ignore_ascii_case("delta") && !columns.is_empty() {
+    let mut pending_check_schema: Option<Arc<arrow_schema::Schema>> = None;
+    let mut pending_check_frags: Vec<(String, String, sail_plan_core::graph::ExpressionFragment)> =
+        Vec::new();
+    let caps = crate::services::command::write::lake_write_capabilities(&context, &format);
+    if caps.check_constraints && !columns.is_empty() {
         let skip_if_exists = planned_def.mode == CreateTableMode::CreateIfNotExists
             && manager.get_table(table_parts).await.is_ok();
-        let check_constraints = delta_check_constraints_from_properties(&properties);
+        let check_constraints: Vec<_> = if let Some(lake_source) =
+            crate::services::command::write::lake_source_for_format(&context, &format)
+        {
+            lake_source
+                .write_requirements(
+                    &context.state(),
+                    sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                        table_properties: properties.clone(),
+                        write_options: planned_def.options.clone(),
+                        schema: Arc::new(arrow_schema::Schema::new(
+                            columns
+                                .iter()
+                                .map(|c| {
+                                    arrow_schema::Field::new(
+                                        c.name.clone(),
+                                        c.data_type.clone(),
+                                        c.nullable,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )),
+                        kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                        is_replace: planned_def.mode.is_replace(),
+                    },
+                )
+                .await?
+                .check_constraints
+                .into_iter()
+                .map(|(name, expression)| DeltaCheckConstraint {
+                    name,
+                    expression,
+                    violation: sail_common_datafusion::datasource::DeltaConstraintViolation::Check,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !skip_if_exists && !check_constraints.is_empty() {
             let check_schema = Arc::new(arrow_schema::Schema::new(
                 columns
@@ -435,18 +483,59 @@ async fn resolve_empty_create_table(
                     })
                     .collect::<Vec<_>>(),
             ));
-            let part_names: Vec<String> = partition_by.iter().map(|p| p.column.clone()).collect();
-            resolve_delta_check_constraints(op, check_constraints, &check_schema, &part_names)
-                .await?;
+            let col_names: Vec<String> = check_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let frontend = op.require_sql_frontend_arc()?;
+            for constraint in check_constraints {
+                let fragment = frontend
+                    .translate_sql_expr(
+                        &constraint.expression,
+                        op.plan_context(),
+                        &mut op.catalog_state,
+                    )
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.to_ascii_lowercase().contains("subquery")
+                            || msg.to_ascii_lowercase().contains("subqueries")
+                        {
+                            PlanServiceError::InvalidInput(format!(
+                                "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{}` cannot use windows or subqueries",
+                                constraint.name
+                            ))
+                        } else {
+                            PlanServiceError::InvalidInput(format!(
+                                "failed to analyze Delta CHECK constraint `{}` expression `{}`: {msg}",
+                                constraint.name, constraint.expression
+                            ))
+                        }
+                    })?;
+                let preview = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
+                if let Some(&root_expr) = fragment.roots.first() {
+                    validate_check_graph_expr(
+                        &op.context,
+                        &preview,
+                        root_expr,
+                        &constraint.name,
+                        &col_names,
+                        &[],
+                        op.config.case_sensitive,
+                    )?;
+                }
+                pending_check_frags.push((constraint.name, constraint.expression, fragment));
+            }
+            pending_check_schema = Some(check_schema);
         }
     }
-    if manager.delta_table_path(table_parts).await?.is_some() {
+    let mut desc = if manager.delta_table_path(table_parts).await?.is_some() {
         if planned_def.location.is_some() {
             return Err(PlanServiceError::InvalidInput(
                 "Cannot specify LOCATION when creating a path-based Delta table".to_string(),
             ));
         }
-        if !format.eq_ignore_ascii_case("delta") {
+        if !caps.in_place_table_replace {
             return Err(PlanServiceError::InvalidInput(format!(
                 "Path-based Delta table requires USING DELTA, got `{format}`"
             )));
@@ -455,10 +544,10 @@ async fn resolve_empty_create_table(
         make_schema_desc_with_contract(
             &schema,
             Some(CommandResultContract::empty()),
-            None,
+            pending_check_schema.as_deref(),
             CommandEffects::catalog_and_data(),
             false,
-        )
+        )?
     } else {
         let schema = HostCatalogCommand::CreateTable {
             table: table_parts.to_vec(),
@@ -482,11 +571,88 @@ async fn resolve_empty_create_table(
         make_schema_desc_with_contract(
             &schema,
             Some(CommandResultContract::status_bool(true)),
-            None,
+            pending_check_schema.as_deref(),
             CommandEffects::catalog_only(),
             true,
-        )
+        )?
+    };
+    for (name, source, fragment) in pending_check_frags {
+        let label_str = format!("{name}\0{source}");
+        let label = desc
+            .symbols
+            .intern(&label_str)
+            .map_err(PlanBackendError::from)?;
+        desc.dynamic_expressions.push(ExternalDynamicExpression {
+            fragment,
+            root_index: 0,
+            role: DynamicExpressionRole::CheckConstraint,
+            label: Some(label),
+            scope: ExpressionScope::schema(0, None),
+            context: ExpressionUseContext::predicate(),
+        });
     }
+    Ok(desc)
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    _round: u8,
+    cmd: &CreateTable,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if !matches!(cmd.contents, TableContents::Empty) {
+        return Ok(ExternalCommandAnalysis::done());
+    }
+    let Some(command) = graph.command(command_id) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    if command.dynamic_expressions.is_empty() {
+        return Ok(ExternalCommandAnalysis::done());
+    }
+    let Some(binding) = graph.command_schema_binding(command_id, 0) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let arrow_schema = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        &binding.schema,
+    )?);
+    for dyn_expr in &command.dynamic_expressions {
+        if !matches!(dyn_expr.role, DynamicExpressionRole::CheckConstraint) {
+            continue;
+        }
+        let label = dyn_expr
+            .label
+            .and_then(|s| graph.symbols().get(s))
+            .unwrap_or("");
+        let (name, source) = label.split_once('\0').unwrap_or((label, ""));
+        if crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+            )));
+        }
+        let df_expr = build_datafusion_expression_for_schema(
+            graph,
+            dyn_expr.expression,
+            &arrow_schema,
+            Some(&binding.schema),
+            op.kernels.as_ref(),
+            &op.registry,
+        )?
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(format!(
+                "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: failed to build expression"
+            ))
+        })?;
+        if df_expr.is_volatile() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+            )));
+        }
+        validate_resolved_delta_check_df_expr(name, source, &df_expr, &arrow_schema)?;
+    }
+    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) async fn prepare(
@@ -601,24 +767,15 @@ pub(crate) async fn prepare(
         }
         TableContents::Like(_) => Ok(noop_prepare_response()),
         TableContents::Query(_) => {
-            let action = if cmd.empty_result {
-                WriteAction::CreateTableQuery {
-                    table: table_parts,
-                    definition: planned_def,
-                }
-            } else {
-                WriteAction::CreateTableAsSelect {
-                    table: table_parts,
-                    definition: planned_def,
-                }
-            };
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
-                action,
+                plan: PreparedWritePlan::TablePublication(PreparedTablePublication {
+                    table: table_parts,
+                    definition: planned_def,
+                    empty_result: cmd.empty_result,
+                }),
+                pre_analyzed: Arc::new(PreAnalyzedWriteMetadata::default()),
                 config: op.config.clone(),
                 context: op.context.clone(),
-                eval_context: op.eval_context.clone(),
-                kernels: Arc::clone(&op.kernels),
-                sql_frontend: op.sql_frontend.clone(),
             });
             op.registry.register_site_builder(scope_id, site, builder);
             Ok(noop_prepare_response())
@@ -673,7 +830,7 @@ async fn resolve_create_or_replace_location_with_reservation(
                 location: Some(existing_loc),
                 ..
             } = status.kind
-            && same_write_location(&existing_format, loc, &existing_loc).unwrap_or(false)
+            && same_write_location(_context, &existing_format, loc, &existing_loc).unwrap_or(false)
         {
             return Ok((existing_loc, None));
         }
@@ -692,11 +849,18 @@ async fn resolve_create_or_replace_location_with_reservation(
         .await
 }
 
-fn same_write_location(format: &str, left: &str, right: &str) -> PlanServiceResult<bool> {
+fn same_write_location(
+    context: &SessionContext,
+    format: &str,
+    left: &str,
+    right: &str,
+) -> PlanServiceResult<bool> {
     if left == right {
         return Ok(true);
     }
-    if format.eq_ignore_ascii_case("iceberg") {
+    if crate::services::command::write::lake_write_capabilities(context, format)
+        .requires_absolute_location_url
+    {
         let left_url = parse_absolute_directory_url(left).ok_or_else(|| {
             PlanServiceError::InvalidInput(format!(
                 "Iceberg table location must be an absolute path or URL: {left}"
@@ -965,7 +1129,6 @@ impl ExecutionPlan for CreateTableLikeExec {
         let stream = futures::stream::once(async move {
             use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
             use sail_common_datafusion::catalog::display::is_user_table_property;
-            use sail_common_datafusion::datasource::is_lakehouse_format;
 
             if !definition.columns.is_empty() {
                 return Err(DataFusionError::Plan(
@@ -1049,9 +1212,18 @@ impl ExecutionPlan for CreateTableLikeExec {
                     comment: source_comment,
                     ..
                 } => {
-                    if format.eq_ignore_ascii_case("delta")
-                        && (source_format.eq_ignore_ascii_case("delta")
-                            || !is_lakehouse_format(&source_format))
+                    let target_lake = crate::services::command::write::lake_source_for_format(
+                        &session_ctx,
+                        &format,
+                    );
+                    if target_lake
+                        .as_ref()
+                        .is_some_and(|src| src.inherits_table_like_properties())
+                        && (source_format.eq_ignore_ascii_case(&format)
+                            || !crate::services::command::write::is_lakehouse_format(
+                                &session_ctx,
+                                &source_format,
+                            ))
                     {
                         comment = comment.or(source_comment);
                         inherited_properties = source_properties;
@@ -1120,7 +1292,9 @@ impl ExecutionPlan for CreateTableLikeExec {
                             .to_string(),
                     ));
                 }
-                if !format.eq_ignore_ascii_case("delta") {
+                if !crate::services::command::write::lake_write_capabilities(&session_ctx, &format)
+                    .in_place_table_replace
+                {
                     return Err(DataFusionError::Plan(format!(
                         "Path-based Delta table requires USING DELTA, got `{format}`"
                     )));
@@ -1178,7 +1352,8 @@ impl ExecutionPlan for CreateTableLikeExec {
                     .map(|(k, v)| (format!("option.{k}"), v)),
             );
 
-            let is_lakehouse = is_lakehouse_format(&format);
+            let is_lakehouse =
+                crate::services::command::write::is_lakehouse_format(&session_ctx, &format);
             let (target_sort_by, target_bucket_by) = if is_lakehouse {
                 (Vec::new(), None)
             } else {

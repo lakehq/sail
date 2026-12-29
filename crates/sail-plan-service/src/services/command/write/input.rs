@@ -7,6 +7,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, ScalarValue};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
@@ -21,6 +22,7 @@ use sail_plan_core::graph::{
 };
 
 use crate::compile::scalar_value_to_graph_fragment;
+use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::write::insert::PlannedInsertMode;
@@ -277,8 +279,9 @@ pub(crate) fn is_column_omittable(col: &TableColumnStatus) -> bool {
 /// without buffering batches in memory, returning the aligned plan and any omitted identity
 /// columns to track on commit.
 #[expect(clippy::too_many_arguments)]
-pub(crate) async fn align_input_to_table_columns(
-    op: &mut PlanningOperation,
+pub(crate) fn align_input_to_table_columns(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
     input: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     mode: &PlannedInsertMode,
@@ -288,6 +291,7 @@ pub(crate) async fn align_input_to_table_columns(
     ansi_mode: bool,
     session_timezone: &str,
     extra_tail_columns: &[(usize, String)],
+    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
@@ -302,15 +306,19 @@ pub(crate) async fn align_input_to_table_columns(
         }
     };
 
+    let caps = crate::services::command::write::lake_write_capabilities(context, format);
+    let is_lake = crate::services::command::write::is_lakehouse_format(context, format);
+    let allows_positional_omittable = !is_lake || caps.allows_positional_omittable_columns;
+
     // Map static partition expressions (e.g. `PARTITION (p = 'x')`) by target column index.
     let mut static_partitions: std::collections::HashMap<usize, Arc<dyn PhysicalExpr>> =
         std::collections::HashMap::new();
     let mut static_partition_names: Vec<&str> = Vec::new();
     for (idx, name, scalar) in &resolved_partitions.static_values {
         static_partition_names.push(name.as_str());
-        // Delta normalizes empty string partition values to NULL on write.
+        // Providers such as Delta normalize empty string partition values to NULL on write.
         let write_scalar =
-            if format.eq_ignore_ascii_case("delta") && scalar.try_as_str() == Some(Some("")) {
+            if caps.empty_string_partition_to_null && scalar.try_as_str() == Some(Some("")) {
                 ScalarValue::try_from(scalar.data_type())?
             } else {
                 scalar.clone()
@@ -379,13 +387,11 @@ pub(crate) async fn align_input_to_table_columns(
                     check_not_generated_always_identity(&target_columns[target_idx])?;
                     input_slot_for_target[target_idx] = Some(in_idx);
                 }
-            } else if !format.eq_ignore_ascii_case("iceberg")
-                && input_fields.len() == required_indices.len()
-            {
+            } else if allows_positional_omittable && input_fields.len() == required_indices.len() {
                 for (in_idx, &target_idx) in required_indices.iter().enumerate() {
                     input_slot_for_target[target_idx] = Some(in_idx);
                 }
-            } else if !format.eq_ignore_ascii_case("iceberg")
+            } else if allows_positional_omittable
                 && input_fields.len() < non_static_indices.len()
                 && non_static_indices[input_fields.len()..]
                     .iter()
@@ -445,7 +451,13 @@ pub(crate) async fn align_input_to_table_columns(
                     {
                         Arc::new(Column::new(gen_name, *gen_idx))
                     } else {
-                        eval_omitted_column_physical_expr(op, target, input_schema.as_ref()).await?
+                        eval_omitted_column_physical_expr(
+                            context,
+                            config,
+                            target,
+                            input_schema.as_ref(),
+                            pre_analyzed,
+                        )?
                     };
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
@@ -485,8 +497,8 @@ pub(crate) async fn align_input_to_table_columns(
                     )));
                 }
             }
-            let allow_nullable_omission = format.eq_ignore_ascii_case("iceberg")
-                || (format.eq_ignore_ascii_case("delta")
+            let allow_nullable_omission = caps.allows_nullable_column_omission
+                || ((caps.replace_on || caps.replace_using)
                     && matches!(
                         mode,
                         PlannedInsertMode::ReplaceUsing { by_name: true, .. }
@@ -545,8 +557,13 @@ pub(crate) async fn align_input_to_table_columns(
                         {
                             Arc::new(Column::new(gen_name, *gen_idx))
                         } else {
-                            eval_omitted_column_physical_expr(op, target, input_schema.as_ref())
-                                .await?
+                            eval_omitted_column_physical_expr(
+                                context,
+                                config,
+                                target,
+                                input_schema.as_ref(),
+                                pre_analyzed,
+                            )?
                         }
                     }
                     None => {
@@ -644,15 +661,20 @@ pub(crate) async fn align_input_to_table_columns(
                         {
                             Arc::new(Column::new(gen_name, *gen_idx))
                         } else {
-                            eval_omitted_column_physical_expr(op, target, input_schema.as_ref())
-                                .await?
+                            eval_omitted_column_physical_expr(
+                                context,
+                                config,
+                                target,
+                                input_schema.as_ref(),
+                                pre_analyzed,
+                            )?
                         }
                     }
                 };
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
         }
-        PlannedInsertMode::Replace { .. } => {
+        PlannedInsertMode::Replace => {
             if input_fields.len() == target_columns.len() {
                 for (idx, target) in target_columns.iter().enumerate() {
                     let src_field = &input_fields[idx];
@@ -707,47 +729,41 @@ pub(crate) async fn align_input_to_table_columns(
         &target_meta_schema,
     )?);
     let final_plan = apply_generated_columns_if_needed(
-        op,
+        context,
+        config,
         projected,
         target_columns,
         &user_gen_exprs.keys().copied().collect(),
         &target_meta_schema,
-    )
-    .await?;
+        pre_analyzed,
+    )?;
     Ok((final_plan, identity_columns_to_track))
 }
 
-pub(crate) async fn eval_omitted_column_physical_expr(
-    op: &mut PlanningOperation,
+pub(crate) fn eval_omitted_column_physical_expr(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
     target: &TableColumnStatus,
     input_schema: &arrow_schema::Schema,
+    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
-    let session_ctx = op.context.clone();
-    let config = op.config.clone();
+    let session_ctx = context;
     if let Some(default_val) =
         ColumnFeatures::from_metadata_map(&target.metadata).current_default_value()?
     {
         return Ok(Arc::new(Literal::new(default_val)));
     }
-    if let Some(default_sql) = target.default.as_deref() {
-        let frontend = op
-            .require_sql_frontend()
-            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-        let mut child_catalog = op.catalog_state.clone();
-        let frag = frontend
-            .translate_sql_expr(default_sql, op.plan_context(), &mut child_catalog)
-            .map_err(|e| DataFusionError::Plan(format!("invalid default expression: {e}")))?;
-        let empty_schema = Arc::new(arrow_schema::Schema::empty());
-        let (df_expr, _) = crate::services::command::write::analyze_row_level_expr_fragment(
-            op,
-            &frag,
-            Some(child_catalog),
-            &empty_schema,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    if target.default.is_some() {
+        let df_expr = pre_analyzed
+            .default_exprs
+            .get(&target.name)
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "missing pre-analyzed DEFAULT expression for column `{}`",
+                    target.name
+                ))
+            })?;
         let df_schema = datafusion_common::DFSchema::try_from(input_schema.clone())?;
         let phys = session_ctx
             .state()
@@ -767,15 +783,16 @@ pub(crate) async fn eval_omitted_column_physical_expr(
     Ok(Arc::new(Literal::new(null_val)))
 }
 
-pub(crate) async fn apply_generated_columns_if_needed(
-    op: &mut PlanningOperation,
+pub(crate) fn apply_generated_columns_if_needed(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
     projected: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     user_provided_gen_indices: &std::collections::HashSet<usize>,
     target_meta_schema: &arrow_schema::Schema,
+    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    let session_ctx = op.context.clone();
-    let config = op.config.clone();
+    let session_ctx = context;
     if !target_columns
         .iter()
         .any(|c| c.generated_always_as.is_some())
@@ -800,23 +817,16 @@ pub(crate) async fn apply_generated_columns_if_needed(
             ));
             continue;
         };
-        let frontend = op
-            .require_sql_frontend()
-            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-        let mut child_catalog = op.catalog_state.clone();
-        let frag = frontend
-            .translate_sql_expr(gen_sql, op.plan_context(), &mut child_catalog)
-            .map_err(|e| DataFusionError::Plan(format!("invalid generation expression: {e}")))?;
-        let (df_expr, _) = crate::services::command::write::analyze_row_level_expr_fragment(
-            op,
-            &frag,
-            Some(child_catalog),
-            &cur_schema,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let df_expr = pre_analyzed
+            .generated_exprs
+            .get(&target.name)
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "missing pre-analyzed generation expression for column `{}`",
+                    target.name
+                ))
+            })?;
         let raw_gen = session_ctx
             .state()
             .create_physical_expr(df_expr, &df_schema)?;
@@ -842,22 +852,8 @@ pub(crate) async fn apply_generated_columns_if_needed(
                 "[DELTA_GENERATED_COLUMNS_VALUE_MISMATCH] Generated column `{}` value does not match generation expression `{}`",
                 target.name, gen_sql
             );
-            let raise_frag =
-                crate::services::command::write::constraint::build_raise_error_fragment(
-                    op.plan_context(),
-                    &msg,
-                )
-                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            let (raise_df, _) = crate::services::command::write::analyze_row_level_expr_fragment(
-                op,
-                &raise_frag,
-                None,
-                &cur_schema,
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            let raise_df =
+                crate::services::command::write::constraint::build_raise_error_expr(&msg);
             let raise_call = session_ctx
                 .state()
                 .create_physical_expr(raise_df, &df_schema)?;
@@ -885,9 +881,11 @@ pub(crate) async fn apply_generated_columns_if_needed(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) async fn prepare_delta_selective_overwrite_input(
-    op: &mut PlanningOperation,
+pub(crate) fn prepare_delta_selective_overwrite_input(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
     state: &SessionState,
+    format: &str,
     input: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     table_properties: &[(String, String)],
@@ -896,15 +894,16 @@ pub(crate) async fn prepare_delta_selective_overwrite_input(
     sink_mode: &mut SinkMode,
     merge_schema: bool,
     replace_on_originals: &[(usize, String)],
+    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    let session_ctx = &op.context;
-    let config = &op.config;
+    let session_ctx = context;
     let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } = &*sink_mode
     {
         let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
             session_ctx,
             state,
             config,
+            format,
             target_columns,
             table_properties,
             partition_by,
@@ -918,14 +917,15 @@ pub(crate) async fn prepare_delta_selective_overwrite_input(
         (input, target_columns.to_vec())
     };
     let (aligned, _) = align_delta_save_as_table_input(
-        op,
+        context,
+        config,
         pre_input,
         &effective_cols,
         merge_schema,
         true,
         replace_on_originals,
-    )
-    .await?;
+        pre_analyzed,
+    )?;
     if let SinkMode::OverwriteUsing {
         columns,
         case_sensitive,
@@ -943,13 +943,15 @@ pub(crate) async fn prepare_delta_selective_overwrite_input(
     Ok(aligned)
 }
 
-pub(crate) async fn align_delta_save_as_table_input(
-    op: &mut PlanningOperation,
+pub(crate) fn align_delta_save_as_table_input(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
     input: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     merge_schema: bool,
     has_replace_where: bool,
     extra_tail_columns: &[(usize, String)],
+    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
@@ -1056,7 +1058,13 @@ pub(crate) async fn align_delta_save_as_table_input(
             Arc::new(Column::new(gen_name, *gen_idx))
         } else if has_replace_where || target.nullable || is_column_omittable(target) {
             out_fields.push(Arc::new(target.field()));
-            eval_omitted_column_physical_expr(op, target, input_schema.as_ref()).await?
+            eval_omitted_column_physical_expr(
+                context,
+                config,
+                target,
+                input_schema.as_ref(),
+                pre_analyzed,
+            )?
         } else {
             return Ok((input, Vec::new()));
         };
@@ -1097,13 +1105,14 @@ pub(crate) async fn align_delta_save_as_table_input(
         &out_meta_schema,
     )?);
     let final_plan = apply_generated_columns_if_needed(
-        op,
+        context,
+        config,
         projected,
         target_columns,
         &user_provided_gen_indices,
         &out_meta_schema,
-    )
-    .await?;
+        pre_analyzed,
+    )?;
     Ok((final_plan, identity_columns_to_track))
 }
 

@@ -7,15 +7,15 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, BinaryOperator, CallArgument, CaseExpression, CastExpression,
-    CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Empty, Expression,
-    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate,
-    GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin,
-    Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation, RelationExtension,
-    RelationId, RelationKind, Repartition, RepartitionKind, ResolvedPivotData, ResolvedPivotValue,
-    Sample, Schema, SelectItem, SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId,
-    SymbolTable, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
-    UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value, Values, WildcardOptions, WindowItem,
-    WindowRelation,
+    CastNaming, ColumnReference, CommandKind, DataType, DataTypeId, Deferred, Distinct, Empty,
+    Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax,
+    Generate, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind,
+    LateralJoin, Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation,
+    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, ResolvedPivotData,
+    ResolvedPivotValue, Sample, Schema, SelectItem, SetOperation, Sort, SortOrderExpr,
+    SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail, TemporalLiteralKind,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value,
+    Values, WildcardOptions, WindowItem, WindowRelation, WriteCommand,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, ExpressionVisitor, RelationRewriter, WalkControl,
@@ -29,7 +29,8 @@ use crate::analysis::command::{
     rewrite_command_expressions,
 };
 use crate::analysis::helpers::{
-    rebuild_expression_with_mapped_children, remap_mapped_opt_expr, remap_mapped_sort_orders,
+    rebuild_expression_preserving_bound_fn, rebuild_expression_with_mapped_children,
+    relation_inputs_unchanged, remap_mapped_opt_expr, remap_mapped_sort_orders,
 };
 
 type DesugaredAggregateList = (Vec<ExpressionId>, Vec<Option<SymbolId>>, Vec<SymbolId>);
@@ -51,12 +52,14 @@ impl DesugarPlan {
         let root_rels = collect_plan_root_relations(&graph);
         let outer_index_sentinel = graph.intern_symbol("__sail_outer_index")?;
         let cmd_ids = reachable_commands_with_expressions(&graph);
+        let preserve_wrappers = collect_deferred_command_wrapper_rels(&graph);
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
             group_by_ordinal: graph.context().semantic.group_by_ordinal,
             outer_index_sentinel,
             root_rels,
+            preserve_wrappers,
             scopes: vec![None; rel_count],
             mapped_rels: vec![None; rel_count],
         };
@@ -121,6 +124,35 @@ fn scope_info_from_schema_binding(
     }
 }
 
+fn inherit_scope_qualifier_and_plan_ids(info: &mut ScopeInfo, source: &ScopeInfo) {
+    if source.columns.is_empty() {
+        return;
+    }
+    let qualifier = source.columns[0].qualifier.clone();
+    let plan_ids = source.columns[0].plan_ids.clone();
+    let mut i = 0usize;
+    while i < info.columns.len() {
+        info.columns[i].qualifier = qualifier.clone();
+        info.columns[i].plan_ids = plan_ids.clone();
+        i += 1;
+    }
+}
+
+fn merge_evolved_target_relation(
+    graph: &PlanGraph,
+    command_id: sail_plan_core::graph::CommandId,
+    index: u32,
+) -> Option<RelationId> {
+    let cmd = graph.command(command_id)?;
+    match &cmd.kind {
+        CommandKind::Write(WriteCommand::Merge(merge)) => match merge.target_schema_binding {
+            Some(bound) if bound == index => Some(merge.target.relation),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn resolve_scope_input_info(
     graph: &PlanGraph,
     scopes: &[Option<ScopeInfo>],
@@ -133,7 +165,12 @@ fn resolve_scope_input_info(
         }
         sail_plan_core::graph::ScopeInput::Schema { index, alias } => {
             if let Some(binding) = graph.command_schema_binding(command_id, index) {
-                return Ok(scope_info_from_schema_binding(binding, alias));
+                let mut info = scope_info_from_schema_binding(binding, alias);
+                if let Some(target_rel) = merge_evolved_target_relation(graph, command_id, index) {
+                    let target_scope = require_scope(scopes, target_rel, Origin::none())?;
+                    inherit_scope_qualifier_and_plan_ids(&mut info, &target_scope);
+                }
+                return Ok(info);
             }
             if let Some(primary) = command_primary_input(graph, command_id) {
                 return Ok(require_scope(scopes, primary, Origin::none())?.clone());
@@ -250,7 +287,7 @@ fn disambiguate_spark_connect_merge_columns_functional(
         target_len,
         case_sensitive,
     };
-    rewrite_expression(graph, root, false, &mut rewriter)
+    rewrite_expression(graph, root, true, &mut rewriter)
 }
 
 struct MergeUnqualifiedDisambiguator<'a> {
@@ -269,6 +306,8 @@ impl ExpressionRewriter for MergeUnqualifiedDisambiguator<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        let saved_field = expression.field;
+        let saved_props = expression.properties;
         match expression.kind {
             ExpressionKind::Column(ColumnReference::Unresolved(mut u))
                 if u.qualifier.is_empty()
@@ -309,7 +348,66 @@ impl ExpressionRewriter for MergeUnqualifiedDisambiguator<'_> {
                 Ok(id)
             }
             ExpressionKind::Lambda(_) => Ok(id),
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            other => rebuild_expression_preserving_bound_fn(
+                graph,
+                other,
+                saved_field,
+                saved_props,
+                mapped,
+                origin,
+            ),
+        }
+    }
+}
+
+fn collect_deferred_command_wrapper_rels(graph: &PlanGraph) -> Vec<bool> {
+    let rel_count = graph.relations().len();
+    let mut keep = vec![false; rel_count];
+    let cmd_count = graph.commands().len();
+    let mut c = 0usize;
+    while c < cmd_count {
+        if let Some(cmd) = graph.command(sail_plan_core::graph::CommandId(c as u32))
+            && cmd.defer_command_expressions
+        {
+            let mut inputs = Vec::new();
+            cmd.push_input_relations(&mut inputs);
+            let mut j = 0usize;
+            while j < inputs.len() {
+                mark_wrapper_chain(graph, inputs[j], &mut keep);
+                j += 1;
+            }
+        }
+        c += 1;
+    }
+    keep
+}
+
+fn wrapper_child_relation(graph: &PlanGraph, id: RelationId) -> Option<RelationId> {
+    let rel = graph.relation(id)?;
+    match &rel.kind {
+        RelationKind::SubqueryAlias(s) => Some(s.input),
+        RelationKind::PlanIdScope(p) => Some(p.input),
+        RelationKind::Hint(h) => Some(h.input),
+        _ => None,
+    }
+}
+
+fn mark_wrapper_chain(graph: &PlanGraph, start: RelationId, keep: &mut [bool]) {
+    let mut cur = start;
+    let mut steps = 0usize;
+    let limit = keep.len();
+    while steps < limit {
+        let idx = cur.0 as usize;
+        if idx >= keep.len() {
+            break;
+        }
+        match wrapper_child_relation(graph, cur) {
+            Some(child) => {
+                keep[idx] = true;
+                cur = child;
+                steps += 1;
+            }
+            None => break,
         }
     }
 }
@@ -556,6 +654,7 @@ struct DesugarPlanRelationRewriter {
     group_by_ordinal: bool,
     outer_index_sentinel: SymbolId,
     root_rels: Vec<RelationId>,
+    preserve_wrappers: Vec<bool>,
     scopes: Vec<Option<ScopeInfo>>,
     mapped_rels: Vec<Option<RelationId>>,
 }
@@ -617,6 +716,18 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<RelationId> {
         let index = id.0 as usize;
         let origin = relation.origin;
+        let is_wrapper = matches!(
+            relation.kind,
+            RelationKind::SubqueryAlias(_) | RelationKind::PlanIdScope(_) | RelationKind::Hint(_)
+        );
+        if !is_wrapper
+            && !matches!(relation.kind, RelationKind::Scan(_))
+            && relation.schema.is_ready()
+            && relation_inputs_unchanged(&relation.kind, mapped)
+        {
+            self.scopes[index] = Some(scope_from_deferred_schema(graph, &relation.schema));
+            return Ok(id);
+        }
         match relation.kind {
             RelationKind::Scan(scan) => {
                 let Deferred::Ready(source_id) = scan.source else {
@@ -624,7 +735,11 @@ impl DesugarPlanRelationRewriter {
                 };
                 let (identifier, fields) = {
                     let source = graph.require_source(source_id, origin)?;
-                    (source.key.identifier, source.schema.fields.clone())
+                    let fields = match &relation.schema {
+                        Deferred::Ready(rel_schema) => rel_schema.to_schema().fields,
+                        Deferred::Pending(_) => source.schema.fields.clone(),
+                    };
+                    (source.key.identifier, fields)
                 };
                 let qualifier = split_scan_qualifier(graph, identifier, origin)?;
                 let scope = ScopeInfo::from_fields(graph, fields.as_slice(), qualifier);
@@ -673,8 +788,10 @@ impl DesugarPlanRelationRewriter {
                 ))
             }
             RelationKind::SubqueryAlias(alias) => {
+                let keep_wrapper =
+                    index < self.preserve_wrappers.len() && self.preserve_wrappers[index];
                 let (rewritten, scope) =
-                    self.desugar_subquery_alias(graph, alias, mapped, origin)?;
+                    self.desugar_subquery_alias(graph, alias, mapped, keep_wrapper, origin)?;
                 self.scopes[index] = Some(scope);
                 Ok(rewritten)
             }
@@ -686,13 +803,38 @@ impl DesugarPlanRelationRewriter {
                         .with_plan_id(plan_scope.plan_id)
                         .with_transparent_parent(plan_scope.input),
                 );
-                Ok(mapped_input)
+                let keep_wrapper =
+                    index < self.preserve_wrappers.len() && self.preserve_wrappers[index];
+                if keep_wrapper {
+                    graph.add_relation_detached(Relation::new(
+                        RelationKind::PlanIdScope(sail_plan_core::graph::PlanIdScope {
+                            input: mapped_input,
+                            plan_id: plan_scope.plan_id,
+                        }),
+                        origin,
+                    ))
+                } else {
+                    Ok(mapped_input)
+                }
             }
             RelationKind::Hint(hint) => {
                 let mapped_input = require_mapped_relation(mapped, hint.input, origin)?;
                 let input_scope = require_scope(self.scopes.as_slice(), hint.input, origin)?;
                 self.scopes[index] = Some(input_scope.with_transparent_parent(hint.input));
-                Ok(mapped_input)
+                let keep_wrapper =
+                    index < self.preserve_wrappers.len() && self.preserve_wrappers[index];
+                if keep_wrapper {
+                    graph.add_relation_detached(Relation::new(
+                        RelationKind::Hint(sail_plan_core::graph::Hint {
+                            input: mapped_input,
+                            name: hint.name,
+                            parameters: hint.parameters,
+                        }),
+                        origin,
+                    ))
+                } else {
+                    Ok(mapped_input)
+                }
             }
             RelationKind::Filter(filter) => {
                 let (rewritten, out_scope) = self.desugar_filter(graph, filter, mapped, origin)?;
@@ -923,14 +1065,30 @@ impl DesugarPlanRelationRewriter {
         graph: &mut PlanGraph,
         alias: sail_plan_core::graph::SubqueryAlias,
         mapped: &[Option<RelationId>],
+        keep_wrapper: bool,
         origin: Origin,
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let mapped_input = require_mapped_relation(mapped, alias.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), alias.input, origin)?;
+        let raw_alias = alias.alias;
+        let raw_qualifier = alias.qualifier.clone();
         let mut qualifier = alias.qualifier;
-        qualifier.push(alias.alias);
+        qualifier.push(raw_alias);
         if alias.columns.is_empty() {
-            Ok((mapped_input, input_scope.with_qualifier(qualifier)))
+            let rewritten = if keep_wrapper {
+                graph.add_relation_detached(Relation::new(
+                    RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias {
+                        input: mapped_input,
+                        alias: raw_alias,
+                        qualifier: raw_qualifier,
+                        columns: Vec::new(),
+                    }),
+                    origin,
+                ))?
+            } else {
+                mapped_input
+            };
+            Ok((rewritten, input_scope.with_qualifier(qualifier)))
         } else {
             let visible_count = count_visible_columns(input_scope.columns.as_slice());
             if alias.columns.len() != visible_count {
@@ -942,13 +1100,26 @@ impl DesugarPlanRelationRewriter {
                 alias.columns.as_slice(),
                 origin,
             )?;
-            let rewritten = graph.add_relation_detached(Relation::new(
+            let proj = graph.add_relation_detached(Relation::new(
                 RelationKind::Project(Project {
                     input: mapped_input,
                     items,
                 }),
                 origin,
             ))?;
+            let rewritten = if keep_wrapper {
+                graph.add_relation_detached(Relation::new(
+                    RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias {
+                        input: proj,
+                        alias: raw_alias,
+                        qualifier: raw_qualifier,
+                        columns: Vec::new(),
+                    }),
+                    origin,
+                ))?
+            } else {
+                proj
+            };
             let renamed_scope = renamed_visible_scope(&input_scope, alias.columns.as_slice())
                 .with_qualifier(qualifier);
             Ok((rewritten, renamed_scope))
@@ -3618,6 +3789,8 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        let saved_field = expression.field;
+        let saved_props = expression.properties;
         match expression.kind {
             ExpressionKind::Column(column) => desugar_column_expression(
                 graph,
@@ -3735,27 +3908,40 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                         origin,
                     )?;
                 }
-                let function = match call.function {
-                    Deferred::Ready(id) => Deferred::Ready(id),
-                    Deferred::Pending(syntax) => Deferred::Pending(FunctionSyntax {
-                        name: syntax.name,
-                        inline_id: syntax.inline_id,
-                        inline_is_aggregate: syntax.inline_is_aggregate,
-                        is_distinct: syntax.is_distinct,
-                        is_user_defined: syntax.is_user_defined,
-                        is_internal: syntax.is_internal,
-                        ignore_nulls: syntax.ignore_nulls,
-                        filter: remap_mapped_opt_expr(syntax.filter, mapped, origin)?,
-                        order_by: remap_mapped_sort_orders(
-                            syntax.order_by.as_slice(),
-                            mapped,
-                            origin,
-                        )?,
-                        capabilities: syntax.capabilities,
-                    }),
+                let (function, is_bound) = match call.function {
+                    Deferred::Ready(id) => (Deferred::Ready(id), true),
+                    Deferred::Pending(syntax) => (
+                        Deferred::Pending(FunctionSyntax {
+                            name: syntax.name,
+                            inline_id: syntax.inline_id,
+                            inline_is_aggregate: syntax.inline_is_aggregate,
+                            is_distinct: syntax.is_distinct,
+                            is_user_defined: syntax.is_user_defined,
+                            is_internal: syntax.is_internal,
+                            ignore_nulls: syntax.ignore_nulls,
+                            filter: remap_mapped_opt_expr(syntax.filter, mapped, origin)?,
+                            order_by: remap_mapped_sort_orders(
+                                syntax.order_by.as_slice(),
+                                mapped,
+                                origin,
+                            )?,
+                            capabilities: syntax.capabilities,
+                        }),
+                        false,
+                    ),
                 };
-                graph.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
+                let (field, properties) = if is_bound {
+                    match (saved_field, saved_props) {
+                        (Deferred::Ready(f), Deferred::Ready(p)) => {
+                            (Deferred::Ready(f), Deferred::Ready(p))
+                        }
+                        _ => (Deferred::Pending(()), Deferred::Pending(())),
+                    }
+                } else {
+                    (Deferred::Pending(()), Deferred::Pending(()))
+                };
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::FunctionCall(FunctionCall {
                         site: call.site,
                         function,
                         arguments,
@@ -3769,8 +3955,10 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                             origin,
                         )?,
                     }),
+                    field,
+                    properties,
                     origin,
-                ))
+                })
             }
             ExpressionKind::Window(win) => {
                 if matches!(win.spec, sail_plan_core::graph::WindowSpec::Named(_)) {
@@ -3850,7 +4038,14 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                     origin,
                 )
             }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            other => rebuild_expression_preserving_bound_fn(
+                graph,
+                other,
+                saved_field,
+                saved_props,
+                mapped,
+                origin,
+            ),
         }
     }
 }
@@ -10161,6 +10356,55 @@ fn intern_recovered_column_name(graph: &mut PlanGraph, index: usize) -> PlanResu
     graph.intern_symbol(name.as_str())
 }
 
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c
+}
+
+#[expect(clippy::manual_range_contains)]
+fn is_ascii_dig(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn temporal_literal_has_explicit_tz(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end <= start {
+        return false;
+    }
+    let last = bytes[end - 1];
+    if last == b'Z' || last == b'z' {
+        return true;
+    }
+    let mut found = false;
+    let mut i = end;
+    while i > start {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'+' || b == b'-' {
+            found = i >= start + 11;
+            break;
+        }
+        if !is_ascii_dig(b) && b != b':' {
+            break;
+        }
+    }
+    found
+}
+
+fn symbol_has_explicit_tz(graph: &PlanGraph, value: SymbolId) -> bool {
+    match graph.symbols().get(value) {
+        Some(raw) => temporal_literal_has_explicit_tz(raw),
+        None => false,
+    }
+}
+
 fn desugar_temporal_literal(
     graph: &mut PlanGraph,
     kind: TemporalLiteralKind,
@@ -10194,7 +10438,8 @@ fn desugar_temporal_literal(
             }
         }
         TemporalLiteralKind::TimestampDefault => {
-            if graph.context().semantic.default_timestamp_type_ntz {
+            let has_tz = symbol_has_explicit_tz(graph, value);
+            if graph.context().semantic.default_timestamp_type_ntz && !has_tz {
                 DataType::Timestamp {
                     unit: TimeUnit::Microsecond,
                     zone: TimestampZone::None,

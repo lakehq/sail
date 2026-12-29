@@ -5,7 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
-    ExternalFunctionBinding, ExternalPivotResolution, ResolvedSourcePayload,
+    ExternalCommandAnalysis, ExternalFunctionBinding, ExternalPivotResolution,
+    ResolvedSourcePayload,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
@@ -33,6 +34,7 @@ pub enum RequestKind {
     DiscoverFunction,
     ResolvePivot,
     BindFunction,
+    CommandAnalysis,
     PlanScanRead,
     PrepareCommand,
 }
@@ -191,6 +193,19 @@ pub struct ScanReadLookupRequest {
     pub filter_fragment: Option<ExpressionFragment>,
 }
 
+/// Request payload asking the service to perform scheduled post-input semantic command
+/// analysis (evolved schemas, provider write requirements, dynamic metadata expressions,
+/// option-derived write normalization, and dynamically introduced relational inputs) before
+/// optimization and physical planning.
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
+pub struct CommandAnalysisRequest {
+    pub site: SiteId,
+    pub command: CommandId,
+    pub origin: Origin,
+    pub round: u8,
+    pub command_fragment: Box<PlanGraph>,
+}
+
 /// Request payload asking the service to prepare host execution resources for one command
 /// after analysis, optimization, and column binding are complete.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
@@ -209,6 +224,7 @@ pub enum RequestPayload {
     DiscoverFunction(FunctionDiscoverLookupRequest),
     ResolvePivot(PivotLookupRequest),
     BindFunction(FunctionBindLookupRequest),
+    AnalyzeCommand(CommandAnalysisRequest),
     PlanScanRead(ScanReadLookupRequest),
     PrepareCommand(CommandPrepareRequest),
 }
@@ -247,6 +263,7 @@ pub enum ResponsePayload {
     FunctionDiscovered(FunctionInvocationCapabilities),
     PivotResolved(ExternalPivotResolution),
     FunctionBound(ExternalFunctionBinding),
+    CommandAnalyzed(ExternalCommandAnalysis),
     ScanReadPlanned(ScanReadLookupResponse),
     CommandPrepared(CommandPrepareResponse),
 }
@@ -491,6 +508,10 @@ fn is_matching_response(
             ResponsePayload::FunctionDiscovered(_)
         ) | (RequestKind::ResolvePivot, ResponsePayload::PivotResolved(_))
             | (RequestKind::BindFunction, ResponsePayload::FunctionBound(_))
+            | (
+                RequestKind::CommandAnalysis,
+                ResponsePayload::CommandAnalyzed(_)
+            )
             | (
                 RequestKind::PlanScanRead,
                 ResponsePayload::ScanReadPlanned(_)

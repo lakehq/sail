@@ -14,7 +14,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::sym_vec;
 use crate::services::command::write::assignment::{
-    DefaultColumnContext, build_write_graph_expr, resolve_default_column_df_expr,
+    DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
 };
 use crate::services::command::write::merge::preparation::bind_merge_expression;
 use crate::services::command::write::{expr_contains_default, expr_is_default};
@@ -22,8 +22,8 @@ use crate::services::command::write::{expr_contains_default, expr_is_default};
 type GroupedMergeAssignments = Vec<(String, Vec<(Vec<String>, Expr)>)>;
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) async fn build_merge_update_assignments(
-    op: &mut PlanningOperation,
+pub(crate) fn build_merge_update_assignments(
+    op: &PlanningOperation,
     graph: &PlanGraph,
     assignments: &[Assignment],
     original_target_schema: &Arc<arrow_schema::Schema>,
@@ -38,6 +38,7 @@ pub(crate) async fn build_merge_update_assignments(
     parsed_target_identifier: &[String],
     iceberg_evolution: bool,
     with_schema_evolution: bool,
+    analyzed_defaults: &HashMap<String, datafusion_expr::Expr>,
 ) -> PlanServiceResult<Vec<MergeAssignment>> {
     let mut groups: GroupedMergeAssignments = Vec::new();
     for assignment in assignments {
@@ -59,13 +60,11 @@ pub(crate) async fn build_merge_update_assignments(
         }
         let val = if path.is_empty() && expr_is_default(graph, assignment.value) {
             if let Ok(field) = evolved_target_schema.field_with_name(&target_col) {
-                resolve_default_column_df_expr(
-                    op,
+                resolve_default_column_from_analyzed(
                     field,
-                    evolved_target_schema,
+                    analyzed_defaults,
                     DefaultColumnContext::MergeUpdate,
-                )
-                .await?
+                )?
             } else {
                 lit(ScalarValue::Null)
             }

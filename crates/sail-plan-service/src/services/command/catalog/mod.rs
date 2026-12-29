@@ -14,7 +14,7 @@ use datafusion::prelude::SessionContext;
 use sail_catalog::command::CatalogCommand as HostCatalogCommand;
 use sail_common_datafusion::catalog::ManagedLocationReservation;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CatalogCommand, CommandEffects, CommandId, PlanGraph};
@@ -23,22 +23,12 @@ use sail_plan_engine::runtime::CommandPrepareResponse;
 use crate::diagnostics::OriginMap;
 use crate::error::PlanServiceResult;
 use crate::operation::PlanningOperation;
-use crate::services::command::{CommandErrorContext, noop_prepare_response};
-
-pub(crate) fn extract_error_context(
-    graph: &PlanGraph,
-    cmd: &CatalogCommand,
-) -> Option<CommandErrorContext> {
-    match cmd {
-        CatalogCommand::AlterTable(alter) => table::alter::extract_error_context(graph, alter),
-        _ => None,
-    }
-}
+use crate::services::command::noop_prepare_response;
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
-    origins: &OriginMap,
+    origins: &mut OriginMap,
     command_id: CommandId,
     site: u32,
     scope_id: u32,
@@ -76,7 +66,7 @@ pub(crate) async fn resolve(
         | CatalogCommand::AlterTable(_)
         | CatalogCommand::CommentOnTable(_)
         | CatalogCommand::CommentOnColumn(_) => {
-            table::resolve(op, graph, command_id, site, scope_id, cmd).await
+            table::resolve(op, graph, origins, command_id, site, scope_id, cmd).await
         }
         CatalogCommand::ListViews(_)
         | CatalogCommand::CreateView(_)
@@ -95,6 +85,26 @@ pub(crate) async fn resolve(
         | CatalogCommand::RegisterTableFunction(_)
         | CatalogCommand::RefreshFunction(_)
         | CatalogCommand::DropFunction(_) => function::resolve(op, graph, site, scope_id, cmd),
+    }
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    _site: u32,
+    _scope_id: u32,
+    round: u8,
+    cmd: &CatalogCommand,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    match cmd {
+        CatalogCommand::ShowPartitions(c) => {
+            table::analyze_show_partitions(op, graph, command_id, round, c).await
+        }
+        CatalogCommand::CreateTable(c) => {
+            table::create::analyze(op, graph, command_id, round, c).await
+        }
+        _ => Ok(ExternalCommandAnalysis::done()),
     }
 }
 

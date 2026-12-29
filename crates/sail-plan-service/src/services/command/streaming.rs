@@ -2,16 +2,18 @@
 
 use std::sync::Arc;
 
-use sail_common::table::SaveMode;
 use sail_common_datafusion::catalog::CatalogPartitionField;
+use sail_common_datafusion::datasource::SinkMode;
 use sail_plan_analyzer::analysis::ExternalSchemaDescription;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, PlanGraph, StreamingCommand, StreamingSink};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
+use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::insert::{
-    DeferredWriteBuilder, PlannedWrite, WriteAction, WriteSaveTarget,
+    DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
+    PreparedWritePlan, TableDataSemantics, find_option_ci,
 };
 use crate::services::command::{cmd_options, make_schema_desc, name_parts, sym_str, sym_vec};
 
@@ -43,35 +45,56 @@ pub(crate) fn resolve(
         })
         .collect();
     let cluster_cols = sym_vec(graph, &stream.clustering_columns)?;
-    let save_target = match &stream.sink {
-        StreamingSink::Default => WriteSaveTarget::Sink,
+    let plan = match &stream.sink {
+        StreamingSink::Default => {
+            let path = find_option_ci(&opts, &["path", "location"])
+                .map(str::to_string)
+                .unwrap_or_default();
+            PreparedWritePlan::Path(PreparedPathWrite {
+                path,
+                is_sink: true,
+                format: fmt.to_ascii_lowercase(),
+                base_sink_mode: SinkMode::Append,
+                options: opts,
+                partition_by: part_cols,
+                clustering_columns: cluster_cols,
+                sql_insert: false,
+                is_directory_insert: false,
+            })
+        }
         StreamingSink::Path(p) => {
             let path = sym_str(graph, *p)?;
             opts.push(("path".to_string(), path.clone()));
-            WriteSaveTarget::Path(path)
+            PreparedWritePlan::Path(PreparedPathWrite {
+                path,
+                is_sink: false,
+                format: fmt.to_ascii_lowercase(),
+                base_sink_mode: SinkMode::Append,
+                options: opts,
+                partition_by: part_cols,
+                clustering_columns: cluster_cols,
+                sql_insert: false,
+                is_directory_insert: false,
+            })
         }
-        StreamingSink::Table(t) => WriteSaveTarget::Table {
+        StreamingSink::Table(t) => PreparedWritePlan::TableData(PreparedTableDataWrite {
             table: name_parts(graph, t)?,
-            insert_into: true,
-        },
-    };
-    let planned_write = PlannedWrite {
-        source: Some(fmt),
-        save_target,
-        mode: Some(SaveMode::Append),
-        partitioning_columns: part_cols,
-        clustering_columns: cluster_cols,
-        options: opts,
-        source_alias: None,
+            mode: PlannedInsertMode::InsertByPosition { overwrite: false },
+            base_sink_mode: SinkMode::Append,
+            semantics: TableDataSemantics::PositionalInsert,
+            partition_by: part_cols,
+            clustering_columns: cluster_cols,
+            options: opts,
+            table_properties: Vec::new(),
+            defer_until_execute: false,
+        }),
     };
     let schema = Arc::new(arrow_schema::Schema::empty());
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
-        action: WriteAction::Write(planned_write),
+        plan,
+        pre_analyzed: Arc::new(PreAnalyzedWriteMetadata::default()),
         config: op.config.clone(),
         context: op.context.clone(),
-        eval_context: op.eval_context.clone(),
-        kernels: Arc::clone(&op.kernels),
-        sql_frontend: op.sql_frontend.clone(),
     });
     let req = builder.requires_driver_handle();
     op.registry.register_site_builder(scope_id, site, builder);

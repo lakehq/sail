@@ -82,7 +82,7 @@ pub enum CatalogCommand {
 }
 
 impl CatalogCommand {
-    pub fn declared_effects(&self) -> CommandEffects {
+    pub fn declared_effects(&self) -> Option<CommandEffects> {
         match self {
             CatalogCommand::ListCatalogs(_)
             | CatalogCommand::DescribeCatalog(_)
@@ -106,22 +106,24 @@ impl CatalogCommand {
             | CatalogCommand::ListFunctions(_)
             | CatalogCommand::GetFunction(_)
             | CatalogCommand::FunctionExists(_)
-            | CatalogCommand::DescribeFunction(_) => CommandEffects::read_only(),
+            | CatalogCommand::DescribeFunction(_) => Some(CommandEffects::read_only()),
             CatalogCommand::CreateTemporaryView(_)
             | CatalogCommand::DropTemporaryView(_)
             | CatalogCommand::RegisterFunction(_)
-            | CatalogCommand::RegisterTableFunction(_) => CommandEffects::session_only(),
-            CatalogCommand::DropFunction(cmd) if cmd.is_temporary => CommandEffects::session_only(),
-            CatalogCommand::CreateTable(cmd) => cmd.declared_effects(),
-            CatalogCommand::CloneTable(_) | CatalogCommand::ConvertTable(_) => {
-                CommandEffects::catalog_and_data()
+            | CatalogCommand::RegisterTableFunction(_) => Some(CommandEffects::session_only()),
+            CatalogCommand::DropFunction(cmd) if cmd.is_temporary => {
+                Some(CommandEffects::session_only())
             }
+            CatalogCommand::CreateTable(cmd) => Some(cmd.declared_effects()),
+            CatalogCommand::CloneTable(_) | CatalogCommand::ConvertTable(_) => {
+                Some(CommandEffects::catalog_and_data())
+            }
+            CatalogCommand::DropTable(_) => None,
             CatalogCommand::CreateCatalog(_)
             | CatalogCommand::CommentOnCatalog(_)
             | CatalogCommand::CreateDatabase(_)
             | CatalogCommand::DropDatabase(_)
             | CatalogCommand::CommentOnDatabase(_)
-            | CatalogCommand::DropTable(_)
             | CatalogCommand::AlterTable(_)
             | CatalogCommand::CommentOnTable(_)
             | CatalogCommand::CommentOnColumn(_)
@@ -129,7 +131,61 @@ impl CatalogCommand {
             | CatalogCommand::DropView(_)
             | CatalogCommand::AlterView(_)
             | CatalogCommand::RefreshFunction(_)
-            | CatalogCommand::DropFunction(_) => CommandEffects::catalog_only(),
+            | CatalogCommand::DropFunction(_) => Some(CommandEffects::catalog_only()),
+        }
+    }
+
+    pub fn default_executable_inputs(&self) -> Vec<RelationId> {
+        match self {
+            CatalogCommand::CreateTable(cmd) => match &cmd.contents {
+                table::create::TableContents::Query(input) => alloc::vec![input.relation],
+                table::create::TableContents::Empty | table::create::TableContents::Like(_) => {
+                    Vec::new()
+                }
+            },
+            CatalogCommand::ListCatalogs(_)
+            | CatalogCommand::CreateCatalog(_)
+            | CatalogCommand::DescribeCatalog(_)
+            | CatalogCommand::CommentOnCatalog(_)
+            | CatalogCommand::ListDatabases(_)
+            | CatalogCommand::GetDatabase(_)
+            | CatalogCommand::DatabaseExists(_)
+            | CatalogCommand::DescribeDatabase(_)
+            | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::DropDatabase(_)
+            | CatalogCommand::CommentOnDatabase(_)
+            | CatalogCommand::ShowTables(_)
+            | CatalogCommand::ShowTableExtended(_)
+            | CatalogCommand::ListTables(_)
+            | CatalogCommand::GetTable(_)
+            | CatalogCommand::TableExists(_)
+            | CatalogCommand::ListColumns(_)
+            | CatalogCommand::ShowPartitions(_)
+            | CatalogCommand::ShowTableProperties(_)
+            | CatalogCommand::ShowCreateTable(_)
+            | CatalogCommand::DescribeTable(_)
+            | CatalogCommand::DescribeQuery(_)
+            | CatalogCommand::CloneTable(_)
+            | CatalogCommand::ConvertTable(_)
+            | CatalogCommand::DropTable(_)
+            | CatalogCommand::AlterTable(_)
+            | CatalogCommand::CommentOnTable(_)
+            | CatalogCommand::CommentOnColumn(_)
+            | CatalogCommand::ListViews(_)
+            | CatalogCommand::CreateView(_)
+            | CatalogCommand::DropView(_)
+            | CatalogCommand::AlterView(_)
+            | CatalogCommand::CreateTemporaryView(_)
+            | CatalogCommand::DropTemporaryView(_)
+            | CatalogCommand::ShowFunctions(_)
+            | CatalogCommand::ListFunctions(_)
+            | CatalogCommand::GetFunction(_)
+            | CatalogCommand::FunctionExists(_)
+            | CatalogCommand::DescribeFunction(_)
+            | CatalogCommand::RegisterFunction(_)
+            | CatalogCommand::RegisterTableFunction(_)
+            | CatalogCommand::RefreshFunction(_)
+            | CatalogCommand::DropFunction(_) => Vec::new(),
         }
     }
 
@@ -139,7 +195,46 @@ impl CatalogCommand {
             CatalogCommand::CreateTable(cmd) => cmd.push_input_relations(out),
             CatalogCommand::CreateView(cmd) => out.push(cmd.input),
             CatalogCommand::CreateTemporaryView(cmd) => out.push(cmd.input),
-            _ => {}
+            CatalogCommand::ListCatalogs(_)
+            | CatalogCommand::CreateCatalog(_)
+            | CatalogCommand::DescribeCatalog(_)
+            | CatalogCommand::CommentOnCatalog(_)
+            | CatalogCommand::ListDatabases(_)
+            | CatalogCommand::GetDatabase(_)
+            | CatalogCommand::DatabaseExists(_)
+            | CatalogCommand::DescribeDatabase(_)
+            | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::DropDatabase(_)
+            | CatalogCommand::CommentOnDatabase(_)
+            | CatalogCommand::ShowTables(_)
+            | CatalogCommand::ShowTableExtended(_)
+            | CatalogCommand::ListTables(_)
+            | CatalogCommand::GetTable(_)
+            | CatalogCommand::TableExists(_)
+            | CatalogCommand::ListColumns(_)
+            | CatalogCommand::ShowPartitions(_)
+            | CatalogCommand::ShowTableProperties(_)
+            | CatalogCommand::ShowCreateTable(_)
+            | CatalogCommand::DescribeTable(_)
+            | CatalogCommand::CloneTable(_)
+            | CatalogCommand::ConvertTable(_)
+            | CatalogCommand::DropTable(_)
+            | CatalogCommand::AlterTable(_)
+            | CatalogCommand::CommentOnTable(_)
+            | CatalogCommand::CommentOnColumn(_)
+            | CatalogCommand::ListViews(_)
+            | CatalogCommand::DropView(_)
+            | CatalogCommand::AlterView(_)
+            | CatalogCommand::DropTemporaryView(_)
+            | CatalogCommand::ShowFunctions(_)
+            | CatalogCommand::ListFunctions(_)
+            | CatalogCommand::GetFunction(_)
+            | CatalogCommand::FunctionExists(_)
+            | CatalogCommand::DescribeFunction(_)
+            | CatalogCommand::RegisterFunction(_)
+            | CatalogCommand::RegisterTableFunction(_)
+            | CatalogCommand::RefreshFunction(_)
+            | CatalogCommand::DropFunction(_) => {}
         }
     }
 
@@ -149,7 +244,46 @@ impl CatalogCommand {
             CatalogCommand::DescribeTable(cmd) => cmd.push_scoped_expressions(out),
             CatalogCommand::CloneTable(cmd) => cmd.push_scoped_expressions(out),
             CatalogCommand::AlterTable(cmd) => cmd.push_scoped_expressions(out),
-            _ => {}
+            CatalogCommand::ListCatalogs(_)
+            | CatalogCommand::CreateCatalog(_)
+            | CatalogCommand::DescribeCatalog(_)
+            | CatalogCommand::CommentOnCatalog(_)
+            | CatalogCommand::ListDatabases(_)
+            | CatalogCommand::GetDatabase(_)
+            | CatalogCommand::DatabaseExists(_)
+            | CatalogCommand::DescribeDatabase(_)
+            | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::DropDatabase(_)
+            | CatalogCommand::CommentOnDatabase(_)
+            | CatalogCommand::ShowTables(_)
+            | CatalogCommand::ShowTableExtended(_)
+            | CatalogCommand::ListTables(_)
+            | CatalogCommand::GetTable(_)
+            | CatalogCommand::TableExists(_)
+            | CatalogCommand::ListColumns(_)
+            | CatalogCommand::ShowTableProperties(_)
+            | CatalogCommand::ShowCreateTable(_)
+            | CatalogCommand::DescribeQuery(_)
+            | CatalogCommand::CreateTable(_)
+            | CatalogCommand::ConvertTable(_)
+            | CatalogCommand::DropTable(_)
+            | CatalogCommand::CommentOnTable(_)
+            | CatalogCommand::CommentOnColumn(_)
+            | CatalogCommand::ListViews(_)
+            | CatalogCommand::CreateView(_)
+            | CatalogCommand::DropView(_)
+            | CatalogCommand::AlterView(_)
+            | CatalogCommand::CreateTemporaryView(_)
+            | CatalogCommand::DropTemporaryView(_)
+            | CatalogCommand::ShowFunctions(_)
+            | CatalogCommand::ListFunctions(_)
+            | CatalogCommand::GetFunction(_)
+            | CatalogCommand::FunctionExists(_)
+            | CatalogCommand::DescribeFunction(_)
+            | CatalogCommand::RegisterFunction(_)
+            | CatalogCommand::RegisterTableFunction(_)
+            | CatalogCommand::RefreshFunction(_)
+            | CatalogCommand::DropFunction(_) => {}
         }
     }
 
@@ -191,7 +325,46 @@ impl CatalogCommand {
                     *cursor += 1;
                 }
             }
-            _ => {}
+            CatalogCommand::ListCatalogs(_)
+            | CatalogCommand::CreateCatalog(_)
+            | CatalogCommand::DescribeCatalog(_)
+            | CatalogCommand::CommentOnCatalog(_)
+            | CatalogCommand::ListDatabases(_)
+            | CatalogCommand::GetDatabase(_)
+            | CatalogCommand::DatabaseExists(_)
+            | CatalogCommand::DescribeDatabase(_)
+            | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::DropDatabase(_)
+            | CatalogCommand::CommentOnDatabase(_)
+            | CatalogCommand::ShowTables(_)
+            | CatalogCommand::ShowTableExtended(_)
+            | CatalogCommand::ListTables(_)
+            | CatalogCommand::GetTable(_)
+            | CatalogCommand::TableExists(_)
+            | CatalogCommand::ListColumns(_)
+            | CatalogCommand::ShowTableProperties(_)
+            | CatalogCommand::ShowCreateTable(_)
+            | CatalogCommand::DescribeQuery(_)
+            | CatalogCommand::CreateTable(_)
+            | CatalogCommand::ConvertTable(_)
+            | CatalogCommand::DropTable(_)
+            | CatalogCommand::CommentOnTable(_)
+            | CatalogCommand::CommentOnColumn(_)
+            | CatalogCommand::ListViews(_)
+            | CatalogCommand::CreateView(_)
+            | CatalogCommand::DropView(_)
+            | CatalogCommand::AlterView(_)
+            | CatalogCommand::CreateTemporaryView(_)
+            | CatalogCommand::DropTemporaryView(_)
+            | CatalogCommand::ShowFunctions(_)
+            | CatalogCommand::ListFunctions(_)
+            | CatalogCommand::GetFunction(_)
+            | CatalogCommand::FunctionExists(_)
+            | CatalogCommand::DescribeFunction(_)
+            | CatalogCommand::RegisterFunction(_)
+            | CatalogCommand::RegisterTableFunction(_)
+            | CatalogCommand::RefreshFunction(_)
+            | CatalogCommand::DropFunction(_) => {}
         }
     }
 
@@ -201,7 +374,46 @@ impl CatalogCommand {
             CatalogCommand::DescribeTable(cmd) => cmd.push_all_expressions(out),
             CatalogCommand::CloneTable(cmd) => cmd.push_all_expressions(out),
             CatalogCommand::AlterTable(cmd) => cmd.push_all_expressions(out),
-            _ => {}
+            CatalogCommand::ListCatalogs(_)
+            | CatalogCommand::CreateCatalog(_)
+            | CatalogCommand::DescribeCatalog(_)
+            | CatalogCommand::CommentOnCatalog(_)
+            | CatalogCommand::ListDatabases(_)
+            | CatalogCommand::GetDatabase(_)
+            | CatalogCommand::DatabaseExists(_)
+            | CatalogCommand::DescribeDatabase(_)
+            | CatalogCommand::CreateDatabase(_)
+            | CatalogCommand::DropDatabase(_)
+            | CatalogCommand::CommentOnDatabase(_)
+            | CatalogCommand::ShowTables(_)
+            | CatalogCommand::ShowTableExtended(_)
+            | CatalogCommand::ListTables(_)
+            | CatalogCommand::GetTable(_)
+            | CatalogCommand::TableExists(_)
+            | CatalogCommand::ListColumns(_)
+            | CatalogCommand::ShowTableProperties(_)
+            | CatalogCommand::ShowCreateTable(_)
+            | CatalogCommand::DescribeQuery(_)
+            | CatalogCommand::CreateTable(_)
+            | CatalogCommand::ConvertTable(_)
+            | CatalogCommand::DropTable(_)
+            | CatalogCommand::CommentOnTable(_)
+            | CatalogCommand::CommentOnColumn(_)
+            | CatalogCommand::ListViews(_)
+            | CatalogCommand::CreateView(_)
+            | CatalogCommand::DropView(_)
+            | CatalogCommand::AlterView(_)
+            | CatalogCommand::CreateTemporaryView(_)
+            | CatalogCommand::DropTemporaryView(_)
+            | CatalogCommand::ShowFunctions(_)
+            | CatalogCommand::ListFunctions(_)
+            | CatalogCommand::GetFunction(_)
+            | CatalogCommand::FunctionExists(_)
+            | CatalogCommand::DescribeFunction(_)
+            | CatalogCommand::RegisterFunction(_)
+            | CatalogCommand::RegisterTableFunction(_)
+            | CatalogCommand::RefreshFunction(_)
+            | CatalogCommand::DropFunction(_) => {}
         }
     }
 
@@ -236,7 +448,64 @@ impl CatalogCommand {
             CatalogCommand::CreateTemporaryView(cmd) => Ok(CatalogCommand::CreateTemporaryView(
                 cmd.remap_relations(relation_map, origin)?,
             )),
-            other => Ok(other.clone()),
+            CatalogCommand::ListCatalogs(cmd) => Ok(CatalogCommand::ListCatalogs(*cmd)),
+            CatalogCommand::CreateCatalog(cmd) => Ok(CatalogCommand::CreateCatalog(cmd.clone())),
+            CatalogCommand::DescribeCatalog(cmd) => {
+                Ok(CatalogCommand::DescribeCatalog(cmd.clone()))
+            }
+            CatalogCommand::CommentOnCatalog(cmd) => {
+                Ok(CatalogCommand::CommentOnCatalog(cmd.clone()))
+            }
+            CatalogCommand::ListDatabases(cmd) => Ok(CatalogCommand::ListDatabases(cmd.clone())),
+            CatalogCommand::GetDatabase(cmd) => Ok(CatalogCommand::GetDatabase(cmd.clone())),
+            CatalogCommand::DatabaseExists(cmd) => Ok(CatalogCommand::DatabaseExists(cmd.clone())),
+            CatalogCommand::DescribeDatabase(cmd) => {
+                Ok(CatalogCommand::DescribeDatabase(cmd.clone()))
+            }
+            CatalogCommand::CreateDatabase(cmd) => Ok(CatalogCommand::CreateDatabase(cmd.clone())),
+            CatalogCommand::DropDatabase(cmd) => Ok(CatalogCommand::DropDatabase(cmd.clone())),
+            CatalogCommand::CommentOnDatabase(cmd) => {
+                Ok(CatalogCommand::CommentOnDatabase(cmd.clone()))
+            }
+            CatalogCommand::ShowTables(cmd) => Ok(CatalogCommand::ShowTables(cmd.clone())),
+            CatalogCommand::ShowTableExtended(cmd) => {
+                Ok(CatalogCommand::ShowTableExtended(cmd.clone()))
+            }
+            CatalogCommand::ListTables(cmd) => Ok(CatalogCommand::ListTables(cmd.clone())),
+            CatalogCommand::GetTable(cmd) => Ok(CatalogCommand::GetTable(cmd.clone())),
+            CatalogCommand::TableExists(cmd) => Ok(CatalogCommand::TableExists(cmd.clone())),
+            CatalogCommand::ListColumns(cmd) => Ok(CatalogCommand::ListColumns(cmd.clone())),
+            CatalogCommand::ShowTableProperties(cmd) => {
+                Ok(CatalogCommand::ShowTableProperties(cmd.clone()))
+            }
+            CatalogCommand::ShowCreateTable(cmd) => {
+                Ok(CatalogCommand::ShowCreateTable(cmd.clone()))
+            }
+            CatalogCommand::ConvertTable(cmd) => Ok(CatalogCommand::ConvertTable(cmd.clone())),
+            CatalogCommand::DropTable(cmd) => Ok(CatalogCommand::DropTable(cmd.clone())),
+            CatalogCommand::CommentOnTable(cmd) => Ok(CatalogCommand::CommentOnTable(cmd.clone())),
+            CatalogCommand::CommentOnColumn(cmd) => {
+                Ok(CatalogCommand::CommentOnColumn(cmd.clone()))
+            }
+            CatalogCommand::ListViews(cmd) => Ok(CatalogCommand::ListViews(cmd.clone())),
+            CatalogCommand::DropView(cmd) => Ok(CatalogCommand::DropView(cmd.clone())),
+            CatalogCommand::AlterView(cmd) => Ok(CatalogCommand::AlterView(cmd.clone())),
+            CatalogCommand::DropTemporaryView(cmd) => Ok(CatalogCommand::DropTemporaryView(*cmd)),
+            CatalogCommand::ShowFunctions(cmd) => Ok(CatalogCommand::ShowFunctions(cmd.clone())),
+            CatalogCommand::ListFunctions(cmd) => Ok(CatalogCommand::ListFunctions(cmd.clone())),
+            CatalogCommand::GetFunction(cmd) => Ok(CatalogCommand::GetFunction(cmd.clone())),
+            CatalogCommand::FunctionExists(cmd) => Ok(CatalogCommand::FunctionExists(cmd.clone())),
+            CatalogCommand::DescribeFunction(cmd) => {
+                Ok(CatalogCommand::DescribeFunction(cmd.clone()))
+            }
+            CatalogCommand::RegisterFunction(cmd) => Ok(CatalogCommand::RegisterFunction(*cmd)),
+            CatalogCommand::RegisterTableFunction(cmd) => {
+                Ok(CatalogCommand::RegisterTableFunction(*cmd))
+            }
+            CatalogCommand::RefreshFunction(cmd) => {
+                Ok(CatalogCommand::RefreshFunction(cmd.clone()))
+            }
+            CatalogCommand::DropFunction(cmd) => Ok(CatalogCommand::DropFunction(cmd.clone())),
         }
     }
 

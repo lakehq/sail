@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use datafusion::execution::{SessionState, TaskContext};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::prelude::SessionContext;
+use datafusion_common::DataFusionError;
+use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::lakehouse::{
+    DeltaInPlaceReplaceRequest, ExistingDeltaReplaceTarget, ResolveLakehouseTableRequest,
+};
+use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::{CreateTableColumnOptions, CreateTableOptions};
+use sail_catalog::storage_credentials::install_replacement_storage_credentials;
+use sail_common::table::{CreateTableMode, SaveMode, has_path_or_location};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, TableKind, TableReplacement,
+};
+use sail_common_datafusion::datasource::{SinkMode, TableDefinitionReplace};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::{LakeSourceCreateTableColumn, WriteOutputKind};
+
+use crate::config::ServicePlanConfig;
+use crate::services::command::catalog::table::create::resolve_create_or_replace_location;
+use crate::services::command::write::insert::normalize::{
+    find_option_ci, has_replace_matching_options,
+};
+use crate::services::command::write::insert::sink::{
+    PreparedTablePublication, build_streaming_writer, build_streaming_writer_with_cluster,
+    filter_create_table_properties, normalize_cluster_by_paths,
+    validate_write_options_before_create,
+};
+use crate::services::command::write::target::resolve_write_lakehouse_table;
+
+/// Executes unified table creation or replacement with initial query data publication (CTAS,
+/// RTAS, `WriteTo.create/replace/createOrReplace`, and rewritten `saveAsTable`).
+pub(crate) async fn execute_table_publication(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    task_ctx: &Arc<TaskContext>,
+    state: &SessionState,
+    input: Arc<dyn ExecutionPlan>,
+    plan: PreparedTablePublication,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let table_parts = plan.table;
+    let definition = plan.definition;
+    let format = definition
+        .file_format
+        .as_deref()
+        .unwrap_or(&config.default_table_file_format)
+        .to_ascii_lowercase();
+    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    if (format_caps.replace_on || format_caps.replace_using)
+        && has_replace_matching_options(&definition.options)
+    {
+        return Err(DataFusionError::Plan(
+            "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                .to_string(),
+        ));
+    }
+
+    let manager = task_ctx.extension::<CatalogManager>()?;
+    if let Some(delta_path) = manager
+        .delta_table_path(&table_parts)
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    {
+        let sink_mode = match definition.mode {
+            CreateTableMode::Create => SinkMode::ErrorIfExists,
+            CreateTableMode::CreateIfNotExists => SinkMode::IgnoreIfExists,
+            CreateTableMode::Replace | CreateTableMode::CreateOrReplace => SinkMode::Overwrite,
+        };
+        return build_streaming_writer(
+            context,
+            state,
+            config,
+            input,
+            "delta".to_string(),
+            delta_path.to_string(),
+            sink_mode,
+            definition.properties,
+            definition.options,
+            definition.partition_by,
+            None,
+            false,
+        )
+        .await;
+    }
+
+    let mut raw_properties = definition.properties;
+    let mut explicit_location = definition
+        .location
+        .clone()
+        .or_else(|| find_option_ci(&definition.options, &["path"]).map(str::to_string));
+    if let Some(index) = raw_properties.iter().position(|(k, _)| k == "location") {
+        let (_, loc) = raw_properties.remove(index);
+        if crate::services::command::write::is_lakehouse_format(context, &format) {
+            explicit_location.get_or_insert(loc);
+        }
+    }
+
+    let location = resolve_create_or_replace_location(
+        context,
+        manager.as_ref(),
+        config,
+        &table_parts,
+        explicit_location.as_deref(),
+        definition.mode.is_replace(),
+    )
+    .await
+    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+
+    let schema = input.schema();
+    let columns: Vec<CreateTableColumnOptions> = schema
+        .fields()
+        .iter()
+        .map(|f| CreateTableColumnOptions {
+            metadata: f
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            name: f.name().clone(),
+            data_type: f.data_type().clone(),
+            nullable: f.is_nullable(),
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        })
+        .collect();
+
+    let mut partition_by = definition.partition_by;
+    for part in &mut partition_by {
+        if let Some(field) = schema.fields().iter().find(|f| {
+            if config.case_sensitive {
+                f.name() == &part.column
+            } else {
+                spark_case_insensitive_name_eq(f.name(), &part.column)
+            }
+        }) {
+            part.column = field.name().clone();
+        }
+    }
+    let cluster_by = normalize_cluster_by_paths(definition.cluster_by)?;
+
+    let mut properties =
+        filter_create_table_properties(context, &format, raw_properties, &definition.options);
+    if format_caps.staged_table_replace
+        && let Some(comment) = definition.comment.as_ref()
+    {
+        properties.retain(|(k, _)| k != "comment");
+        properties.push(("comment".to_string(), comment.clone()));
+    }
+    let mut pub_options = definition.options;
+    if definition.location.is_some() {
+        pub_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+    }
+    validate_write_options_before_create(
+        context,
+        state,
+        config,
+        &format,
+        &properties,
+        &pub_options,
+        definition.mode.is_replace(),
+    )?;
+
+    if definition.mode == CreateTableMode::CreateIfNotExists
+        && manager.get_table(&table_parts).await.is_ok()
+    {
+        let empty_schema = if plan.empty_result {
+            Arc::new(arrow_schema::Schema::empty())
+        } else {
+            crate::services::command::write::lake_output_schema(
+                context,
+                &format,
+                WriteOutputKind::CreateTableAsSelect,
+            )
+        };
+        return Ok(Arc::new(EmptyExec::new(empty_schema)));
+    }
+
+    let create_options = CreateTableOptions {
+        columns,
+        comment: definition.comment.clone(),
+        constraints: Vec::new(),
+        location: Some(location.clone()),
+        format: format.clone(),
+        partition_by: partition_by.clone(),
+        sort_by: Vec::new(),
+        bucket_by: None,
+        cluster_by: cluster_by.clone(),
+        mode: definition.mode,
+        properties: properties.clone(),
+        is_external: if plan.empty_result {
+            definition.external || explicit_location.is_some()
+        } else {
+            definition.external
+                || explicit_location.is_some()
+                || has_path_or_location(definition.location.as_deref(), &pub_options)
+        },
+        is_write_precondition: true,
+    };
+
+    if format_caps.staged_table_replace
+        && definition.mode.is_replace()
+        && let Some((replacement, lakehouse_table, out_path)) = stage_iceberg_table_replacement(
+            context,
+            manager.as_ref(),
+            &table_parts,
+            create_options.clone(),
+        )
+        .await?
+    {
+        return build_streaming_writer_with_cluster(
+            context,
+            state,
+            config,
+            input,
+            format,
+            out_path,
+            SinkMode::ReplaceTable {
+                replacement: Box::new(replacement),
+                mode: SaveMode::Overwrite,
+            },
+            properties,
+            pub_options,
+            partition_by,
+            lakehouse_table,
+            false,
+            cluster_by,
+        )
+        .await;
+    }
+
+    if format_caps.in_place_table_replace
+        && definition.mode.is_replace()
+        && let Some((out_path, lakehouse_table, replacement)) = try_prepare_delta_in_place_replace(
+            manager.as_ref(),
+            &table_parts,
+            &create_options,
+            &properties,
+        )
+        .await?
+    {
+        return build_streaming_writer_with_cluster(
+            context,
+            state,
+            config,
+            input,
+            format,
+            out_path,
+            SinkMode::ReplaceTableDefinition(Box::new(replacement)),
+            properties,
+            pub_options,
+            partition_by,
+            Some(lakehouse_table),
+            false,
+            cluster_by,
+        )
+        .await;
+    }
+
+    let create_cmd = HostCatalogCommand::CreateTable {
+        table: table_parts.clone(),
+        options: create_options.clone(),
+    };
+    create_cmd
+        .execute(task_ctx.as_ref(), manager.as_ref())
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let status = manager
+        .get_table(&table_parts)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let (out_format, out_path, out_parts, out_props) = match status.kind {
+        TableKind::Table {
+            location: Some(loc),
+            format,
+            partition_by,
+            properties,
+            ..
+        } => (format.to_ascii_lowercase(), loc, partition_by, properties),
+        _ => (format, location, partition_by, properties.clone()),
+    };
+    let lakehouse_table =
+        resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts).await;
+    let out_caps = crate::services::command::write::lake_write_capabilities(context, &out_format);
+    let sink_mode = if out_caps.in_place_table_replace
+        && (definition.mode.is_replace() || definition.comment.is_some())
+    {
+        SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+            columns: create_options
+                .columns
+                .iter()
+                .map(LakeSourceCreateTableColumn::from)
+                .collect(),
+            comment: definition.comment,
+            properties: properties.clone(),
+            partition_by: out_parts.clone(),
+            replace_metadata: true,
+            existing_catalog_schema: None,
+        }))
+    } else if definition.mode.is_replace() {
+        SinkMode::Overwrite
+    } else {
+        SinkMode::Append
+    };
+    build_streaming_writer_with_cluster(
+        context,
+        state,
+        config,
+        input,
+        out_format,
+        out_path,
+        sink_mode,
+        out_props,
+        pub_options,
+        out_parts,
+        lakehouse_table,
+        false,
+        cluster_by,
+    )
+    .await
+}
+
+async fn try_prepare_delta_in_place_replace(
+    manager: &CatalogManager,
+    table_parts: &[String],
+    create_options: &CreateTableOptions,
+    replace_properties: &[(String, String)],
+) -> datafusion_common::Result<Option<(String, LakehouseExecutionContext, TableDefinitionReplace)>>
+{
+    let fqn = manager
+        .resolve_fully_qualified_object_name(table_parts)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let Ok(status) = manager.get_table(&fqn).await else {
+        return Ok(None);
+    };
+    let Ok(resolved) = manager
+        .resolve_lakehouse_table(
+            &fqn,
+            ResolveLakehouseTableRequest {
+                catalog_table: fqn.clone(),
+                operation: LakehouseOperation::Write,
+                requested_format: Some(LakehouseFormat::Delta),
+                options: Vec::new(),
+            },
+        )
+        .await
+    else {
+        return Ok(None);
+    };
+    let Some(plan) = manager
+        .prepare_delta_in_place_replace(
+            &fqn,
+            DeltaInPlaceReplaceRequest {
+                catalog_table: fqn.clone(),
+                options: create_options.clone(),
+                existing: Some(ExistingDeltaReplaceTarget {
+                    status: Box::new(status),
+                    execution: Box::new(resolved.execution),
+                }),
+            },
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let replacement = TableDefinitionReplace {
+        columns: create_options
+            .columns
+            .iter()
+            .map(LakeSourceCreateTableColumn::from)
+            .collect(),
+        comment: create_options.comment.clone(),
+        properties: replace_properties.to_vec(),
+        partition_by: create_options.partition_by.clone(),
+        replace_metadata: true,
+        existing_catalog_schema: plan.existing_catalog_schema,
+    };
+    Ok(Some((plan.location, plan.execution, replacement)))
+}
+
+async fn stage_iceberg_table_replacement(
+    session_ctx: &SessionContext,
+    manager: &CatalogManager,
+    table_parts: &[String],
+    create_options: CreateTableOptions,
+) -> datafusion_common::Result<Option<(TableReplacement, Option<LakehouseExecutionContext>, String)>>
+{
+    let fqn = manager
+        .resolve_fully_qualified_object_name(table_parts)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let Some(mut staged) = manager
+        .stage_table_replacement(&fqn, create_options)
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let _cleanup = install_replacement_storage_credentials(session_ctx, &fqn, &mut staged)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let replacement = staged.replacement;
+    let lakehouse_table = replacement.authority.execution().cloned();
+    let out_path = replacement.location.clone();
+    Ok(Some((replacement, lakehouse_table, out_path)))
+}

@@ -385,7 +385,9 @@ fn update_simple_relation_schema_in_place(graph: &mut PlanGraph, rel_id: Relatio
             | RelationKind::Distinct(Distinct { input, .. })
             | RelationKind::Repartition(Repartition { input, .. })
             | RelationKind::Sample(Sample { input, .. })
-            | RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias { input, .. }),
+            | RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias { input, .. })
+            | RelationKind::PlanIdScope(sail_plan_core::graph::PlanIdScope { input, .. })
+            | RelationKind::Hint(sail_plan_core::graph::Hint { input, .. }),
             Deferred::Ready(schema),
         ) => collect_passthrough_schema_updates(graph, *input, schema.attributes.as_slice()),
         _ => None,
@@ -1124,6 +1126,45 @@ impl TypeCheckRelationRewriter {
             }
             RelationKind::Extension(ext) => {
                 self.type_check_extension(graph, ext, relation.schema, mapped, origin)
+            }
+            RelationKind::SubqueryAlias(alias) => {
+                let mapped_input = require_mapped_relation(mapped, alias.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias {
+                        input: mapped_input,
+                        alias: alias.alias,
+                        qualifier: alias.qualifier,
+                        columns: alias.columns,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::PlanIdScope(plan_scope) => {
+                let mapped_input = require_mapped_relation(mapped, plan_scope.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::PlanIdScope(sail_plan_core::graph::PlanIdScope {
+                        input: mapped_input,
+                        plan_id: plan_scope.plan_id,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Hint(hint) => {
+                let mapped_input = require_mapped_relation(mapped, hint.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Hint(sail_plan_core::graph::Hint {
+                        input: mapped_input,
+                        name: hint.name,
+                        parameters: hint.parameters,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
             }
             _ => Err(PlanError::ConstraintViolation { origin }),
         }

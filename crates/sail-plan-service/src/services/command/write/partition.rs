@@ -6,6 +6,7 @@ use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Literal;
+use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, ScalarValue};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
@@ -15,109 +16,14 @@ use sail_data_source::listing::partition_write::format_partition_scalar_value;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_physical_cast;
 use sail_plan_core::graph::{
-    CastExpression, CastNaming, DataTypeId, Expression, ExpressionFragment, ExpressionId,
-    ExpressionKind, Origin, PartitionItem, PartitionTransform as GraphPartitionTransform,
-    PlanGraph, SymbolId, SymbolTable, TemporalLiteralKind, TimestampZone, TypedValue,
-    UnaryOperator, Value,
+    ExpressionId, ExpressionKind, PartitionItem, PartitionTransform as GraphPartitionTransform,
+    PlanGraph, SymbolId, UnaryOperator, Value,
 };
 
+use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::{sym_str, sym_vec};
-
-fn remap_imported_field(
-    field: &sail_plan_core::graph::Field,
-    sym_map: &[SymbolId],
-    type_map: &[DataTypeId],
-) -> sail_plan_core::graph::Field {
-    sail_plan_core::graph::Field {
-        name: sym_map[field.name.0 as usize],
-        data_type: type_map[field.data_type.0 as usize],
-        nullable: field.nullable,
-        metadata: sail_plan_core::graph::Metadata {
-            entries: field
-                .metadata
-                .entries
-                .iter()
-                .map(|e| sail_plan_core::graph::MetadataEntry {
-                    key: sym_map[e.key.0 as usize],
-                    value: sym_map[e.value.0 as usize],
-                })
-                .collect(),
-        },
-    }
-}
-
-fn remap_imported_data_type(
-    dt: &sail_plan_core::graph::DataType,
-    sym_map: &[SymbolId],
-    type_map: &[DataTypeId],
-) -> sail_plan_core::graph::DataType {
-    match dt {
-        sail_plan_core::graph::DataType::Timestamp { unit, zone } => {
-            sail_plan_core::graph::DataType::Timestamp {
-                unit: *unit,
-                zone: match zone {
-                    TimestampZone::None => TimestampZone::None,
-                    TimestampZone::Local => TimestampZone::Local,
-                    TimestampZone::Named(sym) => TimestampZone::Named(sym_map[sym.0 as usize]),
-                },
-            }
-        }
-        sail_plan_core::graph::DataType::List { item } => sail_plan_core::graph::DataType::List {
-            item: remap_imported_field(item, sym_map, type_map),
-        },
-        sail_plan_core::graph::DataType::LargeList { item } => {
-            sail_plan_core::graph::DataType::LargeList {
-                item: remap_imported_field(item, sym_map, type_map),
-            }
-        }
-        sail_plan_core::graph::DataType::FixedSizeList { item, length } => {
-            sail_plan_core::graph::DataType::FixedSizeList {
-                item: remap_imported_field(item, sym_map, type_map),
-                length: *length,
-            }
-        }
-        sail_plan_core::graph::DataType::Struct { fields } => {
-            sail_plan_core::graph::DataType::Struct {
-                fields: fields
-                    .iter()
-                    .map(|f| remap_imported_field(f, sym_map, type_map))
-                    .collect(),
-            }
-        }
-        sail_plan_core::graph::DataType::Map {
-            entry_name,
-            key,
-            value,
-            keys_sorted,
-        } => sail_plan_core::graph::DataType::Map {
-            entry_name: sym_map[entry_name.0 as usize],
-            key: remap_imported_field(key, sym_map, type_map),
-            value: remap_imported_field(value, sym_map, type_map),
-            keys_sorted: *keys_sorted,
-        },
-        sail_plan_core::graph::DataType::Union { fields, mode } => {
-            sail_plan_core::graph::DataType::Union {
-                fields: fields
-                    .iter()
-                    .map(|uf| sail_plan_core::graph::UnionField {
-                        tag: uf.tag,
-                        field: remap_imported_field(&uf.field, sym_map, type_map),
-                    })
-                    .collect(),
-                mode: *mode,
-            }
-        }
-        sail_plan_core::graph::DataType::Dictionary { key, value } => {
-            sail_plan_core::graph::DataType::Dictionary {
-                key: type_map[key.0 as usize],
-                value: type_map[value.0 as usize],
-            }
-        }
-        other => other.clone(),
-    }
-}
 
 pub(crate) fn convert_partition_transform(
     graph: &PlanGraph,
@@ -198,13 +104,98 @@ pub(crate) fn extract_literal_string(graph: &PlanGraph, expr_id: ExpressionId) -
     }
 }
 
+pub(crate) fn validate_insert_partition_literals(
+    graph: &PlanGraph,
+    items: &[PartitionItem],
+) -> PlanServiceResult<()> {
+    for item in items {
+        let Some(expr_id) = item.value else {
+            continue;
+        };
+        let col = sym_str(graph, item.column)?;
+        let Some(expr) = graph.expression(expr_id) else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "static partition {col} requires a literal"
+            )));
+        };
+        let is_lit = match &expr.kind {
+            ExpressionKind::Literal(_) | ExpressionKind::UnresolvedTemporal { .. } => true,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Negate,
+                expression,
+            } => graph
+                .expression(*expression)
+                .is_some_and(|child| matches!(child.kind, ExpressionKind::Literal(_))),
+            ExpressionKind::FunctionCall(fc) => {
+                fc.arguments.len() == 1
+                    && graph
+                        .expression(fc.arguments[0].expression)
+                        .is_some_and(|child| matches!(child.kind, ExpressionKind::Literal(_)))
+                    && fc
+                        .function
+                        .as_pending()
+                        .and_then(|syntax| match syntax.name.as_slice() {
+                            [sym] => graph.symbols().get(*sym),
+                            _ => None,
+                        })
+                        .is_some_and(|name| matches!(name, "+" | "-"))
+            }
+            _ => false,
+        };
+        if !is_lit {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "static partition {col} requires a literal"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates already-analyzed static `Insert.partition` expressions directly in the authoritative
+/// `PlanGraph` via the shared planning-time constant evaluator, with zero temporary graphs.
+pub(crate) fn evaluate_analyzed_insert_partitions(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    items: &[PartitionItem],
+) -> PlanServiceResult<Vec<(String, Option<ScalarValue>)>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let col = sym_str(graph, item.column)?;
+        let val = match item.value {
+            Some(expr_id) => {
+                let scalar = match crate::services::function::evaluate_constant_expression(
+                    graph,
+                    expr_id,
+                    op.kernels.as_ref(),
+                    &op.registry,
+                ) {
+                    crate::services::function::ConstantEvalOutcome::Value(s) => s,
+                    crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "static partition {col} requires a literal"
+                        )));
+                    }
+                    crate::services::function::ConstantEvalOutcome::Error(e) => {
+                        return Err(PlanServiceError::InvalidInput(e.to_string()));
+                    }
+                };
+                Some(scalar)
+            }
+            None => None,
+        };
+        out.push((col, val));
+    }
+    Ok(out)
+}
+
 pub(crate) struct ResolvedInsertPartitions {
     pub static_values: Vec<(usize, String, ScalarValue)>,
 }
 
-pub(crate) async fn resolve_insert_partition_clause(
-    op: &mut PlanningOperation,
-    partition: &[(String, Option<ExpressionFragment>)],
+pub(crate) fn resolve_insert_partition_clause(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    partition: &[(String, Option<ScalarValue>)],
     format: &str,
     target_columns: &[TableColumnStatus],
     partition_by: &[CatalogPartitionField],
@@ -215,12 +206,13 @@ pub(crate) async fn resolve_insert_partition_clause(
             static_values: Vec::new(),
         });
     }
-    if !format.eq_ignore_ascii_case("delta") && !is_listing {
+    let supports_partition_writes =
+        crate::services::command::write::lake_write_capabilities(context, format).partition_writes;
+    if !supports_partition_writes && !is_listing {
         return Err(DataFusionError::Plan(format!(
             "PARTITION for writes is not supported for format '{format}'"
         )));
     }
-    let config = op.config.clone();
     let names_equal = |left: &str, right: &str| {
         if config.case_sensitive {
             left == right
@@ -244,7 +236,7 @@ pub(crate) async fn resolve_insert_partition_clause(
                 "duplicate partition column: {ident}"
             )));
         }
-        if let Some(value_frag) = value_opt {
+        if let Some(raw_scalar) = value_opt {
             let canonical_name = &partition_by[part_idx].column;
             let Some((col_idx, target)) = target_columns
                 .iter()
@@ -256,149 +248,52 @@ pub(crate) async fn resolve_insert_partition_clause(
                 )));
             };
             let target_field = target.field();
-            let scalar =
-                eval_static_partition_scalar_fragment(op, value_frag, &target_field, is_listing)
-                    .await?;
+            let scalar = coerce_static_partition_scalar(
+                context,
+                config,
+                raw_scalar.clone(),
+                &target_field,
+                is_listing,
+            )?;
             static_values.push((col_idx, target.name.clone(), scalar));
         }
     }
     Ok(ResolvedInsertPartitions { static_values })
 }
 
-fn has_explicit_timezone_suffix(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.ends_with('Z') || trimmed.ends_with('z') {
-        return true;
-    }
-    if trimmed.contains("UTC") || trimmed.contains("GMT") {
-        return true;
-    }
-    // Check for trailing +/-HH or +/-HH:MM or +/-HH:MM:SS after the time component.
-    if let Some(time_sep) = trimmed.find(['T', 't', ' ']) {
-        let time_part = &trimmed[time_sep + 1..];
-        if time_part.contains('+') || time_part.contains('-') {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) async fn eval_static_partition_scalar_fragment(
-    op: &mut PlanningOperation,
-    fragment: &ExpressionFragment,
+fn coerce_static_partition_scalar(
+    _context: &SessionContext,
+    config: &ServicePlanConfig,
+    raw_scalar: ScalarValue,
     target_field: &arrow_schema::Field,
     is_listing: bool,
 ) -> datafusion_common::Result<ScalarValue> {
-    let session_ctx = op.context.clone();
-    let config = op.config.clone();
-    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
-    let roots = graph
-        .import_expression_fragment(fragment, &[], None)
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let Some(&root_id) = roots.first() else {
-        return Err(DataFusionError::Plan(format!(
-            "static partition {} requires a literal",
-            target_field.name()
-        )));
-    };
-    let root_expr = graph
-        .expression(root_id)
-        .ok_or_else(|| DataFusionError::Plan("missing static partition expression".to_string()))?
-        .clone();
-    let adjusted_root = match &root_expr.kind {
-        ExpressionKind::UnresolvedTemporal { kind, value } => {
-            let effective_kind = match kind {
-                TemporalLiteralKind::TimestampDefault
-                    if graph
-                        .symbols()
-                        .get(*value)
-                        .is_some_and(has_explicit_timezone_suffix) =>
-                {
-                    TemporalLiteralKind::TimestampLtz
-                }
-                other => *other,
-            };
-            if effective_kind != *kind {
-                let value_sym = *value;
-                let mut updated = root_expr;
-                updated.kind = ExpressionKind::UnresolvedTemporal {
-                    kind: effective_kind,
-                    value: value_sym,
-                };
-                graph
-                    .add_expression(updated)
-                    .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?
-            } else {
-                root_id
-            }
-        }
-        ExpressionKind::Literal(_) => root_id,
-        ExpressionKind::Unary {
-            operator: UnaryOperator::Negate,
-            expression,
-        } if graph
-            .expression(*expression)
-            .is_some_and(|child| matches!(child.kind, ExpressionKind::Literal(_))) =>
-        {
-            root_id
-        }
-        ExpressionKind::FunctionCall(fc)
-            if fc.arguments.len() == 1
-                && graph
-                    .expression(fc.arguments[0].expression)
-                    .is_some_and(|child| matches!(child.kind, ExpressionKind::Literal(_)))
-                && fc
-                    .function
-                    .as_pending()
-                    .and_then(|syntax| match syntax.name.as_slice() {
-                        [sym] => graph.symbols().get(*sym),
-                        _ => None,
-                    })
-                    .is_some_and(|name| matches!(name, "+" | "-")) =>
-        {
-            root_id
-        }
-        _ => {
-            return Err(DataFusionError::Plan(format!(
-                "static partition {} requires a literal",
-                target_field.name()
-            )));
-        }
-    };
-
+    if raw_scalar.is_null() {
+        return ScalarValue::try_from(target_field.data_type());
+    }
     let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let mut strict_op = op.child_with_pinned_resources();
-    strict_op.config.ansi_mode = true;
-
-    let utf8_ty = graph
-        .add_data_type(sail_plan_core::graph::DataType::Utf8)
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let cast_to_utf8 = graph
-        .add_expression(Expression::new(
-            ExpressionKind::Cast(CastExpression {
-                expression: adjusted_root,
-                target_type: utf8_ty,
-                naming: CastNaming::Cast,
-                is_try: false,
-            }),
-            Origin::none(),
-        ))
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let utf8_frag = graph
-        .extract_expression_fragment(&[cast_to_utf8], None, Vec::new())
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let (df_str_expr, _) = crate::services::command::write::analyze_row_level_expr_fragment(
-        &mut strict_op,
-        &utf8_frag,
-        None,
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::clone(&empty_schema),
+        vec![],
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let utf8_field = arrow_schema::Field::new("p", arrow_schema::DataType::Utf8, true);
+    let phys_str = build_physical_cast(
+        Arc::new(Literal::new(raw_scalar)),
+        &utf8_field,
+        false,
+        true,
+        &config.session_timezone,
         &empty_schema,
-        None,
-        None,
     )
-    .await
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let str_scalar =
-        sail_common_datafusion::literal::LiteralEvaluator::new().evaluate(&df_str_expr)?;
+    let str_scalar = match phys_str.evaluate(&one_row)? {
+        datafusion_expr::ColumnarValue::Scalar(s) => s,
+        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+            ScalarValue::try_from_array(&arr, 0)?
+        }
+        _ => ScalarValue::Utf8(None),
+    };
     if str_scalar.is_null() {
         return ScalarValue::try_from(target_field.data_type());
     }
@@ -429,6 +324,7 @@ pub(crate) async fn eval_static_partition_scalar_fragment(
         .flatten()
         .unwrap_or_default()
         .to_string();
+    let ansi = config.store_assignment_policy != crate::config::StoreAssignmentPolicy::Legacy;
     if matches!(
         target_field.data_type(),
         arrow_schema::DataType::Boolean
@@ -436,7 +332,6 @@ pub(crate) async fn eval_static_partition_scalar_fragment(
             | arrow_schema::DataType::Float64
     ) && text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
     {
-        let ansi = config.store_assignment_policy != crate::config::StoreAssignmentPolicy::Legacy;
         return sail_data_source::listing::cast_catalog_partition_value(
             text,
             target_field.data_type(),
@@ -444,71 +339,16 @@ pub(crate) async fn eval_static_partition_scalar_fragment(
             &config.session_timezone,
         );
     }
-
-    let mut target_graph = PlanGraph::from_empty(strict_op.plan_context(), false, Origin::none());
-    let target_ty = crate::services::command::write::partition::import_arrow_data_type(
-        &mut target_graph,
-        target_field.data_type(),
-    )
-    .map_err(|e| {
-        DataFusionError::Plan(format!(
-            "unsupported static partition column type: {} ({e})",
-            target_field.data_type()
-        ))
-    })?;
-    let lit_utf8_ty = target_graph
-        .add_data_type(sail_plan_core::graph::DataType::Utf8)
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let text_sym = target_graph
-        .intern_symbol(&text)
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let text_val = target_graph
-        .add_value(Value::Utf8(text_sym))
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let lit_expr = target_graph
-        .add_expression(Expression::new(
-            ExpressionKind::Literal(TypedValue {
-                data_type: lit_utf8_ty,
-                value: Some(text_val),
-            }),
-            Origin::none(),
-        ))
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let cast_to_target = target_graph
-        .add_expression(Expression::new(
-            ExpressionKind::Cast(CastExpression {
-                expression: lit_expr,
-                target_type: target_ty,
-                naming: CastNaming::Cast,
-                is_try: false,
-            }),
-            Origin::none(),
-        ))
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let target_frag = target_graph
-        .extract_expression_fragment(&[cast_to_target], None, Vec::new())
-        .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-    let (df_target_expr, _) = crate::services::command::write::analyze_row_level_expr_fragment(
-        &mut strict_op,
-        &target_frag,
-        None,
+    let phys_target = build_physical_cast(
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(text)))),
+        target_field,
+        false,
+        ansi,
+        &config.session_timezone,
         &empty_schema,
-        None,
-        None,
     )
-    .await
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let df_schema = datafusion_common::DFSchema::empty();
-    let phys_expr = session_ctx
-        .state()
-        .create_physical_expr(df_target_expr, &df_schema)?;
-    let one_row = RecordBatch::try_new_with_options(
-        empty_schema,
-        vec![],
-        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
-    )?;
-    let cv = phys_expr.evaluate(&one_row)?;
-    match cv {
+    match phys_target.evaluate(&one_row)? {
         datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
         datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
             ScalarValue::try_from_array(&arr, 0)
@@ -732,38 +572,4 @@ pub(crate) fn resolve_file_truncate_partition(
         resolved.push((part_field.column.clone(), hive_val));
     }
     Ok(resolved)
-}
-
-/// Imports an Arrow `DataType` into `graph` without constructing synthetic intermediate plans.
-pub(crate) fn import_arrow_data_type(
-    graph: &mut PlanGraph,
-    data_type: &arrow_schema::DataType,
-) -> PlanServiceResult<sail_plan_core::graph::DataTypeId> {
-    let mut tmp_symbols = SymbolTable::new();
-    let mut tmp_types = Vec::new();
-    let target_id = sail_plan_backend::arrow::data_type_from_arrow(
-        &mut tmp_symbols,
-        &mut tmp_types,
-        data_type,
-    )?;
-    let mut imported_types = Vec::with_capacity(tmp_types.len());
-    let mut sym_map = Vec::with_capacity(tmp_symbols.len());
-    for i in 0..tmp_symbols.len() {
-        let s = tmp_symbols
-            .get(sail_plan_core::graph::SymbolId(i as u32))
-            .unwrap_or("");
-        sym_map.push(graph.intern_symbol(s).map_err(PlanBackendError::from)?);
-    }
-    for dt in &tmp_types {
-        let mapped = remap_imported_data_type(dt, &sym_map, &imported_types);
-        imported_types.push(
-            graph
-                .add_data_type(mapped)
-                .map_err(PlanBackendError::from)?,
-        );
-    }
-    imported_types
-        .get(target_id.0 as usize)
-        .copied()
-        .ok_or_else(|| PlanServiceError::InvalidInput("invalid imported data type".to_string()))
 }

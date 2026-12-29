@@ -8,16 +8,18 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression,
     CatalogCommand, CommandEffects, CommandId, CommandKind, CommandResultContract, CreateTable,
-    CreateTableMode, DataType, DataTypeId, Deferred, Expression, ExpressionFragment, ExpressionId,
-    ExpressionKind, Field, Filter, FunctionCall, FunctionDefinition, FunctionId, FunctionKey,
-    FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField, GroupingSetExpr, Hint,
-    InListExpression, Insert, InsertMode, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
-    LambdaExpression, LambdaParam, LateralJoin, LikeExpression, Limit, Metadata, MetadataEntry,
-    MonotonicId, MultiAliasSyntax, NamedWindows, ObjectName, Origin, PartitionColumn,
-    PartitionSpec, PathTarget, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot,
-    Project, PushedFilter, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
-    Repartition, RepartitionKind, Sample, SampleFraction, Scan, ScanRead, Schema, SchemaBinding,
-    SchemaPivot, SeededRandom, SelectItem, SetOperation, SiteId, SnapshotDefinition, SnapshotId,
+    CreateTableMode, DataType, DataTypeId, Deferred, DynamicExpression, DynamicExpressionRole,
+    DynamicExpressionStatus, Expression, ExpressionFragment, ExpressionId, ExpressionKind,
+    ExpressionScope, ExpressionUseContext, Field, Filter, FunctionCall, FunctionDefinition,
+    FunctionId, FunctionKey, FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField,
+    GroupingSetExpr, Hint, InListExpression, Insert, InsertMode, Join, JoinCondition,
+    JoinCriteriaSyntax, JoinKeyPair, LambdaExpression, LambdaParam, LateralJoin, LikeExpression,
+    Limit, Metadata, MetadataEntry, MonotonicId, MultiAliasSyntax, NamedWindows, ObjectName,
+    Origin, PartitionColumn, PartitionSpec, PathTarget, PivotSyntax, PivotValueSyntax, PlanGraph,
+    PlanIdScope, PlanRoot, Project, PushedFilter, Relation, RelationExtension, RelationId,
+    RelationKind, RelationSchema, Repartition, RepartitionKind, ReplaceOn, ReplaceUsing,
+    ReplaceWhere, Sample, SampleFraction, Scan, ScanRead, Schema, SchemaBinding, SchemaPivot,
+    ScopeInput, SeededRandom, SelectItem, SetOperation, SiteId, SnapshotDefinition, SnapshotId,
     SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
     SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
     SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableContents, TableDefinition,
@@ -124,6 +126,111 @@ pub enum CommandResolutionAction {
     Skip,
 }
 
+/// One dynamically introduced command expression returned by host resolution or scheduled
+/// command analysis to be imported directly into `Command.dynamic_expressions` on the
+/// authoritative `PlanGraph`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ExternalDynamicExpression {
+    pub fragment: ExpressionFragment,
+    pub root_index: u32,
+    pub role: DynamicExpressionRole,
+    pub label: Option<SymbolId>,
+    pub scope: ExpressionScope,
+    pub context: ExpressionUseContext,
+}
+
+/// Option-derived `InsertMode` override returned by scheduled command normalization so the
+/// authoritative `Insert` node holds the normalized semantic policy before expression analysis.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum ExternalInsertMode {
+    Append,
+    Overwrite,
+    OverwritePartitions,
+    ReplaceWhere {
+        condition: ExpressionFragment,
+        condition_source: Option<SymbolId>,
+    },
+    ReplaceOn {
+        condition: ExpressionFragment,
+        condition_source: Option<SymbolId>,
+        target_alias: Option<SymbolId>,
+    },
+    ReplaceUsing {
+        columns: Vec<SymbolId>,
+    },
+}
+
+/// Portable command-analysis update returned by a scheduled `AnalyzeCommand` request and imported
+/// directly into the authoritative `PlanGraph`.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct ExternalCommandAnalysis {
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub schema_bindings: Option<Vec<ExternalSchemaBinding>>,
+    pub target_relation_schema_override: Option<(RelationId, Schema)>,
+    pub dynamic_expressions: Vec<ExternalDynamicExpression>,
+    pub insert_mode_override: Option<Box<ExternalInsertMode>>,
+    pub extra_executable_inputs: Vec<PlanGraph>,
+    pub defer_command_expressions: Option<bool>,
+    pub effects: Option<CommandEffects>,
+    pub schema: Option<Schema>,
+    pub result: Option<CommandResultContract>,
+    pub skipped: Option<bool>,
+    pub needs_reanalysis: bool,
+}
+
+impl ExternalCommandAnalysis {
+    pub fn done() -> Self {
+        Self {
+            symbols: SymbolTable::new(),
+            data_types: Vec::new(),
+            schema_bindings: None,
+            target_relation_schema_override: None,
+            dynamic_expressions: Vec::new(),
+            insert_mode_override: None,
+            extra_executable_inputs: Vec::new(),
+            defer_command_expressions: None,
+            effects: None,
+            schema: None,
+            result: None,
+            skipped: None,
+            needs_reanalysis: false,
+        }
+    }
+}
+
+/// One resolved command-analysis entry paired with its target command node.
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct CommandAnalysisEntry {
+    pub command: CommandId,
+    pub site: SiteId,
+    pub analysis: ExternalCommandAnalysis,
+}
+
+/// Imports scheduled command-analysis updates (evolved schemas, normalized write modes, dynamic
+/// expressions, and dynamically introduced executable input relations) into the authoritative
+/// `PlanGraph`.
+#[rule(
+    method = run,
+    requires(InputSyntaxValid),
+    ensures(InputSyntaxValid),
+    preserves(),
+)]
+pub struct ImportCommandAnalysis {
+    pub entries: Vec<CommandAnalysisEntry>,
+}
+
+impl ImportCommandAnalysis {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        import_command_analyses(&mut graph, self.entries.as_slice())?;
+        Ok(graph)
+    }
+}
+
 /// Self-contained portable schema description for a local relation, extension, or command.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
@@ -133,6 +240,9 @@ pub struct ExternalSchemaDescription {
     pub schema: Schema,
     pub result: Option<CommandResultContract>,
     pub schema_bindings: Vec<ExternalSchemaBinding>,
+    pub dynamic_expressions: Vec<ExternalDynamicExpression>,
+    pub insert_mode_override: Option<Box<ExternalInsertMode>>,
+    pub defer_command_expressions: bool,
     pub insert_defaults: Option<Vec<Option<ExpressionFragment>>>,
     pub action: CommandResolutionAction,
     pub effects: CommandEffects,
@@ -499,6 +609,8 @@ fn import_resolved_source(
                 Ok(())
             } else if let Some(command_id) = entry.command {
                 let needs_symbol_map = !description.schema_bindings.is_empty()
+                    || !description.dynamic_expressions.is_empty()
+                    || description.insert_mode_override.is_some()
                     || !matches!(
                         description.action,
                         CommandResolutionAction::Keep | CommandResolutionAction::Skip
@@ -529,6 +641,19 @@ fn import_resolved_source(
                     &description.action,
                     symbol_map.as_slice(),
                 )?;
+                if let Some(mode_override) = &description.insert_mode_override {
+                    apply_external_insert_mode(
+                        graph,
+                        command_id,
+                        mode_override,
+                        symbol_map.as_slice(),
+                    )?;
+                }
+                let imported_dynamic = import_external_dynamic_expressions(
+                    graph,
+                    description.dynamic_expressions.as_slice(),
+                    symbol_map.as_slice(),
+                )?;
                 let Some(command) = graph.command_mut(command_id) else {
                     return Err(PlanError::InvalidResponse {
                         origin: Origin::none(),
@@ -539,6 +664,8 @@ fn import_resolved_source(
                     command.result = Deferred::Ready(result);
                 }
                 command.schema_bindings = bindings;
+                append_dynamic_expressions(&mut command.dynamic_expressions, imported_dynamic);
+                command.defer_command_expressions = description.defer_command_expressions;
                 command.effects = Deferred::Ready(description.effects);
                 command.skipped = description.skipped
                     || matches!(description.action, CommandResolutionAction::Skip);
@@ -561,6 +688,379 @@ fn import_resolved_source(
             }
         }
     }
+}
+
+fn append_dynamic_expressions(
+    dest: &mut Vec<DynamicExpression>,
+    mut added: Vec<DynamicExpression>,
+) {
+    dest.append(&mut added);
+}
+
+fn remap_scope_input_symbols(input: ScopeInput, symbol_map: &[SymbolId]) -> PlanResult<ScopeInput> {
+    match input {
+        ScopeInput::Relation(rel_id) => Ok(ScopeInput::Relation(rel_id)),
+        ScopeInput::Schema { index, alias } => {
+            let mapped_alias = match alias {
+                Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+                None => None,
+            };
+            Ok(ScopeInput::Schema {
+                index,
+                alias: mapped_alias,
+            })
+        }
+    }
+}
+
+fn remap_expression_scope_symbols(
+    scope: &ExpressionScope,
+    symbol_map: &[SymbolId],
+) -> PlanResult<ExpressionScope> {
+    let mut inputs = Vec::with_capacity(scope.inputs.len());
+    let mut i = 0usize;
+    while i < scope.inputs.len() {
+        inputs.push(remap_scope_input_symbols(scope.inputs[i], symbol_map)?);
+        i += 1;
+    }
+    Ok(ExpressionScope { inputs })
+}
+
+fn import_one_dynamic_expression(
+    graph: &mut PlanGraph,
+    ext: &ExternalDynamicExpression,
+    symbol_map: &[SymbolId],
+) -> PlanResult<DynamicExpression> {
+    let roots = graph.import_expression_fragment(&ext.fragment, &[], None)?;
+    let root_idx = ext.root_index as usize;
+    if root_idx >= roots.len() {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    }
+    let label = match ext.label {
+        Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+        None => None,
+    };
+    let scope = remap_expression_scope_symbols(&ext.scope, symbol_map)?;
+    Ok(DynamicExpression {
+        expression: roots[root_idx],
+        role: ext.role,
+        label,
+        scope,
+        context: ext.context,
+        status: DynamicExpressionStatus::Pending,
+    })
+}
+
+fn import_external_dynamic_expressions(
+    graph: &mut PlanGraph,
+    ext_exprs: &[ExternalDynamicExpression],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<DynamicExpression>> {
+    let mut out = Vec::with_capacity(ext_exprs.len());
+    let mut i = 0usize;
+    while i < ext_exprs.len() {
+        out.push(import_one_dynamic_expression(
+            graph,
+            &ext_exprs[i],
+            symbol_map,
+        )?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn build_insert_mode_from_external(
+    graph: &mut PlanGraph,
+    ext: &ExternalInsertMode,
+    symbol_map: &[SymbolId],
+) -> PlanResult<InsertMode> {
+    match ext {
+        ExternalInsertMode::Append => Ok(InsertMode::Append),
+        ExternalInsertMode::Overwrite => Ok(InsertMode::Overwrite),
+        ExternalInsertMode::OverwritePartitions => Ok(InsertMode::OverwritePartitions),
+        ExternalInsertMode::ReplaceWhere {
+            condition,
+            condition_source,
+        } => {
+            let roots = graph.import_expression_fragment(condition, &[], None)?;
+            if roots.is_empty() {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            }
+            let src = match condition_source {
+                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
+                None => None,
+            };
+            Ok(InsertMode::ReplaceWhere(ReplaceWhere {
+                condition: roots[0],
+                condition_source: src,
+            }))
+        }
+        ExternalInsertMode::ReplaceOn {
+            condition,
+            condition_source,
+            target_alias,
+        } => {
+            let roots = graph.import_expression_fragment(condition, &[], None)?;
+            if roots.is_empty() {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            }
+            let src = match condition_source {
+                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
+                None => None,
+            };
+            let alias = match target_alias {
+                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
+                None => None,
+            };
+            Ok(InsertMode::ReplaceOn(ReplaceOn {
+                condition: roots[0],
+                condition_source: src,
+                target_alias: alias,
+            }))
+        }
+        ExternalInsertMode::ReplaceUsing { columns } => {
+            let mapped = remap_symbol_slice(columns.as_slice(), symbol_map)?;
+            Ok(InsertMode::ReplaceUsing(ReplaceUsing { columns: mapped }))
+        }
+    }
+}
+
+fn apply_external_insert_mode(
+    graph: &mut PlanGraph,
+    command_id: CommandId,
+    ext: &ExternalInsertMode,
+    symbol_map: &[SymbolId],
+) -> PlanResult<()> {
+    let mode = build_insert_mode_from_external(graph, ext, symbol_map)?;
+    if let Some(cmd) = graph.command_mut(command_id)
+        && let CommandKind::Write(WriteCommand::Insert(insert)) = &mut cmd.kind
+    {
+        insert.mode = mode;
+    }
+    Ok(())
+}
+
+fn import_extra_executable_inputs(
+    graph: &mut PlanGraph,
+    fragments: &[PlanGraph],
+) -> PlanResult<Vec<RelationId>> {
+    let mut imported = Vec::with_capacity(fragments.len());
+    let mut i = 0usize;
+    while i < fragments.len() {
+        let rel_id = import_plan_graph_fragment(graph, &fragments[i], Origin::none())?;
+        imported.push(rel_id);
+        i += 1;
+    }
+    Ok(imported)
+}
+
+fn verify_command_analysis_site(
+    graph: &PlanGraph,
+    command_id: CommandId,
+    expected_site: SiteId,
+) -> PlanResult<()> {
+    let Some(cmd) = graph.command(command_id) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    match cmd.site() {
+        Some(site) if site == expected_site => Ok(()),
+        _ => Err(PlanError::InvalidResponse { origin: cmd.origin }),
+    }
+}
+
+fn build_evolved_target_binding(
+    graph: &mut PlanGraph,
+    ext_schema: &Schema,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<SchemaBinding> {
+    let remapped_schema = remap_schema(ext_schema, symbol_map, type_map)?;
+    let attributes = graph.allocate_attributes(remapped_schema.fields.as_slice())?;
+    Ok(SchemaBinding {
+        schema: RelationSchema {
+            attributes,
+            metadata: remapped_schema.metadata,
+        },
+        qualifier: None,
+        plan_id: None,
+    })
+}
+
+fn set_merge_target_schema_binding(kind: &mut CommandKind, binding_idx: u32) {
+    if let CommandKind::Write(write) = kind
+        && let WriteCommand::Merge(merge) = write
+    {
+        merge.target_schema_binding = Some(binding_idx);
+    }
+}
+
+fn drop_schema_evolution_proposals(items: &mut Vec<DynamicExpression>) {
+    let mut kept = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        if !matches!(
+            items[i].role,
+            DynamicExpressionRole::SchemaEvolutionProposal
+        ) {
+            kept.push(items[i].clone());
+        }
+        i += 1;
+    }
+    *items = kept;
+}
+
+fn command_analysis_has_symbols(analysis: &ExternalCommandAnalysis) -> bool {
+    if analysis.schema_bindings.is_some() {
+        return true;
+    }
+    if analysis.target_relation_schema_override.is_some() {
+        return true;
+    }
+    if !analysis.dynamic_expressions.is_empty() {
+        return true;
+    }
+    if analysis.insert_mode_override.is_some() {
+        return true;
+    }
+    analysis.schema.is_some()
+}
+
+fn command_analysis_needs_types(analysis: &ExternalCommandAnalysis) -> bool {
+    if analysis.schema_bindings.is_some() {
+        return true;
+    }
+    if analysis.target_relation_schema_override.is_some() {
+        return true;
+    }
+    analysis.schema.is_some()
+}
+
+fn import_one_command_analysis(
+    graph: &mut PlanGraph,
+    entry: &CommandAnalysisEntry,
+) -> PlanResult<()> {
+    verify_command_analysis_site(graph, entry.command, entry.site)?;
+    let analysis = &entry.analysis;
+    let has_symbols = command_analysis_has_symbols(analysis);
+    let symbol_map = if has_symbols {
+        remap_symbol_table(graph, &analysis.symbols)?
+    } else {
+        Vec::new()
+    };
+    let needs_types = command_analysis_needs_types(analysis);
+    let type_map = if needs_types {
+        remap_data_type_table(graph, analysis.data_types.as_slice(), symbol_map.as_slice())?
+    } else {
+        Vec::new()
+    };
+    let new_bindings = match &analysis.schema_bindings {
+        Some(ext_bindings) => Some(import_external_schema_bindings(
+            graph,
+            ext_bindings.as_slice(),
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        )?),
+        None => None,
+    };
+    let evolved_binding = match &analysis.target_relation_schema_override {
+        Some((_, target_schema)) => Some(build_evolved_target_binding(
+            graph,
+            target_schema,
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        )?),
+        None => None,
+    };
+    let new_schema = match &analysis.schema {
+        Some(ext_schema) => Some(remap_schema(
+            ext_schema,
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        )?),
+        None => None,
+    };
+    if let Some(mode_override) = &analysis.insert_mode_override {
+        apply_external_insert_mode(graph, entry.command, mode_override, symbol_map.as_slice())?;
+    }
+    let imported_dynamic = import_external_dynamic_expressions(
+        graph,
+        analysis.dynamic_expressions.as_slice(),
+        symbol_map.as_slice(),
+    )?;
+    let imported_inputs =
+        import_extra_executable_inputs(graph, analysis.extra_executable_inputs.as_slice())?;
+
+    let Some(cmd) = graph.command_mut(entry.command) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if let Some(bindings) = new_bindings {
+        cmd.schema_bindings = bindings;
+    }
+    if let Some(binding) = evolved_binding {
+        let binding_idx = cmd.schema_bindings.len() as u32;
+        cmd.schema_bindings.push(binding);
+        set_merge_target_schema_binding(&mut cmd.kind, binding_idx);
+    }
+    if let Some(schema) = new_schema {
+        cmd.schema = Deferred::Ready(schema);
+    }
+    if let Some(result) = analysis.result {
+        cmd.result = Deferred::Ready(result);
+    }
+    if let Some(effects) = analysis.effects {
+        cmd.effects = Deferred::Ready(effects);
+    }
+    if let Some(skipped) = analysis.skipped {
+        cmd.skipped = skipped;
+        if skipped {
+            cmd.effects = Deferred::Ready(CommandEffects::read_only());
+            cmd.executable_inputs = Deferred::Ready(Vec::new());
+        }
+    }
+    if let Some(defer) = analysis.defer_command_expressions {
+        cmd.defer_command_expressions = defer;
+        if !defer {
+            drop_schema_evolution_proposals(&mut cmd.dynamic_expressions);
+        }
+    }
+    append_dynamic_expressions(&mut cmd.dynamic_expressions, imported_dynamic);
+    if !imported_inputs.is_empty() {
+        let mut current = match &cmd.executable_inputs {
+            Deferred::Ready(existing) => existing.clone(),
+            Deferred::Pending(_) => cmd.default_executable_inputs(),
+        };
+        let mut j = 0usize;
+        while j < imported_inputs.len() {
+            current.push(imported_inputs[j]);
+            j += 1;
+        }
+        cmd.executable_inputs = Deferred::Ready(current);
+    }
+    cmd.analysis_round = cmd.analysis_round.saturating_add(1);
+    cmd.analysis_complete = !analysis.needs_reanalysis;
+    Ok(())
+}
+
+fn import_command_analyses(
+    graph: &mut PlanGraph,
+    entries: &[CommandAnalysisEntry],
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < entries.len() {
+        import_one_command_analysis(graph, &entries[i])?;
+        i += 1;
+    }
+    Ok(())
 }
 
 fn import_external_schema_bindings(

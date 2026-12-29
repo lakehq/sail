@@ -33,21 +33,7 @@ pub(crate) type InferredLakeMetadata = (
     Vec<(String, String)>,
 );
 
-pub(crate) async fn lookup_target_arrow_schema(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    table_parts: &[String],
-) -> Option<Arc<arrow_schema::Schema>> {
-    let cols = lookup_insert_target_columns(context, config, table_parts).await;
-    if cols.is_empty() {
-        None
-    } else {
-        Some(Arc::new(arrow_schema::Schema::new(
-            cols.into_iter().map(|c| c.field()).collect::<Vec<_>>(),
-        )))
-    }
-}
-
+#[derive(Clone)]
 pub(crate) struct ResolvedWriteTarget {
     pub lake_source: Arc<dyn LakeSource>,
     pub source_info: SourceInfo,

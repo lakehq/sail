@@ -4,13 +4,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
-    BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, DiscoveredFunctionEntry,
-    FunctionBindingQueue, ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedPivots,
-    ImportResolvedSources, PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem,
-    PendingSourceItem, PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry,
-    ResolvedSourceEntry, ResolvedSourcePayload, classify_function_stall,
-    collect_pending_function_discoveries, collect_pending_pivots, collect_pending_sources,
-    collect_reachable_scan_sites, count_fragment_sites, first_pending_function_origin,
+    BindScopes, BoundFunctionEntry, CheckTypes, CommandAnalysisEntry, DesugarPlan,
+    DiscoveredFunctionEntry, FunctionBindingQueue, ImportBoundFunctions, ImportCommandAnalysis,
+    ImportDiscoveredFunctions, ImportResolvedPivots, ImportResolvedSources,
+    PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem, PendingSourceItem,
+    PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry, ResolvedSourceEntry,
+    ResolvedSourcePayload, classify_function_stall, collect_pending_function_discoveries,
+    collect_pending_pivots, collect_pending_sources, collect_reachable_scan_sites,
+    count_fragment_sites, first_pending_function_origin,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph, SiteId};
@@ -39,10 +40,11 @@ use crate::schedule::markers::{
     summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
 };
 use crate::schedule::steps::{
-    PendingCommandPrepareItem, build_command_prepare_requests, build_function_discovery_requests,
+    PendingCommandAnalysisItem, PendingCommandPrepareItem, build_command_analysis_requests,
+    build_command_prepare_requests, build_function_discovery_requests,
     build_function_requests_with_queue, build_pivot_requests, build_prepared_subquery_requests,
-    build_scan_read_requests, build_source_requests, collect_pending_command_preparations,
-    pending_source_target,
+    build_scan_read_requests, build_source_requests, collect_pending_command_analyses,
+    collect_pending_command_preparations, pending_source_target,
 };
 
 /// Fixed schedule requested by the service.
@@ -146,6 +148,12 @@ struct PendingScanReadWait {
     slot: RequestSlot,
 }
 
+struct PendingCommandAnalysisWait {
+    item: PendingCommandAnalysisItem,
+    origin: Origin,
+    slot: RequestSlot,
+}
+
 struct PendingCommandPrepareWait {
     item: PendingCommandPrepareItem,
     origin: Origin,
@@ -195,6 +203,11 @@ enum EngineStage {
     },
     ResolveFunctions(Plan<ColumnsResolvedMarker>),
     CheckTypes(Plan<FunctionsResolvedMarker>),
+    CollectCommandAnalysis(Plan<AnalyzedMarker>),
+    WaitCommandAnalysis {
+        plan: Plan<AnalyzedMarker>,
+        waits: Vec<PendingCommandAnalysisWait>,
+    },
     FinishOrOptimize(Plan<AnalyzedMarker>),
     WaitPreparedSubqueryFunctions {
         plan: Plan<AnalyzedMarker>,
@@ -254,9 +267,10 @@ impl EngineStage {
             | Self::WaitFunctions { plan: p, .. }
             | Self::ResolveFunctions(p) => p.graph(),
             Self::CheckTypes(p) => p.graph(),
-            Self::FinishOrOptimize(p) | Self::WaitPreparedSubqueryFunctions { plan: p, .. } => {
-                p.graph()
-            }
+            Self::CollectCommandAnalysis(p)
+            | Self::WaitCommandAnalysis { plan: p, .. }
+            | Self::FinishOrOptimize(p)
+            | Self::WaitPreparedSubqueryFunctions { plan: p, .. } => p.graph(),
             Self::LogicalSimplify { plan: p, .. }
             | Self::LogicalPushDown { plan: p, .. }
             | Self::LogicalOptimizeProjections { plan: p, .. }
@@ -748,6 +762,94 @@ fn step_bind_columns(head: StateHead, plan: Plan<ExchangesValidMarker>) -> PlanR
     })
 }
 
+fn step_collect_command_analysis(
+    mut head: StateHead,
+    plan: Plan<AnalyzedMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_command_analyses(plan.graph());
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::FinishOrOptimize(plan)),
+        ))
+    } else {
+        let pairs = build_command_analysis_requests(plan.graph(), items)?;
+        let waits = enqueue_command_analysis_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitCommandAnalysis { plan, waits },
+        )))
+    }
+}
+
+fn enqueue_command_analysis_requests(
+    runtime: &mut PlanningRuntime,
+    pairs: Vec<(
+        PendingCommandAnalysisItem,
+        crate::runtime::CommandAnalysisRequest,
+    )>,
+) -> PlanResult<Vec<PendingCommandAnalysisWait>> {
+    let mut waits = Vec::with_capacity(pairs.len());
+    for (item, request) in pairs {
+        let origin = request.origin;
+        let slot = runtime.request(
+            RequestKind::CommandAnalysis,
+            origin,
+            RequestPayload::AnalyzeCommand(request),
+        )?;
+        waits.push(PendingCommandAnalysisWait { item, origin, slot });
+    }
+    Ok(waits)
+}
+
+fn decode_command_analysis_responses(
+    waits: Vec<PendingCommandAnalysisWait>,
+    batch: &ResponseBatch,
+) -> PlanResult<Vec<CommandAnalysisEntry>> {
+    let mut entries = Vec::with_capacity(waits.len());
+    for wait in waits {
+        let response = batch.get(wait.slot)?;
+        match &response.payload {
+            ResponsePayload::CommandAnalyzed(analysis) => {
+                entries.push(CommandAnalysisEntry {
+                    command: wait.item.command,
+                    site: wait.item.site,
+                    analysis: analysis.clone(),
+                });
+            }
+            _ => {
+                return Err(PlanError::InvalidResponse {
+                    origin: wait.origin,
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn any_command_analysis_needs_reanalysis(entries: &[CommandAnalysisEntry]) -> bool {
+    let mut i = 0usize;
+    while i < entries.len() {
+        if entries[i].analysis.needs_reanalysis {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn max_command_analysis_round(graph: &PlanGraph, entries: &[CommandAnalysisEntry]) -> u8 {
+    let mut max_round = 0u8;
+    let mut i = 0usize;
+    while i < entries.len() {
+        if let Some(cmd) = graph.command(entries[i].command)
+            && cmd.analysis_round > max_round
+        {
+            max_round = cmd.analysis_round;
+        }
+        i += 1;
+    }
+    max_round
+}
+
 fn step_collect_command_preparations(
     mut head: StateHead,
     physical: PhysicalPlan,
@@ -788,6 +890,7 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         | EngineStage::WaitDesugaredDiscoveries { .. }
         | EngineStage::WaitPivots { .. }
         | EngineStage::WaitFunctions { .. }
+        | EngineStage::WaitCommandAnalysis { .. }
         | EngineStage::WaitPreparedSubqueryFunctions { .. }
         | EngineStage::WaitScanReads { .. }
         | EngineStage::WaitCommandPreparations { .. } => Err(PlanError::InvalidResponse {
@@ -840,10 +943,11 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         EngineStage::CheckTypes(plan) => {
             let plan = summarize_analyzed(plan.apply(&CheckTypes)?);
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::FinishOrOptimize(plan)),
+                state: head.into_state(EngineStage::CollectCommandAnalysis(plan)),
                 rule: String::from("CheckTypes"),
             })
         }
+        EngineStage::CollectCommandAnalysis(plan) => step_collect_command_analysis(head, plan),
         EngineStage::FinishOrOptimize(plan) => step_finish_or_optimize(head, plan),
         EngineStage::LogicalSimplify {
             plan,
@@ -983,6 +1087,30 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportBoundFunctions"),
+            })
+        }
+        EngineStage::WaitCommandAnalysis { plan, waits } => {
+            let entries = decode_command_analysis_responses(waits, batch)?;
+            let needs_reanalysis = any_command_analysis_needs_reanalysis(entries.as_slice());
+            if needs_reanalysis {
+                let max_round = max_command_analysis_round(plan.graph(), entries.as_slice());
+                if max_round >= 4 {
+                    return Err(PlanError::CycleDetected {
+                        origin: Origin::none(),
+                    });
+                }
+                let validated = Plan::from_validated_input(plan.into_graph())?;
+                let next_plan =
+                    summarize_input_validated(validated.apply(&ImportCommandAnalysis { entries })?);
+                state.stage = EngineStage::BindScopes(next_plan);
+            } else {
+                let analyzed =
+                    plan.apply_final_command_analysis(&ImportCommandAnalysis { entries })?;
+                state.stage = EngineStage::FinishOrOptimize(analyzed);
+            }
+            Ok(StepOutcome::Advanced {
+                state,
+                rule: String::from("ImportCommandAnalysis"),
             })
         }
         EngineStage::WaitPreparedSubqueryFunctions { plan, waits } => {

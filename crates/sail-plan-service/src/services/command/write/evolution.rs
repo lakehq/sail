@@ -16,14 +16,11 @@ use sail_common_datafusion::datasource::{
 use sail_logical_plan::row_level::{
     StructFieldAlignment, align_row_level_value, evolve_row_level_field, evolved_new_field,
 };
-use sail_plan_backend::arrow::relation_schema_to_arrow;
-use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
     ColumnReference, ExpressionId, ExpressionKind, MergeActionKind, MergeClause, MergeClauseKind,
-    PlanGraph, PlanRoot, RelationId, Value,
+    PlanGraph, Value,
 };
 
-use crate::compile::analyze;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
@@ -35,46 +32,42 @@ use crate::services::command::write::assignment::{
 use crate::services::command::write::merge::clause::{
     merge_name_key, merge_names_equal, merge_update_target,
 };
-use crate::services::command::write::merge::extract_source_plan_id;
 use crate::services::command::write::merge::preparation::build_merge_read_target;
 use crate::services::command::write::target::ResolvedWriteTarget;
-use crate::services::command::write::{MergeScopeKind, analyze_scoped_merge_expr_batch};
 
-pub(crate) enum MergeEvolutionFailure {
-    SourceUnavailable,
-    Validation(PlanServiceError),
+pub(crate) struct PendingEvolutionAssignment {
+    pub key_parts: Vec<String>,
+    pub column: String,
+    pub path: Vec<String>,
+    pub target_exists: bool,
+    pub requested: Option<Vec<String>>,
+    pub value_id: ExpressionId,
+    pub is_insert: bool,
 }
 
-pub(crate) async fn compute_evolved_merge_target_schema(
+pub(crate) enum EvolutionStep {
+    Assignment(usize),
+    Star { update: bool },
+}
+
+pub(crate) struct MergeEvolutionPlan {
+    pub steps: Vec<EvolutionStep>,
+    pub pending_assignments: Vec<PendingEvolutionAssignment>,
+    pub has_insert_star: bool,
+}
+
+/// Builds the evolved target read schema and physical write fields from an already-computed
+/// `MergeEvolutionPlan` and its resolved proposal expressions (all analyzed inside the
+/// authoritative `PlanGraph`, with zero child operations or temporary graphs).
+pub(crate) fn finalize_evolved_merge_target_schema(
     op: &PlanningOperation,
-    graph: &PlanGraph,
     resolved: &ResolvedWriteTarget,
+    source_schema: &Arc<arrow_schema::Schema>,
     table_parts: &[String],
     target_alias: Option<&str>,
-    source_alias: Option<&str>,
-    source_rel: RelationId,
-    clauses: &[MergeClause],
-) -> Result<(Arc<arrow_schema::Schema>, Vec<Field>), MergeEvolutionFailure> {
-    let source_plan_id = extract_source_plan_id(graph, source_rel);
-    let mut source_graph = graph
-        .extract_relation_subgraph(source_rel)
-        .map_err(|_| MergeEvolutionFailure::SourceUnavailable)?;
-    let mut child_op = op.child();
-    source_graph.set_operation_id(child_op.eval_context.operation_id);
-    let analyzed = Box::pin(analyze(&mut child_op, source_graph))
-        .await
-        .map_err(|_| MergeEvolutionFailure::SourceUnavailable)?;
-    let g = analyzed.graph();
-    let PlanRoot::Relation(root) = g.root() else {
-        return Err(MergeEvolutionFailure::SourceUnavailable);
-    };
-    let rel_schema = g
-        .relation_schema(root)
-        .ok_or(MergeEvolutionFailure::SourceUnavailable)?;
-    let source_schema = Arc::new(
-        relation_schema_to_arrow(g.symbols(), g.data_types(), rel_schema)
-            .map_err(|e| MergeEvolutionFailure::Validation(e.into()))?,
-    );
+    plan: &MergeEvolutionPlan,
+    resolved_batch: &[Option<datafusion_expr::Expr>],
+) -> PlanServiceResult<(Arc<arrow_schema::Schema>, Vec<Field>)> {
     let source_column_aliases: Vec<(String, String)> = source_schema
         .fields()
         .iter()
@@ -93,14 +86,7 @@ pub(crate) async fn compute_evolved_merge_target_schema(
         .map(|(f, (_, alias))| Arc::new(f.as_ref().clone().with_name(alias.clone())))
         .collect();
     let aliased_source_df_schema =
-        DFSchema::try_from(arrow_schema::Schema::new(aliased_source_fields))
-            .map_err(|e| MergeEvolutionFailure::Validation(e.into()))?;
-    let original_target_names: Vec<String> = resolved
-        .schema
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
+        DFSchema::try_from(arrow_schema::Schema::new(aliased_source_fields))?;
     let source_names: Vec<String> = source_schema
         .fields()
         .iter()
@@ -113,26 +99,17 @@ pub(crate) async fn compute_evolved_merge_target_schema(
         .iter()
         .map(|f| f.as_ref().clone())
         .collect();
-    collect_merge_changes(
-        &mut child_op,
-        graph,
-        clauses,
+    apply_merge_evolution_plan(
+        plan,
+        resolved_batch,
         &mut write_fields,
         &resolved.schema,
-        &source_schema,
+        source_schema,
         &aliased_source_df_schema,
         &source_column_aliases,
-        &original_target_names,
         &source_names,
-        target_alias,
-        target_leaf,
-        &resolved.target.table_name,
-        table_parts,
-        source_alias,
-        source_plan_id,
-    )
-    .await
-    .map_err(MergeEvolutionFailure::Validation)?;
+        &op.config,
+    )?;
     for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
         let mut paths = HashSet::new();
         for field in &write_fields {
@@ -142,8 +119,7 @@ pub(crate) async fn compute_evolved_merge_target_schema(
                 &mut paths,
                 index,
                 op.config.case_sensitive,
-            )
-            .map_err(MergeEvolutionFailure::Validation)?;
+            )?;
         }
     }
     let resolved_tz = sail_common_datafusion::utils::datetime::resolve_spark_timezone(
@@ -155,10 +131,7 @@ pub(crate) async fn compute_evolved_merge_target_schema(
         &write_fields,
         op.config.case_sensitive,
         &tz_label,
-    )
-    .map_err(MergeEvolutionFailure::Validation)?;
-    // Preserve original target/source struct paths when a newly evolved column name collides
-    // with a field inside a struct column that shares the target alias or table leaf name.
+    )?;
     let target_qual = target_alias.or(target_leaf);
     let has_struct_child = |schema: &arrow_schema::Schema, parent: &str, child: &str| {
         schema
@@ -188,7 +161,7 @@ pub(crate) async fn compute_evolved_merge_target_schema(
             }
             let shadowed_by_struct = target_qual.is_some_and(|qual| {
                 has_struct_child(&resolved.schema, qual, field.name())
-                    || has_struct_child(&source_schema, qual, field.name())
+                    || has_struct_child(source_schema, qual, field.name())
             });
             if shadowed_by_struct {
                 return None;
@@ -505,26 +478,17 @@ pub(crate) fn resolve_merge_star_fields(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) async fn collect_merge_changes(
-    op: &mut PlanningOperation,
+pub(crate) fn plan_merge_evolution_steps(
     graph: &PlanGraph,
     clauses: &[MergeClause],
-    fields: &mut Vec<Field>,
     target_schema: &Arc<arrow_schema::Schema>,
     source_schema: &Arc<arrow_schema::Schema>,
-    aliased_source_df_schema: &DFSchema,
-    source_column_aliases: &[(String, String)],
     target_names: &[String],
-    source_names: &[String],
     target_alias: Option<&str>,
-    target_leaf: Option<&str>,
     target_table_name: &[String],
     parsed_target_identifier: &[String],
-    source_alias: Option<&str>,
-    source_plan_id: Option<i64>,
-) -> PlanServiceResult<()> {
-    let config_owned = op.config.clone();
-    let config = &config_owned;
+    config: &ServicePlanConfig,
+) -> PlanServiceResult<MergeEvolutionPlan> {
     let mut ordered: Vec<&MergeClause> = clauses.iter().collect();
     ordered.sort_by_key(|clause| match clause.kind {
         MergeClauseKind::Matched => 0u8,
@@ -540,20 +504,6 @@ pub(crate) async fn collect_merge_changes(
             )
         )
     });
-    struct PendingEvolutionAssignment {
-        key_parts: Vec<String>,
-        column: String,
-        path: Vec<String>,
-        target_exists: bool,
-        requested: Option<Vec<String>>,
-        value_id: ExpressionId,
-        is_insert: bool,
-    }
-
-    enum EvolutionStep {
-        Assignment(usize),
-        Star { update: bool },
-    }
 
     let mut steps: Vec<EvolutionStep> = Vec::new();
     let mut pending_assignments: Vec<PendingEvolutionAssignment> = Vec::new();
@@ -658,49 +608,31 @@ pub(crate) async fn collect_merge_changes(
         }
     }
 
-    let resolved_batch: Vec<Option<datafusion_expr::Expr>> = if pending_assignments.is_empty() {
-        Vec::new()
-    } else {
-        let roots: Vec<ExpressionId> = pending_assignments.iter().map(|p| p.value_id).collect();
-        let scopes: Vec<MergeScopeKind> = pending_assignments
-            .iter()
-            .map(|p| {
-                if p.is_insert {
-                    MergeScopeKind::Source
-                } else {
-                    MergeScopeKind::TargetAndSource
-                }
-            })
-            .collect();
-        let batch_fragment = graph
-            .extract_expression_fragment(&roots, None, Vec::new())
-            .map_err(PlanBackendError::from)?;
+    Ok(MergeEvolutionPlan {
+        steps,
+        pending_assignments,
+        has_insert_star,
+    })
+}
 
-        let required_flags: Vec<bool> = pending_assignments
-            .iter()
-            .map(|p| !p.target_exists)
-            .collect();
-        analyze_scoped_merge_expr_batch(
-            op,
-            &batch_fragment,
-            &scopes,
-            Some(&required_flags),
-            target_schema,
-            source_schema,
-            source_column_aliases,
-            target_alias.or(target_leaf),
-            source_alias,
-            source_plan_id,
-        )
-        .await?
-    };
-
-    for step in steps {
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn apply_merge_evolution_plan(
+    plan: &MergeEvolutionPlan,
+    resolved_batch: &[Option<datafusion_expr::Expr>],
+    fields: &mut Vec<Field>,
+    target_schema: &Arc<arrow_schema::Schema>,
+    source_schema: &Arc<arrow_schema::Schema>,
+    aliased_source_df_schema: &DFSchema,
+    source_column_aliases: &[(String, String)],
+    source_names: &[String],
+    config: &ServicePlanConfig,
+) -> PlanServiceResult<()> {
+    for step in &plan.steps {
         match step {
             EvolutionStep::Star { update } => {
                 let star_kind = MergeAssignmentKind::Star {
-                    update,
-                    insert: has_insert_star,
+                    update: *update,
+                    insert: plan.has_insert_star,
                 };
                 resolve_merge_star_fields(
                     fields,
@@ -712,10 +644,10 @@ pub(crate) async fn collect_merge_changes(
                 )?;
             }
             EvolutionStep::Assignment(idx) => {
-                let Some(resolved_value) = resolved_batch.get(idx).and_then(Option::as_ref) else {
+                let Some(resolved_value) = resolved_batch.get(*idx).and_then(Option::as_ref) else {
                     continue;
                 };
-                let item = &pending_assignments[idx];
+                let item = &plan.pending_assignments[*idx];
                 evolve_merge_assignment(
                     fields,
                     &item.column,

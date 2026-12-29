@@ -31,28 +31,313 @@ use sail_common_datafusion::lakeprocedure::{
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
-use sail_plan_backend::datafusion::build_execution_plan;
+use sail_plan_analyzer::analysis::{
+    ExternalCommandAnalysis, ExternalDynamicExpression, ExternalSchemaBinding,
+};
+use sail_plan_backend::arrow::{relation_schema_to_arrow, require_symbol, schema_from_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
+use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    Deferred, Origin, PlanGraph, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
+    CommandId, Deferred, DynamicExpressionRole, ExpressionScope, ExpressionUseContext, Origin,
+    PlanGraph, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
 };
 use uuid::Uuid;
 
-use crate::compile::compile;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{PlanningOperation, parse_multipart_identifier};
 use crate::services::command::catalog::table::create::resolve_default_table_location;
 use crate::services::command::procedure::argument::{
     BoundProcedureArg, bind_procedure_arguments, evaluate_literal_string_argument,
-    evaluate_procedure_argument, expr_arrow_data_type, parse_and_resolve_procedure_predicate,
+    evaluate_procedure_argument, expr_arrow_data_type,
 };
 use crate::services::command::procedure::{ResolvedLakeProcedure, is_procedure_path};
+
+pub(super) async fn analyze_lake_procedure(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    round: u8,
+    resolved: ResolvedLakeProcedure,
+    arguments: Vec<BoundProcedureArg>,
+    named_arguments: Vec<(String, BoundProcedureArg)>,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if round > 0 {
+        // Validate determinism on already-analyzed dynamic predicate expressions.
+        if let Some(cmd) = graph.command(command_id) {
+            for dyn_expr in &cmd.dynamic_expressions {
+                if matches!(dyn_expr.role, DynamicExpressionRole::OptionPredicate)
+                    && crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression)
+                {
+                    return Err(PlanServiceError::InvalidInput(
+                        "Procedure predicates must be deterministic".to_string(),
+                    ));
+                }
+            }
+        }
+        return Ok(ExternalCommandAnalysis::done());
+    }
+
+    let needs_relation_or_predicate = resolved.procedure.parameters.iter().any(|p| {
+        matches!(
+            p.data_type,
+            LakeProcedureDataType::RelationName | LakeProcedureDataType::SqlPredicate
+        )
+    });
+    if !needs_relation_or_predicate {
+        return Ok(ExternalCommandAnalysis::done());
+    }
+
+    let ResolvedLakeProcedure {
+        catalog: procedure_catalog,
+        namespace: _,
+        lake_source: lake_source_name,
+        provider,
+        procedure,
+    } = resolved;
+    let context = op.context.clone();
+    let config = op.config.clone();
+    let manager = context.extension::<CatalogManager>()?;
+    let registry = context.extension::<DataSourceRegistry>()?;
+    procedure.validate()?;
+
+    let bound = bind_procedure_arguments(&procedure, arguments, named_arguments)?;
+    let mut values = Vec::with_capacity(bound.len());
+    for (parameter, argument) in procedure.parameters.iter().zip(bound) {
+        values.push(match argument {
+            Some(BoundProcedureArg::LiteralString(text)) => {
+                evaluate_literal_string_argument(text, parameter.data_type)?
+            }
+            Some(BoundProcedureArg::Expr(expr_id)) => {
+                let source = expr_arrow_data_type(graph, expr_id)?;
+                evaluate_procedure_argument(op, graph, expr_id, &source, parameter.data_type)?
+            }
+            None => LakeProcedureValue::Null,
+        });
+    }
+    let invocation = LakeProcedureInvocation {
+        arguments: values,
+        procedure,
+    };
+
+    let mut out = ExternalCommandAnalysis::done();
+    let mut saw_input_rel = false;
+    let mut schema_bindings: Vec<ExternalSchemaBinding> = Vec::new();
+    let mut cached_table_info: Option<SourceInfo> = None;
+
+    for parameter in &invocation.procedure.parameters {
+        if parameter.data_type == LakeProcedureDataType::RelationName {
+            if let Some(LakeProcedureValue::Utf8(name)) = invocation.argument(&parameter.name) {
+                if saw_input_rel {
+                    return Err(PlanServiceError::InvalidInput(
+                        "A procedure can have only one relational input".to_string(),
+                    ));
+                }
+                saw_input_rel = true;
+                let parts = parse_multipart_identifier(name)?;
+                let mut scan_graph =
+                    PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+                let site = scan_graph
+                    .allocate_site_id()
+                    .map_err(PlanBackendError::from)?;
+                let name_syms = parts
+                    .iter()
+                    .map(|p| scan_graph.intern_symbol(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(PlanBackendError::from)?;
+                let rel_id = scan_graph
+                    .add_relation_detached(Relation::new(
+                        RelationKind::Scan(Scan {
+                            site,
+                            source: Deferred::Pending(SourceSyntax::NamedTable {
+                                name: name_syms,
+                                options: Vec::new(),
+                            }),
+                            snapshot: Deferred::Pending(SnapshotSelector::Latest),
+                            read: Deferred::pending(),
+                        }),
+                        Origin::none(),
+                    ))
+                    .map_err(PlanBackendError::from)?;
+                scan_graph
+                    .set_relation_root(rel_id)
+                    .map_err(PlanBackendError::from)?;
+                out.extra_executable_inputs.push(scan_graph);
+                out.needs_reanalysis = true;
+            }
+            continue;
+        }
+        if parameter.data_type != LakeProcedureDataType::SqlPredicate {
+            continue;
+        }
+        let Some(LakeProcedureValue::Utf8(sql)) = invocation.argument(&parameter.name) else {
+            continue;
+        };
+        if cached_table_info.is_none()
+            && let LakeProcedureTarget::Table {
+                parameter: target_param,
+            }
+            | LakeProcedureTarget::TableOrPath {
+                parameter: target_param,
+            } = &invocation.procedure.target
+            && let Some(LakeProcedureValue::Utf8(raw_target)) = invocation.argument(target_param)
+        {
+            let allow_path = matches!(
+                invocation.procedure.target,
+                LakeProcedureTarget::TableOrPath { .. }
+            );
+            let table_parts = parse_multipart_identifier(raw_target).ok();
+            let path_target = if allow_path && is_procedure_path(raw_target) {
+                Some(raw_target.clone())
+            } else if allow_path
+                && let Some(parts) = table_parts.as_deref()
+                && let Ok(Some(delta_path)) = manager.delta_table_path(parts).await
+            {
+                Some(delta_path.to_string())
+            } else {
+                None
+            };
+            if let Some(path) = path_target {
+                let mut info = SourceInfo {
+                    paths: vec![path],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: Vec::new(),
+                    bucket_by: None,
+                    sort_order: Vec::new(),
+                    options: Vec::new(),
+                    read_case_sensitive: config.case_sensitive,
+                    snapshot_pins: None,
+                };
+                if !config.lakehouse_options.is_empty() {
+                    info.options.push(OptionLayer::OptionList {
+                        items: config.lakehouse_options.clone(),
+                    });
+                }
+                cached_table_info = Some(info);
+            } else if let Some(parts) = table_parts {
+                let resolved_opt = match manager
+                    .resolve_table_reference_with_default_catalog(&procedure_catalog, &parts)
+                {
+                    Ok(rt) => match manager.get_table_by_reference(&rt).await {
+                        Ok(st) => Some((rt, st, None)),
+                        Err(_) => {
+                            if let [base @ .., suffix] = parts.as_slice()
+                                && !base.is_empty()
+                                && let Some(LakeRelationWrite::Options(items)) = provider
+                                    .table_relation_write(&invocation.procedure.name, suffix)
+                                && let Ok(base_rt) = manager
+                                    .resolve_table_reference_with_default_catalog(
+                                        &procedure_catalog,
+                                        base,
+                                    )
+                                && let Ok(st) = manager.get_table_by_reference(&base_rt).await
+                            {
+                                Some((base_rt, st, Some(items)))
+                            } else {
+                                None
+                            }
+                        }
+                    },
+                    Err(_) => None,
+                };
+                if let Some((resolved_table, status, relation_opts)) = resolved_opt
+                    && let TableKind::Table {
+                        location: Some(loc),
+                        format,
+                        properties,
+                        ..
+                    } = status.kind
+                {
+                    let mut canonical_table = vec![resolved_table.catalog().to_string()];
+                    canonical_table.extend(status.database.iter().cloned());
+                    canonical_table.push(status.name.clone());
+                    let planning = resolve_procedure_table_planning(
+                        &context,
+                        manager.as_ref(),
+                        &canonical_table,
+                        &format,
+                        invocation.procedure.access,
+                    )
+                    .await
+                    .ok();
+                    let mut info = SourceInfo {
+                        paths: vec![loc],
+                        lakehouse_table: planning.map(|p| p.access),
+                        schema: None,
+                        constraints: Default::default(),
+                        partition_by: Vec::new(),
+                        bucket_by: None,
+                        sort_order: Vec::new(),
+                        options: vec![OptionLayer::TablePropertyList { items: properties }],
+                        read_case_sensitive: config.case_sensitive,
+                        snapshot_pins: None,
+                    };
+                    if !config.lakehouse_options.is_empty() {
+                        info.options.push(OptionLayer::OptionList {
+                            items: config.lakehouse_options.clone(),
+                        });
+                    }
+                    if let Some(items) = relation_opts {
+                        info.options.push(OptionLayer::OptionList { items });
+                    }
+                    cached_table_info = Some(info);
+                }
+            }
+        }
+        let Some(info) = cached_table_info.as_ref() else {
+            continue;
+        };
+        let metadata = registry
+            .get_lake_source(&lake_source_name)?
+            .infer_metadata(&context.state(), info.clone())
+            .await?;
+        let binding_idx = schema_bindings.len() as u32;
+        let portable_schema = schema_from_arrow(
+            &mut out.symbols,
+            &mut out.data_types,
+            metadata.schema.as_ref(),
+        )?;
+        schema_bindings.push(ExternalSchemaBinding {
+            schema: portable_schema,
+            qualifier: None,
+            plan_id: None,
+        });
+        let frontend = op.require_sql_frontend_arc()?;
+        let fragment =
+            frontend.translate_sql_expr(sql, op.plan_context(), &mut op.catalog_state)?;
+        validate_procedure_predicate_columns(
+            &fragment,
+            metadata.schema.as_ref(),
+            config.case_sensitive,
+        )?;
+        let label_sym = out
+            .symbols
+            .intern(&parameter.name)
+            .map_err(PlanBackendError::from)?;
+        out.dynamic_expressions.push(ExternalDynamicExpression {
+            fragment,
+            root_index: 0,
+            role: DynamicExpressionRole::OptionPredicate,
+            label: Some(label_sym),
+            scope: ExpressionScope::schema(binding_idx, None),
+            context: ExpressionUseContext::predicate(),
+        });
+        out.needs_reanalysis = true;
+    }
+
+    if !schema_bindings.is_empty() {
+        out.schema_bindings = Some(schema_bindings);
+    }
+    Ok(out)
+}
 
 pub(super) async fn plan_lake_procedure(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    command_id: CommandId,
     resolved: ResolvedLakeProcedure,
     arguments: Vec<BoundProcedureArg>,
     named_arguments: Vec<(String, BoundProcedureArg)>,
@@ -80,7 +365,11 @@ pub(super) async fn plan_lake_procedure(
             }
             Some(BoundProcedureArg::Expr(expr_id)) => {
                 let source = expr_arrow_data_type(graph, expr_id)?;
-                if lake_source_name == "delta"
+                let lake_caps = crate::services::command::write::lake_write_capabilities(
+                    &context,
+                    &lake_source_name,
+                );
+                if lake_caps.in_place_table_replace
                     && procedure.name == "restore"
                     && parameter.data_type == LakeProcedureDataType::TimestampMicros
                     && !matches!(
@@ -108,7 +397,9 @@ pub(super) async fn plan_lake_procedure(
         arguments: values,
         procedure,
     };
-    let location_reservation = if lake_source_name == "iceberg"
+    let proc_caps =
+        crate::services::command::write::lake_write_capabilities(&context, &lake_source_name);
+    let location_reservation = if proc_caps.staged_table_replace
         && matches!(
             invocation.procedure.name.as_str(),
             "migrate" | "snapshot" | "register_table"
@@ -313,10 +604,12 @@ pub(super) async fn plan_lake_procedure(
         invocation,
     };
 
+    let mut input_relation_name: Option<String> = None;
+    let command_node = graph.command(command_id);
     if let LakeProcedurePlanningTarget::Table {
         info,
         predicates,
-        input,
+        input: _,
     } = &mut planning_target
     {
         if !config.lakehouse_options.is_empty() {
@@ -332,63 +625,19 @@ pub(super) async fn plan_lake_procedure(
                 if let Some(LakeProcedureValue::Utf8(name)) =
                     call.invocation.argument(&parameter.name)
                 {
-                    if input.is_some() {
+                    if input_relation_name.is_some() {
                         return Err(PlanServiceError::InvalidInput(
                             "A procedure can have only one relational input".to_string(),
                         ));
                     }
-                    let parts = parse_multipart_identifier(name)?;
-                    let child_op = op.child();
-                    let mut scan_graph =
-                        PlanGraph::from_empty(child_op.plan_context(), false, Origin::none());
-                    let site = scan_graph
-                        .allocate_site_id()
-                        .map_err(PlanBackendError::from)?;
-                    let name_syms = parts
-                        .iter()
-                        .map(|p| scan_graph.intern_symbol(p))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(PlanBackendError::from)?;
-                    let rel_id = scan_graph
-                        .add_relation_detached(Relation::new(
-                            RelationKind::Scan(Scan {
-                                site,
-                                source: Deferred::Pending(SourceSyntax::NamedTable {
-                                    name: name_syms,
-                                    options: Vec::new(),
-                                }),
-                                snapshot: Deferred::Pending(SnapshotSelector::Latest),
-                                read: Deferred::pending(),
-                            }),
-                            Origin::none(),
-                        ))
-                        .map_err(PlanBackendError::from)?;
-                    scan_graph
-                        .set_relation_root(rel_id)
-                        .map_err(PlanBackendError::from)?;
-
-                    let compiled = Box::pin(compile(child_op, scan_graph)).await?;
-                    let state = context.state();
-                    let physical = build_execution_plan(
-                        &compiled.plan,
-                        compiled.lease(),
-                        compiled.kernels(),
-                        &state,
-                    )
-                    .await?;
-                    let physical = crate::execute::optimize_physical_plan(physical, &state)?;
-                    let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
-                    let logical =
-                        LogicalPlanBuilder::scan(name.clone(), provider_as_source(provider), None)?
-                            .build()?;
-                    *input = Some(Box::new(logical));
+                    input_relation_name = Some(name.clone());
                 }
                 continue;
             }
             if parameter.data_type != LakeProcedureDataType::SqlPredicate {
                 continue;
             }
-            let Some(LakeProcedureValue::Utf8(sql)) = call.invocation.argument(&parameter.name)
+            let Some(LakeProcedureValue::Utf8(_sql)) = call.invocation.argument(&parameter.name)
             else {
                 continue;
             };
@@ -396,7 +645,60 @@ pub(super) async fn plan_lake_procedure(
                 .get_lake_source(&call.lake_source)?
                 .infer_metadata(&context.state(), *info.clone())
                 .await?;
-            let expr = parse_and_resolve_procedure_predicate(op, sql, &metadata.schema).await?;
+            let dyn_expr = command_node
+                .and_then(|cmd| {
+                    cmd.dynamic_expressions.iter().find(|d| {
+                        matches!(d.role, DynamicExpressionRole::OptionPredicate)
+                            && d.label.is_some_and(|sym| {
+                                require_symbol(graph.symbols(), sym)
+                                    .is_ok_and(|l| l == parameter.name)
+                            })
+                    })
+                })
+                .ok_or_else(|| {
+                    PlanServiceError::InvalidInput(format!(
+                        "missing analyzed procedure predicate for parameter '{}'",
+                        parameter.name
+                    ))
+                })?;
+            let binding_idx = match dyn_expr.scope.inputs.first() {
+                Some(sail_plan_core::graph::ScopeInput::Schema { index, .. }) => *index,
+                _ => 0,
+            };
+            let rel_schema = &graph
+                .command_schema_binding(command_id, binding_idx)
+                .ok_or_else(|| {
+                    PlanServiceError::InvalidInput(
+                        "missing schema binding for procedure predicate".to_string(),
+                    )
+                })?
+                .schema;
+            let arrow_schema = Arc::new(relation_schema_to_arrow(
+                graph.symbols(),
+                graph.data_types(),
+                rel_schema,
+            )?);
+            let expr = build_datafusion_expression_for_schema(
+                graph,
+                dyn_expr.expression,
+                &arrow_schema,
+                Some(rel_schema),
+                op.kernels.as_ref(),
+                &op.registry,
+            )?
+            .ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "failed to build procedure predicate expression for '{}'",
+                    parameter.name
+                ))
+            })?;
+            if crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression)
+                || expr.is_volatile()
+            {
+                return Err(PlanServiceError::InvalidInput(
+                    "Procedure predicates must be deterministic".to_string(),
+                ));
+            }
             predicates.push(LakeProcedurePredicate {
                 name: parameter.name.clone(),
                 expr,
@@ -410,6 +712,7 @@ pub(super) async fn plan_lake_procedure(
         planning_target,
         call,
         reservation: location_reservation,
+        input_relation_name,
     }))
 }
 
@@ -470,18 +773,32 @@ struct LakeProcedureBuilder {
     planning_target: LakeProcedurePlanningTarget,
     call: LakeProcedureCall,
     reservation: Option<ManagedLocationReservation>,
+    input_relation_name: Option<String>,
 }
 
 #[async_trait]
 impl PinnedPlanBuilder for LakeProcedureBuilder {
     async fn build(
         &self,
-        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        mut inputs: Vec<Arc<dyn ExecutionPlan>>,
         state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let mut planning_target = self.planning_target.clone();
+        if let Some(name) = &self.input_relation_name
+            && !inputs.is_empty()
+            && let LakeProcedurePlanningTarget::Table { input, .. } = &mut planning_target
+        {
+            let physical = crate::execute::optimize_physical_plan(inputs.remove(0), state)
+                .map_err(|e| PlanBackendError::Analysis(e.to_string()))?;
+            let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
+            let logical =
+                LogicalPlanBuilder::scan(name.clone(), provider_as_source(provider), None)?
+                    .build()?;
+            *input = Some(Box::new(logical));
+        }
         let plan = self
             .provider
-            .plan_physical_procedure(state, self.planning_target.clone(), &self.call)
+            .plan_physical_procedure(state, planning_target, &self.call)
             .await?;
         let mut implementation = plan.implementation;
         if plan.root_placement == LakeProcedureRootPlacement::Coordinator
@@ -648,4 +965,73 @@ fn procedure_path_source(path: String) -> SourceInfo {
         read_case_sensitive: true,
         snapshot_pins: None,
     }
+}
+
+fn validate_procedure_predicate_columns(
+    fragment: &sail_plan_core::graph::ExpressionFragment,
+    schema: &arrow_schema::Schema,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    use sail_plan_core::graph::{ColumnReference, ExpressionKind};
+
+    let names_match = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            left.eq_ignore_ascii_case(right)
+        }
+    };
+    let preview = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
+    let Some(&root) = fragment.roots.first() else {
+        return Ok(());
+    };
+    let mut stack = vec![(root, Vec::<String>::new())];
+    while let Some((expr_id, lambda_vars)) = stack.pop() {
+        let Some(expr) = preview.expression(expr_id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                let Some(raw) = preview.symbols().get(u.name) else {
+                    continue;
+                };
+                if u.qualifier.is_empty() {
+                    let in_lambda = lambda_vars.iter().any(|p| names_match(p, raw));
+                    let in_schema = schema.fields().iter().any(|f| names_match(f.name(), raw));
+                    if !in_lambda && !in_schema {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[UNRESOLVED_COLUMN] cannot resolve column `{raw}` in procedure predicate"
+                        )));
+                    }
+                } else if let Some(first) = preview.symbols().get(u.qualifier[0]) {
+                    let in_lambda = lambda_vars.iter().any(|p| names_match(p, first));
+                    let in_schema = schema.fields().iter().any(|f| names_match(f.name(), first));
+                    if !in_lambda && !in_schema {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[UNRESOLVED_COLUMN] cannot resolve column `{first}.{raw}` in procedure predicate"
+                        )));
+                    }
+                }
+            }
+            ExpressionKind::Lambda(lambda) => {
+                let mut next_vars = lambda_vars;
+                for param in &lambda.parameters {
+                    if let Some(&last_sym) = param.name.last()
+                        && let Some(name) = preview.symbols().get(last_sym)
+                    {
+                        next_vars.push(name.to_string());
+                    }
+                }
+                stack.push((lambda.body, next_vars));
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr.push_children(&mut children);
+                for child in children {
+                    stack.push((child, lambda_vars.clone()));
+                }
+            }
+        }
+    }
+    Ok(())
 }

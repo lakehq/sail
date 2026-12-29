@@ -33,50 +33,26 @@ use sail_plan_core::graph::{
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::ServicePlanConfig;
+use crate::diagnostics::{DiagnosticContext, OriginMap};
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
-use crate::services::command::write::analyze_row_level_expr_fragment;
 use crate::services::command::write::constraint::{
-    build_raise_error_fragment, delta_check_constraints_from_properties,
-    delta_constraint_names_equal, validate_check_graph_expr, validate_resolved_delta_check_df_expr,
+    build_raise_error_expr, delta_check_constraints_from_properties, delta_constraint_names_equal,
+    validate_check_graph_expr, validate_resolved_delta_check_df_expr,
 };
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
 use crate::services::command::{
-    CommandErrorContext, cmd_options, column_path_parts, make_schema_desc,
-    make_schema_desc_with_contract, name_parts, noop_prepare_response, sym_opt, sym_str, sym_vec,
+    cmd_options, column_path_parts, make_schema_desc, make_schema_desc_with_contract, name_parts,
+    noop_prepare_response, sym_opt, sym_str, sym_vec,
 };
-
-pub(crate) fn extract_error_context(
-    graph: &PlanGraph,
-    alter: &AlterTable,
-) -> Option<CommandErrorContext> {
-    let AlterTableOp::AddCheckConstraint { name, .. } = &alter.operation else {
-        return None;
-    };
-    let constraint_name = graph.symbols().get(*name)?.to_string();
-    Some(CommandErrorContext::AddCheckConstraint { constraint_name })
-}
-
-pub(crate) fn enrich_check_constraint_error(
-    constraint_name: &str,
-    err: PlanServiceError,
-) -> PlanServiceError {
-    let msg = err.to_string();
-    if msg.contains("[DELTA_") {
-        err
-    } else {
-        PlanServiceError::InvalidInput(format!(
-            "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{constraint_name}`: {msg}"
-        ))
-    }
-}
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    origins: &mut OriginMap,
     site: u32,
     scope_id: u32,
     cmd: &AlterTable,
@@ -105,6 +81,13 @@ pub(crate) async fn resolve(
             source,
         } => {
             let name_str = sym_str(graph, *name)?;
+            origins.attach_expression_tree_context(
+                graph,
+                *expression,
+                DiagnosticContext::CheckConstraint {
+                    name: name_str.clone(),
+                },
+            );
             let source_str = sym_opt(graph, *source)?;
             let target_schema = validate_delta_add_check_constraint(
                 context,
@@ -238,7 +221,8 @@ async fn validate_delta_add_check_constraint(
             "ALTER TABLE ADD CONSTRAINT is only supported for tables".to_string(),
         ));
     };
-    if !format.eq_ignore_ascii_case("delta") {
+    let caps = crate::services::command::write::lake_write_capabilities(context, format);
+    if !caps.check_constraints {
         return Err(PlanServiceError::Unsupported(
             "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables".to_string(),
         ));
@@ -402,10 +386,7 @@ async fn build_delta_add_check_constraint(
     let raise_msg = format!(
         "[DELTA_NEW_CHECK_CONSTRAINT_VIOLATION] CHECK constraint `{name}` (expression: {expression_source}) would be violated by existing data."
     );
-    let raise_frag = build_raise_error_fragment(op.plan_context(), &raise_msg)?;
-    let empty_schema = Arc::new(arrow_schema::Schema::empty());
-    let (validation_error_expr, _) =
-        analyze_row_level_expr_fragment(op, &raise_frag, None, &empty_schema, None, None).await?;
+    let validation_error_expr = build_raise_error_expr(&raise_msg);
     let catalog_command = HostCatalogCommand::AlterTable {
         table: table_parts.to_vec(),
         if_exists,

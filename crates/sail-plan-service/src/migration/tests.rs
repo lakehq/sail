@@ -1323,8 +1323,8 @@ async fn test_optimizer_system_binding_shadowing_and_trust_boundary()
 }
 
 #[tokio::test]
-async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_write_command_placement_and_dynamic_expression_scoping()
+-> Result<(), Box<dyn std::error::Error>> {
     use sail_plan_core::graph::{
         BinaryOperator, ColumnReference, Command, CommandKind, DataType as CoreDataType, Deferred,
         DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Expression,
@@ -2565,8 +2565,8 @@ async fn semantic_coercions_child_volatility_constant_errors_and_bound_optimizer
 }
 
 #[tokio::test]
-async fn native_dml_commands_plan_and_execute_in_one_operation()
--> Result<(), Box<dyn std::error::Error>> {
+async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dyn std::error::Error>>
+{
     use std::sync::Mutex;
 
     use datafusion::physical_plan::empty::EmptyExec;

@@ -50,6 +50,7 @@ pub(crate) struct ReplaceMatchingContext<'a> {
     pub session_ctx: &'a SessionContext,
     pub state: &'a SessionState,
     pub config: &'a ServicePlanConfig,
+    pub format: &'a str,
     pub target_columns: &'a [TableColumnStatus],
     pub table_properties: &'a [(String, String)],
     pub partition_by: &'a [CatalogPartitionField],
@@ -114,15 +115,15 @@ fn delta_type_widening_enabled(properties: &[(String, String)]) -> bool {
 
 fn delta_write_widening(
     session_ctx: &SessionContext,
+    format: &str,
     properties: &[(String, String)],
     merge_schema: bool,
 ) -> Result<Option<Arc<dyn LakeSource>>> {
     if merge_schema && delta_type_widening_enabled(properties) {
-        Ok(Some(
-            session_ctx
-                .extension::<DataSourceRegistry>()?
-                .get_lake_source("delta")?,
-        ))
+        Ok(session_ctx
+            .extension::<DataSourceRegistry>()?
+            .get_lake_source(format)
+            .ok())
     } else {
         Ok(None)
     }
@@ -294,8 +295,12 @@ fn validate_replace_matching(
                     .to_string(),
             ));
         }
-        let widening =
-            delta_write_widening(ctx.session_ctx, ctx.table_properties, ctx.merge_schema)?;
+        let widening = delta_write_widening(
+            ctx.session_ctx,
+            ctx.format,
+            ctx.table_properties,
+            ctx.merge_schema,
+        )?;
         for field in input_schema.fields() {
             if has_untyped_collection_element(field.data_type(), false) {
                 return Err(DataFusionError::Plan(format!(
@@ -332,6 +337,7 @@ fn align_replace_matching_columns(
     let input_schema = input.schema();
     let widening = delta_write_widening(
         ctx.session_ctx,
+        ctx.format,
         ctx.table_properties,
         ctx.merge_schema && !ctx.by_name,
     )?;
@@ -485,7 +491,7 @@ fn extend_replace_matching_schema(
     input_schema: &Schema,
 ) -> Result<Vec<TableColumnStatus>> {
     let mut extended = ctx.target_columns.to_vec();
-    let widening = delta_write_widening(ctx.session_ctx, ctx.table_properties, true)?;
+    let widening = delta_write_widening(ctx.session_ctx, ctx.format, ctx.table_properties, true)?;
     for (index, field) in input_schema.fields().iter().enumerate() {
         let column = if ctx.by_name {
             extended

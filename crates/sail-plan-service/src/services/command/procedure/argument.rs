@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use datafusion_common::ScalarValue;
 use sail_common_datafusion::lakeprocedure::{
     LakeProcedure, LakeProcedureDataType, LakeProcedureValue,
@@ -14,7 +14,6 @@ use sail_plan_core::graph::{Deferred, ExpressionId, PlanGraph};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::write::analyze_row_level_expr_fragment;
 
 #[derive(Clone)]
 pub(super) enum BoundProcedureArg {
@@ -162,28 +161,6 @@ pub(super) fn evaluate_procedure_argument(
         }
     };
     scalar_to_procedure_value(value)
-}
-
-pub(super) async fn parse_and_resolve_procedure_predicate(
-    op: &mut PlanningOperation,
-    sql: &str,
-    schema: &Arc<Schema>,
-) -> PlanServiceResult<datafusion_expr::Expr> {
-    let mut child_catalog = op.catalog_state.clone();
-    let fragment = op.require_sql_frontend()?.translate_sql_expr(
-        sql,
-        op.plan_context(),
-        &mut child_catalog,
-    )?;
-    let (df_expr, is_volatile) =
-        analyze_row_level_expr_fragment(op, &fragment, Some(child_catalog), schema, None, None)
-            .await?;
-    if is_volatile || df_expr.is_volatile() {
-        return Err(PlanServiceError::InvalidInput(
-            "Procedure predicates must be deterministic".to_string(),
-        ));
-    }
-    Ok(df_expr)
 }
 
 pub(super) fn bind_procedure_arguments<T>(

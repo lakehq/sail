@@ -263,6 +263,13 @@ pub struct Command {
     pub dynamic_expressions: Vec<DynamicExpression>,
     /// Marks a conditional command whose mutation and inactive expressions have been skipped.
     pub skipped: bool,
+    /// When true, static command-owned expressions wait for an earlier analysis round (for
+    /// example schema evolution) while input relations and dynamic expressions analyze first.
+    pub defer_command_expressions: bool,
+    /// Number of completed post-input command-analysis rounds on this command.
+    pub analysis_round: u8,
+    /// Marks whether scheduled post-input command analysis has completed for this command.
+    pub analysis_complete: bool,
     pub requires_driver_handle: bool,
     pub origin: Origin,
 }
@@ -280,8 +287,85 @@ impl Command {
             schema_bindings: Vec::new(),
             dynamic_expressions: Vec::new(),
             skipped: false,
+            defer_command_expressions: false,
+            analysis_round: 0,
+            analysis_complete: false,
             requires_driver_handle: false,
             origin,
+        }
+    }
+
+    /// Returns whether this command requires scheduled post-input semantic analysis before
+    /// optimization and physical planning.
+    pub fn needs_command_analysis(&self) -> bool {
+        if self.skipped || self.analysis_complete || self.site.is_none() {
+            return false;
+        }
+        match &self.kind {
+            CommandKind::Write(write) => match write {
+                WriteCommand::Insert(_)
+                | WriteCommand::Delete(_)
+                | WriteCommand::Update(_)
+                | WriteCommand::Merge(_) => true,
+                WriteCommand::Truncate(_) | WriteCommand::Load(_) => false,
+            },
+            CommandKind::Catalog(cat) => match cat {
+                CatalogCommand::CreateTable(cmd) => {
+                    matches!(cmd.contents, TableContents::Query(_))
+                        || !cmd.definition.columns.is_empty()
+                }
+                CatalogCommand::ShowPartitions(_) => true,
+                CatalogCommand::ListCatalogs(_)
+                | CatalogCommand::CreateCatalog(_)
+                | CatalogCommand::DescribeCatalog(_)
+                | CatalogCommand::CommentOnCatalog(_)
+                | CatalogCommand::ListDatabases(_)
+                | CatalogCommand::GetDatabase(_)
+                | CatalogCommand::DatabaseExists(_)
+                | CatalogCommand::DescribeDatabase(_)
+                | CatalogCommand::CreateDatabase(_)
+                | CatalogCommand::DropDatabase(_)
+                | CatalogCommand::CommentOnDatabase(_)
+                | CatalogCommand::ShowTables(_)
+                | CatalogCommand::ShowTableExtended(_)
+                | CatalogCommand::ListTables(_)
+                | CatalogCommand::GetTable(_)
+                | CatalogCommand::TableExists(_)
+                | CatalogCommand::ListColumns(_)
+                | CatalogCommand::ShowTableProperties(_)
+                | CatalogCommand::ShowCreateTable(_)
+                | CatalogCommand::DescribeTable(_)
+                | CatalogCommand::DescribeQuery(_)
+                | CatalogCommand::CloneTable(_)
+                | CatalogCommand::ConvertTable(_)
+                | CatalogCommand::DropTable(_)
+                | CatalogCommand::AlterTable(_)
+                | CatalogCommand::CommentOnTable(_)
+                | CatalogCommand::CommentOnColumn(_)
+                | CatalogCommand::ListViews(_)
+                | CatalogCommand::CreateView(_)
+                | CatalogCommand::DropView(_)
+                | CatalogCommand::AlterView(_)
+                | CatalogCommand::CreateTemporaryView(_)
+                | CatalogCommand::DropTemporaryView(_)
+                | CatalogCommand::ShowFunctions(_)
+                | CatalogCommand::ListFunctions(_)
+                | CatalogCommand::GetFunction(_)
+                | CatalogCommand::FunctionExists(_)
+                | CatalogCommand::DescribeFunction(_)
+                | CatalogCommand::RegisterFunction(_)
+                | CatalogCommand::RegisterTableFunction(_)
+                | CatalogCommand::RefreshFunction(_)
+                | CatalogCommand::DropFunction(_) => false,
+            },
+            CommandKind::Procedure(_) => true,
+            CommandKind::Maintenance(_)
+            | CommandKind::Cache(_)
+            | CommandKind::Session(_)
+            | CommandKind::Streaming(_)
+            | CommandKind::Display(_)
+            | CommandKind::Explain(_)
+            | CommandKind::Noop => false,
         }
     }
 
@@ -317,6 +401,15 @@ impl Command {
     /// Pushes all direct structural child relation IDs referenced by this command onto `out`.
     pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
         self.kind.push_input_relations(out);
+        if let Deferred::Ready(inputs) = &self.executable_inputs {
+            let mut j = 0usize;
+            while j < inputs.len() {
+                if !rel_id_in_slice(out.as_slice(), inputs[j]) {
+                    out.push(inputs[j]);
+                }
+                j += 1;
+            }
+        }
         let mut i = 0usize;
         while i < self.dynamic_expressions.len() {
             push_scope_relation_inputs(self.dynamic_expressions[i].scope.inputs.as_slice(), out);
@@ -368,7 +461,9 @@ impl Command {
         if self.skipped {
             return;
         }
-        self.kind.push_scoped_expressions(out);
+        if !self.defer_command_expressions {
+            self.kind.push_scoped_expressions(out);
+        }
         let mut i = 0usize;
         while i < self.dynamic_expressions.len() {
             let item = &self.dynamic_expressions[i];
@@ -414,6 +509,9 @@ impl Command {
             schema_bindings: self.schema_bindings.clone(),
             dynamic_expressions,
             skipped: self.skipped,
+            defer_command_expressions: self.defer_command_expressions,
+            analysis_round: self.analysis_round,
+            analysis_complete: self.analysis_complete,
             requires_driver_handle: self.requires_driver_handle,
             origin: self.origin,
         })
@@ -441,6 +539,9 @@ impl Command {
             schema_bindings: self.schema_bindings.clone(),
             dynamic_expressions,
             skipped: self.skipped,
+            defer_command_expressions: self.defer_command_expressions,
+            analysis_round: self.analysis_round,
+            analysis_complete: self.analysis_complete,
             requires_driver_handle: self.requires_driver_handle,
             origin: self.origin,
         })
@@ -454,8 +555,10 @@ impl Command {
             return;
         }
         let mut cursor = 0usize;
-        self.kind
-            .apply_scoped_expressions(replacements, &mut cursor);
+        if !self.defer_command_expressions {
+            self.kind
+                .apply_scoped_expressions(replacements, &mut cursor);
+        }
         let mut i = 0usize;
         while i < self.dynamic_expressions.len() {
             if !matches!(
@@ -503,10 +606,18 @@ impl Command {
             self.dynamic_expressions.as_slice(),
             self.schema_bindings.len(),
         );
+        let merge_binding_ok = match &self.kind {
+            CommandKind::Write(WriteCommand::Merge(merge)) => match merge.target_schema_binding {
+                Some(idx) => (idx as usize) < self.schema_bindings.len(),
+                None => true,
+            },
+            _ => true,
+        };
         schema_ok
             && exec_ok
             && bindings_ok
             && dynamic_ok
+            && merge_binding_ok
             && self.kind.is_valid(graph, max_command_rank)
     }
 }
@@ -521,8 +632,8 @@ impl CommandKind {
             CommandKind::Cache(cmd) => Some(cmd.declared_effects()),
             CommandKind::Maintenance(cmd) => Some(cmd.declared_effects()),
             CommandKind::Streaming(cmd) => Some(cmd.declared_effects()),
-            CommandKind::Catalog(cmd) => Some(cmd.declared_effects()),
-            CommandKind::Write(cmd) => Some(cmd.declared_effects()),
+            CommandKind::Catalog(cmd) => cmd.declared_effects(),
+            CommandKind::Write(cmd) => cmd.declared_effects(),
             CommandKind::Procedure(_) => None,
         }
     }
@@ -557,16 +668,7 @@ impl CommandKind {
                 WriteCommand::Merge(cmd) => vec![cmd.source],
                 WriteCommand::Truncate(_) | WriteCommand::Load(_) => Vec::new(),
             },
-            CommandKind::Catalog(cat) => match cat {
-                CatalogCommand::CreateTable(cmd) => match &cmd.contents {
-                    TableContents::Query(input) => vec![input.relation],
-                    TableContents::Empty | TableContents::Like(_) => Vec::new(),
-                },
-                CatalogCommand::CreateView(_)
-                | CatalogCommand::CreateTemporaryView(_)
-                | CatalogCommand::DescribeQuery(_) => Vec::new(),
-                _ => Vec::new(),
-            },
+            CommandKind::Catalog(cat) => cat.default_executable_inputs(),
         }
     }
 
@@ -1131,6 +1233,17 @@ pub(crate) fn all_exprs_ok(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
         i += 1;
     }
     valid
+}
+
+pub(crate) fn rel_id_in_slice(rels: &[RelationId], needle: RelationId) -> bool {
+    let mut i = 0usize;
+    while i < rels.len() {
+        if rels[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub(crate) fn all_named_exprs_ok(graph: &PlanGraph, exprs: &[(SymbolId, ExpressionId)]) -> bool {

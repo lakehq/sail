@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
-use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
+use crate::graph::command::scope::{
+    ExpressionScope, ExpressionUseContext, ScopeInput, ScopedExpression,
+};
 use crate::graph::command::write::assignment::{Assignment, all_assignments_ok, remap_assignments};
 use crate::graph::command::write::target::TargetRelation;
 use crate::graph::command::{
@@ -58,6 +61,9 @@ pub struct Merge {
     pub condition_source: Option<SymbolId>,
     pub clauses: Vec<MergeClause>,
     pub schema_evolution: bool,
+    /// Optional index into `Command.schema_bindings` supplying the evolved target row schema
+    /// after schema-evolution proposal resolution while preserving the catalog `Scan` relation.
+    pub target_schema_binding: Option<u32>,
 }
 
 impl Merge {
@@ -67,10 +73,23 @@ impl Merge {
     }
 
     pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        let target_input = match self.target_schema_binding {
+            Some(index) => ScopeInput::Schema {
+                index,
+                alias: self.target.alias,
+            },
+            None => ScopeInput::Relation(self.target.relation),
+        };
+        let target_and_source = ExpressionScope {
+            inputs: vec![target_input, ScopeInput::Relation(self.source)],
+        };
+        let target_only = ExpressionScope {
+            inputs: vec![target_input],
+        };
         let slot = out.len() as u32;
         out.push(ScopedExpression {
             expression: self.condition,
-            scope: ExpressionScope::relations(self.target.relation, self.source),
+            scope: target_and_source.clone(),
             context: ExpressionUseContext::predicate(),
             slot,
         });
@@ -78,13 +97,9 @@ impl Merge {
         while ci < self.clauses.len() {
             let clause = &self.clauses[ci];
             let scope = match clause.kind {
-                MergeClauseKind::Matched => {
-                    ExpressionScope::relations(self.target.relation, self.source)
-                }
+                MergeClauseKind::Matched => target_and_source.clone(),
                 MergeClauseKind::NotMatchedByTarget => ExpressionScope::relation(self.source),
-                MergeClauseKind::NotMatchedBySource => {
-                    ExpressionScope::relation(self.target.relation)
-                }
+                MergeClauseKind::NotMatchedBySource => target_only.clone(),
             };
             if let Some(cond) = clause.condition {
                 let slot = out.len() as u32;
@@ -175,6 +190,7 @@ impl Merge {
             condition_source: self.condition_source,
             clauses: remap_merge_clauses(self.clauses.as_slice(), expression_map, origin)?,
             schema_evolution: self.schema_evolution,
+            target_schema_binding: self.target_schema_binding,
         })
     }
 

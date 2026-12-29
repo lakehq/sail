@@ -359,9 +359,10 @@ pub struct CatalogLookupState {
     next_function_registration_id: u32,
     write_targets:
         HashMap<WriteTargetHandle, Arc<crate::services::command::write::ResolvedWriteTarget>>,
-    evolved_write_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
     pending_temp_views: HashMap<SiteId, PendingTempViewCapture>,
     command_source_aliases: HashMap<SiteId, Option<String>>,
+    pre_analyzed_writes:
+        HashMap<SiteId, Arc<crate::services::command::write::PreAnalyzedWriteMetadata>>,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -389,6 +390,21 @@ impl CatalogLookupState {
 
     pub fn command_source_alias(&self, site_id: SiteId) -> Option<String> {
         self.command_source_aliases.get(&site_id).cloned().flatten()
+    }
+
+    pub(crate) fn pin_pre_analyzed_write(
+        &mut self,
+        site_id: SiteId,
+        data: Arc<crate::services::command::write::PreAnalyzedWriteMetadata>,
+    ) {
+        self.pre_analyzed_writes.insert(site_id, data);
+    }
+
+    pub(crate) fn pre_analyzed_write(
+        &self,
+        site_id: SiteId,
+    ) -> Option<Arc<crate::services::command::write::PreAnalyzedWriteMetadata>> {
+        self.pre_analyzed_writes.get(&site_id).cloned()
     }
 
     pub fn get_cached(
@@ -740,30 +756,6 @@ impl CatalogLookupState {
         self.write_targets.get(&site)
     }
 
-    pub(crate) fn pin_evolved_write_target_schema(
-        &mut self,
-        table_parts: Vec<String>,
-        schema: Arc<arrow_schema::Schema>,
-    ) {
-        self.evolved_write_target_schema = Some((table_parts, schema));
-    }
-
-    pub(crate) fn take_evolved_write_target_schema(
-        &mut self,
-        name: &[String],
-    ) -> Option<Arc<arrow_schema::Schema>> {
-        if let Some((ref parts, _)) = self.evolved_write_target_schema
-            && parts.len() == name.len()
-            && parts
-                .iter()
-                .zip(name.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            return self.evolved_write_target_schema.take().map(|(_, s)| s);
-        }
-        None
-    }
-
     pub(crate) fn pin_pending_temp_view(&mut self, site: SiteId, capture: PendingTempViewCapture) {
         self.pending_temp_views.insert(site, capture);
     }
@@ -909,6 +901,15 @@ impl PlanningOperation {
     /// string is encountered without a SQL frontend attached.
     pub fn require_sql_frontend(&self) -> PlanServiceResult<&dyn SqlFrontend> {
         self.sql_frontend.as_deref().ok_or_else(|| {
+            PlanServiceError::Unsupported(
+                "persisted SQL resolution requires a SqlFrontend attached to PlanningOperation"
+                    .to_string(),
+            )
+        })
+    }
+
+    pub fn require_sql_frontend_arc(&self) -> PlanServiceResult<Arc<dyn SqlFrontend>> {
+        self.sql_frontend.clone().ok_or_else(|| {
             PlanServiceError::Unsupported(
                 "persisted SQL resolution requires a SqlFrontend attached to PlanningOperation"
                     .to_string(),

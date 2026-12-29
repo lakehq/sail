@@ -12,22 +12,19 @@ use sail_common_datafusion::datasource::UpdateAssignment;
 use sail_common_datafusion::lakesource::{LakeSource, PhysicalUpdateRequest, WriteOutputKind};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_logical_plan::row_level::rebuild_row_level_struct;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
-use sail_plan_core::graph::{CommandEffects, PlanGraph, Update};
+use sail_plan_core::graph::{CommandEffects, CommandId, PlanGraph, Update};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::{PlanningOperation, WriteTargetHandle};
-use crate::services::command::write::assignment::{
-    DefaultColumnContext, build_write_graph_expr, resolve_default_column_df_expr,
-};
+use crate::services::command::write::assignment::{DefaultColumnContext, build_write_graph_expr};
 use crate::services::command::write::constraint::{
-    delta_constraints_from_schema_and_properties, resolve_delta_check_constraints,
-    resolve_delta_generated_column_exprs,
+    build_analyzed_dynamic_table_exprs, collect_table_dynamic_expressions,
 };
 use crate::services::command::write::target::resolve_row_level_target;
 use crate::services::command::write::{expr_contains_default, expr_is_default, expr_is_volatile};
@@ -52,25 +49,68 @@ pub(crate) async fn resolve(
     let output_schema = resolved
         .lake_source
         .write_output_schema(WriteOutputKind::Update);
+    let target_schema = Arc::clone(&resolved.schema);
+    let live_properties = resolved.live_properties.clone();
+    let lake_source = Arc::clone(&resolved.lake_source);
     op.catalog_state
         .pin_write_target(WriteTargetHandle(site), Arc::new(resolved));
     let mut desc = make_schema_desc(
         output_schema.as_ref(),
-        None,
+        Some(target_schema.as_ref()),
         CommandEffects::data_only(),
         false,
     )?;
+    desc.dynamic_expressions = collect_table_dynamic_expressions(
+        op,
+        lake_source.as_ref(),
+        &target_schema,
+        &live_properties,
+        0,
+        &mut desc.symbols,
+    )
+    .await?;
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
+}
+
+/// Validates UPDATE assignment paths, duplicate/overlapping targets, DEFAULT usage, condition
+/// determinism, and analyzed provider check constraints before optimization and `PhysicalPlan`.
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    site: u32,
+    _round: u8,
+    cmd: &Update,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let _ = build_physical_update_request(op, graph, command_id, site, cmd)?;
+    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) async fn prepare(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    command_id: CommandId,
     site: u32,
     scope_id: u32,
     cmd: &Update,
 ) -> PlanServiceResult<CommandPrepareResponse> {
+    let (lake_source, request) = build_physical_update_request(op, graph, command_id, site, cmd)?;
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalUpdateBuilder {
+        lake_source,
+        request,
+    });
+    op.registry.register_site_builder(scope_id, site, builder);
+    Ok(noop_prepare_response())
+}
+
+fn build_physical_update_request(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    site: u32,
+    cmd: &Update,
+) -> PlanServiceResult<(Arc<dyn LakeSource>, PhysicalUpdateRequest)> {
     let resolved = op
         .catalog_state
         .write_target(WriteTargetHandle(site))
@@ -132,6 +172,14 @@ pub(crate) async fn prepare(
         .iter()
         .map(|f| f.name().as_str())
         .collect();
+    let (generated_column_exprs, check_constraint_exprs, pre_analyzed_defaults) =
+        build_analyzed_dynamic_table_exprs(
+            op,
+            graph,
+            command_id,
+            0,
+            &resolved.target.partition_by,
+        )?;
     let mut paths: Vec<Vec<String>> = Vec::new();
     type GroupedExprUpdate = (String, usize, Vec<(Vec<String>, datafusion_expr::Expr)>);
     let mut grouped: Vec<GroupedExprUpdate> = Vec::new();
@@ -211,13 +259,11 @@ pub(crate) async fn prepare(
         paths.push(canonical_path.clone());
 
         let built_val = if canonical_path.len() == 1 && expr_is_default(graph, assignment.value) {
-            resolve_default_column_df_expr(
-                op,
+            crate::services::command::write::assignment::resolve_default_column_from_analyzed(
                 root_field,
-                &resolved.schema,
+                &pre_analyzed_defaults,
                 DefaultColumnContext::Update,
-            )
-            .await?
+            )?
         } else if expr_contains_default(graph, assignment.value) {
             return Err(PlanServiceError::InvalidInput(
                 "DEFAULT can only be used as a standalone expression, not inside a complex expression"
@@ -295,34 +341,6 @@ pub(crate) async fn prepare(
         });
     }
 
-    let caps = resolved.lake_source.write_capabilities();
-    let (generated_column_exprs, check_constraint_exprs) =
-        if caps.generated_columns || caps.check_constraints {
-            let gen_exprs = if caps.generated_columns {
-                resolve_delta_generated_column_exprs(op, &resolved.schema).await?
-            } else {
-                Vec::new()
-            };
-            let check_exprs = if caps.check_constraints {
-                let raw_constraints = delta_constraints_from_schema_and_properties(
-                    resolved.schema.fields().iter().map(|f| f.as_ref()),
-                    &resolved.live_properties,
-                )?;
-                resolve_delta_check_constraints(
-                    op,
-                    raw_constraints,
-                    &resolved.schema,
-                    &resolved.target.partition_by,
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            (gen_exprs, check_exprs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
     let request = PhysicalUpdateRequest {
         source_info: resolved.source_info.clone(),
         target: resolved.target.clone(),
@@ -333,12 +351,7 @@ pub(crate) async fn prepare(
         generated_column_exprs,
         check_constraint_exprs,
     };
-    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalUpdateBuilder {
-        lake_source: Arc::clone(&resolved.lake_source),
-        request,
-    });
-    op.registry.register_site_builder(scope_id, site, builder);
-    Ok(noop_prepare_response())
+    Ok((Arc::clone(&resolved.lake_source), request))
 }
 
 struct PhysicalUpdateBuilder {

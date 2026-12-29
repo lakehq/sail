@@ -11,43 +11,21 @@ pub(crate) mod write;
 use std::sync::Arc;
 
 use sail_plan_analyzer::analysis::{
-    CommandResolutionAction, ExternalSchemaBinding, ExternalSchemaDescription,
+    CommandResolutionAction, ExternalCommandAnalysis, ExternalSchemaBinding,
+    ExternalSchemaDescription,
 };
 use sail_plan_backend::arrow::{require_symbol, schema_from_arrow};
 use sail_plan_core::graph::{
     ColumnPath, CommandEffects, CommandId, CommandKind, CommandOption, CommandResultContract,
     ObjectName, PlanGraph, PlanRoot, SymbolId, SymbolTable,
 };
-use sail_plan_engine::runtime::{CommandPrepareRequest, CommandPrepareResponse};
+use sail_plan_engine::runtime::{
+    CommandAnalysisRequest, CommandPrepareRequest, CommandPrepareResponse,
+};
 
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-
-/// Structured command-owned diagnostic context captured before driving the schedule so
-/// generic orchestration needs no command-variant inspection when enriching errors.
-pub(crate) enum CommandErrorContext {
-    AddCheckConstraint { constraint_name: String },
-}
-
-pub(crate) fn extract_error_context(graph: &PlanGraph) -> Option<CommandErrorContext> {
-    let PlanRoot::Command(cmd_id) = graph.root() else {
-        return None;
-    };
-    let command = graph.command(cmd_id)?;
-    match &command.kind {
-        CommandKind::Catalog(cmd) => catalog::extract_error_context(graph, cmd),
-        _ => None,
-    }
-}
-
-pub(crate) fn enrich_error(ctx: &CommandErrorContext, err: PlanServiceError) -> PlanServiceError {
-    match ctx {
-        CommandErrorContext::AddCheckConstraint { constraint_name } => {
-            catalog::table::alter::enrich_check_constraint_error(constraint_name, err)
-        }
-    }
-}
 
 /// Hierarchical family dispatch for host command resolution (`SourceLookupSyntax::Command`).
 pub(crate) async fn resolve(
@@ -83,6 +61,49 @@ pub(crate) async fn resolve(
     }
 }
 
+/// Hierarchical family dispatch for scheduled post-input command semantic analysis
+/// (`RequestPayload::AnalyzeCommand`), invoked inside the authoritative `PlanGraph` schedule
+/// before optimization and physical planning.
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    scope_id: u32,
+    request: &CommandAnalysisRequest,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let graph = request.command_fragment.as_ref();
+    let PlanRoot::Command(command_id) = graph.root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "command analysis fragment is missing command root".to_string(),
+        ));
+    };
+    let command = graph.command(command_id).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "missing command node {} in analysis fragment",
+            command_id.0
+        ))
+    })?;
+    let site = request.site.0;
+    let round = request.round;
+
+    match &command.kind {
+        CommandKind::Catalog(cmd) => {
+            catalog::analyze(op, graph, command_id, site, scope_id, round, cmd).await
+        }
+        CommandKind::Write(cmd) => {
+            write::analyze(op, graph, command_id, site, scope_id, round, cmd).await
+        }
+        CommandKind::Procedure(cmd) => {
+            procedure::analyze(op, graph, command_id, site, scope_id, round, cmd).await
+        }
+        CommandKind::Maintenance(_)
+        | CommandKind::Cache(_)
+        | CommandKind::Session(_)
+        | CommandKind::Streaming(_)
+        | CommandKind::Display(_)
+        | CommandKind::Explain(_)
+        | CommandKind::Noop => Ok(ExternalCommandAnalysis::done()),
+    }
+}
+
 /// Hierarchical family dispatch for scheduled host command resource preparation
 /// (`RequestPayload::PrepareCommand`), invoked after analysis, optimization, and column binding.
 pub(crate) async fn prepare(
@@ -113,7 +134,7 @@ pub(crate) async fn prepare(
             write::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await
         }
         CommandKind::Procedure(cmd) => {
-            procedure::prepare(op, graph, site, scope_id, for_explain, cmd).await
+            procedure::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await
         }
         CommandKind::Session(_)
         | CommandKind::Streaming(_)
@@ -228,6 +249,9 @@ pub(crate) fn make_schema_desc_with_contract(
         schema,
         result,
         schema_bindings,
+        dynamic_expressions: Vec::new(),
+        insert_mode_override: None,
+        defer_command_expressions: false,
         insert_defaults: None,
         action: CommandResolutionAction::Keep,
         effects,

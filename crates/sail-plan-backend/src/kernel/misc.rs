@@ -920,7 +920,8 @@ pub fn build_schema_pivot_execution_plan(
     )))
 }
 
-/// Builds a `ShowStringExec` for `CommandKind::ShowString` or `CommandKind::HtmlString`.
+/// Builds a `ShowStringExec` for `CommandKind::Display(DisplayCommand::ShowString(_))` or
+/// `CommandKind::Display(DisplayCommand::HtmlString(_))`.
 pub fn build_show_string_execution_plan(
     input: Arc<dyn ExecutionPlan>,
     num_rows: u32,

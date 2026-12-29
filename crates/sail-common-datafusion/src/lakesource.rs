@@ -593,6 +593,35 @@ pub struct LakeWriteCapabilities {
     pub in_place_table_replace: bool,
     pub staged_table_replace: bool,
     pub liquid_clustering: bool,
+    pub convert_to_format: bool,
+    pub shallow_clone: bool,
+    pub empty_string_partition_to_null: bool,
+    pub allows_nullable_column_omission: bool,
+    pub allows_positional_omittable_columns: bool,
+    pub requires_absolute_location_url: bool,
+}
+
+/// Request sent to a storage provider to retrieve portable write planning requirements
+/// (check constraints, generated columns, default column expressions, and option policies).
+#[derive(Debug, Clone)]
+pub struct LakeWriteRequirementsRequest {
+    pub table_properties: Vec<(String, String)>,
+    pub write_options: Vec<(String, String)>,
+    pub schema: datafusion::arrow::datatypes::SchemaRef,
+    pub kind: WriteOutputKind,
+    pub is_replace: bool,
+}
+
+/// Portable planning requirements returned by a storage provider for a write or table creation
+/// operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LakeWriteRequirements {
+    /// Check constraints `(constraint_name, sql_expression)` enforced on written rows.
+    pub check_constraints: Vec<(String, String)>,
+    /// Generated columns `(column_name, sql_expression)` computed or validated on write.
+    pub generated_columns: Vec<(String, String)>,
+    /// Default column expressions `(column_name, sql_expression)` from storage metadata.
+    pub default_columns: Vec<(String, String)>,
 }
 
 /// A lakehouse data source with table metadata, write, and DDL semantics.
@@ -601,6 +630,40 @@ pub trait LakeSource: DataSource {
     /// Returns the static write capabilities supported by this storage provider.
     fn write_capabilities(&self) -> LakeWriteCapabilities {
         LakeWriteCapabilities::default()
+    }
+
+    /// Returns portable storage-specific write requirements (constraints, generated expressions,
+    /// column defaults) derived from table metadata and options.
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        _request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
+        Ok(LakeWriteRequirements::default())
+    }
+
+    /// Returns whether this storage provider can convert an existing table in `source_format`
+    /// into this provider format (`CONVERT TO <format>`).
+    fn supports_convert_from(&self, _source_format: &str) -> bool {
+        false
+    }
+
+    /// Returns whether a write option key is per-write/ephemeral and must not be persisted into
+    /// table properties during table creation.
+    fn is_ephemeral_write_option(&self, _key: &str) -> bool {
+        false
+    }
+
+    /// Returns the time-travel version option key used by this storage provider (for example
+    /// `"versionAsOf"` or `"snapshotId"`).
+    fn version_option_key(&self) -> &'static str {
+        "versionAsOf"
+    }
+
+    /// Returns whether `CREATE TABLE ... LIKE` inherits user table properties and comments from a
+    /// source table into this provider format.
+    fn inherits_table_like_properties(&self) -> bool {
+        false
     }
 
     /// Returns the user-facing Arrow output schema for the given write operation kind.

@@ -694,7 +694,8 @@ async fn prepare_temp_view_graph(
                 {
                     paths.push(p.clone());
                 }
-                if format == "iceberg"
+                if crate::services::command::write::lake_write_capabilities(&op.context, &format)
+                    .requires_absolute_location_url
                     && let [path] = paths.as_slice()
                     && !path.contains(['/', '\\'])
                     && !looks_like_url_str(path)

@@ -6,7 +6,7 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
 use crate::graph::command::write::input::WriteInput;
-use crate::graph::command::write::partition::PartitionSpec;
+use crate::graph::command::write::partition::{PartitionSpec, push_partition_scoped_expressions};
 use crate::graph::command::write::target::WriteTarget;
 use crate::graph::command::{expr_ok, map_expr, opt_sym_ok, syms_ok};
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
@@ -110,12 +110,25 @@ impl Insert {
                     slot,
                 });
             }
+            InsertMode::ReplaceOn(replace) => {
+                let slot = out.len() as u32;
+                out.push(ScopedExpression {
+                    expression: replace.condition,
+                    scope: ExpressionScope::schema_and_relation(
+                        0,
+                        replace.target_alias,
+                        self.input.relation,
+                    ),
+                    context: ExpressionUseContext::predicate(),
+                    slot,
+                });
+            }
             InsertMode::Append
             | InsertMode::Overwrite
             | InsertMode::OverwritePartitions
-            | InsertMode::ReplaceOn(_)
             | InsertMode::ReplaceUsing(_) => {}
         }
+        push_partition_scoped_expressions(self.partition.items.as_slice(), out);
     }
 
     pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {

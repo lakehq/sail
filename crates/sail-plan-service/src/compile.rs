@@ -38,6 +38,7 @@ pub struct PlanningMetrics {
     pub discovery_requests: usize,
     pub pivot_requests: usize,
     pub function_bind_requests: usize,
+    pub command_analysis_requests: usize,
     pub scan_read_requests: usize,
     pub command_prepare_requests: usize,
 }
@@ -850,21 +851,12 @@ fn drive_schedule_observed<'a, 'b>(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>,
 > {
-    let error_context = crate::services::command::extract_error_context(&graph);
     let progress = if observer.is_some() {
         start_observable(mode, graph)
     } else {
         start(mode, graph)
     };
-    let fut = drive_progress_observed(op, origins, progress, metrics, scope_override, observer);
-    if let Some(ctx) = error_context {
-        Box::pin(async move {
-            fut.await
-                .map_err(|err| crate::services::command::enrich_error(&ctx, err))
-        })
-    } else {
-        fut
-    }
+    drive_progress_observed(op, origins, progress, metrics, scope_override, observer)
 }
 
 fn drive_progress_observed<'a, 'b>(
@@ -1070,6 +1062,13 @@ async fn fulfill_requests(
                     )
                 })?;
                 ResponsePayload::FunctionBound(bound)
+            }
+            RequestPayload::AnalyzeCommand(analysis_request) => {
+                metrics.command_analysis_requests += 1;
+                let analyzed =
+                    crate::services::command::analyze(op, request.scope.0, analysis_request)
+                        .await?;
+                ResponsePayload::CommandAnalyzed(analyzed)
             }
             RequestPayload::PlanScanRead(read_request) => {
                 metrics.scan_read_requests += 1;

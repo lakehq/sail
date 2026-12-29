@@ -184,6 +184,20 @@ impl<M> Plan<M> {
         self.graph
     }
 
+    /// Re-wraps an analyzed plan after applying a metadata-only `ImportCommandAnalysis` that
+    /// introduced no new unresolved expressions or relations.
+    pub(crate) fn apply_final_command_analysis(
+        self,
+        rule: &sail_plan_analyzer::analysis::ImportCommandAnalysis,
+    ) -> PlanResult<Self> {
+        let graph =
+            <sail_plan_analyzer::analysis::ImportCommandAnalysis as Rule>::apply(rule, self.graph)?;
+        Ok(Plan {
+            graph,
+            marker: PhantomData,
+        })
+    }
+
     pub(crate) fn summarize<S>(self) -> Plan<S> {
         Plan {
             graph: self.graph,

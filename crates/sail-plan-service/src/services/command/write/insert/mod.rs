@@ -1,0 +1,1304 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub(crate) mod normalize;
+pub(crate) mod path;
+pub(crate) mod publish;
+pub(crate) mod sink;
+pub(crate) mod table;
+
+use std::sync::Arc;
+
+pub(crate) use normalize::find_option_ci;
+use sail_catalog::manager::CatalogManager;
+use sail_common::table::SaveMode;
+use sail_common_datafusion::catalog::{TableColumnStatus, TableKind};
+use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_plan_analyzer::analysis::{
+    CommandResolutionAction, ExternalCommandAnalysis, ExternalInsertMode, ExternalSchemaBinding,
+    ExternalSchemaDescription, graph_has_default_column_value,
+};
+use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_from_arrow};
+use sail_plan_backend::error::PlanBackendError;
+use sail_plan_backend::registry::PinnedPlanBuilder;
+use sail_plan_core::graph::{
+    ColumnMapping, CommandEffects, CommandId, CommandResultContract, Deferred, Insert, InsertMode,
+    PlanGraph, RelationId, RelationKind, SiteId, SourceSyntax, WriteExistencePolicy, WriteSaveMode,
+    WriteTarget,
+};
+use sail_plan_engine::runtime::CommandPrepareResponse;
+pub(crate) use sink::{
+    DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
+    PreparedTablePublication, PreparedWritePlan, TableDataSemantics,
+    build_streaming_writer_metadata_only,
+};
+
+use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::operation::PlanningOperation;
+use crate::services::command::catalog::table::create::convert_table_file_format;
+use crate::services::command::write::constraint::{
+    build_analyzed_dynamic_table_exprs_with_input, collect_column_status_default_expressions,
+    collect_table_dynamic_expressions, strip_delta_check_constraint_prefix,
+};
+use crate::services::command::write::input::compute_insert_default_fragments;
+use crate::services::command::write::insert::normalize::{
+    build_analyzed_replace_on, build_analyzed_replace_where, disambiguate_replace_on_condition,
+    has_replace_matching_options, normalize_insert_options,
+};
+use crate::services::command::write::insert::sink::save_mode_to_sink_mode;
+use crate::services::command::write::partition::{
+    convert_partition_transform, evaluate_analyzed_insert_partitions,
+    validate_insert_partition_literals,
+};
+use crate::services::command::write::target::{
+    infer_lake_path_metadata, infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
+    resolve_writable_table_or_lake_relation, resolve_write_lakehouse_table,
+};
+use crate::services::command::write::{PreAnalyzedWriteMetadata, expr_has_subquery};
+use crate::services::command::{
+    cmd_options, make_schema_desc_with_contract, name_parts, noop_prepare_response, sym_opt,
+    sym_vec,
+};
+
+fn write_save_mode_to_save_mode(mode: WriteSaveMode) -> SaveMode {
+    match mode {
+        WriteSaveMode::Append => SaveMode::Append,
+        WriteSaveMode::Overwrite => SaveMode::Overwrite,
+        WriteSaveMode::ErrorIfExists => SaveMode::ErrorIfExists,
+        WriteSaveMode::IgnoreIfExists => SaveMode::IgnoreIfExists,
+    }
+}
+
+struct ResolvedInsertTargetMeta {
+    format: String,
+    columns: Vec<TableColumnStatus>,
+    schema: Option<Arc<arrow_schema::Schema>>,
+    partition_columns: Vec<String>,
+    live_properties: Vec<(String, String)>,
+    has_existing_target: bool,
+}
+
+async fn resolve_insert_target_meta(
+    op: &PlanningOperation,
+    format_hint: Option<&str>,
+    table_parts: &[String],
+    allow_format_path: bool,
+    sql_insert: bool,
+) -> ResolvedInsertTargetMeta {
+    let context = &op.context;
+    let config = &op.config;
+    let state = context.state();
+
+    if allow_format_path && let [format_part, path_part] = table_parts {
+        let format = format_part.to_ascii_lowercase();
+        if let Ok(registry) = context.extension::<DataSourceRegistry>()
+            && registry.get_data_source(&format).is_ok()
+        {
+            if let Some((cols, parts, props)) =
+                infer_lake_path_metadata(context, &state, config, &format, path_part).await
+            {
+                let schema = (!cols.is_empty()).then(|| {
+                    Arc::new(arrow_schema::Schema::new(
+                        cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                    ))
+                });
+                return ResolvedInsertTargetMeta {
+                    format,
+                    columns: cols,
+                    schema,
+                    partition_columns: parts.into_iter().map(|p| p.column).collect(),
+                    live_properties: props,
+                    has_existing_target: true,
+                };
+            }
+            return ResolvedInsertTargetMeta {
+                format,
+                columns: Vec::new(),
+                schema: None,
+                partition_columns: Vec::new(),
+                live_properties: Vec::new(),
+                has_existing_target: false,
+            };
+        }
+    }
+
+    if let Ok(manager) = context.extension::<CatalogManager>()
+        && let Ok((status, effective_parts, _)) = resolve_writable_table_or_lake_relation(
+            context,
+            manager.as_ref(),
+            table_parts,
+            sql_insert,
+        )
+        .await
+    {
+        match status.kind {
+            TableKind::Table {
+                columns,
+                location: Some(loc),
+                format,
+                partition_by,
+                properties,
+                ..
+            } => {
+                let fmt = format.to_ascii_lowercase();
+                let lakehouse_table =
+                    resolve_write_lakehouse_table(context, manager.as_ref(), &effective_parts)
+                        .await;
+                let (cols, parts, live_props) =
+                    if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
+                        infer_lake_path_metadata_with_ctx(
+                            context,
+                            &state,
+                            config,
+                            &fmt,
+                            &loc,
+                            lakehouse_table,
+                            &properties,
+                        )
+                        .await
+                    {
+                        let mut merged_props = properties.clone();
+                        merged_props.extend(refreshed_props);
+                        let cols = if refreshed_cols.is_empty() {
+                            columns
+                        } else {
+                            merge_refreshed_target_columns(
+                                refreshed_cols,
+                                &columns,
+                                config.case_sensitive,
+                            )
+                        };
+                        let parts = if refreshed_parts.is_empty() {
+                            partition_by
+                        } else {
+                            refreshed_parts
+                        };
+                        (cols, parts, merged_props)
+                    } else {
+                        (columns, partition_by, properties)
+                    };
+                let schema = (!cols.is_empty()).then(|| {
+                    Arc::new(arrow_schema::Schema::new(
+                        cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                    ))
+                });
+                return ResolvedInsertTargetMeta {
+                    format: fmt,
+                    columns: cols,
+                    schema,
+                    partition_columns: parts.into_iter().map(|p| p.column).collect(),
+                    live_properties: live_props,
+                    has_existing_target: true,
+                };
+            }
+            TableKind::TemporaryView {
+                columns, source, ..
+            }
+            | TableKind::GlobalTemporaryView {
+                columns, source, ..
+            } => {
+                let fmt = source
+                    .map(|s| s.format.to_ascii_lowercase())
+                    .or_else(|| format_hint.map(str::to_ascii_lowercase))
+                    .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase());
+                let schema = (!columns.is_empty()).then(|| {
+                    Arc::new(arrow_schema::Schema::new(
+                        columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                    ))
+                });
+                return ResolvedInsertTargetMeta {
+                    format: fmt,
+                    columns,
+                    schema,
+                    partition_columns: Vec::new(),
+                    live_properties: Vec::new(),
+                    has_existing_target: true,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    ResolvedInsertTargetMeta {
+        format: format_hint
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase()),
+        columns: Vec::new(),
+        schema: None,
+        partition_columns: Vec::new(),
+        live_properties: Vec::new(),
+        has_existing_target: false,
+    }
+}
+
+pub(crate) async fn resolve(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    _command_id: CommandId,
+    site: u32,
+    _scope_id: u32,
+    cmd: &Insert,
+) -> PlanServiceResult<ExternalSchemaDescription> {
+    let schema = Arc::new(arrow_schema::Schema::empty());
+    let source_alias = extract_source_qualifier_in_graph(graph, cmd.input.relation);
+    op.catalog_state
+        .insert_command_source_alias(SiteId(site), source_alias);
+
+    validate_insert_partition_literals(graph, &cmd.partition.items)?;
+
+    match &cmd.target {
+        WriteTarget::Path(path) if path.is_directory_insert => {
+            if path.location.is_none() {
+                return Err(PlanServiceError::InvalidInput(
+                    "missing location for INSERT OVERWRITE DIRECTORY".to_string(),
+                ));
+            }
+            make_schema_desc_with_contract(
+                &schema,
+                Some(CommandResultContract::empty()),
+                None,
+                CommandEffects::data_only(),
+                true,
+            )
+        }
+        WriteTarget::Path(_) | WriteTarget::Sink(_) => {
+            resolve_path_or_sink_insert(op, graph, site, cmd, &schema).await
+        }
+        WriteTarget::Table(name) => {
+            let table_parts = name_parts(graph, name)?;
+            resolve_table_insert(op, graph, site, cmd, &table_parts, &schema).await
+        }
+    }
+}
+
+async fn resolve_path_or_sink_insert(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    cmd: &Insert,
+    output_schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<ExternalSchemaDescription> {
+    let options = cmd_options(graph, &cmd.input.options.options)?;
+    let (path, provider_sym, is_sink) = match &cmd.target {
+        WriteTarget::Path(p) => (
+            sym_opt(graph, p.location)?.unwrap_or_default(),
+            p.provider.or(cmd.input.options.provider),
+            false,
+        ),
+        WriteTarget::Sink(s) => {
+            let opt_path = find_option_ci(&options, &["path", "location"])
+                .map(str::to_string)
+                .unwrap_or_default();
+            (opt_path, s.provider.or(cmd.input.options.provider), true)
+        }
+        WriteTarget::Table(_) => unreachable!(),
+    };
+    let format = sym_opt(graph, provider_sym)?
+        .unwrap_or_else(|| op.config.default_table_file_format.clone())
+        .to_ascii_lowercase();
+    let save_mode = match (&cmd.mode, cmd.existence) {
+        (_, WriteExistencePolicy::Default) => None,
+        (_, WriteExistencePolicy::ErrorIfExists) => Some(SaveMode::ErrorIfExists),
+        (_, WriteExistencePolicy::IgnoreIfExists) => Some(SaveMode::IgnoreIfExists),
+        (InsertMode::Overwrite, _) => Some(SaveMode::Overwrite),
+        _ => Some(SaveMode::Append),
+    };
+    let base_sink_mode = save_mode_to_sink_mode(save_mode.as_ref());
+    let is_overwrite = matches!(base_sink_mode, SinkMode::Overwrite);
+    let overwrite_schema = find_option_ci(&options, &["overwriteSchema", "overwrite_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let caps = crate::services::command::write::lake_write_capabilities(&op.context, &format);
+    let has_selective = has_replace_matching_options(&options)
+        || find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some();
+    let should_infer = (caps.replace_on || caps.replace_using || caps.in_place_table_replace)
+        && (!path.is_empty())
+        && if !is_sink {
+            has_selective
+                || (!overwrite_schema
+                    && matches!(base_sink_mode, SinkMode::Append | SinkMode::Overwrite))
+        } else {
+            has_selective
+        };
+    let state = op.context.state();
+    let inferred = if should_infer {
+        infer_lake_path_metadata(&op.context, &state, &op.config, &format, &path).await
+    } else {
+        None
+    };
+    let (target_cols, target_schema, target_parts, mut live_props, has_existing_target) =
+        if let Some((cols, parts, props)) = inferred {
+            let schema = (!cols.is_empty()).then(|| {
+                Arc::new(arrow_schema::Schema::new(
+                    cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                ))
+            });
+            (
+                cols,
+                schema,
+                parts.into_iter().map(|p| p.column).collect::<Vec<_>>(),
+                props,
+                true,
+            )
+        } else {
+            let part_cols: Vec<String> = cmd
+                .input
+                .options
+                .partitioning_columns
+                .iter()
+                .filter_map(|t| convert_partition_transform(graph, t).ok().map(|p| p.column))
+                .collect();
+            (Vec::new(), None, part_cols, Vec::new(), false)
+        };
+    let option_check_props: Vec<(String, String)> = options
+        .iter()
+        .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
+        .cloned()
+        .collect();
+    live_props.extend(option_check_props.iter().cloned());
+
+    let mut desc = make_schema_desc_with_contract(
+        output_schema,
+        Some(CommandResultContract::empty()),
+        target_schema.as_deref(),
+        CommandEffects::data_only(),
+        true,
+    )?;
+
+    let normalized = normalize_insert_options(
+        op,
+        cmd,
+        &options,
+        is_overwrite,
+        true,
+        has_existing_target,
+        caps.replace_on,
+        &mut desc.symbols,
+    )?;
+
+    let mut defer_exprs = false;
+    let mut deferred_replace_where_target_alias = None;
+    if let Some(ref alias) = normalized.target_alias {
+        if let Some(binding) = desc.schema_bindings.first_mut() {
+            binding.qualifier = Some(desc.symbols.intern(alias).map_err(PlanBackendError::from)?);
+        } else {
+            deferred_replace_where_target_alias = Some(alias.clone());
+            defer_exprs = true;
+        }
+    }
+    if matches!(
+        normalized.insert_mode_override,
+        Some(ExternalInsertMode::ReplaceOn { .. })
+    ) {
+        defer_exprs = true;
+    }
+
+    let mut deferred_option_check_props = Vec::new();
+    if let Some(ref ts) = target_schema
+        && !overwrite_schema
+        && let Some(lake_source) =
+            crate::services::command::write::lake_source_for_format(&op.context, &format)
+    {
+        desc.dynamic_expressions = collect_table_dynamic_expressions(
+            op,
+            lake_source.as_ref(),
+            ts,
+            &live_props,
+            0,
+            &mut desc.symbols,
+        )
+        .await?;
+        let extra_defaults = collect_column_status_default_expressions(
+            op,
+            &target_cols,
+            &desc.dynamic_expressions,
+            &mut desc.symbols,
+        )?;
+        desc.dynamic_expressions.extend(extra_defaults);
+    } else if caps.check_constraints {
+        let retained_check_props: Vec<(String, String)> = live_props
+            .iter()
+            .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
+            .cloned()
+            .collect();
+        if !retained_check_props.is_empty() {
+            deferred_option_check_props = retained_check_props;
+        }
+    }
+
+    desc.insert_mode_override = normalized.insert_mode_override.map(Box::new);
+    desc.defer_command_expressions = defer_exprs;
+
+    op.catalog_state.pin_pre_analyzed_write(
+        SiteId(site),
+        Arc::new(PreAnalyzedWriteMetadata {
+            replace_using: normalized.replace_using_columns,
+            normalized_overwrite_mode: normalized.normalized_overwrite_mode,
+            partition_columns: target_parts,
+            target_format: Some(format),
+            deferred_replace_where_target_alias,
+            deferred_option_check_props,
+            ..PreAnalyzedWriteMetadata::default()
+        }),
+    );
+    Ok(desc)
+}
+
+async fn resolve_table_insert(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    cmd: &Insert,
+    table_parts: &[String],
+    output_schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<ExternalSchemaDescription> {
+    let options = cmd_options(graph, &cmd.input.options.options)?;
+    let requested_format = sym_opt(graph, cmd.input.options.provider)?;
+    let mut qualified_parts = table_parts.to_vec();
+    let mut table_action = CommandResolutionAction::Keep;
+    let mut effects = CommandEffects::data_only();
+
+    // Scheduled snapshot qualification and existence resolution for `saveAsTable`.
+    if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
+        if let Ok(manager) = op.context.extension::<CatalogManager>() {
+            let is_path_table = manager
+                .delta_table_path(table_parts)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+                || (table_parts.len() == 2
+                    && op
+                        .context
+                        .extension::<DataSourceRegistry>()
+                        .ok()
+                        .and_then(|reg| {
+                            reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
+                                .ok()
+                        })
+                        .is_some());
+            if !is_path_table
+                && let Some(fqn) = op
+                    .eval_context
+                    .qualify_object_name(table_parts)
+                    .or_else(|| {
+                        manager
+                            .resolve_fully_qualified_object_name(table_parts)
+                            .ok()
+                    })
+            {
+                qualified_parts = fqn;
+            }
+            let existing_table = manager.get_table(&qualified_parts).await.ok();
+            if matches!(save_mode, Some(WriteSaveMode::IgnoreIfExists)) && existing_table.is_some()
+            {
+                let mut desc = make_schema_desc_with_contract(
+                    output_schema,
+                    Some(CommandResultContract::empty()),
+                    None,
+                    CommandEffects::read_only(),
+                    false,
+                )?;
+                desc.action = CommandResolutionAction::Skip;
+                desc.skipped = true;
+                desc.executable_inputs = Some(Vec::new());
+                return Ok(desc);
+            }
+            let existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
+                && existing_table.as_ref().is_some_and(|status| {
+                    let TableKind::Table {
+                        location: Some(_),
+                        format: existing_fmt,
+                        ..
+                    } = &status.kind
+                    else {
+                        return false;
+                    };
+                    let caps = crate::services::command::write::lake_write_capabilities(
+                        &op.context,
+                        existing_fmt,
+                    );
+                    caps.in_place_table_replace
+                        && requested_format
+                            .as_deref()
+                            .is_none_or(|req| req.eq_ignore_ascii_case(existing_fmt))
+                });
+            let keep_as_insert = is_path_table
+                || (existing_table.is_some()
+                    && (matches!(save_mode, Some(WriteSaveMode::Append))
+                        || existing_in_place_overwrite));
+            if !keep_as_insert {
+                let fmt = requested_format
+                    .as_deref()
+                    .unwrap_or(&op.config.default_table_file_format)
+                    .to_ascii_lowercase();
+                let fmt_caps =
+                    crate::services::command::write::lake_write_capabilities(&op.context, &fmt);
+                if (fmt_caps.replace_on || fmt_caps.replace_using)
+                    && has_replace_matching_options(&options)
+                {
+                    return Err(PlanServiceError::InvalidInput(
+                        "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                            .to_string(),
+                    ));
+                }
+                let create_mode = match save_mode.unwrap_or(WriteSaveMode::ErrorIfExists) {
+                    WriteSaveMode::Overwrite => {
+                        sail_plan_core::graph::CreateTableMode::CreateOrReplace
+                    }
+                    WriteSaveMode::IgnoreIfExists | WriteSaveMode::Append => {
+                        sail_plan_core::graph::CreateTableMode::CreateIfNotExists
+                    }
+                    WriteSaveMode::ErrorIfExists => sail_plan_core::graph::CreateTableMode::Create,
+                };
+                let explicit_path = find_option_ci(&options, &["path"]).map(str::to_string);
+                let mut desc = make_schema_desc_with_contract(
+                    output_schema,
+                    Some(CommandResultContract::empty()),
+                    None,
+                    CommandEffects::catalog_and_data(),
+                    true,
+                )?;
+                let mut name_syms = Vec::with_capacity(qualified_parts.len());
+                for part in &qualified_parts {
+                    name_syms.push(desc.symbols.intern(part).map_err(PlanBackendError::from)?);
+                }
+                let location = explicit_path
+                    .as_deref()
+                    .map(|p| desc.symbols.intern(p).map_err(PlanBackendError::from))
+                    .transpose()?;
+                let file_format = requested_format
+                    .as_deref()
+                    .map(|f| desc.symbols.intern(f).map_err(PlanBackendError::from))
+                    .transpose()?;
+                desc.action = CommandResolutionAction::RewriteInsertToCreateTable {
+                    name: name_syms,
+                    mode: create_mode,
+                    external: explicit_path.is_some(),
+                    location,
+                    file_format,
+                };
+                return Ok(desc);
+            }
+            effects = if existing_table.is_some()
+                && (matches!(save_mode, Some(WriteSaveMode::Append)) || existing_in_place_overwrite)
+            {
+                CommandEffects::data_only()
+            } else {
+                CommandEffects::catalog_and_data()
+            };
+        } else {
+            effects = CommandEffects::catalog_and_data();
+        }
+    }
+
+    let is_v1_insert_into = !cmd.is_sql_insert
+        && !matches!(cmd.existence, WriteExistencePolicy::TableSave { .. })
+        && matches!(cmd.input.mapping, ColumnMapping::ByPosition)
+        && matches!(cmd.mode, InsertMode::Append | InsertMode::Overwrite);
+    let is_format_path = qualified_parts.len() == 2
+        && op
+            .context
+            .extension::<DataSourceRegistry>()
+            .ok()
+            .is_some_and(|reg| {
+                reg.get_data_source(&qualified_parts[0].to_ascii_lowercase())
+                    .is_ok()
+            });
+
+    let mut target_meta = resolve_insert_target_meta(
+        op,
+        requested_format.as_deref(),
+        &qualified_parts,
+        true,
+        cmd.is_sql_insert || is_v1_insert_into,
+    )
+    .await;
+    let caps =
+        crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
+
+    let option_check_props: Vec<(String, String)> = options
+        .iter()
+        .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
+        .cloned()
+        .collect();
+    target_meta
+        .live_properties
+        .extend(option_check_props.iter().cloned());
+
+    let insert_defaults = if cmd.is_sql_insert && graph_has_default_column_value(graph) {
+        compute_insert_default_fragments(op, graph, &qualified_parts, cmd).await?
+    } else {
+        None
+    };
+
+    let mut desc = make_schema_desc_with_contract(
+        output_schema,
+        Some(CommandResultContract::empty()),
+        target_meta.schema.as_deref(),
+        effects,
+        true,
+    )?;
+
+    if qualified_parts != table_parts {
+        let mut syms = Vec::with_capacity(qualified_parts.len());
+        for part in &qualified_parts {
+            syms.push(desc.symbols.intern(part).map_err(PlanBackendError::from)?);
+        }
+        table_action = CommandResolutionAction::QualifyInsertTarget(syms);
+    }
+    desc.action = table_action;
+    desc.insert_defaults = insert_defaults;
+
+    let overwrite_schema = find_option_ci(&options, &["overwriteSchema", "overwrite_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let mut normalized_overwrite_mode = None;
+    let mut replace_using_columns = None;
+    let mut defer_exprs = false;
+    let mut deferred_replace_where_target_alias = None;
+
+    if cmd.is_sql_insert {
+        match &cmd.mode {
+            InsertMode::ReplaceOn(replace) => {
+                if expr_has_subquery(graph, replace.condition) {
+                    return Err(PlanServiceError::InvalidInput(
+                        "REPLACE ON does not support aggregates, windows or subqueries in its condition"
+                            .to_string(),
+                    ));
+                }
+                if target_meta.has_existing_target && !caps.replace_on {
+                    return Err(PlanServiceError::InvalidInput(
+                        "REPLACE ON requires a Delta table".to_string(),
+                    ));
+                }
+                defer_exprs = true;
+            }
+            InsertMode::ReplaceUsing(replace) => {
+                if target_meta.has_existing_target && !caps.replace_using {
+                    return Err(PlanServiceError::InvalidInput(
+                        "REPLACE USING requires a Delta table".to_string(),
+                    ));
+                }
+                replace_using_columns = Some(sym_vec(graph, &replace.columns)?);
+            }
+            InsertMode::ReplaceWhere(_) => {}
+            InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
+        }
+    } else {
+        let is_table_save_overwrite = matches!(
+            cmd.existence,
+            WriteExistencePolicy::TableSave {
+                save_mode: Some(WriteSaveMode::Overwrite)
+            }
+        );
+        let is_table_save_append = matches!(
+            cmd.existence,
+            WriteExistencePolicy::TableSave {
+                save_mode: Some(WriteSaveMode::Append)
+            }
+        );
+        let skip_option_norm = is_table_save_overwrite
+            && overwrite_schema
+            && find_option_ci(&options, &["replaceWhere", "replace_where"]).is_none()
+            && !has_replace_matching_options(&options);
+        if !skip_option_norm {
+            let is_overwrite = match cmd.existence {
+                WriteExistencePolicy::TableSave { save_mode } => {
+                    matches!(save_mode, Some(WriteSaveMode::Overwrite))
+                }
+                _ => matches!(cmd.mode, InsertMode::Overwrite),
+            };
+            let honor_replace_where =
+                is_format_path || (!is_v1_insert_into && !is_table_save_append);
+            let norm = normalize_insert_options(
+                op,
+                cmd,
+                &options,
+                is_overwrite,
+                honor_replace_where,
+                target_meta.has_existing_target,
+                caps.replace_on,
+                &mut desc.symbols,
+            )?;
+            if let Some(ref alias) = norm.target_alias {
+                if let Some(binding) = desc.schema_bindings.first_mut() {
+                    binding.qualifier =
+                        Some(desc.symbols.intern(alias).map_err(PlanBackendError::from)?);
+                } else {
+                    deferred_replace_where_target_alias = Some(alias.clone());
+                    defer_exprs = true;
+                }
+            }
+            if matches!(
+                norm.insert_mode_override,
+                Some(ExternalInsertMode::ReplaceOn { .. })
+            ) {
+                defer_exprs = true;
+            }
+            desc.insert_mode_override = norm.insert_mode_override.map(Box::new);
+            normalized_overwrite_mode = norm.normalized_overwrite_mode;
+            replace_using_columns = norm.replace_using_columns;
+        }
+    }
+
+    let mut deferred_option_check_props = Vec::new();
+    let skip_checks_for_overwrite_schema = overwrite_schema
+        && matches!(
+            cmd.existence,
+            WriteExistencePolicy::TableSave {
+                save_mode: Some(WriteSaveMode::Overwrite)
+            }
+        );
+    if let Some(ref ts) = target_meta.schema
+        && !skip_checks_for_overwrite_schema
+    {
+        if let Some(lake_source) = crate::services::command::write::lake_source_for_format(
+            &op.context,
+            &target_meta.format,
+        ) {
+            desc.dynamic_expressions = collect_table_dynamic_expressions(
+                op,
+                lake_source.as_ref(),
+                ts,
+                &target_meta.live_properties,
+                0,
+                &mut desc.symbols,
+            )
+            .await?;
+        }
+        let extra_defaults = collect_column_status_default_expressions(
+            op,
+            &target_meta.columns,
+            &desc.dynamic_expressions,
+            &mut desc.symbols,
+        )?;
+        desc.dynamic_expressions.extend(extra_defaults);
+    } else if caps.check_constraints {
+        let retained_check_props: Vec<(String, String)> = target_meta
+            .live_properties
+            .iter()
+            .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
+            .cloned()
+            .collect();
+        if !retained_check_props.is_empty() {
+            deferred_option_check_props = retained_check_props;
+        }
+    }
+
+    desc.defer_command_expressions = defer_exprs;
+
+    op.catalog_state.pin_pre_analyzed_write(
+        SiteId(site),
+        Arc::new(PreAnalyzedWriteMetadata {
+            replace_using: replace_using_columns,
+            normalized_overwrite_mode,
+            partition_columns: target_meta.partition_columns,
+            target_format: Some(target_meta.format),
+            deferred_replace_where_target_alias,
+            deferred_option_check_props,
+            ..PreAnalyzedWriteMetadata::default()
+        }),
+    );
+
+    Ok(desc)
+}
+
+/// Scheduled post-input semantic analysis for `Insert`: disambiguates `REPLACE ON` against the
+/// resolved input and target schemas inside the authoritative `PlanGraph`, evaluates static
+/// partition constants, builds analyzed `REPLACE WHERE`, generated column, default, and check
+/// constraint expressions, and pins `PreAnalyzedWriteMetadata` before `PhysicalPlan`.
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    site: u32,
+    _scope_id: u32,
+    round: u8,
+    cmd: &Insert,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let Some(command) = graph.command(command_id) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let mut pre = op
+        .catalog_state
+        .pre_analyzed_write(SiteId(site))
+        .map(|arc| (*arc).clone())
+        .unwrap_or_default();
+
+    let input_rel_schema = graph.relation_schema(cmd.input.relation).ok_or_else(|| {
+        PlanServiceError::InvalidInput("missing input relation schema for INSERT".to_string())
+    })?;
+    let raw_input_schema = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        input_rel_schema,
+    )?);
+
+    // Round 0: disambiguate deferred `REPLACE ON`, attach fallback `schema_bindings[0]` when
+    // targeting a new path with `targetAlias` or `delta.constraints.*`, and schedule Round 1.
+    if round == 0
+        && (command.defer_command_expressions || !pre.deferred_option_check_props.is_empty())
+    {
+        let mut analysis = ExternalCommandAnalysis::done();
+        let mut needs_reanalysis = false;
+
+        if (command.schema_bindings.is_empty() && pre.deferred_replace_where_target_alias.is_some())
+            || !pre.deferred_option_check_props.is_empty()
+        {
+            let portable_schema = schema_from_arrow(
+                &mut analysis.symbols,
+                &mut analysis.data_types,
+                raw_input_schema.as_ref(),
+            )?;
+            let qualifier = pre
+                .deferred_replace_where_target_alias
+                .as_deref()
+                .map(|a| analysis.symbols.intern(a).map_err(PlanBackendError::from))
+                .transpose()?;
+            analysis.schema_bindings = Some(vec![ExternalSchemaBinding {
+                schema: portable_schema,
+                qualifier,
+                plan_id: None,
+            }]);
+            if !pre.deferred_option_check_props.is_empty()
+                && let Some(ref fmt) = pre.target_format
+                && let Some(lake_source) =
+                    crate::services::command::write::lake_source_for_format(&op.context, fmt)
+            {
+                let check_only_fields: Vec<Arc<arrow_schema::Field>> = raw_input_schema
+                    .fields()
+                    .iter()
+                    .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
+                    .collect();
+                let check_only_schema = Arc::new(arrow_schema::Schema::new(check_only_fields));
+                analysis.dynamic_expressions = collect_table_dynamic_expressions(
+                    op,
+                    lake_source.as_ref(),
+                    &check_only_schema,
+                    &pre.deferred_option_check_props,
+                    0,
+                    &mut analysis.symbols,
+                )
+                .await?;
+            }
+            pre.deferred_option_check_props.clear();
+            needs_reanalysis = true;
+        }
+
+        if let InsertMode::ReplaceOn(replace) = &cmd.mode {
+            let target_arrow = match command.schema_bindings.first() {
+                Some(b) => Arc::new(relation_schema_to_arrow(
+                    graph.symbols(),
+                    graph.data_types(),
+                    &b.schema,
+                )?),
+                None => Arc::clone(&raw_input_schema),
+            };
+            let target_alias = sym_opt(graph, replace.target_alias)?;
+            let source_alias = op
+                .catalog_state
+                .command_source_alias(SiteId(site))
+                .or_else(|| extract_source_qualifier_in_graph(graph, cmd.input.relation));
+            let disambiguated = disambiguate_replace_on_condition(
+                op.plan_context(),
+                graph,
+                replace.condition,
+                target_arrow.as_ref(),
+                raw_input_schema.as_ref(),
+                target_alias.as_deref(),
+                source_alias.as_deref(),
+                op.config.case_sensitive,
+            )?;
+            let cond_source_sym = match sym_opt(graph, replace.condition_source)? {
+                Some(s) => Some(
+                    analysis
+                        .symbols
+                        .intern(&s)
+                        .map_err(PlanBackendError::from)?,
+                ),
+                None => None,
+            };
+            let target_alias_sym = match target_alias.as_deref() {
+                Some(a) => Some(analysis.symbols.intern(a).map_err(PlanBackendError::from)?),
+                None => None,
+            };
+            analysis.insert_mode_override = Some(Box::new(ExternalInsertMode::ReplaceOn {
+                condition: disambiguated,
+                condition_source: cond_source_sym,
+                target_alias: target_alias_sym,
+            }));
+            needs_reanalysis = true;
+        }
+
+        if command.defer_command_expressions {
+            analysis.defer_command_expressions = Some(false);
+            needs_reanalysis = true;
+        }
+        if needs_reanalysis {
+            op.catalog_state
+                .pin_pre_analyzed_write(SiteId(site), Arc::new(pre));
+            analysis.needs_reanalysis = true;
+            return Ok(analysis);
+        }
+    }
+
+    // Final round: all static and dynamic command expressions have been resolved and type-checked
+    // in the authoritative `PlanGraph`. Materialize typed pre-analyzed write expressions.
+    pre.static_partitions = evaluate_analyzed_insert_partitions(op, graph, &cmd.partition.items)?;
+
+    let (generated_pairs, check_constraints, default_exprs) =
+        build_analyzed_dynamic_table_exprs_with_input(
+            op,
+            graph,
+            command_id,
+            0,
+            &pre.partition_columns,
+            Some(raw_input_schema.as_ref()),
+        )?;
+    pre.generated_exprs = generated_pairs.into_iter().collect();
+    pre.check_constraints = check_constraints;
+    pre.default_exprs = default_exprs;
+
+    let target_rel_schema = command
+        .schema_bindings
+        .first()
+        .map(|b| &b.schema)
+        .unwrap_or(input_rel_schema);
+    let target_arrow = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        target_rel_schema,
+    )?);
+
+    match &cmd.mode {
+        InsertMode::ReplaceWhere(replace) => {
+            let cond_src = sym_opt(graph, replace.condition_source)?;
+            let built = build_analyzed_replace_where(
+                op,
+                graph,
+                replace.condition,
+                target_rel_schema,
+                &target_arrow,
+                "OVERWRITE",
+            )?;
+            pre.replace_where = Some((built, cond_src));
+        }
+        InsertMode::ReplaceOn(replace) => {
+            let by_name = if cmd.is_sql_insert {
+                matches!(cmd.input.mapping, ColumnMapping::ByName)
+            } else {
+                !matches!(cmd.input.mapping, ColumnMapping::ByPosition)
+            };
+            let cond_src = sym_opt(graph, replace.condition_source)?;
+            let analyzed_ro = build_analyzed_replace_on(
+                op,
+                graph,
+                replace.condition,
+                cond_src,
+                target_rel_schema,
+                &target_arrow,
+                input_rel_schema,
+                &raw_input_schema,
+                by_name,
+            )?;
+            pre.replace_on = Some(analyzed_ro);
+        }
+        InsertMode::ReplaceUsing(replace) => {
+            pre.replace_using = Some(sym_vec(graph, &replace.columns)?);
+        }
+        InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
+    }
+
+    op.catalog_state
+        .pin_pre_analyzed_write(SiteId(site), Arc::new(pre));
+    Ok(ExternalCommandAnalysis::done())
+}
+
+pub(crate) async fn prepare(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    _command_id: CommandId,
+    site: u32,
+    scope_id: u32,
+    _for_explain: bool,
+    cmd: &Insert,
+) -> PlanServiceResult<CommandPrepareResponse> {
+    let pre_analyzed = op
+        .catalog_state
+        .pre_analyzed_write(SiteId(site))
+        .unwrap_or_else(|| Arc::new(PreAnalyzedWriteMetadata::default()));
+
+    let plan = match &cmd.target {
+        WriteTarget::Path(path_target) if path_target.is_directory_insert => {
+            let Some(location) = sym_opt(graph, path_target.location)? else {
+                return Err(PlanServiceError::InvalidInput(
+                    "missing location for INSERT OVERWRITE DIRECTORY".to_string(),
+                ));
+            };
+            let format = convert_table_file_format(
+                graph,
+                path_target.file_format.as_ref(),
+                &op.config.default_table_file_format,
+            )?;
+            PreparedWritePlan::Path(PreparedPathWrite {
+                path: location,
+                is_sink: false,
+                format,
+                base_sink_mode: SinkMode::Overwrite,
+                options: cmd_options(graph, &cmd.input.options.options)?,
+                partition_by: Vec::new(),
+                clustering_columns: Vec::new(),
+                sql_insert: true,
+                is_directory_insert: true,
+            })
+        }
+        WriteTarget::Path(path_target) => {
+            let location = sym_opt(graph, path_target.location)?.unwrap_or_default();
+            let save_mode = match (&cmd.mode, cmd.existence) {
+                (_, WriteExistencePolicy::Default) => None,
+                (_, WriteExistencePolicy::ErrorIfExists) => Some(SaveMode::ErrorIfExists),
+                (_, WriteExistencePolicy::IgnoreIfExists) => Some(SaveMode::IgnoreIfExists),
+                (InsertMode::Overwrite, _) => Some(SaveMode::Overwrite),
+                _ => Some(SaveMode::Append),
+            };
+            let format = sym_opt(graph, path_target.provider.or(cmd.input.options.provider))?
+                .unwrap_or_else(|| op.config.default_table_file_format.clone())
+                .to_ascii_lowercase();
+            let partition_by = cmd
+                .input
+                .options
+                .partitioning_columns
+                .iter()
+                .map(|t| convert_partition_transform(graph, t))
+                .collect::<PlanServiceResult<Vec<_>>>()?;
+            PreparedWritePlan::Path(PreparedPathWrite {
+                path: location,
+                is_sink: false,
+                format,
+                base_sink_mode: save_mode_to_sink_mode(save_mode.as_ref()),
+                options: cmd_options(graph, &cmd.input.options.options)?,
+                partition_by,
+                clustering_columns: sym_vec(graph, &cmd.input.options.clustering_columns)?,
+                sql_insert: false,
+                is_directory_insert: false,
+            })
+        }
+        WriteTarget::Sink(sink_target) => {
+            let options = cmd_options(graph, &cmd.input.options.options)?;
+            let path = find_option_ci(&options, &["path", "location"])
+                .map(str::to_string)
+                .unwrap_or_default();
+            let save_mode = match (&cmd.mode, cmd.existence) {
+                (_, WriteExistencePolicy::Default) => None,
+                (_, WriteExistencePolicy::ErrorIfExists) => Some(SaveMode::ErrorIfExists),
+                (_, WriteExistencePolicy::IgnoreIfExists) => Some(SaveMode::IgnoreIfExists),
+                (InsertMode::Overwrite, _) => Some(SaveMode::Overwrite),
+                _ => Some(SaveMode::Append),
+            };
+            let format = sym_opt(graph, sink_target.provider.or(cmd.input.options.provider))?
+                .unwrap_or_else(|| op.config.default_table_file_format.clone())
+                .to_ascii_lowercase();
+            let partition_by = cmd
+                .input
+                .options
+                .partitioning_columns
+                .iter()
+                .map(|t| convert_partition_transform(graph, t))
+                .collect::<PlanServiceResult<Vec<_>>>()?;
+            PreparedWritePlan::Path(PreparedPathWrite {
+                path,
+                is_sink: true,
+                format,
+                base_sink_mode: save_mode_to_sink_mode(save_mode.as_ref()),
+                options,
+                partition_by,
+                clustering_columns: sym_vec(graph, &cmd.input.options.clustering_columns)?,
+                sql_insert: false,
+                is_directory_insert: false,
+            })
+        }
+        WriteTarget::Table(name) if cmd.is_sql_insert => {
+            let table_parts = name_parts(graph, name)?;
+            let planned_mode = match &cmd.mode {
+                InsertMode::Append => match &cmd.input.mapping {
+                    ColumnMapping::ByPosition => {
+                        PlannedInsertMode::InsertByPosition { overwrite: false }
+                    }
+                    ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: false },
+                    ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
+                        columns: sym_vec(graph, cols)?,
+                        overwrite: false,
+                    },
+                },
+                InsertMode::Overwrite | InsertMode::OverwritePartitions => {
+                    match &cmd.input.mapping {
+                        ColumnMapping::ByPosition => {
+                            PlannedInsertMode::InsertByPosition { overwrite: true }
+                        }
+                        ColumnMapping::ByName => {
+                            PlannedInsertMode::InsertByName { overwrite: true }
+                        }
+                        ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
+                            columns: sym_vec(graph, cols)?,
+                            overwrite: true,
+                        },
+                    }
+                }
+                InsertMode::ReplaceWhere(_) => PlannedInsertMode::Replace,
+                InsertMode::ReplaceOn(_) => PlannedInsertMode::ReplaceOn {
+                    by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
+                },
+                InsertMode::ReplaceUsing(replace) => PlannedInsertMode::ReplaceUsing {
+                    columns: sym_vec(graph, &replace.columns)?,
+                    by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
+                },
+            };
+            PreparedWritePlan::TableData(PreparedTableDataWrite {
+                table: table_parts,
+                mode: planned_mode,
+                base_sink_mode: SinkMode::Append,
+                semantics: TableDataSemantics::SqlInsert,
+                partition_by: Vec::new(),
+                clustering_columns: Vec::new(),
+                options: Vec::new(),
+                table_properties: Vec::new(),
+                defer_until_execute: false,
+            })
+        }
+        WriteTarget::Table(name) => {
+            let table_parts = name_parts(graph, name)?;
+            let partition_by = cmd
+                .input
+                .options
+                .partitioning_columns
+                .iter()
+                .map(|t| convert_partition_transform(graph, t))
+                .collect::<PlanServiceResult<Vec<_>>>()?;
+            let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+            let options = cmd_options(graph, &cmd.input.options.options)?;
+            let table_properties = cmd_options(graph, &cmd.input.options.table_properties)?;
+
+            match cmd.existence {
+                WriteExistencePolicy::TableSave { save_mode } => {
+                    let sm = save_mode.map(write_save_mode_to_save_mode);
+                    PreparedWritePlan::TableData(PreparedTableDataWrite {
+                        table: table_parts,
+                        mode: PlannedInsertMode::InsertByName {
+                            overwrite: matches!(sm, Some(SaveMode::Overwrite)),
+                        },
+                        base_sink_mode: save_mode_to_sink_mode(sm.as_ref()),
+                        semantics: TableDataSemantics::ExistingTableSave { save_mode: sm },
+                        partition_by,
+                        clustering_columns,
+                        options,
+                        table_properties,
+                        defer_until_execute: true,
+                    })
+                }
+                _ if matches!(cmd.input.mapping, ColumnMapping::ByPosition)
+                    && matches!(
+                        cmd.mode,
+                        InsertMode::Append
+                            | InsertMode::Overwrite
+                            | InsertMode::ReplaceOn(_)
+                            | InsertMode::ReplaceUsing(_)
+                    ) =>
+                {
+                    let base_sink_mode = match cmd.mode {
+                        InsertMode::Append => SinkMode::Append,
+                        _ => SinkMode::Overwrite,
+                    };
+                    PreparedWritePlan::TableData(PreparedTableDataWrite {
+                        table: table_parts,
+                        mode: PlannedInsertMode::InsertByPosition {
+                            overwrite: !matches!(cmd.mode, InsertMode::Append),
+                        },
+                        base_sink_mode,
+                        semantics: TableDataSemantics::PositionalInsert,
+                        partition_by,
+                        clustering_columns,
+                        options,
+                        table_properties,
+                        defer_until_execute: false,
+                    })
+                }
+                _ => {
+                    let base_sink_mode = match &cmd.mode {
+                        InsertMode::Append => SinkMode::Append,
+                        InsertMode::OverwritePartitions => SinkMode::OverwritePartitions,
+                        InsertMode::Overwrite
+                        | InsertMode::ReplaceWhere(_)
+                        | InsertMode::ReplaceOn(_)
+                        | InsertMode::ReplaceUsing(_) => SinkMode::Overwrite,
+                    };
+                    PreparedWritePlan::TableData(PreparedTableDataWrite {
+                        table: table_parts,
+                        mode: PlannedInsertMode::InsertByName {
+                            overwrite: !matches!(cmd.mode, InsertMode::Append),
+                        },
+                        base_sink_mode,
+                        semantics: TableDataSemantics::NameAlignedWrite,
+                        partition_by,
+                        clustering_columns,
+                        options,
+                        table_properties,
+                        defer_until_execute: false,
+                    })
+                }
+            }
+        }
+    };
+
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
+        plan,
+        pre_analyzed,
+        config: op.config.clone(),
+        context: op.context.clone(),
+    });
+    op.registry.register_site_builder(scope_id, site, builder);
+    Ok(noop_prepare_response())
+}
+
+fn extract_source_qualifier_in_graph(graph: &PlanGraph, start: RelationId) -> Option<String> {
+    let mut cur = start;
+    let mut visited = vec![false; graph.relations().len()];
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return None;
+        }
+        visited[idx] = true;
+        let rel = graph.relation(cur)?;
+        match &rel.kind {
+            RelationKind::WithRelations(w) => cur = w.root,
+            RelationKind::SubqueryAlias(s) => {
+                return graph.symbols().get(s.alias).map(ToString::to_string);
+            }
+            RelationKind::Scan(scan) => {
+                return match &scan.source {
+                    Deferred::Pending(SourceSyntax::NamedTable { name, .. }) => name
+                        .last()
+                        .and_then(|s| graph.symbols().get(*s).map(ToString::to_string)),
+                    Deferred::Ready(src_id) => graph.resources().source(*src_id).and_then(|s| {
+                        let ident = graph.symbols().get(s.key.identifier)?;
+                        ident.rsplit('.').next().map(ToString::to_string)
+                    }),
+                    _ => None,
+                };
+            }
+            RelationKind::Project(p) => cur = p.input,
+            RelationKind::Filter(f) => cur = f.input,
+            RelationKind::Sort(s) => cur = s.input,
+            RelationKind::Limit(l) => cur = l.input,
+            RelationKind::Tail(t) => cur = t.input,
+            RelationKind::Distinct(d) => cur = d.input,
+            RelationKind::Sample(s) => cur = s.input,
+            RelationKind::Hint(h) => cur = h.input,
+            RelationKind::Repartition(r) => cur = r.input,
+            RelationKind::PlanIdScope(p) => cur = p.input,
+            RelationKind::WithCtes(w) => cur = w.input,
+            RelationKind::WithParameters(w) => cur = w.input,
+            RelationKind::NamedWindows(w) => cur = w.input,
+            _ => return None,
+        }
+    }
+}

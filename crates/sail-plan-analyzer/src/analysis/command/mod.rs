@@ -171,6 +171,9 @@ pub fn mark_resolved_dynamic_expressions(graph: &mut PlanGraph, command_id: Comm
 }
 
 fn count_static_scoped_expressions(command: &Command) -> usize {
+    if command.defer_command_expressions {
+        return 0;
+    }
     let mut static_items = Vec::new();
     command.kind.push_scoped_expressions(&mut static_items);
     static_items.len()

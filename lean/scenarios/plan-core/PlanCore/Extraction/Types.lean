@@ -1860,7 +1860,7 @@ structure graph.command.write.truncate.Truncate where
   partition : alloc.vec.Vec graph.command.write.partition.PartitionItem
 
 /-- [sail_plan_core::graph::command::write::merge::MergeActionKind]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 29:0-38:1
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 32:0-41:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.write.merge.MergeActionKind where
@@ -1876,7 +1876,7 @@ inductive graph.command.write.merge.MergeActionKind where
   graph.command.write.merge.MergeActionKind
 
 /-- [sail_plan_core::graph::command::write::merge::MergeClauseKind]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 20:0-24:1
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 23:0-27:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.command.write.merge.MergeClauseKind where
@@ -1885,7 +1885,7 @@ inductive graph.command.write.merge.MergeClauseKind where
 | NotMatchedBySource : graph.command.write.merge.MergeClauseKind
 
 /-- [sail_plan_core::graph::command::write::merge::MergeClause]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 43:0-48:1
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 46:0-51:1
     Visibility: public -/
 structure graph.command.write.merge.MergeClause where
   kind : graph.command.write.merge.MergeClauseKind
@@ -1894,7 +1894,7 @@ structure graph.command.write.merge.MergeClause where
   action : graph.command.write.merge.MergeActionKind
 
 /-- [sail_plan_core::graph::command::write::merge::Merge]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 53:0-61:1
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 56:0-67:1
     Visibility: public -/
 structure graph.command.write.merge.Merge where
   target : graph.command.write.target.TargetRelation
@@ -1904,6 +1904,7 @@ structure graph.command.write.merge.Merge where
   condition_source : core.option.Option graph.id.SymbolId
   clauses : alloc.vec.Vec graph.command.write.merge.MergeClause
   schema_evolution : Bool
+  target_schema_binding : core.option.Option Std.U32
 
 /-- [sail_plan_core::graph::command::write::load::Load]
     Source: 'crates/sail-plan-core/src/graph/command/write/load.rs', lines 18:0-24:1
@@ -3291,7 +3292,7 @@ structure graph.command.CommandResultContract where
   skipped_production : graph.command.CommandResultProduction
 
 /-- [sail_plan_core::graph::command::Command]
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 250:0-268:1
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 250:0-275:1
     Visibility: public -/
 structure graph.command.Command where
   kind : graph.command.CommandKind
@@ -3306,6 +3307,9 @@ structure graph.command.Command where
   schema_bindings : alloc.vec.Vec graph.command.scope.SchemaBinding
   dynamic_expressions : alloc.vec.Vec graph.command.scope.DynamicExpression
   skipped : Bool
+  defer_command_expressions : Bool
+  analysis_round : Std.U8
+  analysis_complete : Bool
   requires_driver_handle : Bool
   origin : graph.origin.Origin
 

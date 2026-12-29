@@ -153,7 +153,9 @@ pub async fn resolve_source_request(
                 .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>();
-            if format == "iceberg" {
+            if crate::services::command::write::lake_write_capabilities(resolution.context, &format)
+                .requires_absolute_location_url
+            {
                 if schema.is_some() {
                     return Err(PlanServiceError::Unsupported(
                         "iceberg does not support user specified schema".to_string(),
@@ -291,8 +293,7 @@ pub async fn resolve_source_request(
                 }
             }
 
-            let evolved_target_override = catalog_state.take_evolved_write_target_schema(name);
-            let mut payload = resolution
+            resolution
                 .resolve_named_table(
                     registry,
                     catalog_state,
@@ -302,17 +303,7 @@ pub async fn resolve_source_request(
                     options,
                     None,
                 )
-                .await?;
-            if let Some(evolved_schema) = evolved_target_override
-                && let ResolvedSourcePayload::Table(ref mut desc) = payload
-            {
-                desc.schema = schema_from_arrow(
-                    &mut desc.symbols,
-                    &mut desc.data_types,
-                    evolved_schema.as_ref(),
-                )?;
-            }
-            Ok(payload)
+                .await
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
             let payload = catalog_state.local_relation(binding_id).ok_or_else(|| {
@@ -333,6 +324,9 @@ pub async fn resolve_source_request(
                 schema,
                 result: None,
                 schema_bindings: Vec::new(),
+                dynamic_expressions: Vec::new(),
+                insert_mode_override: None,
+                defer_command_expressions: false,
                 insert_defaults: None,
                 action: CommandResolutionAction::Keep,
                 effects: CommandEffects::read_only(),
@@ -392,6 +386,9 @@ async fn resolve_relation_extension(
                 schema,
                 result: None,
                 schema_bindings: Vec::new(),
+                dynamic_expressions: Vec::new(),
+                insert_mode_override: None,
+                defer_command_expressions: false,
                 insert_defaults: None,
                 action: CommandResolutionAction::Keep,
                 effects: CommandEffects::read_only(),
@@ -473,6 +470,9 @@ async fn resolve_relation_extension(
                 schema,
                 result: None,
                 schema_bindings: Vec::new(),
+                dynamic_expressions: Vec::new(),
+                insert_mode_override: None,
+                defer_command_expressions: false,
                 insert_defaults: None,
                 action: CommandResolutionAction::Keep,
                 effects: CommandEffects::read_only(),
@@ -937,6 +937,9 @@ async fn resolve_inline_udtf_extension(
         schema,
         result: None,
         schema_bindings: Vec::new(),
+        dynamic_expressions: Vec::new(),
+        insert_mode_override: None,
+        defer_command_expressions: false,
         insert_defaults: None,
         action: CommandResolutionAction::Keep,
         effects: CommandEffects::read_only(),
@@ -1022,16 +1025,27 @@ impl SourceResolutionContext<'_> {
         format: &str,
         catalog_state: &CatalogLookupState,
     ) -> PlanServiceResult<Vec<(String, String)>> {
-        let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+        let lake_source = self
+            .context
+            .extension::<DataSourceRegistry>()
+            .ok()
+            .and_then(|reg| reg.get_lake_source(&format.to_ascii_lowercase()).ok());
+        let version_key = lake_source
+            .as_ref()
+            .map(|src| src.version_option_key())
+            .unwrap_or("versionAsOf");
+        let ref_key = if lake_source
+            .as_ref()
+            .is_some_and(|src| src.write_capabilities().staged_table_replace)
+        {
+            "ref"
+        } else {
+            version_key
+        };
         match self.selector {
             SnapshotLookupSelector::Latest => Ok(Vec::new()),
             SnapshotLookupSelector::Version(version) => {
-                let key = if is_iceberg {
-                    "snapshotId"
-                } else {
-                    "versionAsOf"
-                };
-                Ok(vec![(key.to_string(), version.to_string())])
+                Ok(vec![(version_key.to_string(), version.to_string())])
             }
             SnapshotLookupSelector::TimestampMicroseconds(micros) => {
                 let seconds = micros.div_euclid(1_000_000);
@@ -1047,55 +1061,29 @@ impl SourceResolutionContext<'_> {
                 )])
             }
             SnapshotLookupSelector::BranchOrTag(reference) => {
-                let key = if is_iceberg { "ref" } else { "versionAsOf" };
-                Ok(vec![(key.to_string(), reference.clone())])
+                Ok(vec![(ref_key.to_string(), reference.clone())])
             }
             SnapshotLookupSelector::VersionExpression { fragment, .. } => {
                 let scalar = self
                     .evaluate_temporal_fragment(fragment, false, catalog_state)
                     .await?;
                 match scalar {
-                    datafusion_common::ScalarValue::Int64(Some(v)) => Ok(vec![(
-                        if is_iceberg {
-                            "snapshotId"
-                        } else {
-                            "versionAsOf"
-                        }
-                        .to_string(),
-                        v.to_string(),
-                    )]),
-                    datafusion_common::ScalarValue::Int32(Some(v)) => Ok(vec![(
-                        if is_iceberg {
-                            "snapshotId"
-                        } else {
-                            "versionAsOf"
-                        }
-                        .to_string(),
-                        v.to_string(),
-                    )]),
-                    datafusion_common::ScalarValue::Int16(Some(v)) => Ok(vec![(
-                        if is_iceberg {
-                            "snapshotId"
-                        } else {
-                            "versionAsOf"
-                        }
-                        .to_string(),
-                        v.to_string(),
-                    )]),
-                    datafusion_common::ScalarValue::Int8(Some(v)) => Ok(vec![(
-                        if is_iceberg {
-                            "snapshotId"
-                        } else {
-                            "versionAsOf"
-                        }
-                        .to_string(),
-                        v.to_string(),
-                    )]),
+                    datafusion_common::ScalarValue::Int64(Some(v)) => {
+                        Ok(vec![(version_key.to_string(), v.to_string())])
+                    }
+                    datafusion_common::ScalarValue::Int32(Some(v)) => {
+                        Ok(vec![(version_key.to_string(), v.to_string())])
+                    }
+                    datafusion_common::ScalarValue::Int16(Some(v)) => {
+                        Ok(vec![(version_key.to_string(), v.to_string())])
+                    }
+                    datafusion_common::ScalarValue::Int8(Some(v)) => {
+                        Ok(vec![(version_key.to_string(), v.to_string())])
+                    }
                     datafusion_common::ScalarValue::Utf8(Some(s))
                     | datafusion_common::ScalarValue::LargeUtf8(Some(s))
                     | datafusion_common::ScalarValue::Utf8View(Some(s)) => {
-                        let key = if is_iceberg { "ref" } else { "versionAsOf" };
-                        Ok(vec![(key.to_string(), s)])
+                        Ok(vec![(ref_key.to_string(), s)])
                     }
                     other => Err(PlanServiceError::InvalidInput(format!(
                         "invalid time travel version value: {other}"

@@ -223,17 +223,45 @@ fn is_bound_column_expression(expression: &Expression) -> bool {
     }
 }
 
+fn has_deferred_command_expressions(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_commands();
+    let mut i = 0usize;
+    let mut found = false;
+    while i < graph.commands().len() {
+        if i < reachable.len() && reachable[i] && graph.commands()[i].defer_command_expressions {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn is_deferred_wrapper_relation(relation: &Relation) -> bool {
+    match &relation.kind {
+        RelationKind::SubqueryAlias(alias) => alias.columns.is_empty(),
+        RelationKind::PlanIdScope(_) | RelationKind::Hint(_) => true,
+        _ => false,
+    }
+}
+
 fn are_relations_desugared(graph: &PlanGraph) -> bool {
     let reachable = graph.reachable_relations();
+    let allow_deferred_wrappers = has_deferred_command_expressions(graph);
     for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !is_relation_desugared(relation) {
+        if i < reachable.len()
+            && reachable[i]
+            && !is_relation_desugared(relation, allow_deferred_wrappers)
+        {
             return false;
         }
     }
     true
 }
 
-fn is_relation_desugared(relation: &Relation) -> bool {
+fn is_relation_desugared(relation: &Relation, allow_deferred_wrappers: bool) -> bool {
+    if allow_deferred_wrappers && is_deferred_wrapper_relation(relation) {
+        return true;
+    }
     if relation.kind.is_surface_syntax() {
         return false;
     }

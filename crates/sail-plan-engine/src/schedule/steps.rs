@@ -922,6 +922,62 @@ fn snapshot_version(
     Ok(Some(version))
 }
 
+pub(crate) struct PendingCommandAnalysisItem {
+    pub(crate) command: CommandId,
+    pub(crate) site: SiteId,
+    pub(crate) origin: Origin,
+    pub(crate) round: u8,
+}
+
+pub(crate) fn collect_pending_command_analyses(
+    graph: &PlanGraph,
+) -> Vec<PendingCommandAnalysisItem> {
+    let reachable = graph.reachable_commands();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < graph.commands().len() {
+        if i < reachable.len() && reachable[i] {
+            let cmd = &graph.commands()[i];
+            if cmd.needs_command_analysis()
+                && let Some(site) = cmd.site()
+            {
+                items.push(PendingCommandAnalysisItem {
+                    command: CommandId(i as u32),
+                    site,
+                    origin: cmd.origin,
+                    round: cmd.analysis_round,
+                });
+            }
+        }
+        i += 1;
+    }
+    items
+}
+
+pub(crate) fn build_command_analysis_requests(
+    graph: &PlanGraph,
+    items: Vec<PendingCommandAnalysisItem>,
+) -> PlanResult<
+    Vec<(
+        PendingCommandAnalysisItem,
+        crate::runtime::CommandAnalysisRequest,
+    )>,
+> {
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let command_fragment = Box::new(graph.extract_command_subgraph(item.command)?);
+        let request = crate::runtime::CommandAnalysisRequest {
+            site: item.site,
+            command: item.command,
+            origin: item.origin,
+            round: item.round,
+            command_fragment,
+        };
+        pairs.push((item, request));
+    }
+    Ok(pairs)
+}
+
 pub(crate) struct PendingCommandPrepareItem {
     pub(crate) command: CommandId,
     pub(crate) site: SiteId,

@@ -3,6 +3,12 @@
 use sail_plan_core::error::PlanError;
 use sail_plan_core::graph::{Origin, OriginId};
 
+/// Structured diagnostic context attached to an expression origin by an owning command rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticContext {
+    CheckConstraint { name: String },
+}
+
 /// Source diagnostic metadata stored outside `PlanGraph` for client-facing error reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginEntry {
@@ -10,6 +16,7 @@ pub struct OriginEntry {
     pub plan_id: Option<i64>,
     pub identifier: Option<String>,
     pub scope_stack: Vec<String>,
+    pub context: Option<DiagnosticContext>,
 }
 
 /// Side table mapping compact `Origin` handles in `PlanGraph` to client diagnostic details.
@@ -52,6 +59,7 @@ impl OriginMap {
             plan_id,
             identifier,
             scope_stack,
+            context: None,
         });
         Origin::new(OriginId(id))
     }
@@ -70,9 +78,39 @@ impl OriginMap {
                 plan_id: entry.plan_id,
                 identifier: entry.identifier.clone(),
                 scope_stack,
+                context: entry.context.clone(),
             });
         }
         offset
+    }
+
+    /// Attaches structured diagnostic context to an existing `Origin` entry.
+    pub fn attach_context(&mut self, origin: Origin, context: DiagnosticContext) {
+        if let Some(id) = origin.id
+            && let Some(entry) = self.entries.get_mut(id.0 as usize)
+        {
+            entry.context = Some(context);
+        }
+    }
+
+    /// Attaches structured diagnostic context to every origin reachable from `root` in `graph`.
+    pub fn attach_expression_tree_context(
+        &mut self,
+        graph: &sail_plan_core::graph::PlanGraph,
+        root: sail_plan_core::graph::ExpressionId,
+        context: DiagnosticContext,
+    ) {
+        let mut stack = vec![root];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(expr_id) = stack.pop() {
+            if !visited.insert(expr_id) {
+                continue;
+            }
+            if let Some(expr) = graph.expression(expr_id) {
+                self.attach_context(expr.origin, context.clone());
+                expr.push_children(&mut stack);
+            }
+        }
     }
 
     pub fn get(&self, origin: Origin) -> Option<&OriginEntry> {
@@ -93,6 +131,7 @@ pub struct StructuredDiagnostic {
     pub data_types: Vec<String>,
     pub arguments: Vec<(String, String)>,
     pub scope_stack: Vec<String>,
+    pub context: Option<DiagnosticContext>,
 }
 
 impl StructuredDiagnostic {
@@ -109,6 +148,7 @@ impl StructuredDiagnostic {
             data_types: Vec::new(),
             arguments: Vec::new(),
             scope_stack: entry.map(|e| e.scope_stack.clone()).unwrap_or_default(),
+            context: entry.and_then(|e| e.context.clone()),
         }
     }
 
@@ -161,7 +201,12 @@ impl StructuredDiagnostic {
         if !self.scope_stack.is_empty() {
             msg.push_str(&format!(" [scope: {}]", self.scope_stack.join(" -> ")));
         }
-        msg
+        match &self.context {
+            Some(DiagnosticContext::CheckConstraint { name }) => format!(
+                "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {msg}"
+            ),
+            None => msg,
+        }
     }
 }
 

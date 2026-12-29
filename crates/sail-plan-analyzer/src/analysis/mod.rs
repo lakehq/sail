@@ -28,9 +28,11 @@ pub use crate::analysis::resolve_functions::{
     has_any_pending_function,
 };
 pub use crate::analysis::source::{
-    CommandResolutionAction, ExternalSchemaBinding, ExternalSchemaDescription,
-    ExternalSourceDescription, ExternalViewDescription, ImportResolvedSources, PendingSourceItem,
-    ResolvedSourceEntry, ResolvedSourcePayload, collect_pending_sources,
-    collect_reachable_scan_sites, count_fragment_sites,
+    CommandAnalysisEntry, CommandResolutionAction, ExternalCommandAnalysis,
+    ExternalDynamicExpression, ExternalInsertMode, ExternalSchemaBinding,
+    ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
+    ImportCommandAnalysis, ImportResolvedSources, PendingSourceItem, ResolvedSourceEntry,
+    ResolvedSourcePayload, collect_pending_sources, collect_reachable_scan_sites,
+    count_fragment_sites,
 };
 pub use crate::analysis::type_check::{CheckTypes, PropagateTypes};

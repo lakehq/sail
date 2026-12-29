@@ -190,7 +190,7 @@ def graph.access.PlanGraph.expressions
   alloc.vec.Vec.as_slice self.expressions
 
 /-- [sail_plan_core::graph::command::expr_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1081:0-1083:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1183:0-1185:1 -/
 def graph.command.expr_ok
   (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId) : RustM Bool := do
   let i ← lift (UScalar.cast .Usize id)
@@ -206,14 +206,14 @@ def graph.access.PlanGraph.symbols
   ok self.symbols
 
 /-- [sail_plan_core::graph::command::sym_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1017:0-1019:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1119:0-1121:1 -/
 def graph.command.sym_ok
   (graph1 : graph.PlanGraph) (id : graph.id.SymbolId) : RustM Bool := do
   let st ← graph.access.PlanGraph.symbols graph1
   graph.symbol.SymbolTable.contains st id
 
 /-- [sail_plan_core::graph::command::opt_sym_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1021:0-1026:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1123:0-1128:1 -/
 def graph.command.opt_sym_ok
   (graph1 : graph.PlanGraph) (id : core.option.Option graph.id.SymbolId) :
   RustM Bool
@@ -230,7 +230,7 @@ def graph.access.PlanGraph.relations
   alloc.vec.Vec.as_slice self.relations
 
 /-- [sail_plan_core::graph::command::rel_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1070:0-1072:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1172:0-1174:1 -/
 def graph.command.rel_ok
   (graph1 : graph.PlanGraph) (id : graph.id.RelationId) : RustM Bool := do
   let i ← lift (UScalar.cast .Usize id)
@@ -239,7 +239,7 @@ def graph.command.rel_ok
   ok (i < i1)
 
 /-- [sail_plan_core::graph::command::all_scope_inputs_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 927:4-939:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1029:4-1041:5 -/
 @[rust_loop_body]
 def graph.command.all_scope_inputs_ok_loop.body
   (graph1 : graph.PlanGraph) (inputs : Slice graph.command.scope.ScopeInput)
@@ -268,7 +268,7 @@ def graph.command.all_scope_inputs_ok_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_core::graph::command::all_scope_inputs_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 927:4-939:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1029:4-1041:5 -/
 @[rust_loop]
 def graph.command.all_scope_inputs_ok_loop
   (graph1 : graph.PlanGraph) (inputs : Slice graph.command.scope.ScopeInput)
@@ -281,7 +281,7 @@ def graph.command.all_scope_inputs_ok_loop
     (ok1, si)
 
 /-- [sail_plan_core::graph::command::all_scope_inputs_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 920:0-941:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1022:0-1043:1 -/
 @[reducible]
 def graph.command.all_scope_inputs_ok
   (graph1 : graph.PlanGraph) (inputs : Slice graph.command.scope.ScopeInput)
@@ -292,7 +292,7 @@ def graph.command.all_scope_inputs_ok
     0#usize
 
 /-- [sail_plan_core::graph::command::dynamic_expression_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 943:0-952:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1045:0-1054:1 -/
 def graph.command.dynamic_expression_ok
   (graph1 : graph.PlanGraph) (dyn_expr : graph.command.scope.DynamicExpression)
   (schema_binding_len : Std.Usize) :
@@ -309,7 +309,7 @@ def graph.command.dynamic_expression_ok
   else ok false
 
 /-- [sail_plan_core::graph::command::all_dynamic_expressions_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 961:4-966:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1063:4-1068:5 -/
 @[rust_loop_body]
 def graph.command.all_dynamic_expressions_ok_loop.body
   (graph1 : graph.PlanGraph)
@@ -330,7 +330,7 @@ def graph.command.all_dynamic_expressions_ok_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_core::graph::command::all_dynamic_expressions_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 961:4-966:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1063:4-1068:5 -/
 @[rust_loop]
 def graph.command.all_dynamic_expressions_ok_loop
   (graph1 : graph.PlanGraph)
@@ -344,7 +344,7 @@ def graph.command.all_dynamic_expressions_ok_loop
     (ok1, di)
 
 /-- [sail_plan_core::graph::command::all_dynamic_expressions_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 954:0-968:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1056:0-1070:1 -/
 @[reducible]
 def graph.command.all_dynamic_expressions_ok
   (graph1 : graph.PlanGraph)
@@ -482,7 +482,7 @@ def graph.validate.PlanGraph.is_valid_relation_schema
   else ok false
 
 /-- [sail_plan_core::graph::command::schema_binding_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 902:0-906:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1004:0-1008:1 -/
 def graph.command.schema_binding_ok
   (graph1 : graph.PlanGraph) (binding : graph.command.scope.SchemaBinding) :
   RustM Bool
@@ -495,7 +495,7 @@ def graph.command.schema_binding_ok
   else ok false
 
 /-- [sail_plan_core::graph::command::all_schema_bindings_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 911:4-916:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1013:4-1018:5 -/
 @[rust_loop_body]
 def graph.command.all_schema_bindings_ok_loop.body
   (graph1 : graph.PlanGraph)
@@ -516,7 +516,7 @@ def graph.command.all_schema_bindings_ok_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_core::graph::command::all_schema_bindings_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 911:4-916:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1013:4-1018:5 -/
 @[rust_loop]
 def graph.command.all_schema_bindings_ok_loop
   (graph1 : graph.PlanGraph)
@@ -530,7 +530,7 @@ def graph.command.all_schema_bindings_ok_loop
     (ok1, bi)
 
 /-- [sail_plan_core::graph::command::all_schema_bindings_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 908:0-918:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1010:0-1020:1 -/
 @[reducible]
 def graph.command.all_schema_bindings_ok
   (graph1 : graph.PlanGraph)
@@ -540,7 +540,7 @@ def graph.command.all_schema_bindings_ok
   graph.command.all_schema_bindings_ok_loop graph1 bindings true 0#usize
 
 /-- [sail_plan_core::graph::command::all_rels_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 893:4-898:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 995:4-1000:5 -/
 @[rust_loop_body]
 def graph.command.all_rels_ok_loop.body
   (graph1 : graph.PlanGraph) (inputs : Slice graph.id.RelationId) (ok1 : Bool)
@@ -560,7 +560,7 @@ def graph.command.all_rels_ok_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_core::graph::command::all_rels_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 893:4-898:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 995:4-1000:5 -/
 @[rust_loop]
 def graph.command.all_rels_ok_loop
   (graph1 : graph.PlanGraph) (inputs : Slice graph.id.RelationId) (ok1 : Bool)
@@ -572,7 +572,7 @@ def graph.command.all_rels_ok_loop
     (ok1, i)
 
 /-- [sail_plan_core::graph::command::all_rels_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 890:0-900:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 992:0-1002:1 -/
 @[reducible]
 def graph.command.all_rels_ok
   (graph1 : graph.PlanGraph) (inputs : Slice graph.id.RelationId) :
@@ -581,7 +581,7 @@ def graph.command.all_rels_ok
   graph.command.all_rels_ok_loop graph1 inputs true 0#usize
 
 /-- [sail_plan_core::graph::command::syms_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1031:4-1034:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1133:4-1136:5 -/
 @[rust_loop_body]
 def graph.command.syms_ok_loop.body
   (graph1 : graph.PlanGraph) (ids : Slice graph.id.SymbolId) (valid : Bool)
@@ -601,7 +601,7 @@ def graph.command.syms_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::syms_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1031:4-1034:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1133:4-1136:5 -/
 @[rust_loop]
 def graph.command.syms_ok_loop
   (graph1 : graph.PlanGraph) (ids : Slice graph.id.SymbolId) (valid : Bool)
@@ -613,14 +613,14 @@ def graph.command.syms_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::syms_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1028:0-1036:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1130:0-1138:1 -/
 @[reducible]
 def graph.command.syms_ok
   (graph1 : graph.PlanGraph) (ids : Slice graph.id.SymbolId) : RustM Bool := do
   graph.command.syms_ok_loop graph1 ids true 0#usize
 
 /-- [sail_plan_core::graph::command::name_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1038:0-1040:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1140:0-1142:1 -/
 def graph.command.name_ok
   (graph1 : graph.PlanGraph) («name» : graph.command.ObjectName) :
   RustM Bool
@@ -649,7 +649,7 @@ def graph.command.write.target.TargetRelation.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::column_path_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1049:0-1051:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1151:0-1153:1 -/
 def graph.command.column_path_ok
   (graph1 : graph.PlanGraph) (path : graph.command.ColumnPath) :
   RustM Bool
@@ -720,7 +720,7 @@ def graph.command.write.assignment.all_assignments_ok
     true 0#usize
 
 /-- [sail_plan_core::graph::command::opt_expr_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1085:0-1090:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1187:0-1192:1 -/
 def graph.command.opt_expr_ok
   (graph1 : graph.PlanGraph) (id : core.option.Option graph.id.ExpressionId) :
   RustM Bool
@@ -818,7 +818,7 @@ def graph.command.write.truncate.Truncate.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::all_exprs_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1129:4-1132:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1231:4-1234:5 -/
 @[rust_loop_body]
 def graph.command.all_exprs_ok_loop.body
   (graph1 : graph.PlanGraph) (exprs : Slice graph.id.ExpressionId)
@@ -838,7 +838,7 @@ def graph.command.all_exprs_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::all_exprs_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1129:4-1132:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1231:4-1234:5 -/
 @[rust_loop]
 def graph.command.all_exprs_ok_loop
   (graph1 : graph.PlanGraph) (exprs : Slice graph.id.ExpressionId)
@@ -851,7 +851,7 @@ def graph.command.all_exprs_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::all_exprs_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1126:0-1134:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1228:0-1236:1 -/
 @[reducible]
 def graph.command.all_exprs_ok
   (graph1 : graph.PlanGraph) (exprs : Slice graph.id.ExpressionId) :
@@ -860,7 +860,7 @@ def graph.command.all_exprs_ok
   graph.command.all_exprs_ok_loop graph1 exprs true 0#usize
 
 /-- [sail_plan_core::graph::command::all_column_paths_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1063:4-1066:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1165:4-1168:5 -/
 @[rust_loop_body]
 def graph.command.all_column_paths_ok_loop.body
   (graph1 : graph.PlanGraph) (paths : Slice graph.command.ColumnPath)
@@ -880,7 +880,7 @@ def graph.command.all_column_paths_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::all_column_paths_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1063:4-1066:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1165:4-1168:5 -/
 @[rust_loop]
 def graph.command.all_column_paths_ok_loop
   (graph1 : graph.PlanGraph) (paths : Slice graph.command.ColumnPath)
@@ -893,7 +893,7 @@ def graph.command.all_column_paths_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::all_column_paths_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1060:0-1068:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1162:0-1170:1 -/
 @[reducible]
 def graph.command.all_column_paths_ok
   (graph1 : graph.PlanGraph) (paths : Slice graph.command.ColumnPath) :
@@ -902,7 +902,7 @@ def graph.command.all_column_paths_ok
   graph.command.all_column_paths_ok_loop graph1 paths true 0#usize
 
 /-- [sail_plan_core::graph::command::write::merge::merge_clause_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 232:0-245:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 248:0-261:1 -/
 def graph.command.write.merge.merge_clause_ok
   (graph1 : graph.PlanGraph) (clause : graph.command.write.merge.MergeClause) :
   RustM Bool
@@ -933,7 +933,7 @@ def graph.command.write.merge.merge_clause_ok
   else ok false
 
 /-- [sail_plan_core::graph::command::write::merge::all_merge_clauses_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 250:4-253:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 266:4-269:5 -/
 @[rust_loop_body]
 def graph.command.write.merge.all_merge_clauses_ok_loop.body
   (graph1 : graph.PlanGraph)
@@ -954,7 +954,7 @@ def graph.command.write.merge.all_merge_clauses_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::write::merge::all_merge_clauses_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 250:4-253:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 266:4-269:5 -/
 @[rust_loop]
 def graph.command.write.merge.all_merge_clauses_ok_loop
   (graph1 : graph.PlanGraph)
@@ -969,7 +969,7 @@ def graph.command.write.merge.all_merge_clauses_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::write::merge::all_merge_clauses_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 247:0-255:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 263:0-271:1 -/
 @[reducible]
 def graph.command.write.merge.all_merge_clauses_ok
   (graph1 : graph.PlanGraph)
@@ -980,7 +980,7 @@ def graph.command.write.merge.all_merge_clauses_ok
     0#usize
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 181:4-188:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 197:4-204:5
     Visibility: public -/
 def graph.command.write.merge.Merge.is_valid
   (self : graph.command.write.merge.Merge) (graph1 : graph.PlanGraph) :
@@ -1038,7 +1038,7 @@ def graph.command.write.target.SinkTarget.is_valid
   graph.command.opt_sym_ok graph1 self.provider
 
 /-- [sail_plan_core::graph::command::options_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1099:4-1102:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1201:4-1204:5 -/
 @[rust_loop_body]
 def graph.command.options_ok_loop.body
   (graph1 : graph.PlanGraph) (options : Slice graph.command.CommandOption)
@@ -1062,7 +1062,7 @@ def graph.command.options_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::options_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1099:4-1102:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1201:4-1204:5 -/
 @[rust_loop]
 def graph.command.options_ok_loop
   (graph1 : graph.PlanGraph) (options : Slice graph.command.CommandOption)
@@ -1075,7 +1075,7 @@ def graph.command.options_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::options_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1096:0-1104:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1198:0-1206:1 -/
 @[reducible]
 def graph.command.options_ok
   (graph1 : graph.PlanGraph) (options : Slice graph.command.CommandOption) :
@@ -1200,7 +1200,7 @@ def graph.command.write.partition.PartitionSpec.is_valid
   graph.command.write.partition.partition_items_ok graph1 s
 
 /-- [sail_plan_core::graph::command::all_write_sorts_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1109:4-1112:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1211:4-1214:5 -/
 @[rust_loop_body]
 def graph.command.all_write_sorts_ok_loop.body
   (graph1 : graph.PlanGraph) (sorts : Slice graph.command.WriteSortColumn)
@@ -1220,7 +1220,7 @@ def graph.command.all_write_sorts_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::all_write_sorts_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1109:4-1112:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1211:4-1214:5 -/
 @[rust_loop]
 def graph.command.all_write_sorts_ok_loop
   (graph1 : graph.PlanGraph) (sorts : Slice graph.command.WriteSortColumn)
@@ -1233,7 +1233,7 @@ def graph.command.all_write_sorts_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::all_write_sorts_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1106:0-1114:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1208:0-1216:1 -/
 @[reducible]
 def graph.command.all_write_sorts_ok
   (graph1 : graph.PlanGraph) (sorts : Slice graph.command.WriteSortColumn) :
@@ -1404,7 +1404,7 @@ def graph.command.write.input.WriteInput.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 168:4-185:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 181:4-198:5
     Visibility: public -/
 def graph.command.write.insert.Insert.is_valid
   (self : graph.command.write.insert.Insert) (graph1 : graph.PlanGraph) :
@@ -1467,7 +1467,7 @@ def graph.command.write.delete.Delete.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 215:4-224:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 244:4-253:5
     Visibility: public -/
 def graph.command.write.WriteCommand.is_valid
   (self : graph.command.write.WriteCommand) (graph1 : graph.PlanGraph) :
@@ -1561,7 +1561,7 @@ def graph.command.session.SessionCommand.is_valid
     else ok false
 
 /-- [sail_plan_core::graph::command::all_named_exprs_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1139:4-1143:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1252:4-1256:5 -/
 @[rust_loop_body]
 def graph.command.all_named_exprs_ok_loop.body
   (graph1 : graph.PlanGraph)
@@ -1587,7 +1587,7 @@ def graph.command.all_named_exprs_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::all_named_exprs_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1139:4-1143:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1252:4-1256:5 -/
 @[rust_loop]
 def graph.command.all_named_exprs_ok_loop
   (graph1 : graph.PlanGraph)
@@ -1601,7 +1601,7 @@ def graph.command.all_named_exprs_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::all_named_exprs_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1136:0-1145:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1249:0-1258:1 -/
 @[reducible]
 def graph.command.all_named_exprs_ok
   (graph1 : graph.PlanGraph)
@@ -1653,7 +1653,7 @@ def graph.command.procedure.ProcedureCommand.is_valid
     else ok false
 
 /-- [sail_plan_core::graph::command::opt_name_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1042:0-1047:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1144:0-1149:1 -/
 def graph.command.opt_name_ok
   (graph1 : graph.PlanGraph)
   («name» : core.option.Option graph.command.ObjectName) :
@@ -1927,7 +1927,7 @@ def graph.access.PlanGraph.data_types
   alloc.vec.Vec.as_slice self.data_types
 
 /-- [sail_plan_core::graph::command::dt_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1092:0-1094:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1194:0-1196:1 -/
 def graph.command.dt_ok
   (graph1 : graph.PlanGraph) (id : graph.id.DataTypeId) : RustM Bool := do
   let i ← lift (UScalar.cast .Usize id)
@@ -2041,7 +2041,7 @@ def graph.command.catalog.table.DescribeQuery.is_valid
   graph.command.rel_ok graph1 self.query
 
 /-- [sail_plan_core::graph::command::opt_column_path_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1053:0-1058:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1155:0-1160:1 -/
 def graph.command.opt_column_path_ok
   (graph1 : graph.PlanGraph)
   (path : core.option.Option graph.command.ColumnPath) :
@@ -2425,7 +2425,7 @@ def graph.command.catalog.table.clone.CloneTable.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::all_command_sort_orders_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1119:4-1122:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1221:4-1224:5 -/
 @[rust_loop_body]
 def graph.command.all_command_sort_orders_ok_loop.body
   (graph1 : graph.PlanGraph) (order : Slice graph.command.CommandSortOrder)
@@ -2447,7 +2447,7 @@ def graph.command.all_command_sort_orders_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::all_command_sort_orders_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1119:4-1122:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1221:4-1224:5 -/
 @[rust_loop]
 def graph.command.all_command_sort_orders_ok_loop
   (graph1 : graph.PlanGraph) (order : Slice graph.command.CommandSortOrder)
@@ -2460,7 +2460,7 @@ def graph.command.all_command_sort_orders_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::all_command_sort_orders_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1116:0-1124:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1218:0-1226:1 -/
 @[reducible]
 def graph.command.all_command_sort_orders_ok
   (graph1 : graph.PlanGraph) (order : Slice graph.command.CommandSortOrder) :
@@ -2977,7 +2977,7 @@ def graph.command.catalog.function.ShowFunctions.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 243:4-290:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 512:4-559:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.is_valid
   (self : graph.command.catalog.CatalogCommand) (graph1 : graph.PlanGraph) :
@@ -3074,7 +3074,7 @@ def graph.command.catalog.CatalogCommand.is_valid
     graph.command.catalog.function.DropFunction.is_valid cmd graph1
 
 /-- [sail_plan_core::graph::command::opt_rel_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1074:0-1079:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1176:0-1181:1 -/
 def graph.command.opt_rel_ok
   (graph1 : graph.PlanGraph) (id : core.option.Option graph.id.RelationId) :
   RustM Bool
@@ -3103,7 +3103,7 @@ def graph.command.cache.CacheCommand.is_valid
   | graph.command.cache.CacheCommand.Clear => ok true
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 752:4-765:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 854:4-867:5
     Visibility: public -/
 def graph.command.CommandKind.is_valid
   (self : graph.command.CommandKind) (graph1 : graph.PlanGraph)
@@ -3132,7 +3132,7 @@ def graph.command.CommandKind.is_valid
   | graph.command.CommandKind.Noop => ok true
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 491:4-511:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 594:4-622:5
     Visibility: public -/
 def graph.command.Command.is_valid
   (self : graph.command.Command) (graph1 : graph.PlanGraph)
@@ -3156,6 +3156,39 @@ def graph.command.Command.is_valid
   let s1 ← alloc.vec.Vec.as_slice self.dynamic_expressions
   let i ← alloc.vec.Vec.len self.schema_bindings
   let dynamic_ok ← graph.command.all_dynamic_expressions_ok graph1 s1 i
+  let (ck, merge_binding_ok) ←
+    match self.kind with
+    | graph.command.CommandKind.Catalog _ => ok (self.kind, true)
+    | graph.command.CommandKind.Write wc =>
+      do
+      let (wc1, b) ←
+        match wc with
+        | graph.command.write.WriteCommand.Insert _ => ok (wc, true)
+        | graph.command.write.WriteCommand.Delete _ => ok (wc, true)
+        | graph.command.write.WriteCommand.Update _ => ok (wc, true)
+        | graph.command.write.WriteCommand.Merge merge =>
+          do
+          let (o, b1) ←
+            match merge.target_schema_binding with
+            | core.option.Option.None => ok (core.option.Option.None, true)
+            | core.option.Option.Some idx =>
+              do
+              let i1 ← lift (UScalar.cast .Usize idx)
+              ok (merge.target_schema_binding, i1 < i)
+          ok (graph.command.write.WriteCommand.Merge
+            { merge with target_schema_binding := o }, b1)
+        | graph.command.write.WriteCommand.Truncate _ => ok (wc, true)
+        | graph.command.write.WriteCommand.Load _ => ok (wc, true)
+      ok (graph.command.CommandKind.Write wc1, b)
+    | graph.command.CommandKind.Maintenance _ => ok (self.kind, true)
+    | graph.command.CommandKind.Cache _ => ok (self.kind, true)
+    | graph.command.CommandKind.Session _ => ok (self.kind, true)
+    | graph.command.CommandKind.Procedure _ => ok (self.kind, true)
+    | graph.command.CommandKind.Streaming _ => ok (self.kind, true)
+    | graph.command.CommandKind.Display _ => ok (self.kind, true)
+    | graph.command.CommandKind.Explain _ => ok (self.kind, true)
+    | graph.command.CommandKind.Noop =>
+      ok (graph.command.CommandKind.Noop, true)
   if schema_ok
   then
     if exec_ok
@@ -3164,7 +3197,9 @@ def graph.command.Command.is_valid
       then
         if dynamic_ok
         then
-          graph.command.CommandKind.is_valid self.kind graph1 max_command_rank
+          if merge_binding_ok
+          then graph.command.CommandKind.is_valid ck graph1 max_command_rank
+          else ok false
         else ok false
       else ok false
     else ok false
@@ -10109,7 +10144,7 @@ def graph.command.write.truncate.Truncate.push_all_expressions
     0#usize
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 147:20-150:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 162:20-165:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_all_expressions_loop0_loop0.body
@@ -10131,7 +10166,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0_loop0.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 147:20-150:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 162:20-165:21
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_all_expressions_loop0_loop0
@@ -10147,7 +10182,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0_loop0
     (out, ai)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 154:20-157:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 169:20-172:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_all_expressions_loop0_loop1.body
@@ -10169,7 +10204,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0_loop1.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 154:20-157:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 169:20-172:21
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_all_expressions_loop0_loop1
@@ -10184,7 +10219,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0_loop1
     (out, vi)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 136:8-161:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 151:8-176:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_all_expressions_loop0.body
@@ -10229,7 +10264,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 136:8-161:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 151:8-176:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_all_expressions_loop0
@@ -10244,7 +10279,7 @@ def graph.command.write.merge.Merge.push_all_expressions_loop0
     (out, ci)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_all_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 133:4-162:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 148:4-177:5
     Visibility: public -/
 def graph.command.write.merge.Merge.push_all_expressions
   (self : graph.command.write.merge.Merge)
@@ -10307,7 +10342,7 @@ def graph.command.write.load.Load.push_all_expressions
   graph.command.write.load.Load.push_all_expressions_loop self out 0#usize
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::push_all_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 131:8-136:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 144:8-149:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.insert.Insert.push_all_expressions_loop.body
@@ -10332,7 +10367,7 @@ def graph.command.write.insert.Insert.push_all_expressions_loop.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::push_all_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 131:8-136:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 144:8-149:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.insert.Insert.push_all_expressions_loop
@@ -10347,7 +10382,7 @@ def graph.command.write.insert.Insert.push_all_expressions_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::push_all_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 121:4-137:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 134:4-150:5
     Visibility: public -/
 def graph.command.write.insert.Insert.push_all_expressions
   (self : graph.command.write.insert.Insert)
@@ -10380,7 +10415,7 @@ def graph.command.write.delete.Delete.push_all_expressions
   | core.option.Option.Some cond => alloc.vec.Vec.push out cond
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::push_all_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 168:4-177:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 197:4-206:5
     Visibility: public -/
 def graph.command.write.WriteCommand.push_all_expressions
   (self : graph.command.write.WriteCommand)
@@ -10751,7 +10786,7 @@ def graph.command.catalog.table.alter.AlterTable.push_all_expressions
   | graph.command.catalog.table.alter.AlterTableOp.ClusterBy _ => ok out
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::push_all_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 198:4-206:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 371:4-418:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.push_all_expressions
   (self : graph.command.catalog.CatalogCommand)
@@ -10809,7 +10844,7 @@ def graph.command.catalog.CatalogCommand.push_all_expressions
   | graph.command.catalog.CatalogCommand.DropFunction _ => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::push_all_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 622:4-635:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 724:4-737:5
     Visibility: public -/
 def graph.command.CommandKind.push_all_expressions
   (self : graph.command.CommandKind)
@@ -10833,7 +10868,7 @@ def graph.command.CommandKind.push_all_expressions
   | graph.command.CommandKind.Noop => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 359:8-362:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 452:8-455:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.Command.push_expressions_loop.body
@@ -10855,7 +10890,7 @@ def graph.command.Command.push_expressions_loop.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 359:8-362:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 452:8-455:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.Command.push_expressions_loop
@@ -10869,7 +10904,7 @@ def graph.command.Command.push_expressions_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 356:4-363:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 449:4-456:5
     Visibility: public -/
 def graph.command.Command.push_expressions
   (self : graph.command.Command) (out : alloc.vec.Vec graph.id.ExpressionId) :
@@ -11151,8 +11186,55 @@ def graph.expression.Expression.push_subquery_relations
   | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok stack
   | graph.expression.ExpressionKind.SortOrder _ => ok stack
 
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::RelationId> for sail_plan_core::graph::id::RelationId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1
+    Visibility: public -/
+def graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
+  (self : graph.id.RelationId) (other : graph.id.RelationId) : RustM Bool := do
+  ok (self = other)
+
+/-- [sail_plan_core::graph::command::rel_id_in_slice]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1240:4-1247:1 -/
+@[rust_loop_body]
+def graph.command.rel_id_in_slice_loop.body
+  (rels : Slice graph.id.RelationId) (needle : graph.id.RelationId)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len rels
+  if i < i1
+  then
+    let ri ← Slice.index_usize rels i
+    let b ← graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq ri needle
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_core::graph::command::rel_id_in_slice]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1240:4-1247:1 -/
+@[rust_loop]
+def graph.command.rel_id_in_slice_loop
+  (rels : Slice graph.id.RelationId) (needle : graph.id.RelationId)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.command.rel_id_in_slice_loop.body rels needle i1)
+    i
+
+/-- [sail_plan_core::graph::command::rel_id_in_slice]:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1238:0-1247:1 -/
+@[reducible]
+def graph.command.rel_id_in_slice
+  (rels : Slice graph.id.RelationId) (needle : graph.id.RelationId) :
+  RustM Bool
+  := do
+  graph.command.rel_id_in_slice_loop rels needle 0#usize
+
 /-- [sail_plan_core::graph::command::push_scope_relation_inputs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 880:4-887:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 982:4-989:5 -/
 @[rust_loop_body]
 def graph.command.push_scope_relation_inputs_loop.body
   (inputs : Slice graph.command.scope.ScopeInput)
@@ -11174,7 +11256,7 @@ def graph.command.push_scope_relation_inputs_loop.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::push_scope_relation_inputs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 880:4-887:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 982:4-989:5 -/
 @[rust_loop]
 def graph.command.push_scope_relation_inputs_loop
   (inputs : Slice graph.command.scope.ScopeInput)
@@ -11187,7 +11269,7 @@ def graph.command.push_scope_relation_inputs_loop
     (out, j)
 
 /-- [sail_plan_core::graph::command::push_scope_relation_inputs]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 878:0-888:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 980:0-990:1 -/
 @[reducible]
 def graph.command.push_scope_relation_inputs
   (inputs : Slice graph.command.scope.ScopeInput)
@@ -11207,7 +11289,7 @@ def graph.command.write.update.Update.push_input_relations
   alloc.vec.Vec.push out self.target.relation
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 64:4-67:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 70:4-73:5
     Visibility: public -/
 def graph.command.write.merge.Merge.push_input_relations
   (self : graph.command.write.merge.Merge)
@@ -11238,7 +11320,7 @@ def graph.command.write.delete.Delete.push_input_relations
   alloc.vec.Vec.push out self.target.relation
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 54:4-62:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 66:4-74:5
     Visibility: public -/
 def graph.command.write.WriteCommand.push_input_relations
   (self : graph.command.write.WriteCommand)
@@ -11328,7 +11410,7 @@ def graph.command.catalog.table.create.CreateTable.push_input_relations
     alloc.vec.Vec.push out input.relation
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 136:4-144:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 192:4-239:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.push_input_relations
   (self : graph.command.catalog.CatalogCommand)
@@ -11403,7 +11485,7 @@ def graph.command.cache.CacheCommand.push_input_relations
   | graph.command.cache.CacheCommand.Clear => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 573:4-584:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 675:4-686:5
     Visibility: public -/
 def graph.command.CommandKind.push_input_relations
   (self : graph.command.CommandKind) (out : alloc.vec.Vec graph.id.RelationId)
@@ -11430,10 +11512,10 @@ def graph.command.CommandKind.push_input_relations
   | graph.command.CommandKind.Noop => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 321:8-324:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 414:8-417:9
     Visibility: public -/
 @[rust_loop_body]
-def graph.command.Command.push_input_relations_loop.body
+def graph.command.Command.push_input_relations_loop0.body
   (v : alloc.vec.Vec graph.command.scope.DynamicExpression)
   (out : alloc.vec.Vec graph.id.RelationId) (i : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec graph.id.RelationId) × Std.Usize)
@@ -11453,29 +11535,113 @@ def graph.command.Command.push_input_relations_loop.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 321:8-324:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 414:8-417:9
     Visibility: public -/
 @[rust_loop]
-def graph.command.Command.push_input_relations_loop
+def graph.command.Command.push_input_relations_loop0
   (v : alloc.vec.Vec graph.command.scope.DynamicExpression)
   (out : alloc.vec.Vec graph.id.RelationId) (i : Std.Usize) :
   RustM (alloc.vec.Vec graph.id.RelationId)
   := do
   loop
-    (fun (out1, i1) => graph.command.Command.push_input_relations_loop.body v
+    (fun (out1, i1) => graph.command.Command.push_input_relations_loop0.body v
+      out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop body 1:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 406:12-411:13
+    Visibility: public -/
+@[rust_loop_body]
+def graph.command.Command.push_input_relations_loop1.body
+  (inputs : alloc.vec.Vec graph.id.RelationId)
+  (out : alloc.vec.Vec graph.id.RelationId) (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.RelationId) × Std.Usize)
+    (alloc.vec.Vec graph.id.RelationId))
+  := do
+  let i ← alloc.vec.Vec.len inputs
+  if j < i
+  then
+    let s ← alloc.vec.Vec.as_slice out
+    let ri ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.RelationId)
+        inputs j
+    let b ← graph.command.rel_id_in_slice s ri
+    let out1 ← if b
+                 then ok out
+                 else alloc.vec.Vec.push out ri
+    let j1 ← j + 1#usize
+    ok (cont (out1, j1))
+  else ok (done out)
+
+/-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop 1:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 406:12-411:13
+    Visibility: public -/
+@[rust_loop]
+def graph.command.Command.push_input_relations_loop1
+  (out : alloc.vec.Vec graph.id.RelationId)
+  (inputs : alloc.vec.Vec graph.id.RelationId) (j : Std.Usize) :
+  RustM (alloc.vec.Vec graph.id.RelationId)
+  := do
+  loop
+    (fun (out1, j1) => graph.command.Command.push_input_relations_loop1.body
+      inputs out1 j1)
+    (out, j)
+
+/-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop body 2:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 414:8-417:9
+    Visibility: public -/
+@[rust_loop_body]
+def graph.command.Command.push_input_relations_loop2.body
+  (v : alloc.vec.Vec graph.command.scope.DynamicExpression)
+  (out : alloc.vec.Vec graph.id.RelationId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.RelationId) × Std.Usize)
+    (alloc.vec.Vec graph.id.RelationId))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let de ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.command.scope.DynamicExpression) v i
+    let s ← alloc.vec.Vec.as_slice de.scope.inputs
+    let out1 ← graph.command.push_scope_relation_inputs s out
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]: loop 2:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 414:8-417:9
+    Visibility: public -/
+@[rust_loop]
+def graph.command.Command.push_input_relations_loop2
+  (v : alloc.vec.Vec graph.command.scope.DynamicExpression)
+  (out : alloc.vec.Vec graph.id.RelationId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec graph.id.RelationId)
+  := do
+  loop
+    (fun (out1, i1) => graph.command.Command.push_input_relations_loop2.body v
       out1 i1)
     (out, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 318:4-325:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 402:4-418:5
     Visibility: public -/
 def graph.command.Command.push_input_relations
   (self : graph.command.Command) (out : alloc.vec.Vec graph.id.RelationId) :
   RustM (alloc.vec.Vec graph.id.RelationId)
   := do
   let out1 ← graph.command.CommandKind.push_input_relations self.kind out
-  graph.command.Command.push_input_relations_loop self.dynamic_expressions out1
-    0#usize
+  match self.executable_inputs with
+  | graph.deferred.Deferred.Pending _ =>
+    graph.command.Command.push_input_relations_loop0 self.dynamic_expressions
+      out1 0#usize
+  | graph.deferred.Deferred.Ready inputs =>
+    let out2 ←
+      graph.command.Command.push_input_relations_loop1 out1 inputs 0#usize
+    graph.command.Command.push_input_relations_loop2 self.dynamic_expressions
+      out2 0#usize
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::relation]:
     Source: 'crates/sail-plan-core/src/graph/access.rs', lines 202:4-204:5
@@ -12461,7 +12627,7 @@ def graph.command.explain.Explain.push_nested_commands
   | graph.PlanRoot.Command command_id => alloc.vec.Vec.push out command_id
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::push_nested_commands]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 586:4-590:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 688:4-692:5
     Visibility: public -/
 def graph.command.CommandKind.push_nested_commands
   (self : graph.command.CommandKind) (out : alloc.vec.Vec graph.id.CommandId) :
@@ -12481,7 +12647,7 @@ def graph.command.CommandKind.push_nested_commands
   | graph.command.CommandKind.Noop => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_nested_commands]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 350:4-352:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 443:4-445:5
     Visibility: public -/
 def graph.command.Command.push_nested_commands
   (self : graph.command.Command) (out : alloc.vec.Vec graph.id.CommandId) :
@@ -14001,24 +14167,8 @@ def graph.command.write.truncate.Truncate.push_scoped_expressions
   let s ← alloc.vec.Vec.as_slice self.partition
   graph.command.write.partition.push_partition_scoped_expressions s out
 
-/-- [sail_plan_core::graph::command::scope::{sail_plan_core::graph::command::scope::ExpressionScope}::relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 60:4-64:5
-    Visibility: public -/
-def graph.command.scope.ExpressionScope.relations
-  (first : graph.id.RelationId) (second : graph.id.RelationId) :
-  RustM graph.command.scope.ExpressionScope
-  := do
-  let y ←
-    lift (Std.Array.to_slice
-      (Array.make 2#usize [
-         graph.command.scope.ScopeInput.Relation first,
-         graph.command.scope.ScopeInput.Relation second
-         ] : Array graph.command.scope.ScopeInput 2#usize))
-  let ret ← alloc.slice.Slice.into_vec y
-  ok { inputs := ret }
-
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 104:20-113:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 119:20-128:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop0.body
@@ -14049,7 +14199,7 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop0.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 104:20-113:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 119:20-128:21
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop0
@@ -14065,7 +14215,7 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop0
     (out, ai)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 117:20-126:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 132:20-141:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop1.body
@@ -14096,7 +14246,7 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop1.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 117:20-126:21
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 132:20-141:21
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop1
@@ -14112,13 +14262,14 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0_loop1
     (out, vi)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 78:8-130:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 97:8-145:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0.body
   (euc : graph.command.scope.ExpressionUseContext) (ri : graph.id.RelationId)
-  (ri1 : graph.id.RelationId)
   (v : alloc.vec.Vec graph.command.write.merge.MergeClause)
+  (ret : alloc.vec.Vec graph.command.scope.ScopeInput)
+  (ret1 : alloc.vec.Vec graph.command.scope.ScopeInput)
   (out : alloc.vec.Vec graph.command.scope.ScopedExpression) (ci : Std.Usize) :
   RustM (ControlFlow ((alloc.vec.Vec graph.command.scope.ScopedExpression) ×
     Std.Usize) (alloc.vec.Vec graph.command.scope.ScopedExpression))
@@ -14133,11 +14284,13 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0.body
     let scope ←
       match clause.kind with
       | graph.command.write.merge.MergeClauseKind.Matched =>
-        graph.command.scope.ExpressionScope.relations ri ri1
+        graph.command.scope.ExpressionScope.Insts.CoreCloneClone.clone
+          { inputs := ret }
       | graph.command.write.merge.MergeClauseKind.NotMatchedByTarget =>
-        graph.command.scope.ExpressionScope.relation ri1
-      | graph.command.write.merge.MergeClauseKind.NotMatchedBySource =>
         graph.command.scope.ExpressionScope.relation ri
+      | graph.command.write.merge.MergeClauseKind.NotMatchedBySource =>
+        graph.command.scope.ExpressionScope.Insts.CoreCloneClone.clone
+          { inputs := ret1 }
     let out1 ←
       match clause.condition with
       | core.option.Option.None => ok out
@@ -14175,42 +14328,59 @@ def graph.command.write.merge.Merge.push_scoped_expressions_loop0.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 78:8-130:9
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 97:8-145:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.merge.Merge.push_scoped_expressions_loop0
   (euc : graph.command.scope.ExpressionUseContext) (ri : graph.id.RelationId)
-  (ri1 : graph.id.RelationId)
   (v : alloc.vec.Vec graph.command.write.merge.MergeClause)
-  (out : alloc.vec.Vec graph.command.scope.ScopedExpression) (ci : Std.Usize) :
+  (out : alloc.vec.Vec graph.command.scope.ScopedExpression)
+  (ret : alloc.vec.Vec graph.command.scope.ScopeInput)
+  (ret1 : alloc.vec.Vec graph.command.scope.ScopeInput) (ci : Std.Usize) :
   RustM (alloc.vec.Vec graph.command.scope.ScopedExpression)
   := do
   loop
     (fun (out1, ci1) =>
       graph.command.write.merge.Merge.push_scoped_expressions_loop0.body euc ri
-      ri1 v out1 ci1)
+      v ret ret1 out1 ci1)
     (out, ci)
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 69:4-131:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 75:4-146:5
     Visibility: public -/
 def graph.command.write.merge.Merge.push_scoped_expressions
   (self : graph.command.write.merge.Merge)
   (out : alloc.vec.Vec graph.command.scope.ScopedExpression) :
   RustM (alloc.vec.Vec graph.command.scope.ScopedExpression)
   := do
+  let target_input ←
+    match self.target_schema_binding with
+    | core.option.Option.None =>
+      ok (graph.command.scope.ScopeInput.Relation self.target.relation)
+    | core.option.Option.Some index =>
+      ok (graph.command.scope.ScopeInput.Schema index self.target.alias)
+  let y ←
+    lift (Std.Array.to_slice
+      (Array.make 2#usize [
+         target_input, graph.command.scope.ScopeInput.Relation self.source
+         ] : Array graph.command.scope.ScopeInput 2#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  let y1 ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ target_input ] : Array
+      graph.command.scope.ScopeInput 1#usize))
+  let ret1 ← alloc.slice.Slice.into_vec y1
   let i ← alloc.vec.Vec.len out
   let slot ← lift (UScalar.cast .U32 i)
   let es ←
-    graph.command.scope.ExpressionScope.relations self.target.relation
-      self.source
+    graph.command.scope.ExpressionScope.Insts.CoreCloneClone.clone
+      { inputs := ret }
   let euc ← graph.command.scope.ExpressionUseContext.predicate
   let out1 ←
     alloc.vec.Vec.push out
       ({ expression := self.condition, scope := es, context := euc, slot } :
       graph.command.scope.ScopedExpression)
-  graph.command.write.merge.Merge.push_scoped_expressions_loop0 euc
-    self.target.relation self.source self.clauses out1 0#usize
+  graph.command.write.merge.Merge.push_scoped_expressions_loop0 euc self.source
+    self.clauses out1 ret ret1 0#usize
 
 /-- [sail_plan_core::graph::command::write::load::{sail_plan_core::graph::command::write::load::Load}::push_scoped_expressions]:
     Source: 'crates/sail-plan-core/src/graph/command/write/load.rs', lines 27:4-29:5
@@ -14222,6 +14392,23 @@ def graph.command.write.load.Load.push_scoped_expressions
   := do
   let s ← alloc.vec.Vec.as_slice self.partition
   graph.command.write.partition.push_partition_scoped_expressions s out
+
+/-- [sail_plan_core::graph::command::scope::{sail_plan_core::graph::command::scope::ExpressionScope}::schema_and_relation]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 74:4-81:5
+    Visibility: public -/
+def graph.command.scope.ExpressionScope.schema_and_relation
+  (index : Std.U32) («alias» : core.option.Option graph.id.SymbolId)
+  (relation : graph.id.RelationId) :
+  RustM graph.command.scope.ExpressionScope
+  := do
+  let y ←
+    lift (Std.Array.to_slice
+      (Array.make 2#usize [
+         graph.command.scope.ScopeInput.Schema index «alias»,
+         graph.command.scope.ScopeInput.Relation relation
+         ] : Array graph.command.scope.ScopeInput 2#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  ok { inputs := ret }
 
 /-- [sail_plan_core::graph::command::scope::{sail_plan_core::graph::command::scope::ExpressionScope}::schema]:
     Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 67:4-71:5
@@ -14239,28 +14426,43 @@ def graph.command.scope.ExpressionScope.schema
   ok { inputs := ret }
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 102:4-119:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 102:4-132:5
     Visibility: public -/
 def graph.command.write.insert.Insert.push_scoped_expressions
   (self : graph.command.write.insert.Insert)
   (out : alloc.vec.Vec graph.command.scope.ScopedExpression) :
   RustM (alloc.vec.Vec graph.command.scope.ScopedExpression)
   := do
-  match self.mode with
-  | graph.command.write.insert.InsertMode.Append => ok out
-  | graph.command.write.insert.InsertMode.Overwrite => ok out
-  | graph.command.write.insert.InsertMode.OverwritePartitions => ok out
-  | graph.command.write.insert.InsertMode.ReplaceWhere replace =>
-    let i ← alloc.vec.Vec.len out
-    let slot ← lift (UScalar.cast .U32 i)
-    let es ←
-      graph.command.scope.ExpressionScope.schema 0#u32 core.option.Option.None
-    let euc ← graph.command.scope.ExpressionUseContext.predicate
-    alloc.vec.Vec.push out
-      ({ expression := replace.condition, scope := es, context := euc, slot } :
-      graph.command.scope.ScopedExpression)
-  | graph.command.write.insert.InsertMode.ReplaceOn _ => ok out
-  | graph.command.write.insert.InsertMode.ReplaceUsing _ => ok out
+  let out1 ←
+    match self.mode with
+    | graph.command.write.insert.InsertMode.Append => ok out
+    | graph.command.write.insert.InsertMode.Overwrite => ok out
+    | graph.command.write.insert.InsertMode.OverwritePartitions => ok out
+    | graph.command.write.insert.InsertMode.ReplaceWhere replace =>
+      do
+      let i ← alloc.vec.Vec.len out
+      let slot ← lift (UScalar.cast .U32 i)
+      let es ←
+        graph.command.scope.ExpressionScope.schema 0#u32
+          core.option.Option.None
+      let euc ← graph.command.scope.ExpressionUseContext.predicate
+      alloc.vec.Vec.push out
+        ({ expression := replace.condition, scope := es, context := euc, slot }
+        : graph.command.scope.ScopedExpression)
+    | graph.command.write.insert.InsertMode.ReplaceOn replace =>
+      do
+      let i ← alloc.vec.Vec.len out
+      let slot ← lift (UScalar.cast .U32 i)
+      let es ←
+        graph.command.scope.ExpressionScope.schema_and_relation 0#u32
+          replace.target_alias self.input.relation
+      let euc ← graph.command.scope.ExpressionUseContext.predicate
+      alloc.vec.Vec.push out
+        ({ expression := replace.condition, scope := es, context := euc, slot }
+        : graph.command.scope.ScopedExpression)
+    | graph.command.write.insert.InsertMode.ReplaceUsing _ => ok out
+  let s ← alloc.vec.Vec.as_slice self.partition.items
+  graph.command.write.partition.push_partition_scoped_expressions s out1
 
 /-- [sail_plan_core::graph::command::write::delete::{sail_plan_core::graph::command::write::delete::Delete}::push_scoped_expressions]:
     Source: 'crates/sail-plan-core/src/graph/command/write/delete.rs', lines 27:4-37:5
@@ -14283,7 +14485,7 @@ def graph.command.write.delete.Delete.push_scoped_expressions
       graph.command.scope.ScopedExpression)
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 64:4-73:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 76:4-85:5
     Visibility: public -/
 def graph.command.write.WriteCommand.push_scoped_expressions
   (self : graph.command.write.WriteCommand)
@@ -14566,7 +14768,7 @@ def graph.command.catalog.table.alter.AlterTable.push_scoped_expressions
   | graph.command.catalog.table.alter.AlterTableOp.ClusterBy _ => ok out
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 146:4-154:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 241:4-288:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.push_scoped_expressions
   (self : graph.command.catalog.CatalogCommand)
@@ -14626,7 +14828,7 @@ def graph.command.catalog.CatalogCommand.push_scoped_expressions
   | graph.command.catalog.CatalogCommand.DropFunction _ => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 592:4-605:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 694:4-707:5
     Visibility: public -/
 def graph.command.CommandKind.push_scoped_expressions
   (self : graph.command.CommandKind)
@@ -14651,7 +14853,7 @@ def graph.command.CommandKind.push_scoped_expressions
   | graph.command.CommandKind.Noop => ok out
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_scoped_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 373:8-385:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 468:8-480:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.Command.push_scoped_expressions_loop.body
@@ -14694,7 +14896,7 @@ def graph.command.Command.push_scoped_expressions_loop.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_scoped_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 373:8-385:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 468:8-480:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.Command.push_scoped_expressions_loop
@@ -14708,7 +14910,7 @@ def graph.command.Command.push_scoped_expressions_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 367:4-386:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 460:4-481:5
     Visibility: public -/
 def graph.command.Command.push_scoped_expressions
   (self : graph.command.Command)
@@ -14719,7 +14921,9 @@ def graph.command.Command.push_scoped_expressions
   then ok out
   else
     let out1 ←
-      graph.command.CommandKind.push_scoped_expressions self.kind out
+      if self.defer_command_expressions
+      then ok out
+      else graph.command.CommandKind.push_scoped_expressions self.kind out
     graph.command.Command.push_scoped_expressions_loop self.dynamic_expressions
       out1 0#usize
 
@@ -17268,7 +17472,7 @@ def constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
   constraint.syntax.is_decorrelated graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_function_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 278:0-286:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 306:0-314:1 -/
 def constraint.syntax.is_expression_function_resolved
   (graph1 : graph.PlanGraph) (expression : graph.expression.Expression) :
   RustM Bool
@@ -17392,7 +17596,7 @@ def
   constraint.syntax.are_functions_resolved graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 266:0-276:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 294:0-304:1 -/
 def constraint.syntax.is_expression_desugared
   (expression : graph.expression.Expression) : RustM Bool := do
   let b ← graph.expression.Expression.is_surface_syntax expression
@@ -17442,7 +17646,7 @@ def constraint.syntax.is_expression_desugared
     | graph.expression.ExpressionKind.SortOrder _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 258:4-264:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 286:4-292:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -17475,7 +17679,7 @@ def constraint.syntax.are_expressions_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 258:4-264:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 286:4-292:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -17488,7 +17692,7 @@ def constraint.syntax.are_expressions_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 256:0-264:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 284:0-292:1 -/
 def constraint.syntax.are_expressions_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -17502,7 +17706,7 @@ def constraint.syntax.are_expressions_desugared
   constraint.syntax.are_expressions_desugared_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 248:4-254:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 276:4-282:1 -/
 @[rust_loop_body]
 def constraint.syntax.has_no_wildcard_items_loop.body
   (iter : core.slice.iter.Iter graph.expression.SelectItem) :
@@ -17523,7 +17727,7 @@ def constraint.syntax.has_no_wildcard_items_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 248:4-254:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 276:4-282:1 -/
 @[rust_loop]
 def constraint.syntax.has_no_wildcard_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem) : RustM Bool := do
@@ -17532,7 +17736,7 @@ def constraint.syntax.has_no_wildcard_items_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 247:0-254:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 275:0-282:1 -/
 def constraint.syntax.has_no_wildcard_items
   (items : Slice graph.expression.SelectItem) : RustM Bool := do
   let iter ←
@@ -17540,59 +17744,207 @@ def constraint.syntax.has_no_wildcard_items
       items
   constraint.syntax.has_no_wildcard_items_loop iter
 
-/-- [sail_plan_core::constraint::syntax::is_relation_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 236:0-245:1 -/
-def constraint.syntax.is_relation_desugared
+/-- [sail_plan_core::constraint::syntax::is_deferred_wrapper_relation]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 239:0-245:1 -/
+def constraint.syntax.is_deferred_wrapper_relation
   (relation : graph.relation.Relation) : RustM Bool := do
-  let b ← graph.relation.RelationKind.is_surface_syntax relation.kind
-  if b
-  then ok false
+  match relation.kind with
+  | graph.relation.RelationKind.Scan _ => ok false
+  | graph.relation.RelationKind.Project _ => ok false
+  | graph.relation.RelationKind.Filter _ => ok false
+  | graph.relation.RelationKind.Join _ => ok false
+  | graph.relation.RelationKind.Aggregate _ => ok false
+  | graph.relation.RelationKind.Window _ => ok false
+  | graph.relation.RelationKind.Sort _ => ok false
+  | graph.relation.RelationKind.Limit _ => ok false
+  | graph.relation.RelationKind.Distinct _ => ok false
+  | graph.relation.RelationKind.SetOperation _ => ok false
+  | graph.relation.RelationKind.Values _ => ok false
+  | graph.relation.RelationKind.Range _ => ok false
+  | graph.relation.RelationKind.LocalRelation _ => ok false
+  | graph.relation.RelationKind.Empty _ => ok false
+  | graph.relation.RelationKind.Generate _ => ok false
+  | graph.relation.RelationKind.LateralJoin _ => ok false
+  | graph.relation.RelationKind.Repartition _ => ok false
+  | graph.relation.RelationKind.Sample _ => ok false
+  | graph.relation.RelationKind.Tail _ => ok false
+  | graph.relation.RelationKind.MonotonicId _ => ok false
+  | graph.relation.RelationKind.SparkPartitionId _ => ok false
+  | graph.relation.RelationKind.SeededRandom _ => ok false
+  | graph.relation.RelationKind.SchemaPivot _ => ok false
+  | graph.relation.RelationKind.Extension _ => ok false
+  | graph.relation.RelationKind.ExchangeWrite _ => ok false
+  | graph.relation.RelationKind.ExchangeRead _ => ok false
+  | graph.relation.RelationKind.FragmentInput _ => ok false
+  | graph.relation.RelationKind.SubqueryAlias «alias» =>
+    alloc.vec.Vec.is_empty «alias».columns
+  | graph.relation.RelationKind.WithCtes _ => ok false
+  | graph.relation.RelationKind.WithRelations _ => ok false
+  | graph.relation.RelationKind.WithParameters _ => ok false
+  | graph.relation.RelationKind.NamedWindows _ => ok false
+  | graph.relation.RelationKind.PlanIdScope _ => ok true
+  | graph.relation.RelationKind.Hint _ => ok true
+  | graph.relation.RelationKind.SurfaceOp _ => ok false
+
+/-- [sail_plan_core::constraint::syntax::is_relation_desugared]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 261:0-273:1 -/
+def constraint.syntax.is_relation_desugared
+  (relation : graph.relation.Relation) (allow_deferred_wrappers : Bool) :
+  RustM Bool
+  := do
+  if allow_deferred_wrappers
+  then
+    let b ← constraint.syntax.is_deferred_wrapper_relation relation
+    if b
+    then ok true
+    else
+      let b1 ← graph.relation.RelationKind.is_surface_syntax relation.kind
+      if b1
+      then ok false
+      else
+        match relation.kind with
+        | graph.relation.RelationKind.Scan _ => ok true
+        | graph.relation.RelationKind.Project project =>
+          let s ← alloc.vec.Vec.as_slice project.items
+          constraint.syntax.has_no_wildcard_items s
+        | graph.relation.RelationKind.Filter _ => ok true
+        | graph.relation.RelationKind.Join _ => ok true
+        | graph.relation.RelationKind.Aggregate agg =>
+          core.option.Option.is_none agg.having
+        | graph.relation.RelationKind.Window _ => ok true
+        | graph.relation.RelationKind.Sort _ => ok true
+        | graph.relation.RelationKind.Limit _ => ok true
+        | graph.relation.RelationKind.Distinct _ => ok true
+        | graph.relation.RelationKind.SetOperation _ => ok true
+        | graph.relation.RelationKind.Values _ => ok true
+        | graph.relation.RelationKind.Range _ => ok true
+        | graph.relation.RelationKind.LocalRelation _ => ok true
+        | graph.relation.RelationKind.Empty _ => ok true
+        | graph.relation.RelationKind.Generate _ => ok true
+        | graph.relation.RelationKind.LateralJoin _ => ok true
+        | graph.relation.RelationKind.Repartition _ => ok true
+        | graph.relation.RelationKind.Sample _ => ok true
+        | graph.relation.RelationKind.Tail _ => ok true
+        | graph.relation.RelationKind.MonotonicId _ => ok true
+        | graph.relation.RelationKind.SparkPartitionId _ => ok true
+        | graph.relation.RelationKind.SeededRandom _ => ok true
+        | graph.relation.RelationKind.SchemaPivot _ => ok true
+        | graph.relation.RelationKind.Extension _ => ok true
+        | graph.relation.RelationKind.ExchangeWrite _ => ok true
+        | graph.relation.RelationKind.ExchangeRead _ => ok true
+        | graph.relation.RelationKind.FragmentInput _ => ok true
+        | graph.relation.RelationKind.SubqueryAlias _ => ok true
+        | graph.relation.RelationKind.WithCtes _ => ok true
+        | graph.relation.RelationKind.WithRelations _ => ok true
+        | graph.relation.RelationKind.WithParameters _ => ok true
+        | graph.relation.RelationKind.NamedWindows _ => ok true
+        | graph.relation.RelationKind.PlanIdScope _ => ok true
+        | graph.relation.RelationKind.Hint _ => ok true
+        | graph.relation.RelationKind.SurfaceOp _ => ok true
   else
-    match relation.kind with
-    | graph.relation.RelationKind.Scan _ => ok true
-    | graph.relation.RelationKind.Project project =>
-      let s ← alloc.vec.Vec.as_slice project.items
-      constraint.syntax.has_no_wildcard_items s
-    | graph.relation.RelationKind.Filter _ => ok true
-    | graph.relation.RelationKind.Join _ => ok true
-    | graph.relation.RelationKind.Aggregate agg =>
-      core.option.Option.is_none agg.having
-    | graph.relation.RelationKind.Window _ => ok true
-    | graph.relation.RelationKind.Sort _ => ok true
-    | graph.relation.RelationKind.Limit _ => ok true
-    | graph.relation.RelationKind.Distinct _ => ok true
-    | graph.relation.RelationKind.SetOperation _ => ok true
-    | graph.relation.RelationKind.Values _ => ok true
-    | graph.relation.RelationKind.Range _ => ok true
-    | graph.relation.RelationKind.LocalRelation _ => ok true
-    | graph.relation.RelationKind.Empty _ => ok true
-    | graph.relation.RelationKind.Generate _ => ok true
-    | graph.relation.RelationKind.LateralJoin _ => ok true
-    | graph.relation.RelationKind.Repartition _ => ok true
-    | graph.relation.RelationKind.Sample _ => ok true
-    | graph.relation.RelationKind.Tail _ => ok true
-    | graph.relation.RelationKind.MonotonicId _ => ok true
-    | graph.relation.RelationKind.SparkPartitionId _ => ok true
-    | graph.relation.RelationKind.SeededRandom _ => ok true
-    | graph.relation.RelationKind.SchemaPivot _ => ok true
-    | graph.relation.RelationKind.Extension _ => ok true
-    | graph.relation.RelationKind.ExchangeWrite _ => ok true
-    | graph.relation.RelationKind.ExchangeRead _ => ok true
-    | graph.relation.RelationKind.FragmentInput _ => ok true
-    | graph.relation.RelationKind.SubqueryAlias _ => ok true
-    | graph.relation.RelationKind.WithCtes _ => ok true
-    | graph.relation.RelationKind.WithRelations _ => ok true
-    | graph.relation.RelationKind.WithParameters _ => ok true
-    | graph.relation.RelationKind.NamedWindows _ => ok true
-    | graph.relation.RelationKind.PlanIdScope _ => ok true
-    | graph.relation.RelationKind.Hint _ => ok true
-    | graph.relation.RelationKind.SurfaceOp _ => ok true
+    let b ← graph.relation.RelationKind.is_surface_syntax relation.kind
+    if b
+    then ok false
+    else
+      match relation.kind with
+      | graph.relation.RelationKind.Scan _ => ok true
+      | graph.relation.RelationKind.Project project =>
+        let s ← alloc.vec.Vec.as_slice project.items
+        constraint.syntax.has_no_wildcard_items s
+      | graph.relation.RelationKind.Filter _ => ok true
+      | graph.relation.RelationKind.Join _ => ok true
+      | graph.relation.RelationKind.Aggregate agg =>
+        core.option.Option.is_none agg.having
+      | graph.relation.RelationKind.Window _ => ok true
+      | graph.relation.RelationKind.Sort _ => ok true
+      | graph.relation.RelationKind.Limit _ => ok true
+      | graph.relation.RelationKind.Distinct _ => ok true
+      | graph.relation.RelationKind.SetOperation _ => ok true
+      | graph.relation.RelationKind.Values _ => ok true
+      | graph.relation.RelationKind.Range _ => ok true
+      | graph.relation.RelationKind.LocalRelation _ => ok true
+      | graph.relation.RelationKind.Empty _ => ok true
+      | graph.relation.RelationKind.Generate _ => ok true
+      | graph.relation.RelationKind.LateralJoin _ => ok true
+      | graph.relation.RelationKind.Repartition _ => ok true
+      | graph.relation.RelationKind.Sample _ => ok true
+      | graph.relation.RelationKind.Tail _ => ok true
+      | graph.relation.RelationKind.MonotonicId _ => ok true
+      | graph.relation.RelationKind.SparkPartitionId _ => ok true
+      | graph.relation.RelationKind.SeededRandom _ => ok true
+      | graph.relation.RelationKind.SchemaPivot _ => ok true
+      | graph.relation.RelationKind.Extension _ => ok true
+      | graph.relation.RelationKind.ExchangeWrite _ => ok true
+      | graph.relation.RelationKind.ExchangeRead _ => ok true
+      | graph.relation.RelationKind.FragmentInput _ => ok true
+      | graph.relation.RelationKind.SubqueryAlias _ => ok true
+      | graph.relation.RelationKind.WithCtes _ => ok true
+      | graph.relation.RelationKind.WithRelations _ => ok true
+      | graph.relation.RelationKind.WithParameters _ => ok true
+      | graph.relation.RelationKind.NamedWindows _ => ok true
+      | graph.relation.RelationKind.PlanIdScope _ => ok true
+      | graph.relation.RelationKind.Hint _ => ok true
+      | graph.relation.RelationKind.SurfaceOp _ => ok true
+
+/-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]: loop body 0:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 230:4-235:5 -/
+@[rust_loop_body]
+def constraint.syntax.has_deferred_command_expressions_loop.body
+  (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool) (i : Std.Usize)
+  (found : Bool) :
+  RustM (ControlFlow (Std.Usize × Bool) Bool)
+  := do
+  let s ← graph.access.PlanGraph.commands graph1
+  let i1 ← core.slice.Slice.len s
+  if i < i1
+  then
+    let i2 ← alloc.vec.Vec.len reachable
+    let found1 ←
+      if i < i2
+      then
+        do
+        let b ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) reachable i
+        if b
+        then
+          let c ← Slice.index_usize s i
+          if c.defer_command_expressions
+          then ok true
+          else ok found
+        else ok found
+      else ok found
+    let i3 ← i + 1#usize
+    ok (cont (i3, found1))
+  else ok (done found)
+
+/-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]: loop 0:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 230:4-235:5 -/
+@[rust_loop]
+def constraint.syntax.has_deferred_command_expressions_loop
+  (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool) (i : Std.Usize)
+  (found : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (i1, found1) =>
+      constraint.syntax.has_deferred_command_expressions_loop.body graph1
+      reachable i1 found1)
+    (i, found)
+
+/-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:0-237:1 -/
+def constraint.syntax.has_deferred_command_expressions
+  (graph1 : graph.PlanGraph) : RustM Bool := do
+  let reachable ← graph.compact.PlanGraph.reachable_commands graph1
+  constraint.syntax.has_deferred_command_expressions_loop graph1 reachable
+    0#usize false
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 228:4-234:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 250:4-259:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_desugared_loop.body
-  (reachable : alloc.vec.Vec Bool)
+  (reachable : alloc.vec.Vec Bool) (allow_deferred_wrappers : Bool)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   graph.relation.Relation)) :
   RustM (ControlFlow (core.iter.adapters.enumerate.Enumerate
@@ -17614,7 +17966,9 @@ def constraint.syntax.are_relations_desugared_loop.body
           (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) reachable i
       if b
       then
-        let b1 ← constraint.syntax.is_relation_desugared relation
+        let b1 ←
+          constraint.syntax.is_relation_desugared relation
+            allow_deferred_wrappers
         if b1
         then ok (cont iter1)
         else ok (done false)
@@ -17622,23 +17976,26 @@ def constraint.syntax.are_relations_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 228:4-234:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 250:4-259:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
-  graph.relation.Relation)) (reachable : alloc.vec.Vec Bool) :
+  graph.relation.Relation)) (reachable : alloc.vec.Vec Bool)
+  (allow_deferred_wrappers : Bool) :
   RustM Bool
   := do
   loop
     (fun iter1 => constraint.syntax.are_relations_desugared_loop.body reachable
-      iter1)
+      allow_deferred_wrappers iter1)
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:0-234:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 247:0-259:1 -/
 def constraint.syntax.are_relations_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
+  let allow_deferred_wrappers ←
+    constraint.syntax.has_deferred_command_expressions graph1
   let s ← graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.iter s
   let iter ←
@@ -17646,6 +18003,7 @@ def constraint.syntax.are_relations_desugared
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       graph.relation.Relation) i
   constraint.syntax.are_relations_desugared_loop iter reachable
+    allow_deferred_wrappers
 
 /-- [sail_plan_core::constraint::syntax::is_desugared]:
     Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 65:0-67:1
@@ -23322,7 +23680,7 @@ impl_def graph.command.scope.SchemaBinding.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_core::graph::command::map_rel]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 786:0-795:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 888:0-897:1 -/
 def graph.command.map_rel
   (relation_map : core.option.Option (Slice (core.option.Option
   graph.id.RelationId))) (id : graph.id.RelationId)
@@ -23335,7 +23693,7 @@ def graph.command.map_rel
     rewrite.relation.require_mapped_relation map id origin
 
 /-- [sail_plan_core::graph::command::remap_scope_inputs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 977:4-989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1079:4-1091:1 -/
 @[rust_loop_body]
 def graph.command.remap_scope_inputs_loop.body
   (inputs : Slice graph.command.scope.ScopeInput)
@@ -23375,7 +23733,7 @@ def graph.command.remap_scope_inputs_loop.body
   else ok (done (core.result.Result.Ok mapped_inputs))
 
 /-- [sail_plan_core::graph::command::remap_scope_inputs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 977:4-989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1079:4-1091:1 -/
 @[rust_loop]
 def graph.command.remap_scope_inputs_loop
   (inputs : Slice graph.command.scope.ScopeInput)
@@ -23392,7 +23750,7 @@ def graph.command.remap_scope_inputs_loop
     (mapped_inputs, j)
 
 /-- [sail_plan_core::graph::command::remap_scope_inputs]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 970:0-989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1072:0-1091:1 -/
 def graph.command.remap_scope_inputs
   (inputs : Slice graph.command.scope.ScopeInput)
   (relation_map : core.option.Option (Slice (core.option.Option
@@ -23428,7 +23786,7 @@ def rewrite.expression.require_mapped_expression
     | core.option.Option.Some mapped_id => ok (core.result.Result.Ok mapped_id)
 
 /-- [sail_plan_core::graph::command::map_expr]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 808:0-817:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 910:0-919:1 -/
 def graph.command.map_expr
   (expression_map : core.option.Option (Slice (core.option.Option
   graph.id.ExpressionId))) (id : graph.id.ExpressionId)
@@ -23441,7 +23799,7 @@ def graph.command.map_expr
     rewrite.expression.require_mapped_expression map id origin
 
 /-- [sail_plan_core::graph::command::remap_dynamic_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 999:4-1015:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1101:4-1117:1 -/
 @[rust_loop_body]
 def graph.command.remap_dynamic_expressions_loop.body
   (items : Slice graph.command.scope.DynamicExpression)
@@ -23487,7 +23845,7 @@ def graph.command.remap_dynamic_expressions_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::command::remap_dynamic_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 999:4-1015:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1101:4-1117:1 -/
 @[rust_loop]
 def graph.command.remap_dynamic_expressions_loop
   (items : Slice graph.command.scope.DynamicExpression)
@@ -23505,7 +23863,7 @@ def graph.command.remap_dynamic_expressions_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::remap_dynamic_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 991:0-1015:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 1093:0-1117:1 -/
 def graph.command.remap_dynamic_expressions
   (items : Slice graph.command.scope.DynamicExpression)
   (relation_map : core.option.Option (Slice (core.option.Option
@@ -23522,7 +23880,7 @@ def graph.command.remap_dynamic_expressions
     expression_map origin out 0#usize
 
 /-- [sail_plan_core::graph::command::remap_deferred_relations]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 869:12-876:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 971:12-978:1 -/
 @[rust_loop_body]
 def graph.command.remap_deferred_relations_loop.body
   (rels : alloc.vec.Vec graph.id.RelationId)
@@ -23556,7 +23914,7 @@ def graph.command.remap_deferred_relations_loop.body
   else ok (done (core.result.Result.Ok (graph.deferred.Deferred.Ready out)))
 
 /-- [sail_plan_core::graph::command::remap_deferred_relations]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 869:12-876:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 971:12-978:1 -/
 @[rust_loop]
 def graph.command.remap_deferred_relations_loop
   (rels : alloc.vec.Vec graph.id.RelationId)
@@ -23572,7 +23930,7 @@ def graph.command.remap_deferred_relations_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::remap_deferred_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 859:0-876:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 961:0-978:1 -/
 def graph.command.remap_deferred_relations
   (inputs : graph.deferred.Deferred (alloc.vec.Vec graph.id.RelationId) Unit)
   (relation_map : core.option.Option (Slice (core.option.Option
@@ -23701,7 +24059,7 @@ def graph.command.write.assignment.remap_assignments
     expression_map origin out 0#usize
 
 /-- [sail_plan_core::graph::command::map_opt_expr]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 819:0-828:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 921:0-930:1 -/
 def graph.command.map_opt_expr
   (expression_map : core.option.Option (Slice (core.option.Option
   graph.id.ExpressionId))) (id : core.option.Option graph.id.ExpressionId)
@@ -23856,7 +24214,7 @@ def graph.command.write.truncate.Truncate.remap_expressions
       error.PlanError) residual
 
 /-- [sail_plan_core::graph::command::remap_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 837:4-842:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 939:4-944:1 -/
 @[rust_loop_body]
 def graph.command.remap_expr_list_loop.body
   (exprs : Slice graph.id.ExpressionId)
@@ -23886,7 +24244,7 @@ def graph.command.remap_expr_list_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::command::remap_expr_list]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 837:4-842:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 939:4-944:1 -/
 @[rust_loop]
 def graph.command.remap_expr_list_loop
   (exprs : Slice graph.id.ExpressionId)
@@ -23902,7 +24260,7 @@ def graph.command.remap_expr_list_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::remap_expr_list]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 830:0-842:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 932:0-944:1 -/
 def graph.command.remap_expr_list
   (exprs : Slice graph.id.ExpressionId)
   (expression_map : core.option.Option (Slice (core.option.Option
@@ -23925,7 +24283,7 @@ impl_def graph.command.ColumnPath.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::command::write::merge::remap_merge_clause]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 191:0-216:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 207:0-232:1 -/
 def graph.command.write.merge.remap_merge_clause
   (clause : graph.command.write.merge.MergeClause)
   (expression_map : core.option.Option (Slice (core.option.Option
@@ -23993,7 +24351,7 @@ def graph.command.write.merge.remap_merge_clause
       error.PlanError) residual
 
 /-- [sail_plan_core::graph::command::write::merge::remap_merge_clauses]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 225:4-230:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 241:4-246:1 -/
 @[rust_loop_body]
 def graph.command.write.merge.remap_merge_clauses_loop.body
   (clauses : Slice graph.command.write.merge.MergeClause)
@@ -24025,7 +24383,7 @@ def graph.command.write.merge.remap_merge_clauses_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::command::write::merge::remap_merge_clauses]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 225:4-230:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 241:4-246:1 -/
 @[rust_loop]
 def graph.command.write.merge.remap_merge_clauses_loop
   (clauses : Slice graph.command.write.merge.MergeClause)
@@ -24041,7 +24399,7 @@ def graph.command.write.merge.remap_merge_clauses_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::write::merge::remap_merge_clauses]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 218:0-230:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 234:0-246:1 -/
 def graph.command.write.merge.remap_merge_clauses
   (clauses : Slice graph.command.write.merge.MergeClause)
   (expression_map : core.option.Option (Slice (core.option.Option
@@ -24056,7 +24414,7 @@ def graph.command.write.merge.remap_merge_clauses
     origin out 0#usize
 
 /-- [sail_plan_core::graph::command::write::merge::{sail_plan_core::graph::command::write::merge::Merge}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 164:4-179:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 179:4-195:5
     Visibility: public -/
 def graph.command.write.merge.Merge.remap_ids
   (self : graph.command.write.merge.Merge)
@@ -24557,7 +24915,7 @@ def graph.command.write.input.WriteInput.remap_relations
       error.PlanError) residual
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 139:4-166:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 152:4-179:5
     Visibility: public -/
 def graph.command.write.insert.Insert.remap_ids
   (self : graph.command.write.insert.Insert)
@@ -24803,7 +25161,7 @@ def graph.command.write.delete.Delete.remap_ids
       error.PlanError) residual
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 179:4-213:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 208:4-242:5
     Visibility: public -/
 def graph.command.write.WriteCommand.remap_ids
   (self : graph.command.write.WriteCommand)
@@ -25111,7 +25469,7 @@ def graph.command.procedure.ProcedureTarget.Insts.CoreCloneClone.clone
     ok (graph.command.procedure.ProcedureTarget.Path si)
 
 /-- [sail_plan_core::graph::command::remap_named_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 851:4-857:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 953:4-959:1 -/
 @[rust_loop_body]
 def graph.command.remap_named_expr_list_loop.body
   (exprs : Slice (graph.id.SymbolId × graph.id.ExpressionId))
@@ -25145,7 +25503,7 @@ def graph.command.remap_named_expr_list_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::command::remap_named_expr_list]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 851:4-857:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 953:4-959:1 -/
 @[rust_loop]
 def graph.command.remap_named_expr_list_loop
   (exprs : Slice (graph.id.SymbolId × graph.id.ExpressionId))
@@ -25162,7 +25520,7 @@ def graph.command.remap_named_expr_list_loop
     (out, i)
 
 /-- [sail_plan_core::graph::command::remap_named_expr_list]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 844:0-857:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 946:0-959:1 -/
 def graph.command.remap_named_expr_list
   (exprs : Slice (graph.id.SymbolId × graph.id.ExpressionId))
   (expression_map : core.option.Option (Slice (core.option.Option
@@ -25403,7 +25761,7 @@ def graph.command.maintenance.MaintenanceCommand.remap_expressions
     ok (core.result.Result.Ok mc)
 
 /-- [sail_plan_core::graph::command::map_cmd]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 770:0-784:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 872:0-886:1 -/
 def graph.command.map_cmd
   (command_map : core.option.Option (Slice (core.option.Option
   graph.id.CommandId))) (id : graph.id.CommandId)
@@ -25575,6 +25933,55 @@ def graph.command.catalog.view.CreateView.remap_relations
       graph.command.catalog.view.CreateView (core.convert.From.Blanket
       error.PlanError) residual
 
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::AlterViewOp}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 23:9-23:14
+    Visibility: public -/
+def graph.command.catalog.view.AlterViewOp.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.AlterViewOp) :
+  RustM graph.command.catalog.view.AlterViewOp
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::AlterView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 56:9-56:14
+    Visibility: public -/
+def graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.AlterView) :
+  RustM graph.command.catalog.view.AlterView
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
+  let avo ←
+    graph.command.catalog.view.AlterViewOp.Insts.CoreCloneClone.clone
+      self.operation
+  ok { view := on, if_exists := b, operation := avo }
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 49:9-49:14
+    Visibility: public -/
+def graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.DropView) :
+  RustM graph.command.catalog.view.DropView
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
+  ok { view := on, if_exists := b }
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::ListViews}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 29:9-29:14
+    Visibility: public -/
+def graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.ListViews) :
+  RustM graph.command.catalog.view.ListViews
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ObjectName.Insts.CoreCloneClone self.database
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
+  ok { database := o, pattern := o1 }
+
 /-- [sail_plan_core::graph::command::catalog::table::{sail_plan_core::graph::command::catalog::table::DescribeQuery}::remap_relations]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 249:4-257:5
     Visibility: public -/
@@ -25645,45 +26052,43 @@ def graph.command.catalog.table.ShowPartitions.remap_expressions
       graph.command.catalog.table.ShowPartitions (core.convert.From.Blanket
       error.PlanError) residual
 
-/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 68:9-68:14
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::CommentOnColumn}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 127:9-127:14
     Visibility: public -/
-def
-  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.definition.TableConstraint) :
-  RustM graph.command.catalog.table.definition.TableConstraint
+def graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.CommentOnColumn) :
+  RustM graph.command.catalog.table.CommentOnColumn
   := do
-  match self with
-  | graph.command.catalog.table.definition.TableConstraint.Unique __self_0
-    __self_1 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.definition.TableConstraint.Unique o v)
-  | graph.command.catalog.table.definition.TableConstraint.PrimaryKey __self_0
-    __self_1 =>
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    ok (graph.command.catalog.table.definition.TableConstraint.PrimaryKey o v)
+  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.value
+  ok { column := cp, value := o }
 
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 68:9-68:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.definition.TableConstraint := {
-  clone :=
-    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone
-}
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::CommentOnTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 120:9-120:14
+    Visibility: public -/
+def graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.CommentOnTable) :
+  RustM graph.command.catalog.table.CommentOnTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.value
+  ok { table := on, value := o }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DropTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 112:9-112:14
+    Visibility: public -/
+def graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.DropTable) :
+  RustM graph.command.catalog.table.DropTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.purge
+  ok { table := on, if_exists := b, purge := b1 }
 
 /-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnIdentity}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 37:9-37:14
@@ -25745,6 +26150,172 @@ def
       identity := o3
     }
 
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnDef}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 46:9-46:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.definition.TableColumnDef := {
+  clone :=
+    graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ConvertTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 103:9-103:14
+    Visibility: public -/
+def graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ConvertTable) :
+  RustM graph.command.catalog.table.ConvertTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.target_format
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.collect_stats
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone
+      self.partition_by
+  ok
+    { table := on, target_format := si, collect_stats := b, partition_by := v }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowCreateTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 80:9-80:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowCreateTable) :
+  RustM graph.command.catalog.table.ShowCreateTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.as_serde
+  ok { table := on, as_serde := b }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTableProperties}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 73:9-73:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowTableProperties) :
+  RustM graph.command.catalog.table.ShowTableProperties
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.property
+  ok { table := on, property := o }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ListColumns}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 60:9-60:14
+    Visibility: public -/
+def graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ListColumns) :
+  RustM graph.command.catalog.table.ListColumns
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  ok { table := on }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::TableExists}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 54:9-54:14
+    Visibility: public -/
+def graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.TableExists) :
+  RustM graph.command.catalog.table.TableExists
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  ok { table := on }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::GetTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 48:9-48:14
+    Visibility: public -/
+def graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.GetTable) :
+  RustM graph.command.catalog.table.GetTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  ok { table := on }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ListTables}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ListTables) :
+  RustM graph.command.catalog.table.ListTables
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ObjectName.Insts.CoreCloneClone self.database
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
+  ok { database := o, pattern := o1 }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTableExtended}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 34:9-34:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowTableExtended) :
+  RustM graph.command.catalog.table.ShowTableExtended
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ObjectName.Insts.CoreCloneClone self.database
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.pattern
+  ok { database := o, pattern := si }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTables}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 27:9-27:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowTables) :
+  RustM graph.command.catalog.table.ShowTables
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ObjectName.Insts.CoreCloneClone self.database
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
+  ok { database := o, pattern := o1 }
+
+/-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 68:9-68:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.definition.TableConstraint) :
+  RustM graph.command.catalog.table.definition.TableConstraint
+  := do
+  match self with
+  | graph.command.catalog.table.definition.TableConstraint.Unique __self_0
+    __self_1 =>
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    ok (graph.command.catalog.table.definition.TableConstraint.Unique o v)
+  | graph.command.catalog.table.definition.TableConstraint.PrimaryKey __self_0
+    __self_1 =>
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    ok (graph.command.catalog.table.definition.TableConstraint.PrimaryKey o v)
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableConstraint}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 68:9-68:14 -/
+@[reducible]
+impl_def
+  graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.definition.TableConstraint := {
+  clone :=
+    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.definition.TableConstraint.Insts.CoreCloneClone
+}
+
 /-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::PartitionColumn}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 60:9-60:14
     Visibility: public -/
@@ -25777,18 +26348,6 @@ impl_def
     graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.table.definition.PartitionColumn.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableColumnDef}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/definition.rs', lines 46:9-46:14 -/
-@[reducible]
-impl_def
-  graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.definition.TableColumnDef := {
-  clone :=
-    graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone
 }
 
 /-- [sail_plan_core::graph::command::catalog::table::definition::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::definition::TableDefinition}::clone]:
@@ -26390,466 +26949,6 @@ def graph.command.catalog.table.alter.AlterTable.remap_expressions
     let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
     ok (core.result.Result.Ok { self with table := on, operation })
 
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropTemporaryView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 77:9-77:14
-    Visibility: public -/
-def graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.DropTemporaryView) :
-  RustM graph.command.catalog.view.DropTemporaryView
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::RelationId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1
-    Visibility: public -/
-def graph.id.RelationId.Insts.CoreCloneClone.clone
-  (self : graph.id.RelationId) : RustM graph.id.RelationId := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateTemporaryView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 64:9-64:14
-    Visibility: public -/
-def graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.CreateTemporaryView) :
-  RustM graph.command.catalog.view.CreateTemporaryView
-  := do
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.view
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_global
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.command.catalog.view.ViewColumnDef.Insts.CoreCloneClone)
-      self.columns
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
-  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.replace
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.properties
-  ok
-    {
-      view := si,
-      is_global := b,
-      input := ri,
-      columns := o,
-      if_not_exists := b1,
-      replace := b2,
-      comment := o1,
-      properties := v
-    }
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::AlterViewOp}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 23:9-23:14
-    Visibility: public -/
-def graph.command.catalog.view.AlterViewOp.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.AlterViewOp) :
-  RustM graph.command.catalog.view.AlterViewOp
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::AlterView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 56:9-56:14
-    Visibility: public -/
-def graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.AlterView) :
-  RustM graph.command.catalog.view.AlterView
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
-  let avo ←
-    graph.command.catalog.view.AlterViewOp.Insts.CoreCloneClone.clone
-      self.operation
-  ok { view := on, if_exists := b, operation := avo }
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 49:9-49:14
-    Visibility: public -/
-def graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.DropView) :
-  RustM graph.command.catalog.view.DropView
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
-  ok { view := on, if_exists := b }
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateView}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 36:9-36:14
-    Visibility: public -/
-def graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.CreateView) :
-  RustM graph.command.catalog.view.CreateView
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.definition_sql
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.command.catalog.view.ViewColumnDef.Insts.CoreCloneClone)
-      self.columns
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.replace
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.comment
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.CommandOption.Insts.CoreCloneClone self.properties
-  ok
-    {
-      view := on,
-      definition_sql := si,
-      input := ri,
-      columns := o,
-      if_not_exists := b,
-      replace := b1,
-      comment := o1,
-      properties := v
-    }
-
-/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::ListViews}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 29:9-29:14
-    Visibility: public -/
-def graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.view.ListViews) :
-  RustM graph.command.catalog.view.ListViews
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ObjectName.Insts.CoreCloneClone self.database
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
-  ok { database := o, pattern := o1 }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::CommentOnColumn}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 127:9-127:14
-    Visibility: public -/
-def graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.CommentOnColumn) :
-  RustM graph.command.catalog.table.CommentOnColumn
-  := do
-  let cp ← graph.command.ColumnPath.Insts.CoreCloneClone.clone self.column
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.value
-  ok { column := cp, value := o }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::CommentOnTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 120:9-120:14
-    Visibility: public -/
-def graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.CommentOnTable) :
-  RustM graph.command.catalog.table.CommentOnTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.value
-  ok { table := on, value := o }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DropTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 112:9-112:14
-    Visibility: public -/
-def graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.DropTable) :
-  RustM graph.command.catalog.table.DropTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.purge
-  ok { table := on, if_exists := b, purge := b1 }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ConvertTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 103:9-103:14
-    Visibility: public -/
-def graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ConvertTable) :
-  RustM graph.command.catalog.table.ConvertTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.target_format
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.collect_stats
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.definition.TableColumnDef.Insts.CoreCloneClone
-      self.partition_by
-  ok
-    { table := on, target_format := si, collect_stats := b, partition_by := v }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeQuery}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 96:9-96:14
-    Visibility: public -/
-def graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.DescribeQuery) :
-  RustM graph.command.catalog.table.DescribeQuery
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 87:9-87:14
-    Visibility: public -/
-def graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.DescribeTable) :
-  RustM graph.command.catalog.table.DescribeTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.extended
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ColumnPath.Insts.CoreCloneClone self.column
-  ok { table := on, extended := b, partition := v, column := o }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowCreateTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 80:9-80:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowCreateTable) :
-  RustM graph.command.catalog.table.ShowCreateTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.as_serde
-  ok { table := on, as_serde := b }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTableProperties}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 73:9-73:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowTableProperties) :
-  RustM graph.command.catalog.table.ShowTableProperties
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.property
-  ok { table := on, property := o }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowPartitions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 66:9-66:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowPartitions) :
-  RustM graph.command.catalog.table.ShowPartitions
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
-      self.partition
-  ok { table := on, partition := v }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ListColumns}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 60:9-60:14
-    Visibility: public -/
-def graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ListColumns) :
-  RustM graph.command.catalog.table.ListColumns
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  ok { table := on }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::TableExists}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 54:9-54:14
-    Visibility: public -/
-def graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.TableExists) :
-  RustM graph.command.catalog.table.TableExists
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  ok { table := on }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::GetTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 48:9-48:14
-    Visibility: public -/
-def graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.GetTable) :
-  RustM graph.command.catalog.table.GetTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  ok { table := on }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ListTables}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ListTables) :
-  RustM graph.command.catalog.table.ListTables
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ObjectName.Insts.CoreCloneClone self.database
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
-  ok { database := o, pattern := o1 }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTableExtended}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 34:9-34:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowTableExtended) :
-  RustM graph.command.catalog.table.ShowTableExtended
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ObjectName.Insts.CoreCloneClone self.database
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.pattern
-  ok { database := o, pattern := si }
-
-/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowTables}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 27:9-27:14
-    Visibility: public -/
-def graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.ShowTables) :
-  RustM graph.command.catalog.table.ShowTables
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.ObjectName.Insts.CoreCloneClone self.database
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.pattern
-  ok { database := o, pattern := o1 }
-
-/-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteInput}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 62:9-62:14
-    Visibility: public -/
-def graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone
-  (self : graph.command.write.input.WriteInput) :
-  RustM graph.command.write.input.WriteInput
-  := do
-  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
-  let cm ←
-    graph.command.write.input.ColumnMapping.Insts.CoreCloneClone.clone
-      self.mapping
-  let wo ←
-    graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
-      self.options
-  ok { relation := ri, mapping := cm, options := wo }
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableContents}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 41:9-41:14
-    Visibility: public -/
-def graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.TableContents) :
-  RustM graph.command.catalog.table.create.TableContents
-  := do
-  match self with
-  | graph.command.catalog.table.create.TableContents.Empty =>
-    ok graph.command.catalog.table.create.TableContents.Empty
-  | graph.command.catalog.table.create.TableContents.Like __self_0 =>
-    let tl ←
-      graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.table.create.TableContents.Like tl)
-  | graph.command.catalog.table.create.TableContents.Query __self_0 =>
-    let wi ←
-      graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.table.create.TableContents.Query wi)
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTableMode}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 15:9-15:14
-    Visibility: public -/
-def
-  graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.CreateTableMode) :
-  RustM graph.command.catalog.table.create.CreateTableMode
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 51:9-51:14
-    Visibility: public -/
-def graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.create.CreateTable) :
-  RustM graph.command.catalog.table.create.CreateTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
-  let td ←
-    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
-      self.definition
-  let ctm ←
-    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-      self.mode
-  let tc ←
-    graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
-      self.contents
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.empty_result
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.allow_format_path_write
-  ok
-    {
-      «name» := on,
-      definition := td,
-      mode := ctm,
-      contents := tc,
-      empty_result := b,
-      allow_format_path_write := b1
-    }
-
-/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14
-    Visibility: public -/
-def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.clone.TableTemporal) :
-  RustM graph.command.catalog.table.clone.TableTemporal
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}]
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14 -/
-@[reducible]
-impl_def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone :
-  core.clone.Clone graph.command.catalog.table.clone.TableTemporal := {
-  clone :=
-    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::CloneTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 22:9-22:14
-    Visibility: public -/
-def graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.clone.CloneTable) :
-  RustM graph.command.catalog.table.clone.CloneTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let on1 ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.source
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
-      self.temporal
-  let ctm ←
-    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
-      self.mode
-  let td ←
-    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
-      self.definition
-  ok
-    { table := on, source := on1, temporal := o, mode := ctm, definition := td
-    }
-
-/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTable}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 175:9-175:14
-    Visibility: public -/
-def graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.table.alter.AlterTable) :
-  RustM graph.command.catalog.table.alter.AlterTable
-  := do
-  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
-  let ato ←
-    graph.command.catalog.table.alter.AlterTableOp.Insts.CoreCloneClone.clone
-      self.operation
-  ok { table := on, if_exists := b, operation := ato }
-
 /-- [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::CommentOnDatabase}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 82:9-82:14
     Visibility: public -/
@@ -26986,15 +27085,6 @@ def graph.command.catalog.namespace.CreateCatalog.Insts.CoreCloneClone.clone
       graph.command.CommandOption.Insts.CoreCloneClone self.options
   ok { catalog := si, options := v }
 
-/-- [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::ListCatalogs}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 11:9-11:14
-    Visibility: public -/
-def graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.namespace.ListCatalogs) :
-  RustM graph.command.catalog.namespace.ListCatalogs
-  := do
-  ok self
-
 /-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::DropFunction}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 66:9-66:14
     Visibility: public -/
@@ -27016,25 +27106,6 @@ def graph.command.catalog.function.RefreshFunction.Insts.CoreCloneClone.clone
   := do
   let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.function
   ok { function := on }
-
-/-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterTableFunction}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 51:9-51:14
-    Visibility: public -/
-def
-  graph.command.catalog.function.RegisterTableFunction.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.function.RegisterTableFunction) :
-  RustM graph.command.catalog.function.RegisterTableFunction
-  := do
-  ok self
-
-/-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterFunction}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 42:9-42:14
-    Visibility: public -/
-def graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.function.RegisterFunction) :
-  RustM graph.command.catalog.function.RegisterFunction
-  := do
-  ok self
 
 /-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::DescribeFunction}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 35:9-35:14
@@ -27105,231 +27176,8 @@ def graph.command.catalog.function.ShowFunctions.Insts.CoreCloneClone.clone
       show_system_functions := b1
     }
 
-/-- [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 35:9-35:14
-    Visibility: public -/
-def graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone
-  (self : graph.command.catalog.CatalogCommand) :
-  RustM graph.command.catalog.CatalogCommand
-  := do
-  match self with
-  | graph.command.catalog.CatalogCommand.ListCatalogs __self_0 =>
-    let lc ←
-      graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListCatalogs lc)
-  | graph.command.catalog.CatalogCommand.CreateCatalog __self_0 =>
-    let cc ←
-      graph.command.catalog.namespace.CreateCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateCatalog cc)
-  | graph.command.catalog.CatalogCommand.DescribeCatalog __self_0 =>
-    let dc ←
-      graph.command.catalog.namespace.DescribeCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeCatalog dc)
-  | graph.command.catalog.CatalogCommand.CommentOnCatalog __self_0 =>
-    let coc ←
-      graph.command.catalog.namespace.CommentOnCatalog.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnCatalog coc)
-  | graph.command.catalog.CatalogCommand.ListDatabases __self_0 =>
-    let ld ←
-      graph.command.catalog.namespace.ListDatabases.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListDatabases ld)
-  | graph.command.catalog.CatalogCommand.GetDatabase __self_0 =>
-    let gd ←
-      graph.command.catalog.namespace.GetDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.GetDatabase gd)
-  | graph.command.catalog.CatalogCommand.DatabaseExists __self_0 =>
-    let de ←
-      graph.command.catalog.namespace.DatabaseExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DatabaseExists de)
-  | graph.command.catalog.CatalogCommand.CreateDatabase __self_0 =>
-    let cd ←
-      graph.command.catalog.namespace.CreateDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateDatabase cd)
-  | graph.command.catalog.CatalogCommand.DropDatabase __self_0 =>
-    let dd ←
-      graph.command.catalog.namespace.DropDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropDatabase dd)
-  | graph.command.catalog.CatalogCommand.DescribeDatabase __self_0 =>
-    let dd ←
-      graph.command.catalog.namespace.DescribeDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeDatabase dd)
-  | graph.command.catalog.CatalogCommand.CommentOnDatabase __self_0 =>
-    let cod ←
-      graph.command.catalog.namespace.CommentOnDatabase.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnDatabase cod)
-  | graph.command.catalog.CatalogCommand.ShowTables __self_0 =>
-    let st ←
-      graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTables st)
-  | graph.command.catalog.CatalogCommand.ShowTableExtended __self_0 =>
-    let ste ←
-      graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTableExtended ste)
-  | graph.command.catalog.CatalogCommand.ListTables __self_0 =>
-    let lt ←
-      graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListTables lt)
-  | graph.command.catalog.CatalogCommand.GetTable __self_0 =>
-    let gt ←
-      graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.GetTable gt)
-  | graph.command.catalog.CatalogCommand.TableExists __self_0 =>
-    let te ←
-      graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.TableExists te)
-  | graph.command.catalog.CatalogCommand.ListColumns __self_0 =>
-    let lc ←
-      graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListColumns lc)
-  | graph.command.catalog.CatalogCommand.ShowPartitions __self_0 =>
-    let sp ←
-      graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowPartitions sp)
-  | graph.command.catalog.CatalogCommand.ShowTableProperties __self_0 =>
-    let stp ←
-      graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowTableProperties stp)
-  | graph.command.catalog.CatalogCommand.ShowCreateTable __self_0 =>
-    let sct ←
-      graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowCreateTable sct)
-  | graph.command.catalog.CatalogCommand.DescribeTable __self_0 =>
-    let dt ←
-      graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeTable dt)
-  | graph.command.catalog.CatalogCommand.DescribeQuery __self_0 =>
-    let dq ←
-      graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeQuery dq)
-  | graph.command.catalog.CatalogCommand.CreateTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateTable ct)
-  | graph.command.catalog.CatalogCommand.CloneTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CloneTable ct)
-  | graph.command.catalog.CatalogCommand.ConvertTable __self_0 =>
-    let ct ←
-      graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ConvertTable ct)
-  | graph.command.catalog.CatalogCommand.DropTable __self_0 =>
-    let dt ←
-      graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.DropTable dt)
-  | graph.command.catalog.CatalogCommand.AlterTable __self_0 =>
-    let «at» ←
-      graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.AlterTable «at»)
-  | graph.command.catalog.CatalogCommand.CommentOnTable __self_0 =>
-    let cot ←
-      graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnTable cot)
-  | graph.command.catalog.CatalogCommand.CommentOnColumn __self_0 =>
-    let coc ←
-      graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CommentOnColumn coc)
-  | graph.command.catalog.CatalogCommand.ListViews __self_0 =>
-    let lv ←
-      graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.ListViews lv)
-  | graph.command.catalog.CatalogCommand.CreateView __self_0 =>
-    let cv ←
-      graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateView cv)
-  | graph.command.catalog.CatalogCommand.DropView __self_0 =>
-    let dv ←
-      graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.DropView dv)
-  | graph.command.catalog.CatalogCommand.AlterView __self_0 =>
-    let av ←
-      graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone __self_0
-    ok (graph.command.catalog.CatalogCommand.AlterView av)
-  | graph.command.catalog.CatalogCommand.CreateTemporaryView __self_0 =>
-    let ctv ←
-      graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.CreateTemporaryView ctv)
-  | graph.command.catalog.CatalogCommand.DropTemporaryView __self_0 =>
-    let dtv ←
-      graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropTemporaryView dtv)
-  | graph.command.catalog.CatalogCommand.ShowFunctions __self_0 =>
-    let sf ←
-      graph.command.catalog.function.ShowFunctions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ShowFunctions sf)
-  | graph.command.catalog.CatalogCommand.ListFunctions __self_0 =>
-    let lf ←
-      graph.command.catalog.function.ListFunctions.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.ListFunctions lf)
-  | graph.command.catalog.CatalogCommand.GetFunction __self_0 =>
-    let gf ←
-      graph.command.catalog.function.GetFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.GetFunction gf)
-  | graph.command.catalog.CatalogCommand.FunctionExists __self_0 =>
-    let fe ←
-      graph.command.catalog.function.FunctionExists.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.FunctionExists fe)
-  | graph.command.catalog.CatalogCommand.DescribeFunction __self_0 =>
-    let df ←
-      graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DescribeFunction df)
-  | graph.command.catalog.CatalogCommand.RegisterFunction __self_0 =>
-    let rf ←
-      graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RegisterFunction rf)
-  | graph.command.catalog.CatalogCommand.RegisterTableFunction __self_0 =>
-    let rtf ←
-      graph.command.catalog.function.RegisterTableFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RegisterTableFunction rtf)
-  | graph.command.catalog.CatalogCommand.RefreshFunction __self_0 =>
-    let rf ←
-      graph.command.catalog.function.RefreshFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.RefreshFunction rf)
-  | graph.command.catalog.CatalogCommand.DropFunction __self_0 =>
-    let df ←
-      graph.command.catalog.function.DropFunction.Insts.CoreCloneClone.clone
-        __self_0
-    ok (graph.command.catalog.CatalogCommand.DropFunction df)
-
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 208:4-241:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 420:4-510:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.remap_ids
   (self : graph.command.catalog.CatalogCommand)
@@ -27342,73 +27190,98 @@ def graph.command.catalog.CatalogCommand.remap_ids
   := do
   match self with
   | graph.command.catalog.CatalogCommand.ListCatalogs _ =>
+    ok (core.result.Result.Ok self)
+  | graph.command.catalog.CatalogCommand.CreateCatalog cmd =>
     let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.CreateCatalog _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DescribeCatalog _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.CommentOnCatalog _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ListDatabases _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.GetDatabase _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DatabaseExists _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.CreateDatabase _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DropDatabase _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DescribeDatabase _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.CommentOnDatabase _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ShowTables _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ShowTableExtended _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ListTables _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.GetTable _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.TableExists _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ListColumns _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+      graph.command.catalog.namespace.CreateCatalog.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CreateCatalog cc))
+  | graph.command.catalog.CatalogCommand.DescribeCatalog cmd =>
+    let dc ←
+      graph.command.catalog.namespace.DescribeCatalog.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DescribeCatalog dc))
+  | graph.command.catalog.CatalogCommand.CommentOnCatalog cmd =>
+    let coc ←
+      graph.command.catalog.namespace.CommentOnCatalog.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CommentOnCatalog coc))
+  | graph.command.catalog.CatalogCommand.ListDatabases cmd =>
+    let ld ←
+      graph.command.catalog.namespace.ListDatabases.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ListDatabases ld))
+  | graph.command.catalog.CatalogCommand.GetDatabase cmd =>
+    let gd ←
+      graph.command.catalog.namespace.GetDatabase.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.GetDatabase
+      gd))
+  | graph.command.catalog.CatalogCommand.DatabaseExists cmd =>
+    let de ←
+      graph.command.catalog.namespace.DatabaseExists.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DatabaseExists de))
+  | graph.command.catalog.CatalogCommand.CreateDatabase cmd =>
+    let cd ←
+      graph.command.catalog.namespace.CreateDatabase.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CreateDatabase cd))
+  | graph.command.catalog.CatalogCommand.DropDatabase cmd =>
+    let dd ←
+      graph.command.catalog.namespace.DropDatabase.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DropDatabase dd))
+  | graph.command.catalog.CatalogCommand.DescribeDatabase cmd =>
+    let dd ←
+      graph.command.catalog.namespace.DescribeDatabase.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DescribeDatabase dd))
+  | graph.command.catalog.CatalogCommand.CommentOnDatabase cmd =>
+    let cod ←
+      graph.command.catalog.namespace.CommentOnDatabase.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CommentOnDatabase cod))
+  | graph.command.catalog.CatalogCommand.ShowTables cmd =>
+    let st ←
+      graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.ShowTables
+      st))
+  | graph.command.catalog.CatalogCommand.ShowTableExtended cmd =>
+    let ste ←
+      graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ShowTableExtended ste))
+  | graph.command.catalog.CatalogCommand.ListTables cmd =>
+    let lt ←
+      graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.ListTables
+      lt))
+  | graph.command.catalog.CatalogCommand.GetTable cmd =>
+    let gt ←
+      graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.GetTable
+      gt))
+  | graph.command.catalog.CatalogCommand.TableExists cmd =>
+    let te ←
+      graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.TableExists
+      te))
+  | graph.command.catalog.CatalogCommand.ListColumns cmd =>
+    let lc ←
+      graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.ListColumns
+      lc))
   | graph.command.catalog.CatalogCommand.ShowPartitions cmd =>
     let r ←
       graph.command.catalog.table.ShowPartitions.remap_expressions cmd
@@ -27422,14 +27295,18 @@ def graph.command.catalog.CatalogCommand.remap_ids
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.command.catalog.CatalogCommand (core.convert.From.Blanket
         error.PlanError) residual
-  | graph.command.catalog.CatalogCommand.ShowTableProperties _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ShowCreateTable _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+  | graph.command.catalog.CatalogCommand.ShowTableProperties cmd =>
+    let stp ←
+      graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ShowTableProperties stp))
+  | graph.command.catalog.CatalogCommand.ShowCreateTable cmd =>
+    let sct ←
+      graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ShowCreateTable sct))
   | graph.command.catalog.CatalogCommand.DescribeTable cmd =>
     let r ←
       graph.command.catalog.table.DescribeTable.remap_expressions cmd
@@ -27482,14 +27359,16 @@ def graph.command.catalog.CatalogCommand.remap_ids
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.command.catalog.CatalogCommand (core.convert.From.Blanket
         error.PlanError) residual
-  | graph.command.catalog.CatalogCommand.ConvertTable _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DropTable _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+  | graph.command.catalog.CatalogCommand.ConvertTable cmd =>
+    let ct ←
+      graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ConvertTable ct))
+  | graph.command.catalog.CatalogCommand.DropTable cmd =>
+    let dt ←
+      graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.DropTable
+      dt))
   | graph.command.catalog.CatalogCommand.AlterTable cmd =>
     let r ←
       graph.command.catalog.table.alter.AlterTable.remap_expressions cmd
@@ -27503,18 +27382,22 @@ def graph.command.catalog.CatalogCommand.remap_ids
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.command.catalog.CatalogCommand (core.convert.From.Blanket
         error.PlanError) residual
-  | graph.command.catalog.CatalogCommand.CommentOnTable _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.CommentOnColumn _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ListViews _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+  | graph.command.catalog.CatalogCommand.CommentOnTable cmd =>
+    let cot ←
+      graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CommentOnTable cot))
+  | graph.command.catalog.CatalogCommand.CommentOnColumn cmd =>
+    let coc ←
+      graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.CommentOnColumn coc))
+  | graph.command.catalog.CatalogCommand.ListViews cmd =>
+    let lv ←
+      graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.ListViews
+      lv))
   | graph.command.catalog.CatalogCommand.CreateView cmd =>
     let r ←
       graph.command.catalog.view.CreateView.remap_relations cmd relation_map
@@ -27528,14 +27411,16 @@ def graph.command.catalog.CatalogCommand.remap_ids
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.command.catalog.CatalogCommand (core.convert.From.Blanket
         error.PlanError) residual
-  | graph.command.catalog.CatalogCommand.DropView _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.AlterView _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+  | graph.command.catalog.CatalogCommand.DropView cmd =>
+    let dv ←
+      graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.DropView
+      dv))
+  | graph.command.catalog.CatalogCommand.AlterView cmd =>
+    let av ←
+      graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.AlterView
+      av))
   | graph.command.catalog.CatalogCommand.CreateTemporaryView cmd =>
     let r ←
       graph.command.catalog.view.CreateTemporaryView.remap_relations cmd
@@ -27550,48 +27435,55 @@ def graph.command.catalog.CatalogCommand.remap_ids
         graph.command.catalog.CatalogCommand (core.convert.From.Blanket
         error.PlanError) residual
   | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ShowFunctions _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.ListFunctions _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.GetFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.FunctionExists _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DescribeFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+    ok (core.result.Result.Ok self)
+  | graph.command.catalog.CatalogCommand.ShowFunctions cmd =>
+    let sf ←
+      graph.command.catalog.function.ShowFunctions.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ShowFunctions sf))
+  | graph.command.catalog.CatalogCommand.ListFunctions cmd =>
+    let lf ←
+      graph.command.catalog.function.ListFunctions.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.ListFunctions lf))
+  | graph.command.catalog.CatalogCommand.GetFunction cmd =>
+    let gf ←
+      graph.command.catalog.function.GetFunction.Insts.CoreCloneClone.clone cmd
+    ok (core.result.Result.Ok (graph.command.catalog.CatalogCommand.GetFunction
+      gf))
+  | graph.command.catalog.CatalogCommand.FunctionExists cmd =>
+    let fe ←
+      graph.command.catalog.function.FunctionExists.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.FunctionExists fe))
+  | graph.command.catalog.CatalogCommand.DescribeFunction cmd =>
+    let df ←
+      graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DescribeFunction df))
   | graph.command.catalog.CatalogCommand.RegisterFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+    ok (core.result.Result.Ok self)
   | graph.command.catalog.CatalogCommand.RegisterTableFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.RefreshFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
-  | graph.command.catalog.CatalogCommand.DropFunction _ =>
-    let cc ←
-      graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone self
-    ok (core.result.Result.Ok cc)
+    ok (core.result.Result.Ok self)
+  | graph.command.catalog.CatalogCommand.RefreshFunction cmd =>
+    let rf ←
+      graph.command.catalog.function.RefreshFunction.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.RefreshFunction rf))
+  | graph.command.catalog.CatalogCommand.DropFunction cmd =>
+    let df ←
+      graph.command.catalog.function.DropFunction.Insts.CoreCloneClone.clone
+        cmd
+    ok (core.result.Result.Ok
+      (graph.command.catalog.CatalogCommand.DropFunction df))
 
 /-- [sail_plan_core::graph::command::map_opt_rel]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 797:0-806:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 899:0-908:1 -/
 def graph.command.map_opt_rel
   (relation_map : core.option.Option (Slice (core.option.Option
   graph.id.RelationId))) (id : core.option.Option graph.id.RelationId)
@@ -27623,6 +27515,13 @@ def graph.command.cache.UncacheTable.Insts.CoreCloneClone.clone
   let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
   let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
   ok { table := on, if_exists := b }
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::RelationId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1
+    Visibility: public -/
+def graph.id.RelationId.Insts.CoreCloneClone.clone
+  (self : graph.id.RelationId) : RustM graph.id.RelationId := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::RelationId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:17-6:22; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1 -/
@@ -27737,7 +27636,7 @@ def graph.command.cache.CacheCommand.remap_relations
     ok (core.result.Result.Ok cc)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 637:4-680:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 739:4-782:5
     Visibility: public -/
 def graph.command.CommandKind.remap_ids
   (self : graph.command.CommandKind)
@@ -27861,7 +27760,7 @@ def graph.command.CommandKind.remap_ids
     ok (core.result.Result.Ok graph.command.CommandKind.Noop)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 389:4-420:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 484:4-518:5
     Visibility: public -/
 def graph.command.Command.remap_ids
   (self : graph.command.Command)
@@ -33726,6 +33625,15 @@ impl_def graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone :
     graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterFunction}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 42:9-42:14
+    Visibility: public -/
+def graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.function.RegisterFunction) :
+  RustM graph.command.catalog.function.RegisterFunction
+  := do
+  ok self
+
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterFunction}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 42:9-42:14 -/
 @[reducible]
@@ -33736,6 +33644,16 @@ impl_def graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterTableFunction}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 51:9-51:14
+    Visibility: public -/
+def
+  graph.command.catalog.function.RegisterTableFunction.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.function.RegisterTableFunction) :
+  RustM graph.command.catalog.function.RegisterTableFunction
+  := do
+  ok self
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::function::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::function::RegisterTableFunction}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/function.rs', lines 51:9-51:14 -/
@@ -33770,6 +33688,490 @@ impl_def graph.command.catalog.function.DropFunction.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.command.catalog.function.DropFunction.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::DropTemporaryView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 77:9-77:14
+    Visibility: public -/
+def graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.DropTemporaryView) :
+  RustM graph.command.catalog.view.DropTemporaryView
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateTemporaryView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 64:9-64:14
+    Visibility: public -/
+def graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.CreateTemporaryView) :
+  RustM graph.command.catalog.view.CreateTemporaryView
+  := do
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.view
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_global
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.command.catalog.view.ViewColumnDef.Insts.CoreCloneClone)
+      self.columns
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
+  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.replace
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.comment
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.CommandOption.Insts.CoreCloneClone self.properties
+  ok
+    {
+      view := si,
+      is_global := b,
+      input := ri,
+      columns := o,
+      if_not_exists := b1,
+      replace := b2,
+      comment := o1,
+      properties := v
+    }
+
+/-- [sail_plan_core::graph::command::catalog::view::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::view::CreateView}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/view.rs', lines 36:9-36:14
+    Visibility: public -/
+def graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.view.CreateView) :
+  RustM graph.command.catalog.view.CreateView
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.view
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.definition_sql
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.input
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.command.catalog.view.ViewColumnDef.Insts.CoreCloneClone)
+      self.columns
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_not_exists
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.replace
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.comment
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.CommandOption.Insts.CoreCloneClone self.properties
+  ok
+    {
+      view := on,
+      definition_sql := si,
+      input := ri,
+      columns := o,
+      if_not_exists := b,
+      replace := b1,
+      comment := o1,
+      properties := v
+    }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeQuery}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 96:9-96:14
+    Visibility: public -/
+def graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.DescribeQuery) :
+  RustM graph.command.catalog.table.DescribeQuery
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::DescribeTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 87:9-87:14
+    Visibility: public -/
+def graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.DescribeTable) :
+  RustM graph.command.catalog.table.DescribeTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.extended
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.ColumnPath.Insts.CoreCloneClone self.column
+  ok { table := on, extended := b, partition := v, column := o }
+
+/-- [sail_plan_core::graph::command::catalog::table::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::ShowPartitions}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/mod.rs', lines 66:9-66:14
+    Visibility: public -/
+def graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.ShowPartitions) :
+  RustM graph.command.catalog.table.ShowPartitions
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.command.write.partition.PartitionItem.Insts.CoreCloneClone
+      self.partition
+  ok { table := on, partition := v }
+
+/-- [sail_plan_core::graph::command::write::input::{impl core::clone::Clone for sail_plan_core::graph::command::write::input::WriteInput}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/write/input.rs', lines 62:9-62:14
+    Visibility: public -/
+def graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone
+  (self : graph.command.write.input.WriteInput) :
+  RustM graph.command.write.input.WriteInput
+  := do
+  let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone self.relation
+  let cm ←
+    graph.command.write.input.ColumnMapping.Insts.CoreCloneClone.clone
+      self.mapping
+  let wo ←
+    graph.command.write.input.WriteOptions.Insts.CoreCloneClone.clone
+      self.options
+  ok { relation := ri, mapping := cm, options := wo }
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::TableContents}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 41:9-41:14
+    Visibility: public -/
+def graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.TableContents) :
+  RustM graph.command.catalog.table.create.TableContents
+  := do
+  match self with
+  | graph.command.catalog.table.create.TableContents.Empty =>
+    ok graph.command.catalog.table.create.TableContents.Empty
+  | graph.command.catalog.table.create.TableContents.Like __self_0 =>
+    let tl ←
+      graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.table.create.TableContents.Like tl)
+  | graph.command.catalog.table.create.TableContents.Query __self_0 =>
+    let wi ←
+      graph.command.write.input.WriteInput.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.table.create.TableContents.Query wi)
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTableMode}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 15:9-15:14
+    Visibility: public -/
+def
+  graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.CreateTableMode) :
+  RustM graph.command.catalog.table.create.CreateTableMode
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::table::create::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::create::CreateTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 51:9-51:14
+    Visibility: public -/
+def graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.create.CreateTable) :
+  RustM graph.command.catalog.table.create.CreateTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.name
+  let td ←
+    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
+      self.definition
+  let ctm ←
+    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+      self.mode
+  let tc ←
+    graph.command.catalog.table.create.TableContents.Insts.CoreCloneClone.clone
+      self.contents
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.empty_result
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.allow_format_path_write
+  ok
+    {
+      «name» := on,
+      definition := td,
+      mode := ctm,
+      contents := tc,
+      empty_result := b,
+      allow_format_path_write := b1
+    }
+
+/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14
+    Visibility: public -/
+def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.clone.TableTemporal) :
+  RustM graph.command.catalog.table.clone.TableTemporal
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::TableTemporal}]
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 15:9-15:14 -/
+@[reducible]
+impl_def graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone :
+  core.clone.Clone graph.command.catalog.table.clone.TableTemporal := {
+  clone :=
+    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::command::catalog::table::clone::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::clone::CloneTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/clone.rs', lines 22:9-22:14
+    Visibility: public -/
+def graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.clone.CloneTable) :
+  RustM graph.command.catalog.table.clone.CloneTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let on1 ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.source
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.command.catalog.table.clone.TableTemporal.Insts.CoreCloneClone
+      self.temporal
+  let ctm ←
+    graph.command.catalog.table.create.CreateTableMode.Insts.CoreCloneClone.clone
+      self.mode
+  let td ←
+    graph.command.catalog.table.definition.TableDefinition.Insts.CoreCloneClone.clone
+      self.definition
+  ok
+    { table := on, source := on1, temporal := o, mode := ctm, definition := td
+    }
+
+/-- [sail_plan_core::graph::command::catalog::table::alter::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::table::alter::AlterTable}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 175:9-175:14
+    Visibility: public -/
+def graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.table.alter.AlterTable) :
+  RustM graph.command.catalog.table.alter.AlterTable
+  := do
+  let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.if_exists
+  let ato ←
+    graph.command.catalog.table.alter.AlterTableOp.Insts.CoreCloneClone.clone
+      self.operation
+  ok { table := on, if_exists := b, operation := ato }
+
+/-- [sail_plan_core::graph::command::catalog::namespace::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::namespace::ListCatalogs}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/namespace.rs', lines 11:9-11:14
+    Visibility: public -/
+def graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.namespace.ListCatalogs) :
+  RustM graph.command.catalog.namespace.ListCatalogs
+  := do
+  ok self
+
+/-- [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 35:9-35:14
+    Visibility: public -/
+def graph.command.catalog.CatalogCommand.Insts.CoreCloneClone.clone
+  (self : graph.command.catalog.CatalogCommand) :
+  RustM graph.command.catalog.CatalogCommand
+  := do
+  match self with
+  | graph.command.catalog.CatalogCommand.ListCatalogs __self_0 =>
+    let lc ←
+      graph.command.catalog.namespace.ListCatalogs.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ListCatalogs lc)
+  | graph.command.catalog.CatalogCommand.CreateCatalog __self_0 =>
+    let cc ←
+      graph.command.catalog.namespace.CreateCatalog.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CreateCatalog cc)
+  | graph.command.catalog.CatalogCommand.DescribeCatalog __self_0 =>
+    let dc ←
+      graph.command.catalog.namespace.DescribeCatalog.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DescribeCatalog dc)
+  | graph.command.catalog.CatalogCommand.CommentOnCatalog __self_0 =>
+    let coc ←
+      graph.command.catalog.namespace.CommentOnCatalog.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CommentOnCatalog coc)
+  | graph.command.catalog.CatalogCommand.ListDatabases __self_0 =>
+    let ld ←
+      graph.command.catalog.namespace.ListDatabases.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ListDatabases ld)
+  | graph.command.catalog.CatalogCommand.GetDatabase __self_0 =>
+    let gd ←
+      graph.command.catalog.namespace.GetDatabase.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.GetDatabase gd)
+  | graph.command.catalog.CatalogCommand.DatabaseExists __self_0 =>
+    let de ←
+      graph.command.catalog.namespace.DatabaseExists.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DatabaseExists de)
+  | graph.command.catalog.CatalogCommand.CreateDatabase __self_0 =>
+    let cd ←
+      graph.command.catalog.namespace.CreateDatabase.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CreateDatabase cd)
+  | graph.command.catalog.CatalogCommand.DropDatabase __self_0 =>
+    let dd ←
+      graph.command.catalog.namespace.DropDatabase.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DropDatabase dd)
+  | graph.command.catalog.CatalogCommand.DescribeDatabase __self_0 =>
+    let dd ←
+      graph.command.catalog.namespace.DescribeDatabase.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DescribeDatabase dd)
+  | graph.command.catalog.CatalogCommand.CommentOnDatabase __self_0 =>
+    let cod ←
+      graph.command.catalog.namespace.CommentOnDatabase.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CommentOnDatabase cod)
+  | graph.command.catalog.CatalogCommand.ShowTables __self_0 =>
+    let st ←
+      graph.command.catalog.table.ShowTables.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowTables st)
+  | graph.command.catalog.CatalogCommand.ShowTableExtended __self_0 =>
+    let ste ←
+      graph.command.catalog.table.ShowTableExtended.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowTableExtended ste)
+  | graph.command.catalog.CatalogCommand.ListTables __self_0 =>
+    let lt ←
+      graph.command.catalog.table.ListTables.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ListTables lt)
+  | graph.command.catalog.CatalogCommand.GetTable __self_0 =>
+    let gt ←
+      graph.command.catalog.table.GetTable.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.GetTable gt)
+  | graph.command.catalog.CatalogCommand.TableExists __self_0 =>
+    let te ←
+      graph.command.catalog.table.TableExists.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.TableExists te)
+  | graph.command.catalog.CatalogCommand.ListColumns __self_0 =>
+    let lc ←
+      graph.command.catalog.table.ListColumns.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ListColumns lc)
+  | graph.command.catalog.CatalogCommand.ShowPartitions __self_0 =>
+    let sp ←
+      graph.command.catalog.table.ShowPartitions.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowPartitions sp)
+  | graph.command.catalog.CatalogCommand.ShowTableProperties __self_0 =>
+    let stp ←
+      graph.command.catalog.table.ShowTableProperties.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowTableProperties stp)
+  | graph.command.catalog.CatalogCommand.ShowCreateTable __self_0 =>
+    let sct ←
+      graph.command.catalog.table.ShowCreateTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowCreateTable sct)
+  | graph.command.catalog.CatalogCommand.DescribeTable __self_0 =>
+    let dt ←
+      graph.command.catalog.table.DescribeTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DescribeTable dt)
+  | graph.command.catalog.CatalogCommand.DescribeQuery __self_0 =>
+    let dq ←
+      graph.command.catalog.table.DescribeQuery.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DescribeQuery dq)
+  | graph.command.catalog.CatalogCommand.CreateTable __self_0 =>
+    let ct ←
+      graph.command.catalog.table.create.CreateTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CreateTable ct)
+  | graph.command.catalog.CatalogCommand.CloneTable __self_0 =>
+    let ct ←
+      graph.command.catalog.table.clone.CloneTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CloneTable ct)
+  | graph.command.catalog.CatalogCommand.ConvertTable __self_0 =>
+    let ct ←
+      graph.command.catalog.table.ConvertTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ConvertTable ct)
+  | graph.command.catalog.CatalogCommand.DropTable __self_0 =>
+    let dt ←
+      graph.command.catalog.table.DropTable.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.DropTable dt)
+  | graph.command.catalog.CatalogCommand.AlterTable __self_0 =>
+    let «at» ←
+      graph.command.catalog.table.alter.AlterTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.AlterTable «at»)
+  | graph.command.catalog.CatalogCommand.CommentOnTable __self_0 =>
+    let cot ←
+      graph.command.catalog.table.CommentOnTable.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CommentOnTable cot)
+  | graph.command.catalog.CatalogCommand.CommentOnColumn __self_0 =>
+    let coc ←
+      graph.command.catalog.table.CommentOnColumn.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CommentOnColumn coc)
+  | graph.command.catalog.CatalogCommand.ListViews __self_0 =>
+    let lv ←
+      graph.command.catalog.view.ListViews.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.ListViews lv)
+  | graph.command.catalog.CatalogCommand.CreateView __self_0 =>
+    let cv ←
+      graph.command.catalog.view.CreateView.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.CreateView cv)
+  | graph.command.catalog.CatalogCommand.DropView __self_0 =>
+    let dv ←
+      graph.command.catalog.view.DropView.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.DropView dv)
+  | graph.command.catalog.CatalogCommand.AlterView __self_0 =>
+    let av ←
+      graph.command.catalog.view.AlterView.Insts.CoreCloneClone.clone __self_0
+    ok (graph.command.catalog.CatalogCommand.AlterView av)
+  | graph.command.catalog.CatalogCommand.CreateTemporaryView __self_0 =>
+    let ctv ←
+      graph.command.catalog.view.CreateTemporaryView.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.CreateTemporaryView ctv)
+  | graph.command.catalog.CatalogCommand.DropTemporaryView __self_0 =>
+    let dtv ←
+      graph.command.catalog.view.DropTemporaryView.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DropTemporaryView dtv)
+  | graph.command.catalog.CatalogCommand.ShowFunctions __self_0 =>
+    let sf ←
+      graph.command.catalog.function.ShowFunctions.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ShowFunctions sf)
+  | graph.command.catalog.CatalogCommand.ListFunctions __self_0 =>
+    let lf ←
+      graph.command.catalog.function.ListFunctions.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.ListFunctions lf)
+  | graph.command.catalog.CatalogCommand.GetFunction __self_0 =>
+    let gf ←
+      graph.command.catalog.function.GetFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.GetFunction gf)
+  | graph.command.catalog.CatalogCommand.FunctionExists __self_0 =>
+    let fe ←
+      graph.command.catalog.function.FunctionExists.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.FunctionExists fe)
+  | graph.command.catalog.CatalogCommand.DescribeFunction __self_0 =>
+    let df ←
+      graph.command.catalog.function.DescribeFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DescribeFunction df)
+  | graph.command.catalog.CatalogCommand.RegisterFunction __self_0 =>
+    let rf ←
+      graph.command.catalog.function.RegisterFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.RegisterFunction rf)
+  | graph.command.catalog.CatalogCommand.RegisterTableFunction __self_0 =>
+    let rtf ←
+      graph.command.catalog.function.RegisterTableFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.RegisterTableFunction rtf)
+  | graph.command.catalog.CatalogCommand.RefreshFunction __self_0 =>
+    let rf ←
+      graph.command.catalog.function.RefreshFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.RefreshFunction rf)
+  | graph.command.catalog.CatalogCommand.DropFunction __self_0 =>
+    let df ←
+      graph.command.catalog.function.DropFunction.Insts.CoreCloneClone.clone
+        __self_0
+    ok (graph.command.catalog.CatalogCommand.DropFunction df)
 
 /-- Trait implementation: [sail_plan_core::graph::command::catalog::{impl core::clone::Clone for sail_plan_core::graph::command::catalog::CatalogCommand}]
     Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 35:9-35:14 -/
@@ -33811,103 +34213,256 @@ def graph.command.catalog.table.create.CreateTable.declared_effects
     graph.command.effect.CommandEffects.catalog_and_data
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::declared_effects]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 85:4-134:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 85:4-136:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.declared_effects
   (self : graph.command.catalog.CatalogCommand) :
-  RustM graph.command.effect.CommandEffects
+  RustM (core.option.Option graph.command.effect.CommandEffects)
   := do
   match self with
   | graph.command.catalog.CatalogCommand.ListCatalogs _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateCatalog _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DescribeCatalog _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CommentOnCatalog _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ListDatabases _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.GetDatabase _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DatabaseExists _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateDatabase _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DropDatabase _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DescribeDatabase _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CommentOnDatabase _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowTables _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowTableExtended _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ListTables _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.GetTable _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.TableExists _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ListColumns _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowPartitions _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowTableProperties _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowCreateTable _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DescribeTable _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DescribeQuery _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateTable cmd =>
-    graph.command.catalog.table.create.CreateTable.declared_effects cmd
+    let ce ←
+      graph.command.catalog.table.create.CreateTable.declared_effects cmd
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CloneTable _ =>
-    graph.command.effect.CommandEffects.catalog_and_data
+    let ce ← graph.command.effect.CommandEffects.catalog_and_data
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ConvertTable _ =>
-    graph.command.effect.CommandEffects.catalog_and_data
+    let ce ← graph.command.effect.CommandEffects.catalog_and_data
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DropTable _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    ok core.option.Option.None
   | graph.command.catalog.CatalogCommand.AlterTable _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CommentOnTable _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CommentOnColumn _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ListViews _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateView _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DropView _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.AlterView _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateTemporaryView _ =>
-    graph.command.effect.CommandEffects.session_only
+    let ce ← graph.command.effect.CommandEffects.session_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
-    graph.command.effect.CommandEffects.session_only
+    let ce ← graph.command.effect.CommandEffects.session_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ShowFunctions _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.ListFunctions _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.GetFunction _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.FunctionExists _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DescribeFunction _ =>
-    graph.command.effect.CommandEffects.read_only
+    let ce ← graph.command.effect.CommandEffects.read_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.RegisterFunction _ =>
-    graph.command.effect.CommandEffects.session_only
+    let ce ← graph.command.effect.CommandEffects.session_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.RegisterTableFunction _ =>
-    graph.command.effect.CommandEffects.session_only
+    let ce ← graph.command.effect.CommandEffects.session_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.RefreshFunction _ =>
-    graph.command.effect.CommandEffects.catalog_only
+    let ce ← graph.command.effect.CommandEffects.catalog_only
+    ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.DropFunction cmd =>
     if cmd.is_temporary
-    then graph.command.effect.CommandEffects.session_only
-    else graph.command.effect.CommandEffects.catalog_only
+    then
+      let ce ← graph.command.effect.CommandEffects.session_only
+      ok (core.option.Option.Some ce)
+    else
+      let ce ← graph.command.effect.CommandEffects.catalog_only
+      ok (core.option.Option.Some ce)
+
+/-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::default_executable_inputs]:
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 138:4-190:5
+    Visibility: public -/
+def graph.command.catalog.CatalogCommand.default_executable_inputs
+  (self : graph.command.catalog.CatalogCommand) :
+  RustM (alloc.vec.Vec graph.id.RelationId)
+  := do
+  match self with
+  | graph.command.catalog.CatalogCommand.ListCatalogs _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CreateCatalog _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DescribeCatalog _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CommentOnCatalog _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ListDatabases _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.GetDatabase _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DatabaseExists _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CreateDatabase _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DropDatabase _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DescribeDatabase _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CommentOnDatabase _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowTables _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowTableExtended _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ListTables _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.GetTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.TableExists _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ListColumns _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowPartitions _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowTableProperties _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowCreateTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DescribeTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DescribeQuery _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CreateTable cmd =>
+    match cmd.contents with
+    | graph.command.catalog.table.create.TableContents.Empty =>
+      alloc.vec.Vec.new graph.id.RelationId
+    | graph.command.catalog.table.create.TableContents.Like _ =>
+      alloc.vec.Vec.new graph.id.RelationId
+    | graph.command.catalog.table.create.TableContents.Query input =>
+      let y ←
+        lift (Std.Array.to_slice (Array.make 1#usize [ input.relation ] : Array
+          graph.id.RelationId 1#usize))
+      alloc.slice.Slice.into_vec y
+  | graph.command.catalog.CatalogCommand.CloneTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ConvertTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DropTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.AlterTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CommentOnTable _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CommentOnColumn _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ListViews _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CreateView _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DropView _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.AlterView _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.CreateTemporaryView _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ShowFunctions _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.ListFunctions _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.GetFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.FunctionExists _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DescribeFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.RegisterFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.RegisterTableFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.RefreshFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
+  | graph.command.catalog.CatalogCommand.DropFunction _ =>
+    alloc.vec.Vec.new graph.id.RelationId
 
 /-- [sail_plan_core::graph::command::write::partition::apply_partition_scoped_expressions]: loop body 0:
     Source: 'crates/sail-plan-core/src/graph/command/write/partition.rs', lines 75:4-83:5 -/
@@ -33968,7 +34523,7 @@ def graph.command.write.partition.apply_partition_scoped_expressions
     partition replacements cursor 0#usize
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::apply_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 156:4-196:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 290:4-369:5
     Visibility: public -/
 def graph.command.catalog.CatalogCommand.apply_scoped_expressions
   (self : graph.command.catalog.CatalogCommand)
@@ -35337,7 +35892,7 @@ def graph.command.write.truncate.Truncate.Insts.CoreCloneClone.clone
   ok { table := on, partition := v }
 
 /-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeActionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 27:9-27:14
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 30:9-30:14
     Visibility: public -/
 def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
   (self : graph.command.write.merge.MergeActionKind) :
@@ -35366,7 +35921,7 @@ def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone.clone
     ok (graph.command.write.merge.MergeActionKind.InsertColumns v v1)
 
 /-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClauseKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 18:9-18:14
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 21:9-21:14
     Visibility: public -/
 def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
   (self : graph.command.write.merge.MergeClauseKind) :
@@ -35375,7 +35930,7 @@ def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone.clone
   ok self
 
 /-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 41:9-41:14
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 44:9-44:14
     Visibility: public -/
 def graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
   (self : graph.command.write.merge.MergeClause) :
@@ -35396,7 +35951,7 @@ def graph.command.write.merge.MergeClause.Insts.CoreCloneClone.clone
   ok { kind := mck, condition := o, condition_source := o1, action := mak }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClause}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 41:9-41:14 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 44:9-44:14 -/
 @[reducible]
 impl_def graph.command.write.merge.MergeClause.Insts.CoreCloneClone :
   core.clone.Clone graph.command.write.merge.MergeClause := {
@@ -35406,7 +35961,7 @@ impl_def graph.command.write.merge.MergeClause.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::Merge}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 51:9-51:14
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 54:9-54:14
     Visibility: public -/
 def graph.command.write.merge.Merge.Insts.CoreCloneClone.clone
   (self : graph.command.write.merge.Merge) :
@@ -35427,6 +35982,9 @@ def graph.command.write.merge.Merge.Insts.CoreCloneClone.clone
     alloc.vec.Vec.Insts.CoreCloneClone.clone
       graph.command.write.merge.MergeClause.Insts.CoreCloneClone self.clauses
   let b ← core.Bool.Insts.CoreCloneClone.clone self.schema_evolution
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.target_schema_binding
   ok
     {
       target := tr,
@@ -35435,7 +35993,8 @@ def graph.command.write.merge.Merge.Insts.CoreCloneClone.clone
       condition := ei,
       condition_source := o1,
       clauses := v,
-      schema_evolution := b
+      schema_evolution := b,
+      target_schema_binding := o2
     }
 
 /-- [sail_plan_core::graph::command::write::load::{impl core::clone::Clone for sail_plan_core::graph::command::write::load::Load}::clone]:
@@ -35899,7 +36458,11 @@ def graph.command.Command.Insts.CoreCloneClone.clone
       graph.command.scope.DynamicExpression.Insts.CoreCloneClone
       self.dynamic_expressions
   let b ← core.Bool.Insts.CoreCloneClone.clone self.skipped
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.requires_driver_handle
+  let b1 ←
+    core.Bool.Insts.CoreCloneClone.clone self.defer_command_expressions
+  let i ← core.U8.Insts.CoreCloneClone.clone self.analysis_round
+  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.analysis_complete
+  let b3 ← core.Bool.Insts.CoreCloneClone.clone self.requires_driver_handle
   let o1 ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   ok
     {
@@ -35913,7 +36476,10 @@ def graph.command.Command.Insts.CoreCloneClone.clone
       schema_bindings := v,
       dynamic_expressions := v1,
       skipped := b,
-      requires_driver_handle := b1,
+      defer_command_expressions := b1,
+      analysis_round := i,
+      analysis_complete := b2,
+      requires_driver_handle := b3,
       origin := o1
     }
 
@@ -35928,7 +36494,7 @@ impl_def graph.command.Command.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::new]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 271:4-286:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 278:4-296:5
     Visibility: public -/
 def graph.command.Command.new
   (kind : graph.command.CommandKind) (origin : graph.origin.Origin) :
@@ -35957,12 +36523,113 @@ def graph.command.Command.new
       schema_bindings := v,
       dynamic_expressions := v1,
       skipped := false,
+      defer_command_expressions := false,
+      analysis_round := 0#u8,
+      analysis_complete := false,
       requires_driver_handle := false,
       origin
     }
 
+/-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::needs_command_analysis]:
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 300:4-370:5
+    Visibility: public -/
+def graph.command.Command.needs_command_analysis
+  (self : graph.command.Command) : RustM Bool := do
+  if self.skipped
+  then ok false
+  else
+    if self.analysis_complete
+    then ok false
+    else
+      let b ← core.option.Option.is_none self.site
+      if b
+      then ok false
+      else
+        match self.kind with
+        | graph.command.CommandKind.Catalog cat =>
+          match cat with
+          | graph.command.catalog.CatalogCommand.ListCatalogs _ => ok false
+          | graph.command.catalog.CatalogCommand.CreateCatalog _ => ok false
+          | graph.command.catalog.CatalogCommand.DescribeCatalog _ => ok false
+          | graph.command.catalog.CatalogCommand.CommentOnCatalog _ => ok false
+          | graph.command.catalog.CatalogCommand.ListDatabases _ => ok false
+          | graph.command.catalog.CatalogCommand.GetDatabase _ => ok false
+          | graph.command.catalog.CatalogCommand.DatabaseExists _ => ok false
+          | graph.command.catalog.CatalogCommand.CreateDatabase _ => ok false
+          | graph.command.catalog.CatalogCommand.DropDatabase _ => ok false
+          | graph.command.catalog.CatalogCommand.DescribeDatabase _ => ok false
+          | graph.command.catalog.CatalogCommand.CommentOnDatabase _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.ShowTables _ => ok false
+          | graph.command.catalog.CatalogCommand.ShowTableExtended _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.ListTables _ => ok false
+          | graph.command.catalog.CatalogCommand.GetTable _ => ok false
+          | graph.command.catalog.CatalogCommand.TableExists _ => ok false
+          | graph.command.catalog.CatalogCommand.ListColumns _ => ok false
+          | graph.command.catalog.CatalogCommand.ShowPartitions _ => ok true
+          | graph.command.catalog.CatalogCommand.ShowTableProperties _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.ShowCreateTable _ => ok false
+          | graph.command.catalog.CatalogCommand.DescribeTable _ => ok false
+          | graph.command.catalog.CatalogCommand.DescribeQuery _ => ok false
+          | graph.command.catalog.CatalogCommand.CreateTable cmd =>
+            let b1 ←
+              match cmd.contents with
+              | graph.command.catalog.table.create.TableContents.Empty =>
+                ok false
+              | graph.command.catalog.table.create.TableContents.Like _ =>
+                ok false
+              | graph.command.catalog.table.create.TableContents.Query _ =>
+                ok true
+            if b1
+            then ok true
+            else
+              let b2 ← alloc.vec.Vec.is_empty cmd.definition.columns
+              ok (¬ b2)
+          | graph.command.catalog.CatalogCommand.CloneTable _ => ok false
+          | graph.command.catalog.CatalogCommand.ConvertTable _ => ok false
+          | graph.command.catalog.CatalogCommand.DropTable _ => ok false
+          | graph.command.catalog.CatalogCommand.AlterTable _ => ok false
+          | graph.command.catalog.CatalogCommand.CommentOnTable _ => ok false
+          | graph.command.catalog.CatalogCommand.CommentOnColumn _ => ok false
+          | graph.command.catalog.CatalogCommand.ListViews _ => ok false
+          | graph.command.catalog.CatalogCommand.CreateView _ => ok false
+          | graph.command.catalog.CatalogCommand.DropView _ => ok false
+          | graph.command.catalog.CatalogCommand.AlterView _ => ok false
+          | graph.command.catalog.CatalogCommand.CreateTemporaryView _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.ShowFunctions _ => ok false
+          | graph.command.catalog.CatalogCommand.ListFunctions _ => ok false
+          | graph.command.catalog.CatalogCommand.GetFunction _ => ok false
+          | graph.command.catalog.CatalogCommand.FunctionExists _ => ok false
+          | graph.command.catalog.CatalogCommand.DescribeFunction _ => ok false
+          | graph.command.catalog.CatalogCommand.RegisterFunction _ => ok false
+          | graph.command.catalog.CatalogCommand.RegisterTableFunction _ =>
+            ok false
+          | graph.command.catalog.CatalogCommand.RefreshFunction _ => ok false
+          | graph.command.catalog.CatalogCommand.DropFunction _ => ok false
+        | graph.command.CommandKind.Write write =>
+          match write with
+          | graph.command.write.WriteCommand.Insert _ => ok true
+          | graph.command.write.WriteCommand.Delete _ => ok true
+          | graph.command.write.WriteCommand.Update _ => ok true
+          | graph.command.write.WriteCommand.Merge _ => ok true
+          | graph.command.write.WriteCommand.Truncate _ => ok false
+          | graph.command.write.WriteCommand.Load _ => ok false
+        | graph.command.CommandKind.Maintenance _ => ok false
+        | graph.command.CommandKind.Cache _ => ok false
+        | graph.command.CommandKind.Session _ => ok false
+        | graph.command.CommandKind.Procedure _ => ok true
+        | graph.command.CommandKind.Streaming _ => ok false
+        | graph.command.CommandKind.Display _ => ok false
+        | graph.command.CommandKind.Explain _ => ok false
+        | graph.command.CommandKind.Noop => ok false
+
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::with_site]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 288:4-292:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 372:4-376:5
     Visibility: public -/
 def graph.command.Command.with_site
   (kind : graph.command.CommandKind) (site : graph.id.SiteId)
@@ -35973,7 +36640,7 @@ def graph.command.Command.with_site
   ok { cmd with site := (core.option.Option.Some site) }
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::site]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 295:4-297:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 379:4-381:5
     Visibility: public -/
 def graph.command.Command.impl.site
   (self : graph.command.Command) :
@@ -35982,13 +36649,46 @@ def graph.command.Command.impl.site
   ok self.site
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::declared_effects]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 50:4-52:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 50:4-64:5
     Visibility: public -/
 def graph.command.write.WriteCommand.declared_effects
   (self : graph.command.write.WriteCommand) :
-  RustM graph.command.effect.CommandEffects
+  RustM (core.option.Option graph.command.effect.CommandEffects)
   := do
-  graph.command.effect.CommandEffects.data_only
+  match self with
+  | graph.command.write.WriteCommand.Insert cmd =>
+    let b ←
+      match cmd.existence with
+      | graph.command.write.insert.WriteExistencePolicy.RequireExisting =>
+        ok false
+      | graph.command.write.insert.WriteExistencePolicy.Default => ok false
+      | graph.command.write.insert.WriteExistencePolicy.ErrorIfExists =>
+        ok false
+      | graph.command.write.insert.WriteExistencePolicy.IgnoreIfExists =>
+        ok false
+      | graph.command.write.insert.WriteExistencePolicy.CreateIfAbsent =>
+        ok false
+      | graph.command.write.insert.WriteExistencePolicy.TableSave _ => ok true
+    if b
+    then ok core.option.Option.None
+    else
+      let ce ← graph.command.effect.CommandEffects.data_only
+      ok (core.option.Option.Some ce)
+  | graph.command.write.WriteCommand.Delete _ =>
+    let ce ← graph.command.effect.CommandEffects.data_only
+    ok (core.option.Option.Some ce)
+  | graph.command.write.WriteCommand.Update _ =>
+    let ce ← graph.command.effect.CommandEffects.data_only
+    ok (core.option.Option.Some ce)
+  | graph.command.write.WriteCommand.Merge _ =>
+    let ce ← graph.command.effect.CommandEffects.data_only
+    ok (core.option.Option.Some ce)
+  | graph.command.write.WriteCommand.Truncate _ =>
+    let ce ← graph.command.effect.CommandEffects.data_only
+    ok (core.option.Option.Some ce)
+  | graph.command.write.WriteCommand.Load _ =>
+    let ce ← graph.command.effect.CommandEffects.data_only
+    ok (core.option.Option.Some ce)
 
 /-- [sail_plan_core::graph::command::streaming::{sail_plan_core::graph::command::streaming::StreamingCommand}::declared_effects]:
     Source: 'crates/sail-plan-core/src/graph/command/streaming.rs', lines 55:4-59:5
@@ -36025,7 +36725,7 @@ def graph.command.session.SessionCommand.declared_effects
     graph.command.effect.CommandEffects.session_only
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::declared_effects]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 515:4-528:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 626:4-639:5
     Visibility: public -/
 def graph.command.CommandKind.declared_effects
   (self : graph.command.CommandKind) :
@@ -36033,11 +36733,9 @@ def graph.command.CommandKind.declared_effects
   := do
   match self with
   | graph.command.CommandKind.Catalog cmd =>
-    let ce ← graph.command.catalog.CatalogCommand.declared_effects cmd
-    ok (core.option.Option.Some ce)
+    graph.command.catalog.CatalogCommand.declared_effects cmd
   | graph.command.CommandKind.Write cmd =>
-    let ce ← graph.command.write.WriteCommand.declared_effects cmd
-    ok (core.option.Option.Some ce)
+    graph.command.write.WriteCommand.declared_effects cmd
   | graph.command.CommandKind.Maintenance cmd =>
     let ce ←
       graph.command.maintenance.MaintenanceCommand.declared_effects cmd
@@ -36063,7 +36761,7 @@ def graph.command.CommandKind.declared_effects
     ok (core.option.Option.Some ce)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::declared_effects]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 302:4-307:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 386:4-391:5
     Visibility: public -/
 def graph.command.Command.declared_effects
   (self : graph.command.Command) :
@@ -36076,7 +36774,7 @@ def graph.command.Command.declared_effects
   else graph.command.CommandKind.declared_effects self.kind
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::default_executable_inputs]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 530:4-571:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 641:4-673:5
     Visibility: public -/
 def graph.command.CommandKind.default_executable_inputs
   (self : graph.command.CommandKind) :
@@ -36084,104 +36782,7 @@ def graph.command.CommandKind.default_executable_inputs
   := do
   match self with
   | graph.command.CommandKind.Catalog cat =>
-    match cat with
-    | graph.command.catalog.CatalogCommand.ListCatalogs _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CreateCatalog _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DescribeCatalog _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CommentOnCatalog _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ListDatabases _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.GetDatabase _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DatabaseExists _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CreateDatabase _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DropDatabase _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DescribeDatabase _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CommentOnDatabase _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowTables _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowTableExtended _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ListTables _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.GetTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.TableExists _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ListColumns _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowPartitions _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowTableProperties _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowCreateTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DescribeTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DescribeQuery _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CreateTable cmd =>
-      match cmd.contents with
-      | graph.command.catalog.table.create.TableContents.Empty =>
-        alloc.vec.Vec.new graph.id.RelationId
-      | graph.command.catalog.table.create.TableContents.Like _ =>
-        alloc.vec.Vec.new graph.id.RelationId
-      | graph.command.catalog.table.create.TableContents.Query input =>
-        let y ←
-          lift (Std.Array.to_slice (Array.make 1#usize [ input.relation ] :
-            Array graph.id.RelationId 1#usize))
-        alloc.slice.Slice.into_vec y
-    | graph.command.catalog.CatalogCommand.CloneTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ConvertTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DropTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.AlterTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CommentOnTable _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CommentOnColumn _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ListViews _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CreateView _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DropView _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.AlterView _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.CreateTemporaryView _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ShowFunctions _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.ListFunctions _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.GetFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.FunctionExists _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DescribeFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.RegisterFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.RegisterTableFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.RefreshFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
-    | graph.command.catalog.CatalogCommand.DropFunction _ =>
-      alloc.vec.Vec.new graph.id.RelationId
+    graph.command.catalog.CatalogCommand.default_executable_inputs cat
   | graph.command.CommandKind.Write write =>
     match write with
     | graph.command.write.WriteCommand.Insert cmd =>
@@ -36223,7 +36824,7 @@ def graph.command.CommandKind.default_executable_inputs
   | graph.command.CommandKind.Noop => alloc.vec.Vec.new graph.id.RelationId
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::default_executable_inputs]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 310:4-315:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 394:4-399:5
     Visibility: public -/
 def graph.command.Command.default_executable_inputs
   (self : graph.command.Command) :
@@ -36234,7 +36835,7 @@ def graph.command.Command.default_executable_inputs
   else graph.command.CommandKind.default_executable_inputs self.kind
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_executable_relations]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 341:16-344:17
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 434:16-437:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.Command.push_executable_relations_loop0.body
@@ -36256,7 +36857,7 @@ def graph.command.Command.push_executable_relations_loop0.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_executable_relations]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 341:16-344:17
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 434:16-437:17
     Visibility: public -/
 @[rust_loop]
 def graph.command.Command.push_executable_relations_loop0
@@ -36271,7 +36872,7 @@ def graph.command.Command.push_executable_relations_loop0
     (out, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_executable_relations]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 333:16-336:17
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 426:16-429:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.Command.push_executable_relations_loop1.body
@@ -36293,7 +36894,7 @@ def graph.command.Command.push_executable_relations_loop1.body
   else ok (done out)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_executable_relations]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 333:16-336:17
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 426:16-429:17
     Visibility: public -/
 @[rust_loop]
 def graph.command.Command.push_executable_relations_loop1
@@ -36308,7 +36909,7 @@ def graph.command.Command.push_executable_relations_loop1
     (out, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::push_executable_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 329:4-347:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 422:4-440:5
     Visibility: public -/
 def graph.command.Command.push_executable_relations
   (self : graph.command.Command) (out : alloc.vec.Vec graph.id.RelationId) :
@@ -36322,7 +36923,7 @@ def graph.command.Command.push_executable_relations
     graph.command.Command.push_executable_relations_loop1 out inputs 0#usize
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::remap_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 682:4-719:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 784:4-821:5
     Visibility: public -/
 def graph.command.CommandKind.remap_relations
   (self : graph.command.CommandKind)
@@ -36428,7 +37029,7 @@ def graph.command.CommandKind.remap_relations
     ok (core.result.Result.Ok graph.command.CommandKind.Noop)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::remap_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 423:4-447:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 521:4-548:5
     Visibility: public -/
 def graph.command.Command.remap_relations
   (self : graph.command.Command)
@@ -36486,7 +37087,7 @@ def graph.command.Command.remap_relations
       residual
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 101:16-107:17
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 130:16-136:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop0.body
@@ -36518,7 +37119,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop0.body
   else ok (done (cursor, v))
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 101:16-107:17
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 130:16-136:17
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop0
@@ -36535,7 +37136,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop0
     (cursor, v, i)
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 129:28-135:29
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 158:28-164:29
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop0.body
@@ -36567,7 +37168,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop0.body
   else ok (done (cursor, assignments))
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 129:28-135:29
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 158:28-164:29
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop0
@@ -36584,7 +37185,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop0
     (cursor, assignments, ai)
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop body 3:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 139:28-145:29
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 168:28-174:29
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop1.body
@@ -36614,7 +37215,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop1.body
   else ok (done (cursor, values))
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop 3:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 139:28-145:29
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 168:28-174:29
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop1
@@ -36629,7 +37230,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1_loop1
     (cursor, values, vi)
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 115:16-149:17
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 144:16-178:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1.body
@@ -36639,7 +37240,8 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1.body
     Std.Usize) (Std.Usize × graph.command.write.target.TargetRelation ×
     graph.id.RelationId × (core.option.Option graph.id.SymbolId) ×
     graph.id.ExpressionId × (core.option.Option graph.id.SymbolId) ×
-    (alloc.vec.Vec graph.command.write.merge.MergeClause) × Bool))
+    (alloc.vec.Vec graph.command.write.merge.MergeClause) × Bool ×
+    (core.option.Option Std.U32)))
   := do
   let i ← alloc.vec.Vec.len cmd.clauses
   if ci < i
@@ -36708,10 +37310,11 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1.body
       ok (cont (cursor2, { cmd with clauses := v1 }, ci1))
   else
     ok (done (cursor, cmd.target, cmd.source, cmd.source_alias, cmd.condition,
-      cmd.condition_source, cmd.clauses, cmd.schema_evolution))
+      cmd.condition_source, cmd.clauses, cmd.schema_evolution,
+      cmd.target_schema_binding))
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 115:16-149:17
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 144:16-178:17
     Visibility: public -/
 @[rust_loop]
 def graph.command.write.WriteCommand.apply_scoped_expressions_loop1
@@ -36720,7 +37323,8 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1
   RustM (Std.Usize × graph.command.write.target.TargetRelation ×
     graph.id.RelationId × (core.option.Option graph.id.SymbolId) ×
     graph.id.ExpressionId × (core.option.Option graph.id.SymbolId) ×
-    (alloc.vec.Vec graph.command.write.merge.MergeClause) × Bool)
+    (alloc.vec.Vec graph.command.write.merge.MergeClause) × Bool ×
+    (core.option.Option Std.U32))
   := do
   loop
     (fun (cursor1, cmd1, ci1) =>
@@ -36729,7 +37333,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions_loop1
     (cursor, cmd, ci)
 
 /-- [sail_plan_core::graph::command::write::{sail_plan_core::graph::command::write::WriteCommand}::apply_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 75:4-166:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/mod.rs', lines 87:4-195:5
     Visibility: public -/
 def graph.command.write.WriteCommand.apply_scoped_expressions
   (self : graph.command.write.WriteCommand)
@@ -36738,30 +37342,50 @@ def graph.command.write.WriteCommand.apply_scoped_expressions
   := do
   match self with
   | graph.command.write.WriteCommand.Insert cmd =>
-    match cmd.mode with
-    | graph.command.write.insert.InsertMode.Append => ok (self, cursor)
-    | graph.command.write.insert.InsertMode.Overwrite => ok (self, cursor)
-    | graph.command.write.insert.InsertMode.OverwritePartitions =>
-      ok (self, cursor)
-    | graph.command.write.insert.InsertMode.ReplaceWhere replace =>
-      let i ← core.slice.Slice.len replacements
-      let replace1 ←
-        if cursor < i
-        then
-          do
-          let ei ← Slice.index_usize replacements cursor
-          ok { replace with condition := ei }
-        else ok replace
-      let cursor1 ← cursor + 1#usize
-      ok (graph.command.write.WriteCommand.Insert
-        {
-          cmd
-            with
-            mode :=
-              (graph.command.write.insert.InsertMode.ReplaceWhere replace1)
-        }, cursor1)
-    | graph.command.write.insert.InsertMode.ReplaceOn _ => ok (self, cursor)
-    | graph.command.write.insert.InsertMode.ReplaceUsing _ => ok (self, cursor)
+    let (cursor1, im) ←
+      match cmd.mode with
+      | graph.command.write.insert.InsertMode.Append =>
+        ok (cursor, graph.command.write.insert.InsertMode.Append)
+      | graph.command.write.insert.InsertMode.Overwrite =>
+        ok (cursor, graph.command.write.insert.InsertMode.Overwrite)
+      | graph.command.write.insert.InsertMode.OverwritePartitions =>
+        ok (cursor, graph.command.write.insert.InsertMode.OverwritePartitions)
+      | graph.command.write.insert.InsertMode.ReplaceWhere replace =>
+        do
+        let i ← core.slice.Slice.len replacements
+        let replace1 ←
+          if cursor < i
+          then
+            do
+            let ei ← Slice.index_usize replacements cursor
+            ok { replace with condition := ei }
+          else ok replace
+        let cursor2 ← cursor + 1#usize
+        ok (cursor2, graph.command.write.insert.InsertMode.ReplaceWhere
+          replace1)
+      | graph.command.write.insert.InsertMode.ReplaceOn replace =>
+        do
+        let i ← core.slice.Slice.len replacements
+        let replace1 ←
+          if cursor < i
+          then
+            do
+            let ei ← Slice.index_usize replacements cursor
+            ok { replace with condition := ei }
+          else ok replace
+        let cursor2 ← cursor + 1#usize
+        ok (cursor2, graph.command.write.insert.InsertMode.ReplaceOn replace1)
+      | graph.command.write.insert.InsertMode.ReplaceUsing _ =>
+        ok (cursor, cmd.mode)
+    let (s, as_mut_slice_back) ←
+      alloc.vec.Vec.as_mut_slice cmd.partition.items
+    let (s1, cursor2) ←
+      graph.command.write.partition.apply_partition_scoped_expressions s
+        replacements cursor1
+    let v := as_mut_slice_back s1
+    ok (graph.command.write.WriteCommand.Insert
+      { cmd with mode := im, partition := { cmd.partition with items := v } },
+      cursor2)
   | graph.command.write.WriteCommand.Delete cmd =>
     match cmd.condition with
     | core.option.Option.None => ok (self, cursor)
@@ -36802,7 +37426,7 @@ def graph.command.write.WriteCommand.apply_scoped_expressions
         ok { cmd with condition := ei }
       else ok cmd
     let cursor1 ← cursor + 1#usize
-    let (cursor2, tr, ri, o, ei, o1, v, b) ←
+    let (cursor2, tr, ri, o, ei, o1, v, b, o2) ←
       graph.command.write.WriteCommand.apply_scoped_expressions_loop1
         replacements cursor1 cmd1 0#usize
     ok (graph.command.write.WriteCommand.Merge
@@ -36813,7 +37437,8 @@ def graph.command.write.WriteCommand.apply_scoped_expressions
         condition := ei,
         condition_source := o1,
         clauses := v,
-        schema_evolution := b
+        schema_evolution := b,
+        target_schema_binding := o2
       }, cursor2)
   | graph.command.write.WriteCommand.Truncate cmd =>
     let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice cmd.partition
@@ -37009,7 +37634,7 @@ def graph.command.procedure.ProcedureCommand.apply_scoped_expressions
       cursor1)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::apply_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 607:4-620:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 709:4-722:5
     Visibility: public -/
 def graph.command.CommandKind.apply_scoped_expressions
   (self : graph.command.CommandKind)
@@ -37046,7 +37671,7 @@ def graph.command.CommandKind.apply_scoped_expressions
     ok (graph.command.CommandKind.Noop, cursor)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::apply_scoped_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 460:8-471:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 563:8-574:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.command.Command.apply_scoped_expressions_loop.body
@@ -37093,7 +37718,7 @@ def graph.command.Command.apply_scoped_expressions_loop.body
   else ok (done v)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::apply_scoped_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 460:8-471:9
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 563:8-574:9
     Visibility: public -/
 @[rust_loop]
 def graph.command.Command.apply_scoped_expressions_loop
@@ -37109,7 +37734,7 @@ def graph.command.Command.apply_scoped_expressions_loop
     (v, cursor, i)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::apply_scoped_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 452:4-472:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 553:4-575:5
     Visibility: public -/
 def graph.command.Command.apply_scoped_expressions
   (self : graph.command.Command) (replacements : Slice graph.id.ExpressionId) :
@@ -37119,15 +37744,18 @@ def graph.command.Command.apply_scoped_expressions
   then ok self
   else
     let (ck, cursor) ←
-      graph.command.CommandKind.apply_scoped_expressions self.kind replacements
-        0#usize
+      if self.defer_command_expressions
+      then ok (self.kind, 0#usize)
+      else
+        graph.command.CommandKind.apply_scoped_expressions self.kind
+          replacements 0#usize
     let v ←
       graph.command.Command.apply_scoped_expressions_loop
         self.dynamic_expressions replacements cursor 0#usize
     ok { self with kind := ck, dynamic_expressions := v }
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::CommandKind}::remap_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 721:4-750:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 823:4-852:5
     Visibility: public -/
 def graph.command.CommandKind.remap_expressions
   (self : graph.command.CommandKind)
@@ -37206,7 +37834,7 @@ def graph.command.CommandKind.remap_expressions
     ok (core.result.Result.Ok ck)
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::remap_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 475:4-487:5
+    Source: 'crates/sail-plan-core/src/graph/command/mod.rs', lines 578:4-590:5
     Visibility: public -/
 def graph.command.Command.remap_expressions
   (self : graph.command.Command)
@@ -37300,19 +37928,18 @@ impl_def graph.command.scope.ExpressionScope.Insts.CoreCloneClone :
     graph.command.scope.ExpressionScope.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::command::scope::{sail_plan_core::graph::command::scope::ExpressionScope}::schema_and_relation]:
-    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 74:4-81:5
+/-- [sail_plan_core::graph::command::scope::{sail_plan_core::graph::command::scope::ExpressionScope}::relations]:
+    Source: 'crates/sail-plan-core/src/graph/command/scope.rs', lines 60:4-64:5
     Visibility: public -/
-def graph.command.scope.ExpressionScope.schema_and_relation
-  (index : Std.U32) («alias» : core.option.Option graph.id.SymbolId)
-  (relation : graph.id.RelationId) :
+def graph.command.scope.ExpressionScope.relations
+  (first : graph.id.RelationId) (second : graph.id.RelationId) :
   RustM graph.command.scope.ExpressionScope
   := do
   let y ←
     lift (Std.Array.to_slice
       (Array.make 2#usize [
-         graph.command.scope.ScopeInput.Schema index «alias»,
-         graph.command.scope.ScopeInput.Relation relation
+         graph.command.scope.ScopeInput.Relation first,
+         graph.command.scope.ScopeInput.Relation second
          ] : Array graph.command.scope.ScopeInput 2#usize))
   let ret ← alloc.slice.Slice.into_vec y
   ok { inputs := ret }
@@ -37657,7 +38284,7 @@ impl_def graph.command.write.load.Load.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeClauseKind}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 18:9-18:14 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 21:9-21:14 -/
 @[reducible]
 impl_def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone :
   core.clone.Clone graph.command.write.merge.MergeClauseKind := {
@@ -37667,7 +38294,7 @@ impl_def graph.command.write.merge.MergeClauseKind.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::MergeActionKind}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 27:9-27:14 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 30:9-30:14 -/
 @[reducible]
 impl_def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone :
   core.clone.Clone graph.command.write.merge.MergeActionKind := {
@@ -37677,7 +38304,7 @@ impl_def graph.command.write.merge.MergeActionKind.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_core::graph::command::write::merge::{impl core::clone::Clone for sail_plan_core::graph::command::write::merge::Merge}]
-    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 51:9-51:14 -/
+    Source: 'crates/sail-plan-core/src/graph/command/write/merge.rs', lines 54:9-54:14 -/
 @[reducible]
 impl_def graph.command.write.merge.Merge.Insts.CoreCloneClone :
   core.clone.Clone graph.command.write.merge.Merge := {
@@ -56563,13 +57190,6 @@ def graph.fragment.PlanGraph.extract_fragment
   else
     let o ← graph.origin.Origin.none
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
-
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::RelationId> for sail_plan_core::graph::id::RelationId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1
-    Visibility: public -/
-def graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
-  (self : graph.id.RelationId) (other : graph.id.RelationId) : RustM Bool := do
-  ok (self = other)
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::RelationId> for sail_plan_core::graph::id::RelationId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:30-6:39; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 12:0-15:1 -/

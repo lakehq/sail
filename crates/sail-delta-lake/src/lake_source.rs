@@ -490,7 +490,73 @@ impl LakeSource for DeltaLakeSource {
             in_place_table_replace: true,
             staged_table_replace: false,
             liquid_clustering: true,
+            convert_to_format: true,
+            shallow_clone: true,
+            empty_string_partition_to_null: true,
+            allows_nullable_column_omission: false,
+            allows_positional_omittable_columns: true,
+            requires_absolute_location_url: false,
         }
+    }
+
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        request: sail_common_datafusion::lakesource::LakeWriteRequirementsRequest,
+    ) -> Result<sail_common_datafusion::lakesource::LakeWriteRequirements> {
+        let mut check_constraints: Vec<(String, String)> = Vec::new();
+        for (k, v) in request
+            .table_properties
+            .iter()
+            .chain(request.write_options.iter())
+        {
+            let trimmed = k.trim();
+            let stripped = if trimmed.len() > 7
+                && trimmed
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("option."))
+            {
+                &trimmed[7..]
+            } else {
+                trimmed
+            };
+            if stripped.len() > "delta.constraints.".len()
+                && stripped[.."delta.constraints.".len()].eq_ignore_ascii_case("delta.constraints.")
+            {
+                let name = stripped["delta.constraints.".len()..].to_string();
+                if let Some(existing) = check_constraints
+                    .iter_mut()
+                    .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+                {
+                    *existing = (name, v.clone());
+                } else {
+                    check_constraints.push((name, v.clone()));
+                }
+            }
+        }
+        let mut generated_columns = Vec::new();
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            if let Some(expr) = field.metadata().get("delta.generationExpression") {
+                generated_columns.push((field.name().clone(), expr.clone()));
+            }
+            if let Some(expr) = field.metadata().get("CURRENT_DEFAULT") {
+                default_columns.push((field.name().clone(), expr.clone()));
+            }
+        }
+        Ok(sail_common_datafusion::lakesource::LakeWriteRequirements {
+            check_constraints,
+            generated_columns,
+            default_columns,
+        })
+    }
+
+    fn supports_convert_from(&self, source_format: &str) -> bool {
+        source_format.eq_ignore_ascii_case("parquet")
+    }
+
+    fn inherits_table_like_properties(&self) -> bool {
+        true
     }
 
     fn write_output_schema(

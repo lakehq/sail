@@ -47,8 +47,20 @@ pub enum WriteCommand {
 }
 
 impl WriteCommand {
-    pub fn declared_effects(&self) -> CommandEffects {
-        CommandEffects::data_only()
+    pub fn declared_effects(&self) -> Option<CommandEffects> {
+        match self {
+            WriteCommand::Insert(cmd)
+                if matches!(cmd.existence, WriteExistencePolicy::TableSave { .. }) =>
+            {
+                None
+            }
+            WriteCommand::Insert(_)
+            | WriteCommand::Delete(_)
+            | WriteCommand::Update(_)
+            | WriteCommand::Merge(_)
+            | WriteCommand::Truncate(_)
+            | WriteCommand::Load(_) => Some(CommandEffects::data_only()),
+        }
     }
 
     pub fn push_input_relations(&self, out: &mut Vec<RelationId>) {
@@ -75,12 +87,29 @@ impl WriteCommand {
     pub fn apply_scoped_expressions(&mut self, replacements: &[ExpressionId], cursor: &mut usize) {
         match self {
             WriteCommand::Insert(cmd) => {
-                if let InsertMode::ReplaceWhere(replace) = &mut cmd.mode {
-                    if *cursor < replacements.len() {
-                        replace.condition = replacements[*cursor];
+                match &mut cmd.mode {
+                    InsertMode::ReplaceWhere(replace) => {
+                        if *cursor < replacements.len() {
+                            replace.condition = replacements[*cursor];
+                        }
+                        *cursor += 1;
                     }
-                    *cursor += 1;
+                    InsertMode::ReplaceOn(replace) => {
+                        if *cursor < replacements.len() {
+                            replace.condition = replacements[*cursor];
+                        }
+                        *cursor += 1;
+                    }
+                    InsertMode::Append
+                    | InsertMode::Overwrite
+                    | InsertMode::OverwritePartitions
+                    | InsertMode::ReplaceUsing(_) => {}
                 }
+                apply_partition_scoped_expressions(
+                    cmd.partition.items.as_mut_slice(),
+                    replacements,
+                    cursor,
+                );
             }
             WriteCommand::Delete(cmd) => {
                 if let Some(cond) = &mut cmd.condition {

@@ -15,16 +15,20 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedure, LakeProcedureAccess, LakeProcedureProvider, LakeProcedureResolution,
     LakeProcedureTarget,
 };
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::require_symbol;
-use sail_plan_core::graph::{CommandEffects, PlanGraph, ProcedureCommand, ProcedureTarget};
+use sail_plan_core::graph::{
+    CommandEffects, CommandId, PlanGraph, ProcedureCommand, ProcedureTarget,
+};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
 use crate::services::command::procedure::argument::{BoundProcedureArg, bind_procedure_arguments};
-use crate::services::command::procedure::invocation::plan_lake_procedure;
+use crate::services::command::procedure::invocation::{
+    analyze_lake_procedure, plan_lake_procedure,
+};
 use crate::services::command::{make_schema_desc, name_parts, noop_prepare_response};
 
 pub(super) struct ResolvedLakeProcedure {
@@ -210,11 +214,29 @@ pub(crate) async fn resolve(
     make_schema_desc(output_schema.as_ref(), None, effects, false)
 }
 
+/// Runs scheduled post-input procedure analysis in the authoritative `PlanGraph`, importing any
+/// `RelationName` input scan into `executable_inputs` and any `SqlPredicate` expression into
+/// `dynamic_expressions` so no child compilation or temporary graph is needed.
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    _site: u32,
+    _scope_id: u32,
+    round: u8,
+    cmd: &ProcedureCommand,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let (resolved, positional, named) =
+        lookup_procedure_for_command(&op.context, graph, cmd).await?;
+    analyze_lake_procedure(op, graph, command_id, round, resolved, positional, named).await
+}
+
 /// Evaluates analyzed and bound procedure arguments and pins the lazy `LakeProcedureBuilder`
 /// inside `op.registry` under `scope_id`.
 pub(crate) async fn prepare(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    command_id: CommandId,
     site: u32,
     scope_id: u32,
     _for_explain: bool,
@@ -222,7 +244,7 @@ pub(crate) async fn prepare(
 ) -> PlanServiceResult<CommandPrepareResponse> {
     let (resolved, positional, named) =
         lookup_procedure_for_command(&op.context, graph, cmd).await?;
-    let builder = plan_lake_procedure(op, graph, resolved, positional, named).await?;
+    let builder = plan_lake_procedure(op, graph, command_id, resolved, positional, named).await?;
     op.registry.register_site_builder(scope_id, site, builder);
     Ok(noop_prepare_response())
 }

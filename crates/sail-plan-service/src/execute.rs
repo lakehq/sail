@@ -135,7 +135,7 @@ pub async fn analyze_graph_schema(
 }
 
 /// Builds an executable DataFusion `BuiltExecutionPlan` from an already-compiled `CompiledPlan`,
-/// keeping backend lowering and DataFusion physical optimization distinct from the unified
+/// keeping backend construction and DataFusion physical optimization distinct from the unified
 /// planning schedule.
 pub async fn build(
     context: &SessionContext,

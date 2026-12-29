@@ -206,7 +206,7 @@ pub(crate) async fn resolve_truncate_lake_table(
         return Ok((output_schema, CommandEffects::data_only(), builder));
     }
     let table_name = resolved.target.table_name.join(".");
-    let partition_by = if resolved.target.format.eq_ignore_ascii_case("delta") {
+    let partition_by = if resolved.lake_source.write_capabilities().partition_writes {
         sail_common_datafusion::catalog::identity_partition_fields(&resolved.target.partition_by)
     } else {
         let metadata = resolved

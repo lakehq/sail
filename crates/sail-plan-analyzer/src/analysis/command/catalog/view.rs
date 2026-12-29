@@ -1,19 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_plan_core::graph::{
-    CatalogCommand, CommandKind, PlanGraph, PlanRoot, RelationId, RelationKind, SiteId,
+    CatalogCommand, CommandId, CommandKind, PlanGraph, PlanRoot, RelationId, RelationKind, SiteId,
 };
 
-fn is_create_temp_view_root(graph: &PlanGraph) -> bool {
-    match graph.root() {
-        PlanRoot::Command(cmd_id) => match graph.command(cmd_id) {
-            Some(cmd) => matches!(
-                cmd.kind,
-                CommandKind::Catalog(CatalogCommand::CreateTemporaryView(_))
-            ),
-            None => false,
-        },
-        PlanRoot::Relation(_) => false,
+fn unwrap_explain_command(graph: &PlanGraph, start: CommandId) -> Option<CommandId> {
+    let mut current = start;
+    let mut steps = 0usize;
+    let limit = graph.commands().len();
+    while steps <= limit {
+        let cmd = graph.command(current)?;
+        match &cmd.kind {
+            CommandKind::Explain(explain) => match explain.target {
+                PlanRoot::Command(inner) => {
+                    current = inner;
+                    steps += 1;
+                }
+                PlanRoot::Relation(_) => return None,
+            },
+            _ => return Some(current),
+        }
+    }
+    None
+}
+
+fn owns_temp_view_definition(graph: &PlanGraph) -> bool {
+    let PlanRoot::Command(root_cmd) = graph.root() else {
+        return false;
+    };
+    let Some(owner_id) = unwrap_explain_command(graph, root_cmd) else {
+        return false;
+    };
+    match graph.command(owner_id) {
+        Some(cmd) => matches!(
+            cmd.kind,
+            CommandKind::Catalog(CatalogCommand::CreateTemporaryView(_))
+        ),
+        None => false,
     }
 }
 
@@ -50,7 +73,8 @@ fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
 }
 
 /// Determines whether a scan at `site` may use the O(1) schema-only lookup path for nested
-/// unified temporary views when validating a `CreateTemporaryView` body.
+/// unified temporary views when validating a `CreateTemporaryView` body (including under
+/// `EXPLAIN`).
 pub fn scan_allows_temp_view_schema_stub(graph: &PlanGraph, site: SiteId) -> bool {
-    is_create_temp_view_root(graph) && !is_scan_site_sampled(graph, site)
+    owns_temp_view_definition(graph) && !is_scan_site_sampled(graph, site)
 }

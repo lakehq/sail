@@ -314,6 +314,64 @@ pub(crate) fn rebuild_expression_with_mapped_children(
     graph.add_expression(Expression::new(rebuilt, origin))
 }
 
+/// Rebuilds an `Expression` with mapped children while preserving `field` and `properties` on
+/// already-bound `FunctionCall` nodes across multi-round command reanalysis.
+pub(crate) fn rebuild_expression_preserving_bound_fn(
+    graph: &mut PlanGraph,
+    kind: ExpressionKind,
+    field: Deferred<sail_plan_core::graph::Field>,
+    properties: Deferred<sail_plan_core::graph::ExpressionProperties>,
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let is_bound_fn = match &kind {
+        ExpressionKind::FunctionCall(call) => call.function.is_ready(),
+        _ => false,
+    };
+    let keep_meta = is_bound_fn && field.is_ready() && properties.is_ready();
+    let rebuilt_id = rebuild_expression_with_mapped_children(graph, kind, mapped, origin)?;
+    if keep_meta && let Some(slot) = graph.expression_mut(rebuilt_id) {
+        slot.field = field;
+        slot.properties = properties;
+    }
+    Ok(rebuilt_id)
+}
+
+fn mapped_matches_relation(
+    entry: Option<sail_plan_core::graph::RelationId>,
+    child: sail_plan_core::graph::RelationId,
+) -> bool {
+    match entry {
+        Some(m) => m.0 == child.0,
+        None => false,
+    }
+}
+
+/// Checks whether every direct child `RelationId` of `kind` mapped to itself in `mapped`.
+pub(crate) fn relation_inputs_unchanged(
+    kind: &sail_plan_core::graph::RelationKind,
+    mapped: &[Option<sail_plan_core::graph::RelationId>],
+) -> bool {
+    let mut children = Vec::new();
+    kind.push_inputs(&mut children);
+    let mut i = 0usize;
+    let mut unchanged = true;
+    while i < children.len() {
+        let child = children[i];
+        let idx = child.0 as usize;
+        let same = if idx < mapped.len() {
+            mapped_matches_relation(mapped[idx], child)
+        } else {
+            false
+        };
+        if !same {
+            unchanged = false;
+        }
+        i += 1;
+    }
+    unchanged
+}
+
 /// Flattens a list of grouping expressions, expanding `ROLLUP`, `CUBE`, and `GROUPING SETS` while
 /// preserving first occurrence, ordering, and whether each expression originated from a grouping
 /// set.

@@ -25,7 +25,10 @@ use crate::analysis::command::{
     CommandExprRewriter, is_unshadowed_default_keyword, reachable_commands_with_expressions,
     resolve_expression_scope_schema, rewrite_command_expressions,
 };
-use crate::analysis::helpers::rebuild_expression_with_mapped_children;
+use crate::analysis::helpers::{
+    rebuild_expression_preserving_bound_fn, rebuild_expression_with_mapped_children,
+    relation_inputs_unchanged,
+};
 
 type ResolvedProjectItem = (SelectItem, Attribute, bool, Option<(SymbolId, AttributeId)>);
 
@@ -132,7 +135,7 @@ impl ResolveColumnsCommandExprRewriter<'_> {
             return graph
                 .add_expression(Expression::new(ExpressionKind::DefaultColumnValue, origin));
         }
-        let resolved = self.rel_rewriter.resolve_expression_with_dml_options(
+        let resolved = self.rel_rewriter.resolve_expression_with_options(
             graph,
             expr,
             active_schema,
@@ -445,6 +448,16 @@ impl ResolveColumnsRelationRewriter {
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
+        let is_wrapper = matches!(
+            relation.kind,
+            RelationKind::SubqueryAlias(_) | RelationKind::PlanIdScope(_) | RelationKind::Hint(_)
+        );
+        if !is_wrapper
+            && relation.schema.is_ready()
+            && relation_inputs_unchanged(&relation.kind, mapped)
+        {
+            return Ok(id);
+        }
         match relation.kind {
             RelationKind::Scan(scan) => self.resolve_scan(graph, id, scan, relation.schema, origin),
             RelationKind::Empty(_) => {
@@ -498,6 +511,45 @@ impl ResolveColumnsRelationRewriter {
             }
             RelationKind::Extension(ext) => {
                 self.resolve_extension(graph, ext, relation.schema, mapped, origin)
+            }
+            RelationKind::SubqueryAlias(alias) => {
+                let mapped_input = require_mapped_relation(mapped, alias.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias {
+                        input: mapped_input,
+                        alias: alias.alias,
+                        qualifier: alias.qualifier,
+                        columns: alias.columns,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::PlanIdScope(plan_scope) => {
+                let mapped_input = require_mapped_relation(mapped, plan_scope.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::PlanIdScope(sail_plan_core::graph::PlanIdScope {
+                        input: mapped_input,
+                        plan_id: plan_scope.plan_id,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Hint(hint) => {
+                let mapped_input = require_mapped_relation(mapped, hint.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Hint(sail_plan_core::graph::Hint {
+                        input: mapped_input,
+                        name: hint.name,
+                        parameters: hint.parameters,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
             }
             _ => Err(PlanError::ConstraintViolation { origin }),
         }
@@ -1914,7 +1966,7 @@ impl ResolveColumnsRelationRewriter {
         input_schema: &RelationSchema,
         lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
     ) -> PlanResult<ExpressionId> {
-        self.resolve_expression_with_dml_options(
+        self.resolve_expression_with_options(
             graph,
             root,
             input_schema,
@@ -1924,14 +1976,14 @@ impl ResolveColumnsRelationRewriter {
         )
     }
 
-    fn resolve_expression_with_dml_options(
+    fn resolve_expression_with_options(
         &self,
         graph: &mut PlanGraph,
         root: ExpressionId,
         input_schema: &RelationSchema,
         lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
         strict_qualifiers: bool,
-        allow_dml_default: bool,
+        allow_default_keyword: bool,
     ) -> PlanResult<ExpressionId> {
         let mut rewriter = ResolveColumnsExpressionRewriter {
             input_schema,
@@ -1940,7 +1992,7 @@ impl ResolveColumnsRelationRewriter {
             case_sensitive: self.case_sensitive,
             allow_deferred_outer: self.allow_deferred_outer,
             strict_qualifiers,
-            allow_dml_default,
+            allow_default_keyword,
         };
         rewrite_expression(graph, root, false, &mut rewriter)
     }
@@ -1953,7 +2005,7 @@ struct ResolveColumnsExpressionRewriter<'a> {
     case_sensitive: bool,
     allow_deferred_outer: bool,
     strict_qualifiers: bool,
-    allow_dml_default: bool,
+    allow_default_keyword: bool,
 }
 
 fn resolve_unqualified_column(
@@ -1962,7 +2014,7 @@ fn resolve_unqualified_column(
     lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
     case_sensitive: bool,
     allow_deferred_outer: bool,
-    allow_dml_default: bool,
+    allow_default_keyword: bool,
     unresolved: sail_plan_core::graph::UnresolvedColumn,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
@@ -1994,7 +2046,7 @@ fn resolve_unqualified_column(
     if let Some(func_expr) = try_resolve_literal_function(graph, unresolved.name, origin)? {
         return Ok(func_expr);
     }
-    if allow_dml_default
+    if allow_default_keyword
         && unresolved.qualifier.is_empty()
         && unresolved.plan_id.is_none()
         && !unresolved.is_metadata_column
@@ -2065,6 +2117,8 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
+        let saved_field = expression.field;
+        let saved_props = expression.properties;
         match expression.kind {
             ExpressionKind::Column(column) => match column {
                 ColumnReference::Unresolved(unresolved) => {
@@ -2107,7 +2161,7 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                             self.lateral_aliases,
                             self.case_sensitive,
                             self.allow_deferred_outer,
-                            self.allow_dml_default,
+                            self.allow_default_keyword,
                             unresolved,
                             origin,
                         );
@@ -2255,7 +2309,14 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                     ))
                 }
             }
-            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+            other => rebuild_expression_preserving_bound_fn(
+                graph,
+                other,
+                saved_field,
+                saved_props,
+                mapped,
+                origin,
+            ),
         }
     }
 }

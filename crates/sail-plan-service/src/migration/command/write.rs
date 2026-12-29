@@ -314,6 +314,7 @@ impl SpecTranslator<'_> {
                 condition_source,
                 clauses,
                 schema_evolution: merge.with_schema_evolution,
+                target_schema_binding: None,
             })),
             origin,
         )

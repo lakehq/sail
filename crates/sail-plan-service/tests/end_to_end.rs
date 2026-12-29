@@ -141,9 +141,9 @@ impl OutputDisplay<bool> for BoolOutputDisplay {
 }
 
 #[derive(Default)]
-struct NativeTestCatalogDisplay;
+struct TestCatalogDisplay;
 
-impl CatalogDisplay for NativeTestCatalogDisplay {
+impl CatalogDisplay for TestCatalogDisplay {
     fn empty(&self) -> Box<dyn OutputDisplay<()>> {
         Box::new(EmptyOutputDisplay)
     }
@@ -178,9 +178,9 @@ impl CatalogDisplay for NativeTestCatalogDisplay {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd)]
-struct NativeTestPlanFormatter;
+struct TestPlanFormatter;
 
-impl PlanFormatter for NativeTestPlanFormatter {
+impl PlanFormatter for TestPlanFormatter {
     fn data_type_to_simple_string(
         &self,
         data_type: &DataType,
@@ -254,10 +254,7 @@ fn create_test_context() -> TestResult<SessionContext> {
         default_database: vec!["default".to_string()],
         global_temporary_database: vec!["global_temp".to_string()],
     })?;
-    let plan_service = PlanService::new(
-        Box::new(NativeTestCatalogDisplay),
-        Box::new(NativeTestPlanFormatter),
-    );
+    let plan_service = PlanService::new(Box::new(TestCatalogDisplay), Box::new(TestPlanFormatter));
     context
         .state_ref()
         .write()
@@ -1284,7 +1281,7 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         assert!(write_path.exists(), "executing Write must create output");
     }
 
-    // Native InsertInto with embedded expression (Replace { condition })
+    // Write Insert with embedded expression (ReplaceWhere { condition })
     {
         let op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
@@ -1412,7 +1409,7 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         assert!(err.to_string().contains("UNCACHE TABLE"), "got: {err}");
     }
 
-    // Native DML Delete constructed directly without spec (fails cleanly before any side effect)
+    // Write Delete constructed directly without spec (fails cleanly before any side effect)
     {
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
@@ -2561,7 +2558,7 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
-    // 1. Native DmlCommand::Update referencing an unknown target column in SET must fail during
+    // 1. WriteCommand::Update referencing an unknown target column in SET must fail during
     //    analysis before any storage execution.
     {
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
@@ -2595,7 +2592,7 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
         );
     }
 
-    // 2. Native DmlCommand::Merge where NOT MATCHED BY TARGET INSERT references a target-only
+    // 2. WriteCommand::Merge where NOT MATCHED BY TARGET INSERT references a target-only
     //    column (`t_val`) must be rejected by visibility scoping during analysis.
     {
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
@@ -2645,6 +2642,7 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
                     },
                 }],
                 schema_evolution: false,
+                target_schema_binding: None,
             })),
             site,
             Origin::none(),
@@ -5087,6 +5085,57 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
     //    partition constant evaluation and rejects a user UDF without invoking it, while surfacing
     //    an evaluation error for an eligible failing constant (`1 / 0`) in ANSI mode.
     {
+        struct PartitionCapableTestSource;
+
+        #[async_trait]
+        impl sail_common_datafusion::datasource::DataSource for PartitionCapableTestSource {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                _info: sail_common_datafusion::datasource::SourceInfo,
+            ) -> datafusion_common::Result<Arc<dyn datafusion_expr::TableSource>> {
+                Err(datafusion_common::DataFusionError::NotImplemented(
+                    "not needed".to_string(),
+                ))
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn datafusion::catalog::Session,
+                _info: sail_common_datafusion::datasource::SinkInfo,
+            ) -> datafusion_common::Result<datafusion_expr::LogicalPlan> {
+                Err(datafusion_common::DataFusionError::NotImplemented(
+                    "not needed".to_string(),
+                ))
+            }
+
+            fn as_lake_source(
+                self: Arc<Self>,
+            ) -> Option<Arc<dyn sail_common_datafusion::lakesource::LakeSource>> {
+                Some(self)
+            }
+        }
+
+        #[async_trait]
+        impl sail_common_datafusion::lakesource::LakeSource for PartitionCapableTestSource {
+            fn write_capabilities(
+                &self,
+            ) -> sail_common_datafusion::lakesource::LakeWriteCapabilities {
+                sail_common_datafusion::lakesource::LakeWriteCapabilities {
+                    partition_writes: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        context
+            .extension::<sail_common_datafusion::datasource::DataSourceRegistry>()?
+            .register_data_source(Arc::new(PartitionCapableTestSource))?;
+
         let catalog_manager = context.extension::<CatalogManager>()?;
         catalog_manager
             .create_table(
@@ -7055,6 +7104,231 @@ async fn analyze_expressions_isolates_shared_roots_and_optional_proposals() -> T
         ExpressionKind::Column(ColumnReference::Resolved(
             source_binding.schema.attributes[1].id
         ))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_architecture_scheduled_normalization_and_rewrites()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_core::graph::{
+        CatalogCommand, ColumnMapping, Command, CommandKind, CommandOption, CreateTable,
+        CreateTableMode, CreateTemporaryView, DropTable, Explain, ExplainMode, Insert, InsertMode,
+        ObjectName, PartitionSpec, PathTarget, PlanRoot, TableContents, Values, WriteCommand,
+        WriteExistencePolicy, WriteInput, WriteOptions, WriteSaveMode, WriteTarget,
+    };
+
+    // 1. Ambiguous effects (`DropTable` managed vs external, `Insert` with `TableSave`) must
+    //    return `None` from `declared_effects` rather than guessing before catalog lookup.
+    let mut g_eff = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let tbl_sym = pe(g_eff.intern_symbol("t"))?;
+    let drop_cmd = CommandKind::Catalog(CatalogCommand::DropTable(DropTable {
+        table: ObjectName::new(vec![tbl_sym]),
+        if_exists: false,
+        purge: false,
+    }));
+    assert!(
+        drop_cmd.declared_effects().is_none(),
+        "DropTable effects depend on managed vs external catalog metadata"
+    );
+    let save_cmd = CommandKind::Write(WriteCommand::Insert(Insert {
+        target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+        input: WriteInput {
+            relation: RelationId(0),
+            mapping: ColumnMapping::ByName,
+            options: WriteOptions::default(),
+        },
+        mode: InsertMode::Overwrite,
+        partition: PartitionSpec::default(),
+        existence: WriteExistencePolicy::TableSave {
+            save_mode: Some(WriteSaveMode::Overwrite),
+        },
+        is_sql_insert: false,
+        resolve_format_path: false,
+    }));
+    assert!(
+        save_cmd.declared_effects().is_none(),
+        "TableSave effects depend on target existence and provider capability"
+    );
+
+    // 2. `saveAsTable` against an absent catalog table rewrites `Write::Insert` into
+    //    `Catalog::CreateTable` with `TableContents::Query` inside the authoritative `PlanGraph`.
+    let context = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let op = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
+    let one = add_int32_lit(&mut graph, 1, Origin::none())?;
+    let rel = pe(graph.add_relation(Relation::new(
+        RelationKind::Values(Values {
+            rows: vec![vec![one]],
+        }),
+        Origin::none(),
+    )))?;
+    let site = pe(graph.allocate_site_id())?;
+    let tbl = pe(graph.intern_symbol("save_target_new"))?;
+    let cmd = pe(graph.add_command(Command::with_site(
+        CommandKind::Write(WriteCommand::Insert(Insert {
+            target: WriteTarget::Table(ObjectName::new(vec![tbl])),
+            input: WriteInput {
+                relation: rel,
+                mapping: ColumnMapping::ByName,
+                options: WriteOptions::default(),
+            },
+            mode: InsertMode::Overwrite,
+            partition: PartitionSpec::default(),
+            existence: WriteExistencePolicy::TableSave {
+                save_mode: Some(WriteSaveMode::Overwrite),
+            },
+            is_sql_insert: false,
+            resolve_format_path: false,
+        })),
+        site,
+        Origin::none(),
+    )))?;
+    pe(graph.set_command_root(cmd))?;
+    let compiled = compile(op, graph).await?;
+    let root_cmd = match compiled.plan.graph().root() {
+        PlanRoot::Command(cid) => compiled.plan.graph().command(cid).ok_or("missing root")?,
+        _ => return Err("expected command root".into()),
+    };
+    match &root_cmd.kind {
+        CommandKind::Catalog(CatalogCommand::CreateTable(CreateTable {
+            mode,
+            contents: TableContents::Query(_),
+            empty_result: true,
+            ..
+        })) => {
+            assert_eq!(*mode, CreateTableMode::CreateOrReplace);
+        }
+        other => {
+            return Err(format!(
+                "expected saveAsTable rewrite to Catalog::CreateTable, got {other:?}"
+            )
+            .into());
+        }
+    }
+
+    // 3. Option-derived `replaceUsing` on a path write is normalized into typed
+    //    `InsertMode::ReplaceUsing` on the authoritative `PlanGraph` before `PhysicalPlan`.
+    let op_opt = new_native_op(&context, &config, Arc::clone(&kernels));
+    let mut graph_opt = PlanGraph::from_empty(op_opt.plan_context(), false, Origin::none());
+    let one_opt = add_int32_lit(&mut graph_opt, 1, Origin::none())?;
+    let rel_opt = pe(graph_opt.add_relation(Relation::new(
+        RelationKind::Values(Values {
+            rows: vec![vec![one_opt]],
+        }),
+        Origin::none(),
+    )))?;
+    let site_opt = pe(graph_opt.allocate_site_id())?;
+    let loc_sym = pe(graph_opt.intern_symbol("/tmp/sail_norm_test"))?;
+    let opt_key = pe(graph_opt.intern_symbol("replaceUsing"))?;
+    let opt_val = pe(graph_opt.intern_symbol("col1"))?;
+    let mut write_opts = WriteOptions::default();
+    write_opts.options.push(CommandOption {
+        key: opt_key,
+        value: opt_val,
+    });
+    let cmd_opt = pe(graph_opt.add_command(Command::with_site(
+        CommandKind::Write(WriteCommand::Insert(Insert {
+            target: WriteTarget::Path(PathTarget {
+                location: Some(loc_sym),
+                provider: None,
+                file_format: None,
+                local: false,
+                row_format: None,
+                is_directory_insert: false,
+            }),
+            input: WriteInput {
+                relation: rel_opt,
+                mapping: ColumnMapping::ByName,
+                options: write_opts,
+            },
+            mode: InsertMode::Overwrite,
+            partition: PartitionSpec::default(),
+            existence: WriteExistencePolicy::CreateIfAbsent,
+            is_sql_insert: false,
+            resolve_format_path: false,
+        })),
+        site_opt,
+        Origin::none(),
+    )))?;
+    pe(graph_opt.set_command_root(cmd_opt))?;
+    let compiled_opt = compile(op_opt, graph_opt).await?;
+    let opt_root = match compiled_opt.plan.graph().root() {
+        PlanRoot::Command(cid) => compiled_opt
+            .plan
+            .graph()
+            .command(cid)
+            .ok_or("missing root")?,
+        _ => return Err("expected command root".into()),
+    };
+    match &opt_root.kind {
+        CommandKind::Write(WriteCommand::Insert(ins)) => match &ins.mode {
+            InsertMode::ReplaceUsing(ru) => {
+                assert_eq!(ru.columns.len(), 1);
+                assert_eq!(
+                    compiled_opt.plan.graph().symbols().get(ru.columns[0]),
+                    Some("col1")
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected normalized InsertMode::ReplaceUsing, got {other:?}").into(),
+                );
+            }
+        },
+        other => return Err(format!("expected Write::Insert, got {other:?}").into()),
+    }
+
+    // 4. `EXPLAIN CREATE TEMPORARY VIEW` preserves the schema-only temp-view stub path.
+    let mut g_explain = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let v1_sym = pe(g_explain.intern_symbol("v1"))?;
+    let v2_sym = pe(g_explain.intern_symbol("v2"))?;
+    let scan_site = pe(g_explain.allocate_site_id())?;
+    let scan_rel = pe(g_explain.add_relation(Relation::new(
+        RelationKind::Scan(Scan {
+            source: Deferred::Pending(SourceSyntax::NamedTable {
+                name: vec![v1_sym],
+                options: Vec::new(),
+            }),
+            snapshot: Deferred::Pending(SnapshotSelector::Latest),
+            read: Deferred::pending(),
+            site: scan_site,
+        }),
+        Origin::none(),
+    )))?;
+    let create_tv_site = pe(g_explain.allocate_site_id())?;
+    let create_tv_cmd = pe(g_explain.add_command(Command::with_site(
+        CommandKind::Catalog(CatalogCommand::CreateTemporaryView(CreateTemporaryView {
+            view: v2_sym,
+            is_global: false,
+            input: scan_rel,
+            columns: None,
+            if_not_exists: false,
+            replace: true,
+            comment: None,
+            properties: Vec::new(),
+        })),
+        create_tv_site,
+        Origin::none(),
+    )))?;
+    let explain_site = pe(g_explain.allocate_site_id())?;
+    let explain_cmd = pe(g_explain.add_command(Command::with_site(
+        CommandKind::Explain(Explain {
+            target: PlanRoot::Command(create_tv_cmd),
+            mode: ExplainMode::Simple,
+        }),
+        explain_site,
+        Origin::none(),
+    )))?;
+    pe(g_explain.set_command_root(explain_cmd))?;
+    assert!(
+        sail_plan_analyzer::analysis::command::scan_allows_temp_view_schema_stub(
+            &g_explain, scan_site
+        ),
+        "EXPLAIN CREATE TEMPORARY VIEW must allow schema-only temp-view stub lookup"
     );
 
     Ok(())

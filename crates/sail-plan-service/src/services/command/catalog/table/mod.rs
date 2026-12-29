@@ -24,7 +24,8 @@ use sail_common::table::ColumnChange;
 use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
+use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_from_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
@@ -35,6 +36,7 @@ use sail_plan_core::graph::{
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::ServicePlanConfig;
+use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
@@ -51,6 +53,7 @@ use crate::services::command::{
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    origins: &mut OriginMap,
     _command_id: CommandId,
     site: u32,
     scope_id: u32,
@@ -186,7 +189,12 @@ pub(crate) async fn resolve(
         CatalogCommand::CloneTable(c) => clone::resolve(op, graph, c),
         CatalogCommand::ConvertTable(c) => {
             let target_format = sym_str(graph, c.target_format)?;
-            if !target_format.eq_ignore_ascii_case("delta") {
+            let target_lake =
+                crate::services::command::write::lake_source_for_format(context, &target_format);
+            if !target_lake
+                .as_ref()
+                .is_some_and(|src| src.write_capabilities().convert_to_format)
+            {
                 return Err(PlanServiceError::Unsupported(format!(
                     "CONVERT TO {target_format} is not supported"
                 )));
@@ -194,7 +202,11 @@ pub(crate) async fn resolve(
             let table_parts = name_parts(graph, &c.table)?;
             let part_cols = convert_table_columns(graph, &c.partition_by)?;
             let target = match table_parts.as_slice() {
-                [fmt, path] if fmt.eq_ignore_ascii_case("parquet") => {
+                [fmt, path]
+                    if target_lake
+                        .as_ref()
+                        .is_some_and(|src| src.supports_convert_from(fmt)) =>
+                {
                     ConvertTarget::Path(path.clone())
                 }
                 _ => ConvertTarget::Table(table_parts),
@@ -242,7 +254,9 @@ pub(crate) async fn resolve(
             op.registry.register_site_builder(scope_id, site, builder);
             make_schema_desc(&schema, None, effects, req)
         }
-        CatalogCommand::AlterTable(c) => alter::resolve(op, graph, site, scope_id, c).await,
+        CatalogCommand::AlterTable(c) => {
+            alter::resolve(op, graph, origins, site, scope_id, c).await
+        }
         CatalogCommand::CommentOnTable(c) => {
             let table_parts = name_parts(graph, &c.table)?;
             let value_str = sym_opt(graph, c.value)?;
@@ -318,17 +332,49 @@ pub(crate) async fn resolve(
     }
 }
 
-pub(crate) async fn prepare_show_partitions(
+pub(crate) async fn analyze_show_partitions(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
+    command_id: CommandId,
+    round: u8,
+    c: &ShowPartitions,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if round == 0 {
+        let table_parts = name_parts(graph, &c.table)?;
+        let part_items = decode_partition_items(graph, &c.partition)?;
+        let q = build_show_partitions_query_graph(op, graph, &table_parts, &part_items).await?;
+        let mut out = ExternalCommandAnalysis::done();
+        out.extra_executable_inputs.push(q);
+        out.needs_reanalysis = true;
+        return Ok(out);
+    }
+    let Some(cmd) = graph.command(command_id) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let mut exec_inputs = Vec::new();
+    cmd.push_executable_relations(&mut exec_inputs);
+    let Some(&rel_id) = exec_inputs.first() else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let Some(rel_schema) = graph.relation_schema(rel_id) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let arrow_schema = relation_schema_to_arrow(graph.symbols(), graph.data_types(), rel_schema)?;
+    let mut out = ExternalCommandAnalysis::done();
+    let portable = schema_from_arrow(&mut out.symbols, &mut out.data_types, &arrow_schema)?;
+    out.schema = Some(portable);
+    Ok(out)
+}
+
+pub(crate) async fn prepare_show_partitions(
+    op: &mut PlanningOperation,
+    _graph: &PlanGraph,
     site: u32,
     scope_id: u32,
-    c: &ShowPartitions,
+    _c: &ShowPartitions,
 ) -> PlanServiceResult<CommandPrepareResponse> {
-    let table_parts = name_parts(graph, &c.table)?;
-    let part_items = decode_partition_items(graph, &c.partition)?;
-    let (_, _, builder) = resolve_show_partitions(op, graph, &table_parts, &part_items).await?;
-    op.registry.register_site_builder(scope_id, site, builder);
+    op.registry
+        .register_site_builder(scope_id, site, Arc::new(PassThroughInputBuilder));
     Ok(noop_prepare_response())
 }
 
@@ -341,7 +387,8 @@ async fn validate_show_partitions_target(
     let is_path_table = matches!(
         table_parts,
         [fmt, path]
-            if fmt.eq_ignore_ascii_case("delta")
+            if crate::services::command::write::lake_write_capabilities(context, fmt)
+                .partition_writes
                 && (std::path::Path::new(path).is_absolute() || path.contains("://"))
     );
     let (format, partition_by, table_schema) = if is_path_table {
@@ -390,7 +437,8 @@ async fn validate_show_partitions_target(
                 let mut schema = Arc::new(arrow_schema::Schema::new(
                     columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
                 ));
-                if fmt == "delta"
+                if crate::services::command::write::lake_write_capabilities(context, &fmt)
+                    .partition_writes
                     && let Some(loc) = location
                 {
                     let lakehouse_table =
@@ -425,7 +473,8 @@ async fn validate_show_partitions_target(
             }
         }
     };
-    if !format.eq_ignore_ascii_case("delta") {
+    if !crate::services::command::write::lake_write_capabilities(context, &format).partition_writes
+    {
         return Err(PlanServiceError::Unsupported(
             "SHOW PARTITIONS requires a Delta table".to_string(),
         ));
@@ -489,16 +538,12 @@ async fn validate_show_partitions_target(
     ))
 }
 
-async fn resolve_show_partitions(
+async fn build_show_partitions_query_graph(
     op: &PlanningOperation,
     source_graph: &PlanGraph,
     table_parts: &[String],
     partition: &[(String, Option<ExpressionId>)],
-) -> PlanServiceResult<(
-    Arc<arrow_schema::Schema>,
-    CommandEffects,
-    Arc<dyn PinnedPlanBuilder>,
-)> {
+) -> PlanServiceResult<PlanGraph> {
     let part_cols: Vec<(String, bool)> = partition
         .iter()
         .map(|(c, v)| (c.clone(), v.is_some()))
@@ -506,8 +551,7 @@ async fn resolve_show_partitions(
     let (partition_by, _) =
         validate_show_partitions_target(&op.context, &op.config, table_parts, &part_cols).await?;
 
-    let child_op = op.child();
-    let mut q = PlanGraph::from_empty(child_op.plan_context(), false, Origin::none());
+    let mut q = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
     let scan_site = q.allocate_site_id().map_err(PlanBackendError::from)?;
     let name_syms = table_parts
         .iter()
@@ -658,35 +702,24 @@ async fn resolve_show_partitions(
         .map_err(PlanBackendError::from)?;
     q.set_relation_root(cur_rel)
         .map_err(PlanBackendError::from)?;
-
-    let compiled = Box::pin(crate::compile::compile(child_op, q)).await?;
-    let output_schema = Arc::clone(compiled.output_schema());
-    let plan = sail_plan_backend::datafusion::build_execution_plan(
-        &compiled.plan,
-        compiled.lease(),
-        compiled.kernels(),
-        &op.context.state(),
-    )
-    .await?;
-    Ok((
-        output_schema,
-        CommandEffects::read_only(),
-        Arc::new(StaticExecutionPlanBuilder { plan }),
-    ))
+    Ok(q)
 }
 
-struct StaticExecutionPlanBuilder {
-    plan: Arc<dyn ExecutionPlan>,
-}
+struct PassThroughInputBuilder;
 
 #[async_trait]
-impl PinnedPlanBuilder for StaticExecutionPlanBuilder {
+impl PinnedPlanBuilder for PassThroughInputBuilder {
     async fn build(
         &self,
-        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        mut inputs: Vec<Arc<dyn ExecutionPlan>>,
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::clone(&self.plan))
+        if inputs.is_empty() {
+            return Err(PlanBackendError::MissingArgument(
+                "SHOW PARTITIONS missing planned input relation".to_string(),
+            ));
+        }
+        Ok(inputs.remove(0))
     }
 }
 
@@ -820,8 +853,7 @@ impl ExecutionPlan for ShowTablePropertiesExec {
             let registry = session_ctx.extension::<DataSourceRegistry>()?;
             let path_table = match table.as_slice() {
                 [fmt, path]
-                    if (fmt.eq_ignore_ascii_case("delta")
-                        || fmt.eq_ignore_ascii_case("iceberg"))
+                    if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
                         && (std::path::Path::new(path).is_absolute() || path.contains("://")) =>
                 {
                     Some((fmt.to_ascii_lowercase(), path.clone()))
@@ -861,8 +893,9 @@ impl ExecutionPlan for ShowTablePropertiesExec {
                         location: Some(loc),
                         properties,
                         ..
-                    } if format.eq_ignore_ascii_case("delta")
-                        || format.eq_ignore_ascii_case("iceberg") =>
+                    } if registry
+                        .get_lake_source(&format.to_ascii_lowercase())
+                        .is_ok() =>
                     {
                         let fmt = format.to_ascii_lowercase();
                         let lakehouse_table =

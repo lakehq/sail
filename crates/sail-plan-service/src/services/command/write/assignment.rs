@@ -14,28 +14,27 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
 use datafusion_common::{Column, ScalarValue, TableReference};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Subquery, lit};
+use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_plan_backend::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use sail_plan_backend::kernel::{
-    build_datafusion_expression, build_datafusion_expression_for_schema,
-    build_datafusion_filter_expression,
+    build_datafusion_expression_for_schema, build_datafusion_filter_expression,
 };
 use sail_plan_backend::registry::{
     AggregateFunctionKernelContext, FunctionKernels, PinnedScanProvider, ResourceRegistry,
     build_binding_key,
 };
 use sail_plan_core::graph::{
-    AttributeId, BinaryOperator, ColumnReference, Deferred, ExpressionFragment, ExpressionId,
-    ExpressionKind, FunctionKind, JoinKind, PlanGraph, RelationId, RelationKind, RelationSchema,
-    SelectItem, SetOpKind, UnaryOperator,
+    AttributeId, BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind,
+    FunctionKind, JoinKind, PlanGraph, RelationId, RelationKind, RelationSchema, SelectItem,
+    SetOpKind, UnaryOperator,
 };
 
-use crate::compile::scalar_value_to_graph_fragment;
 use crate::config::{ServicePlanConfig, StoreAssignmentPolicy};
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::operation::{CatalogLookupState, PlanningOperation};
+use crate::operation::PlanningOperation;
 use crate::services::command::write::evolution::{MergeAssignmentKind, MergeEvolutionAssignment};
+use crate::services::command::write::expr_has_subquery;
 use crate::services::command::write::merge::clause::merge_names_equal;
-use crate::services::command::write::{analyze_row_level_expr_fragment, expr_has_subquery};
 
 pub(crate) fn build_write_graph_expr(
     op: &PlanningOperation,
@@ -68,10 +67,11 @@ pub(crate) fn build_write_graph_expr(
             &mut used_outer_refs,
         );
     }
-    if let Some(expr) = build_datafusion_expression(
+    if let Some(expr) = build_datafusion_expression_for_schema(
         graph,
         expr_id,
         arrow_schema,
+        Some(rel_schema),
         op.kernels.as_ref(),
         &op.registry,
     )? {
@@ -85,23 +85,51 @@ pub(crate) fn build_write_graph_expr(
         })
 }
 
-pub(crate) async fn resolve_default_column_df_expr(
-    op: &mut PlanningOperation,
+/// Resolves a column's `DEFAULT` expression using pre-analyzed `ColumnDefault` entries from
+/// `Command.dynamic_expressions` on the authoritative `PlanGraph` (or a stored literal / NULL
+/// fallback), without constructing a temporary graph.
+pub(crate) fn resolve_default_column_from_analyzed(
     target_field: &arrow_schema::Field,
-    target_schema: &Arc<arrow_schema::Schema>,
+    analyzed_defaults: &std::collections::HashMap<String, datafusion_expr::Expr>,
     ctx: DefaultColumnContext,
 ) -> PlanServiceResult<datafusion_expr::Expr> {
-    let (default_frag, catalog_override) = resolve_default_column_fragment(op, target_field, ctx)?;
-    let (expr, _) = analyze_row_level_expr_fragment(
-        op,
-        &default_frag,
-        catalog_override,
-        target_schema,
-        None,
-        None,
-    )
-    .await?;
-    Ok(expr)
+    let features = ColumnFeatures::from_field(target_field);
+    if features.identity().is_some() {
+        return match ctx {
+            DefaultColumnContext::MergeUpdate => Err(PlanServiceError::InvalidInput(format!(
+                "MERGE UPDATE cannot assign Delta identity column `{}`",
+                target_field.name()
+            ))),
+            DefaultColumnContext::MergeInsert => Err(PlanServiceError::Unsupported(
+                "MERGE DEFAULT for an identity column is not supported; omit the column"
+                    .to_string(),
+            )),
+            DefaultColumnContext::Update => Err(PlanServiceError::InvalidInput(format!(
+                "UPDATE cannot assign Delta identity column `{}`",
+                target_field.name()
+            ))),
+        };
+    }
+    if features.generation_expression().is_some() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "DEFAULT is not supported for generated column `{}`",
+            target_field.name()
+        )));
+    }
+    if let Some(default_value) = features.current_default_value()? {
+        return Ok(datafusion_expr::lit(default_value));
+    }
+    if let Some(expr) = analyzed_defaults.get(target_field.name()) {
+        return Ok(expr.clone());
+    }
+    if !target_field.is_nullable() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Column '{}' is not nullable and has no default value",
+            target_field.name()
+        )));
+    }
+    let null_scalar = ScalarValue::try_from(target_field.data_type())?;
+    Ok(datafusion_expr::lit(null_scalar))
 }
 
 /// Builds an already-analyzed and column-bound `WriteCommand` root expression (`Delete`,
@@ -173,56 +201,6 @@ pub(crate) fn expr_contains_unshadowed_default(
         }
     }
     false
-}
-
-pub(crate) fn resolve_default_column_fragment(
-    op: &PlanningOperation,
-    target_field: &arrow_schema::Field,
-    ctx: DefaultColumnContext,
-) -> PlanServiceResult<(ExpressionFragment, Option<CatalogLookupState>)> {
-    let features =
-        sail_common_datafusion::column_features::ColumnFeatures::from_field(target_field);
-    if features.identity().is_some() {
-        return match ctx {
-            DefaultColumnContext::MergeUpdate => Err(PlanServiceError::InvalidInput(format!(
-                "MERGE UPDATE cannot assign Delta identity column `{}`",
-                target_field.name()
-            ))),
-            DefaultColumnContext::MergeInsert => Err(PlanServiceError::Unsupported(
-                "MERGE DEFAULT for an identity column is not supported; omit the column"
-                    .to_string(),
-            )),
-            DefaultColumnContext::Update => Err(PlanServiceError::InvalidInput(format!(
-                "UPDATE cannot assign Delta identity column `{}`",
-                target_field.name()
-            ))),
-        };
-    }
-    if let Ok(Some(default_val)) = features.current_default_value() {
-        let frag = scalar_value_to_graph_fragment(&default_val, op.plan_context())?;
-        return Ok((frag, None));
-    }
-    if let Some(default_sql) = features.current_default() {
-        let mut child_catalog = op.catalog_state.clone();
-        let frag = op
-            .require_sql_frontend()?
-            .translate_sql_expr(&default_sql, op.plan_context(), &mut child_catalog)
-            .map_err(|e| {
-                PlanServiceError::InvalidInput(format!(
-                    "failed to analyze DEFAULT expression '{default_sql}' for column '{}': {e}",
-                    target_field.name()
-                ))
-            })?;
-        Ok((frag, Some(child_catalog)))
-    } else if !target_field.is_nullable() {
-        Err(PlanServiceError::InvalidInput(format!(
-            "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Column '{}' is not nullable and has no default value",
-            target_field.name()
-        )))
-    } else {
-        let frag = scalar_value_to_graph_fragment(&ScalarValue::Null, op.plan_context())?;
-        Ok((frag, None))
-    }
 }
 
 struct PinnedScanTableProvider {
