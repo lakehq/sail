@@ -201,3 +201,53 @@ fn inexact_shared_join_size_requires_small_inputs_or_a_limit() -> Result<()> {
     assert!(eligible(&merge));
     Ok(())
 }
+
+#[test]
+fn filtered_sort_merge_join_checks_the_size_of_matching_pairs() -> Result<()> {
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("keep", DataType::Boolean, false),
+    ]);
+    let mut stats = Statistics::new_unknown(&schema);
+    stats.num_rows = Exact(128);
+    stats.total_byte_size = Exact(128 * 9);
+    stats.column_statistics[0].distinct_count = Exact(1);
+    let side = || -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(FilterExec::try_new(
+            Arc::new(Column::new("keep", 1)),
+            Arc::new(StatisticsExec::new(stats.clone(), schema.clone())),
+        )?))
+    };
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(
+        SortMergeJoinExec::try_new(
+            side()?,
+            side()?,
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+            None,
+            JoinType::Inner,
+            vec![Default::default()],
+            NullEquality::NullEqualsNothing,
+        )?
+        .with_projection(Some(vec![0]))?,
+    );
+    // Simulate a small downstream estimate. Each side fits, but the repeated
+    // key can produce 128 * 128 matches, each with one retained Int64.
+    let mut estimated = Statistics::new_unknown(&plan.schema());
+    estimated.num_rows = Inexact(1024);
+    estimated.total_byte_size = Inexact(8192);
+    for (threshold, expected) in [(65536, false), (131072, true)] {
+        let mut config = ConfigOptions::new();
+        config.optimizer.hash_join_single_partition_threshold = threshold;
+        let context = ConfigOnlyContext::new(&config);
+        assert_eq!(
+            broadcast::can_collect(&plan, &estimated, None, &config.optimizer, |p| {
+                get_stats(p, &context)
+            }),
+            expected,
+        );
+    }
+    Ok(())
+}

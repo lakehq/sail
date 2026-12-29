@@ -390,7 +390,14 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
                 let ratio = (adjusted_rows as f64) / (rows as f64);
                 ((builtin_bytes as f64) * ratio).ceil() as usize
             } else {
-                estimate_join_byte_size(join, &input_bases, adjusted_rows, &schema)
+                estimate_join_byte_size(
+                    *join.join_type(),
+                    join.projection.as_deref(),
+                    [join.left().schema(), join.right().schema()],
+                    &input_bases,
+                    adjusted_rows,
+                    &schema,
+                )
             };
             base.total_byte_size = Precision::Inexact(estimated_bytes);
             modified = true;
@@ -623,7 +630,7 @@ fn null_group_adjustment(col_stats: &ColumnStatistics, field: Option<&Arc<Field>
     }
 }
 
-fn column_domain_bound(col_stats: &ColumnStatistics) -> Option<usize> {
+pub(crate) fn column_domain_bound(col_stats: &ColumnStatistics) -> Option<usize> {
     if let Some(&ndv) = col_stats.distinct_count.get_value() {
         return Some(ndv.max(1));
     }
@@ -674,7 +681,9 @@ fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &Schema
 }
 
 pub(crate) fn estimate_join_byte_size(
-    join: &HashJoinExec,
+    join_type: JoinType,
+    projection: Option<&[usize]>,
+    [left_schema, right_schema]: [SchemaRef; 2],
     input_bases: &[Arc<Statistics>; 2],
     output_rows: usize,
     schema: &SchemaRef,
@@ -734,28 +743,26 @@ pub(crate) fn estimate_join_byte_size(
             .max(fallback_width)
     };
 
-    let left_schema = join.left().schema();
-    let right_schema = join.right().schema();
     let left_len = left_schema.fields().len();
     let right_len = right_schema.fields().len();
 
-    let row_width = match join.join_type() {
+    let row_width = match join_type {
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
-            let retained: Vec<usize> = match join.projection.as_ref() {
+            let retained: Vec<usize> = match projection {
                 Some(proj) => proj.iter().copied().filter(|&i| i < left_len).collect(),
                 None => (0..left_len).collect(),
             };
             side_retained_width(&left_schema, &input_bases[0], &retained)
         }
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-            let retained: Vec<usize> = match join.projection.as_ref() {
+            let retained: Vec<usize> = match projection {
                 Some(proj) => proj.iter().copied().filter(|&i| i < right_len).collect(),
                 None => (0..right_len).collect(),
             };
             side_retained_width(&right_schema, &input_bases[1], &retained)
         }
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-            let (left_ret, right_ret): (Vec<usize>, Vec<usize>) = match join.projection.as_ref() {
+            let (left_ret, right_ret): (Vec<usize>, Vec<usize>) = match projection {
                 Some(proj) => {
                     let mut l = Vec::new();
                     let mut r = Vec::new();

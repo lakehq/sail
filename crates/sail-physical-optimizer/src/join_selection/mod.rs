@@ -203,16 +203,16 @@ pub(crate) fn try_collect_left(
         _ => return Ok(None),
     };
 
-    // With one target partition DataFusion plans CollectLeft directly, even
-    // when a range or an explicit repartition still has multiple partitions.
+    // DataFusion plans CollectLeft directly for a single target partition or
+    // disabled join repartitioning. The probe can still have multiple partitions.
     // Keep that mode, but use just one probe task if it would otherwise
     // broadcast an ineligible build to every probe partition.
     let (build, probe) = if swap { (right, left) } else { (left, right) };
     let coalesced;
     let hash_join = if ignore_threshold
         && !special
-        && context.config_options().execution.target_partitions == 1
-        && optimizer_config.repartition_joins
+        && (context.config_options().execution.target_partitions == 1
+            || !optimizer_config.repartition_joins)
         && probe.output_partitioning().partition_count() > 1
         && !can_collect(build)
     {

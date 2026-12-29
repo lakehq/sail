@@ -9,7 +9,9 @@ use datafusion::common::{JoinType, Result, Statistics};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec};
+use datafusion::physical_plan::joins::{
+    HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec,
+};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -18,7 +20,9 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
-use crate::statistics::{estimate_join_byte_size, fixed_data_type_width, fixed_row_width};
+use crate::statistics::{
+    column_domain_bound, estimate_join_byte_size, fixed_data_type_width, fixed_row_width,
+};
 
 /// A row count alone cannot bound the size of strings or nested values. Use the
 /// row threshold only as an additional cap when byte statistics are missing.
@@ -115,7 +119,9 @@ fn reduction_bytes(
     let union = node.is::<UnionExec>() || node.is::<InterleaveExec>();
     // A fetch scales bytes by the fraction of rows retained. With variable
     // widths the retained rows can carry the entire input payload.
-    let reduces = (width.is_none() && (node.fetch().is_some() || node.is::<GlobalLimitExec>()))
+    let variable_fetch =
+        width.is_none() && (node.fetch().is_some() || node.is::<GlobalLimitExec>());
+    let reduces = variable_fetch
         || node.is::<FilterExec>()
         || node.is::<HashJoinExec>()
         || node.is::<SortMergeJoinExec>()
@@ -163,32 +169,15 @@ fn reduction_bytes(
             .zip(node.children())
             .map(|(stats, input)| stats.or_else(|| get_stats(input).ok()))
             .collect::<Option<Vec<_>>>()?;
-        let before = node
+        let mut before = node
             .statistics_from_inputs(&inputs, &StatisticsArgs::new())
             .ok()?;
-        // Use DataFusion's key-domain estimate before filter selectivity on
-        // either input or Sail's residual predicate adjustment on the join.
-        if let Some(join) = node.downcast_ref::<HashJoinExec>()
-            && matches!(
-                join.join_type(),
-                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
-            )
-        {
-            let inputs = inputs.as_slice().try_into().ok()?;
-            let rows = *before.num_rows.get_value()?;
-            let bytes = match width {
-                Some(width) => rows.checked_mul(width)?,
-                None => before
-                    .total_byte_size
-                    .get_value()
-                    .copied()
-                    .unwrap_or_else(|| estimate_join_byte_size(join, inputs, rows, &join.schema())),
-            };
-            result.bytes = result.bytes.max(bytes);
-        }
+        let bytes = replayed_join_bytes(node, &inputs, width, &mut before)?;
+        result.bytes = result.bytes.max(bytes);
         result.unfiltered = Some(before);
     }
 
+    let mut propagate_bytes = variable_fetch;
     if width.is_none()
         && let Some(projection) = node.downcast_ref::<ProjectionExec>()
         && fixed_row_width(&node.schema()).is_none()
@@ -221,8 +210,95 @@ fn reduction_bytes(
             )
         };
         result.bytes = bytes.checked_add(added)?;
+        propagate_bytes = true;
+    }
+    // A parent join can repeat the retained payload many times. Keep the
+    // operator's row count and key domains, but carry its wider byte estimate.
+    if propagate_bytes {
+        let mut stats = result.unfiltered.take().or_else(|| get_stats(node).ok())?;
+        let bytes = stats.total_byte_size.get_value().copied().unwrap_or(0);
+        Arc::make_mut(&mut stats).total_byte_size = Precision::Inexact(bytes.max(result.bytes));
+        result.unfiltered = Some(stats);
     }
     (result.bytes <= max_bytes).then_some(result)
+}
+
+/// Recompute the size of joins that can emit more rows than either input.
+/// The statistics here are private to this walk. A later join needs the
+/// adjusted size as well as the replayed row count and key domains.
+fn replayed_join_bytes(
+    node: &Arc<dyn ExecutionPlan>,
+    inputs: &[Arc<Statistics>],
+    width: Option<usize>,
+    before: &mut Arc<Statistics>,
+) -> Option<usize> {
+    let (join_type, projection, on) = if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        (*join.join_type(), join.projection.as_deref(), join.on())
+    } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
+        (join.join_type(), join.projection.as_deref(), join.on())
+    } else {
+        return Some(0);
+    };
+    if !matches!(
+        join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+    ) {
+        return Some(0);
+    }
+    let rows = *before.num_rows.get_value()?;
+    if let Some(width) = width {
+        return rows.checked_mul(width);
+    }
+
+    let inputs: &[Arc<Statistics>; 2] = inputs.try_into().ok()?;
+    let children = node.children();
+    let [left, right] = children.as_slice() else {
+        return None;
+    };
+    let rows = if rows > 0 && can_repeat_entire_input(on, inputs) {
+        let pairs = inputs[0]
+            .num_rows
+            .get_value()?
+            .checked_mul(*inputs[1].num_rows.get_value()?)?;
+        rows.max(pairs)
+    } else {
+        rows
+    };
+    let size = estimate_join_byte_size(
+        join_type,
+        projection,
+        [left.schema(), right.schema()],
+        inputs,
+        rows,
+        &node.schema(),
+    );
+    let size = size.max(before.total_byte_size.get_value().copied().unwrap_or(0));
+    let stats = Arc::make_mut(before);
+    stats.num_rows = Precision::Inexact(rows);
+    stats.total_byte_size = Precision::Inexact(size);
+    Some(size)
+}
+
+/// Without key statistics DataFusion assumes distinct keys. When the other
+/// input has a single key, every retained string could match that whole input.
+fn can_repeat_entire_input(on: JoinOnRef<'_>, inputs: &[Arc<Statistics>; 2]) -> bool {
+    let [(left, right)] = on else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (
+        left.downcast_ref::<Column>(),
+        right.downcast_ref::<Column>(),
+    ) else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (
+        inputs[0].column_statistics.get(left.index()),
+        inputs[1].column_statistics.get(right.index()),
+    ) else {
+        return false;
+    };
+    (left.is_singleton() && column_domain_bound(right).is_none())
+        || (right.is_singleton() && column_domain_bound(left).is_none())
 }
 
 /// DataFusion carries input bytes through a mixed-width projection as Inexact.

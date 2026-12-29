@@ -54,14 +54,19 @@ def test_threshold_session_override_and_reset():
         assert join_modes(first, QUERY) == ["Partitioned"]
 
 
-def test_single_target_with_multi_partition_probe():
-    # DataFusion picks CollectLeft directly for a one-partition target.
-    # An explicit four-partition range can still introduce a broadcast.
+@pytest.mark.parametrize(("parallelism", "repartition"), [(1, True), (4, False)])
+def test_collect_left_with_multi_partition_probe(parallelism, repartition):
+    # DataFusion picks CollectLeft directly in both configurations. An
+    # explicit four-partition range can still introduce a broadcast.
     with (
-        spark_connect_server(envs={"SAIL_MODE": "local-cluster", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "1"}) as server,
+        spark_connect_server(
+            envs={"SAIL_MODE": "local-cluster", "SAIL_EXECUTION__DEFAULT_PARALLELISM": str(parallelism)}
+        ) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         spark = sessions.create()
+        if not repartition:
+            spark.sql("SET datafusion.optimizer.repartition_joins=false")
         for value, mode in [("80", "Broadcast"), ("79", "Rescale"), ("-1", "Rescale")]:
             spark.conf.set(KEY, value)
             assert set(stage_input_modes(spark)) == {"Shuffle", mode}
@@ -247,3 +252,40 @@ def test_join_filter_build_size(tmp_path):
         unique = query.format(key="id", predicate="length(a.v) > 1")
         assert join_modes(spark, unique) == ["CollectLeft", "CollectLeft"]
         assert spark.sql(unique).first()[0] == 128
+
+
+@pytest.mark.parametrize("limit", [True, False], ids=["topk", "repeated-alias"])
+def test_repeated_payload_after_join(tmp_path, limit):
+    # All 32 matches per key retain the same string payload. The input
+    # itself fits the threshold, but the joined CTE does not.
+    path = tmp_path / "duplicates.parquet"
+    pq.write_table(pa.table({"k": [1] * 32, "id": range(32)}), path)
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("duplicates")
+        if limit:
+            rows = [(1, i, "x" * 2048 if i < 8 else "y") for i in range(256)]
+            source = "SELECT k, v FROM items ORDER BY i LIMIT 8"
+            sums = "sum(length(v))"
+            expected = (8 * 2048 * 32,)
+        else:
+            rows = [(1, i, "x" * 256) for i in range(32)]
+            source = "SELECT k, v, v AS v2, v AS v3, v AS v4 FROM items WHERE length(v) > 0"
+            sums = "sum(length(v)), sum(length(v2)), sum(length(v3)), sum(length(v4))"
+            expected = (32 * 256 * 32,) * 4
+        spark.createDataFrame(rows, "k long, i long, v string").createOrReplaceTempView("items")
+        template = """
+            WITH d AS ({source}),
+                 expanded AS (SELECT d.*, b.id FROM d JOIN duplicates b ON d.k = b.k)
+            SELECT {sums} FROM range(2000000) a JOIN expanded b ON a.id = b.id
+        """
+        query = template.format(source=source, sums=sums)
+        for threshold, mode in [("256k", "Partitioned"), ("8m", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            assert join_modes(spark, query) == [mode, "CollectLeft"]
+            assert tuple(spark.sql(query).first()) == expected
