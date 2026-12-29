@@ -14,6 +14,7 @@ use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
 use sail_plan::config::PlanConfig;
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
@@ -254,7 +255,7 @@ impl SparkSession {
             SessionExecutor {
                 executor,
                 attachments: 1,
-                expires_at: None,
+                detached: None,
             },
         );
         Ok(attachment)
@@ -283,7 +284,7 @@ impl SparkSession {
             )));
         }
         entry.attachments += 1;
-        entry.expires_at = None;
+        entry.detached = None;
         Ok((
             Arc::clone(&entry.executor),
             ExecutorAttachment::new(self, &entry.executor, runtime),
@@ -295,8 +296,7 @@ impl SparkSession {
         executor: &Arc<Executor>,
         primary: &Handle,
     ) -> SparkResult<()> {
-        let mut state = self.state.lock()?;
-        let timeout = state.detached_executor_timeout;
+        let state = &mut *self.state.lock()?;
         let id = executor.metadata.operation_id.as_str();
         let Some(entry) = state
             .executors
@@ -314,12 +314,17 @@ impl SparkSession {
             return Ok(());
         }
         let _enter = primary.enter();
-        let deadline = Instant::now() + timeout;
-        entry.expires_at = Some(deadline);
-        if !state.cleanup_scheduled {
-            state.cleanup_scheduled = true;
-            primary.spawn(Self::cleanup_executors(Arc::downgrade(self), deadline));
-        }
+        let expires_at = Instant::now() + state.detached_executor_timeout;
+        let cleanup = state.cleanup.upgrade().unwrap_or_else(|| {
+            let task = primary.spawn(Self::cleanup_executors(Arc::downgrade(self), expires_at));
+            let cleanup = Arc::new(ExecutorCleanup(task.abort_handle()));
+            state.cleanup = Arc::downgrade(&cleanup);
+            cleanup
+        });
+        entry.detached = Some(DetachedExecutor {
+            expires_at,
+            _cleanup: cleanup,
+        });
         Ok(())
     }
 
@@ -335,14 +340,15 @@ impl SparkSession {
             let now = Instant::now();
             let expired = state
                 .executors
-                .extract_if(|_, entry| entry.expires_at.is_some_and(|at| at <= now))
+                .extract_if(|_, entry| entry.detached.as_ref().is_some_and(|d| d.expires_at <= now))
+                // Release the cleanup handle before another detach can reuse it.
+                .map(|(_, entry)| entry.executor)
                 .collect::<Vec<_>>();
             let next = state
                 .executors
                 .values()
-                .filter_map(|entry| entry.expires_at)
+                .filter_map(|entry| entry.detached.as_ref().map(|d| d.expires_at))
                 .min();
-            state.cleanup_scheduled = next.is_some();
             drop(state);
             // Dropping buffered responses and paused streams can be expensive.
             drop(expired);
@@ -485,7 +491,22 @@ impl SparkSession {
 struct SessionExecutor {
     executor: Arc<Executor>,
     attachments: usize,
-    expires_at: Option<Instant>,
+    detached: Option<DetachedExecutor>,
+}
+
+struct DetachedExecutor {
+    expires_at: Instant,
+    _cleanup: Arc<ExecutorCleanup>,
+}
+
+// Only detached executors own the shared timer. Reattaching or removing the last
+// one cancels the wait, including when the whole session is dropped.
+struct ExecutorCleanup(AbortHandle);
+
+impl Drop for ExecutorCleanup {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Keeps the operation available until the last response stream closes, including
@@ -519,7 +540,7 @@ struct SparkSessionState {
     detached_executor_timeout: Duration,
     native_config_keys: BTreeSet<String>,
     executors: HashMap<String, SessionExecutor>,
-    cleanup_scheduled: bool,
+    cleanup: Weak<ExecutorCleanup>,
     streaming_queries: StreamingQueryManager,
 }
 
@@ -531,7 +552,7 @@ impl SparkSessionState {
             config,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
-            cleanup_scheduled: false,
+            cleanup: Weak::new(),
             streaming_queries: StreamingQueryManager::new(),
         })
     }
@@ -588,6 +609,62 @@ mod tests {
         assert!(session.get_executor("a")?.is_some());
         tokio::time::sleep(DEFAULT_TIMEOUT / 2).await;
         assert!(session.get_executor("a")?.is_none());
+        Ok(())
+    }
+
+    fn cleanup_task(session: &SparkSession) -> SparkResult<AbortHandle> {
+        let state = session.state.lock()?;
+        let cleanup = state
+            .cleanup
+            .upgrade()
+            .ok_or_else(|| SparkError::internal("missing cleanup task"))?;
+        Ok(cleanup.0.clone())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_cancels_cleanup_only_after_the_last_detached_executor() -> SparkResult<()> {
+        let runtime = RuntimeHandle::current();
+        let session = session(None)?;
+        let active = session.add_executor(completed("active", true), &runtime)?;
+        let a = completed("a", true);
+        let b = completed("b", true);
+        drop(session.add_executor(Arc::clone(&a), &runtime)?);
+        let task = cleanup_task(&session)?;
+        drop(session.add_executor(Arc::clone(&b), &runtime)?);
+        assert_eq!(task.id(), cleanup_task(&session)?.id());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert!(session.remove_executor_if_same(&a)?);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!task.is_finished());
+        assert!(session.remove_executor_if_same(&b)?);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(task.is_finished());
+
+        drop(active);
+        tokio::time::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(session.get_executor("active")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reattach_and_session_drop_cancel_cleanup() -> SparkResult<()> {
+        let runtime = RuntimeHandle::current();
+        let session = session(None)?;
+        drop(session.add_executor(completed("a", true), &runtime)?);
+        let first = cleanup_task(&session)?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let attached = session.reattach_executor("a", &runtime)?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(first.is_finished());
+
+        drop(attached);
+        let second = cleanup_task(&session)?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!second.is_finished());
+        drop(session);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(second.is_finished());
         Ok(())
     }
 
