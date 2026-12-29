@@ -1251,16 +1251,6 @@
     the session active.
   experimental: true
 
-- key: spark.execution_detached_timeout
-  type: string
-  default: ""
-  description: |
-    The server setting for `spark.connect.execute.manager.detachedTimeout`.
-    It controls how long to retain an execution after its last response stream closes
-    so a client can reattach. Use a Spark duration such as `30s` or `5m`.
-    A number without a unit is in milliseconds. An empty value uses the Spark version's default.
-  experimental: true
-
 - key: flight.session_timeout_secs
   type: number
   default: "3600"

@@ -40,8 +40,6 @@ impl From<ConfigKeyValue> for connect::KeyValue {
     }
 }
 
-const DETACHED_TIMEOUT: &str = SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT;
-
 pub(crate) struct SparkRuntimeConfig {
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
@@ -49,7 +47,7 @@ pub(crate) struct SparkRuntimeConfig {
 }
 
 impl SparkRuntimeConfig {
-    pub(crate) fn try_new(detached_timeout: Option<&str>) -> SparkResult<Self> {
+    pub(crate) fn try_new() -> SparkResult<Self> {
         let entries = match get_pyspark_version() {
             Ok(version) => {
                 let mut parts = version.split('.');
@@ -74,20 +72,19 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
-        let mut config = HashMap::new();
-        if let Some(value) = detached_timeout {
-            config.insert(DETACHED_TIMEOUT.to_string(), value.to_string());
-        }
-        Ok(Self { entries, config })
+        Ok(Self {
+            entries,
+            config: HashMap::new(),
+        })
     }
 
-    pub(crate) fn detached_executor_timeout(&self) -> SparkResult<Duration> {
+    /// Read a Spark timeout whose default unit is milliseconds.
+    pub(crate) fn get_timeout(&self, key: &str) -> SparkResult<Duration> {
         let value = self
-            .get_option(DETACHED_TIMEOUT)
-            .ok_or_else(|| SparkError::missing(DETACHED_TIMEOUT))?;
-        let millis = parse_time_millis(value).ok_or_else(|| {
-            SparkError::invalid(format!("invalid duration for {DETACHED_TIMEOUT}: {value}"))
-        })?;
+            .get_option(key)
+            .ok_or_else(|| SparkError::missing(key))?;
+        let millis = parse_time_millis(value)
+            .ok_or_else(|| SparkError::invalid(format!("invalid duration for {key}: {value}")))?;
         // A non-positive timeout makes the execution eligible for immediate cleanup.
         Ok(Duration::from_millis(millis.max(0) as u64))
     }
@@ -162,7 +159,7 @@ impl SparkRuntimeConfig {
     }
 
     fn check_static_config(key: &str) -> SparkResult<()> {
-        if key == DETACHED_TIMEOUT {
+        if key == SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT {
             return Err(SparkError::AnalysisError(format!(
                 "[CANNOT_MODIFY_STATIC_CONFIG] Cannot modify the value of the static Spark config: \"{key}\". SQLSTATE: 46110"
             )));
