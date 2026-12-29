@@ -7,10 +7,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Date32Array, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, Volatility,
 };
-use sail_common::datetime::timezone::SparkTimeZone;
+use datafusion_expr_common::interval_arithmetic::Interval;
+use sail_common::datetime::timezone::{MAX_ZONE_OFFSET_SECS, SparkTimeZone};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::parser::parse_date;
 
@@ -230,6 +234,62 @@ impl ScalarUDFImpl for Date {
                 Ok(ColumnarValue::Scalar(ScalarValue::Date32(value)))
             }
         }
+    }
+
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        if self.is_try {
+            return Ok(PreimageResult::None);
+        }
+        let [ts_expr, tz_expr] = args else {
+            return Ok(PreimageResult::None);
+        };
+        let DataType::Timestamp(unit, Some(label)) = ts_expr.get_type(info.schema())? else {
+            return Ok(PreimageResult::None);
+        };
+        let tz = match tz_expr {
+            Expr::Literal(ScalarValue::Int32(Some(offset)), _)
+                if (-MAX_ZONE_OFFSET_SECS..=MAX_ZONE_OFFSET_SECS).contains(offset) =>
+            {
+                SparkTimeZone::FixedOffset(*offset)
+            }
+            Expr::Literal(scalar, _) => {
+                let Some(Some(tz_str)) = scalar.try_as_str() else {
+                    return Ok(PreimageResult::None);
+                };
+                let Ok(tz) = SparkTimeZone::parse(tz_str) else {
+                    return Ok(PreimageResult::None);
+                };
+                tz
+            }
+            _ => return Ok(PreimageResult::None),
+        };
+        let Expr::Literal(ScalarValue::Date32(Some(days)), _) = lit_expr else {
+            return Ok(PreimageResult::None);
+        };
+        let Some((start, end)) = tz.date_utc_bounds_ticks(*days, unit) else {
+            return Ok(PreimageResult::None);
+        };
+        let make_ts = |ticks: i64| match unit {
+            TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), Some(Arc::clone(&label))),
+            TimeUnit::Millisecond => {
+                ScalarValue::TimestampMillisecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+            TimeUnit::Microsecond => {
+                ScalarValue::TimestampMicrosecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+            TimeUnit::Nanosecond => {
+                ScalarValue::TimestampNanosecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+        };
+        Ok(PreimageResult::Range {
+            expr: ts_expr.clone(),
+            interval: Box::new(Interval::try_new(make_ts(start), make_ts(end))?),
+        })
     }
 }
 

@@ -272,7 +272,10 @@ impl PlanResolver<'_> {
                         values_coercion(&acc, next.data_type(), &session_timezone)
                     })
             }) else {
-                continue;
+                return Err(PlanError::AnalysisError(format!(
+                    "[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Found incompatible types in column `col{}` for inline table.",
+                    col_idx + 1
+                )));
             };
             let contributing_types: Vec<&DataType> = contributing_fields
                 .iter()

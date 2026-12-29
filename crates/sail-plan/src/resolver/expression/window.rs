@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, IntervalMonthDayNano};
+use arrow::datatypes::{DataType, FieldRef, IntervalMonthDayNano};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
@@ -123,7 +123,7 @@ impl PlanResolver<'_> {
                         })
                 });
                 if let Some(udaf) = registered_udaf {
-                    let (udaf, arguments, argument_display_names) = self
+                    let (udaf, output_field, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
                             &function_name,
@@ -144,6 +144,7 @@ impl PlanResolver<'_> {
                             distinct: is_distinct,
                         },
                     }));
+                    let window = Self::finalize_python_udf_output_expr(window, &output_field);
                     (window, function_name, argument_display_names, is_distinct)
                 } else {
                     let (argument_display_names, arguments) = self
@@ -203,6 +204,8 @@ impl PlanResolver<'_> {
                     &kwargs,
                     &self.config.pyspark_udf_config,
                 )?;
+                let output_field = function.output_field;
+                let output_type = output_field.data_type().clone();
                 let (function, arguments) = match function.eval_type {
                     spec::PySparkUdfType::GroupedAggPandas
                     | spec::PySparkUdfType::GroupedAggPandasIter
@@ -235,7 +238,7 @@ impl PlanResolver<'_> {
                             deterministic,
                             argument_display_names.clone(),
                             input_types,
-                            function.output_type,
+                            output_type,
                             self.config.pyspark_udf_config.clone(),
                             actual_arg_count,
                         );
@@ -263,6 +266,7 @@ impl PlanResolver<'_> {
                         distinct: is_distinct,
                     },
                 }));
+                let window = Self::finalize_python_udf_output_expr(window, &output_field);
                 (window, function_name, argument_display_names, false)
             }
             _ => {
@@ -287,7 +291,7 @@ impl PlanResolver<'_> {
         arguments: Vec<spec::Expr>,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<(Arc<AggregateUDF>, Vec<expr::Expr>, Vec<String>)> {
+    ) -> PlanResult<(Arc<AggregateUDF>, FieldRef, Vec<expr::Expr>, Vec<String>)> {
         let mut scope = state.enter_config_scope();
         let state = scope.state();
         state.config_mut().arrow_allow_large_var_types = true;
@@ -298,11 +302,12 @@ impl PlanResolver<'_> {
             .iter()
             .map(|arg| arg.get_type(schema))
             .collect::<Result<Vec<DataType>, DataFusionError>>()?;
-        let output_type = udaf.output_type().cloned().ok_or_else(|| {
+        let output_field = udaf.output_field().cloned().ok_or_else(|| {
             PlanError::internal(format!(
                 "unresolved UDAF {function_name} has no return type"
             ))
         })?;
+        let output_type = output_field.data_type().clone();
         let payload = PySparkUdfPayload::build(
             udaf.python_version(),
             udaf.command(),
@@ -338,6 +343,7 @@ impl PlanResolver<'_> {
         );
         Ok((
             Arc::new(AggregateUDF::from(new_udaf)),
+            output_field,
             arguments,
             argument_display_names,
         ))

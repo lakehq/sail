@@ -52,11 +52,9 @@ pub(crate) fn convert_session_timestamp_casts(
     let spark_tz = SparkTimeZone::parse(session_timezone)
         .map_err(|e| datafusion_common::DataFusionError::Configuration(e.to_string()))?;
     let timezone = &arrow_timezone_label(session_timezone);
-    let is_non_arrow_zone = timezone.as_ref() == "UTC" && !spark_tz.is_fixed_zero_offset();
     let rewriter = Rewriter {
         session_timezone,
         spark_tz,
-        is_non_arrow_zone,
         timezone,
         converts: !spark_tz.is_fixed_zero_offset(),
         config,
@@ -94,9 +92,6 @@ pub(crate) fn convert_session_timestamp_casts(
 struct Rewriter<'a> {
     session_timezone: &'a str,
     spark_tz: SparkTimeZone,
-    /// True when `arrow_timezone_label` falls back to `"UTC"` for a non-zero session time zone
-    /// (`SystemV/*DT` DST zones and sub-minute fixed offsets such as `+05:30:45`).
-    is_non_arrow_zone: bool,
     timezone: &'a str,
     /// Whether casts to the session time zone convert, which they need for DST gaps and overlaps,
     /// and for a fixed offset near the ends of Chrono's range, where Arrow's cast panics.
@@ -213,31 +208,17 @@ impl Rewriter<'_> {
         }
 
         if matches!(field.data_type(), DataType::Date32 | DataType::Date64)
-            && let DataType::Timestamp(unit, Some(label)) = value_leaf
+            && let DataType::Timestamp(_, Some(label)) = value_leaf
+            && (self.converts || label.as_ref() != self.timezone)
         {
-            if self.is_non_arrow_zone {
-                let date32 = ScalarUDF::from(Date::new(is_try))
-                    .call(vec![unpack_top(value), lit(self.session_timezone)]);
-                let out = if *field.data_type() == DataType::Date32 && field.metadata().is_empty() {
-                    date32
-                } else {
-                    cast_or_try_cast_field(date32, field, is_try)
-                };
-                return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
-            }
-            if label.as_ref() != self.timezone {
-                // Spark takes the date in the session time zone, whatever zone labels the
-                // values. Arrow takes it in the zone of the label, which keeps the instants.
-                let relabeled = cast(
-                    unpack_top(value),
-                    DataType::Timestamp(*unit, Some(Arc::from(self.timezone))),
-                );
-                return Ok(Transformed::new(
-                    cast_or_try_cast_field(relabeled, field, is_try),
-                    true,
-                    TreeNodeRecursion::Jump,
-                ));
-            }
+            let date32 = ScalarUDF::from(Date::new(is_try))
+                .call(vec![unpack_top(value), lit(self.session_timezone)]);
+            let out = if *field.data_type() == DataType::Date32 && field.metadata().is_empty() {
+                date32
+            } else {
+                cast_or_try_cast_field(date32, field, is_try)
+            };
+            return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
 
         if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
@@ -266,9 +247,10 @@ impl Rewriter<'_> {
             let matches_timezone = label.as_ref() == self.timezone;
             if self.converts
                 && matches_timezone
-                && (matches!(value_leaf, DataType::Timestamp(_, None))
-                    || (self.is_non_arrow_zone
-                        && matches!(value_leaf, DataType::Date32 | DataType::Date64)))
+                && matches!(
+                    value_leaf,
+                    DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
+                )
             {
                 let instant = self.session_timestamp(
                     cast_or_try_cast(
@@ -392,9 +374,8 @@ impl Rewriter<'_> {
 
     /// Spark's comparison of the date of a TIMESTAMP with a DATE constant, which compares the
     /// TIMESTAMP with the start of the day in the session time zone (`unwrapDateToTimestamp`), so
-    /// that Parquet can prune with it. A TIMESTAMP whose Arrow label already matches an
-    /// Arrow-representable session time zone casts like Spark already, and DataFusion's optimizer
-    /// unwraps that cast directly.
+    /// that Parquet can prune with it. A zero-offset session time zone whose Arrow label already
+    /// matches casts directly in UTC, and DataFusion's optimizer unwraps that cast directly.
     fn unwrap_date_cast(
         &self,
         cast_expr: &Expr,
@@ -411,7 +392,7 @@ impl Rewriter<'_> {
         let DataType::Timestamp(unit, Some(label)) = value.get_type(schema).ok()? else {
             return None;
         };
-        if !self.is_non_arrow_zone && label.as_ref() == self.timezone {
+        if !self.converts && label.as_ref() == self.timezone {
             return None;
         }
         let Some(ScalarValue::Date32(Some(days))) = self.constant_value(constant, schema) else {

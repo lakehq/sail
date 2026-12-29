@@ -248,13 +248,22 @@ class DecimalConverter(PrimitiveConverter):
 
 
 class DateTimeConverter(ScalarConverter):
-    # No conversion is performed since pyarrow already handles conversion for
-    # types in the `datetime` module.
+    # No conversion is performed for `datetime` objects since pyarrow handles them directly;
+    # PySpark's `TimeType.toInternal` produces integer nanoseconds for batched Python UDFs.
+
+    def __init__(self, data_type: pa.DataType):
+        super().__init__(data_type)
+        if pa.types.is_time(data_type):
+            self._time_ns_divisor = {"s": 1_000_000_000, "ms": 1_000_000, "us": 1_000, "ns": 1}.get(data_type.unit, 1)
+        else:
+            self._time_ns_divisor = None
 
     def _to_pyspark_value(self, data: Any) -> Any:
         return data
 
     def _from_pyspark_value(self, data: Any) -> Any:
+        if self._time_ns_divisor is not None and isinstance(data, int) and not isinstance(data, bool):
+            return data // self._time_ns_divisor
         return data
 
 

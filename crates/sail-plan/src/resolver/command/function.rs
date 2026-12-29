@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::Field;
 use datafusion_expr::LogicalPlan;
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::manager::CatalogManager;
@@ -36,7 +39,7 @@ impl PlanResolver<'_> {
             function.python_version,
             function.eval_type,
             function.command,
-            Some(function.output_type),
+            Some(function.output_field),
             deterministic,
         );
 
@@ -68,7 +71,9 @@ impl PlanResolver<'_> {
             function.python_version,
             function.eval_type,
             function.command,
-            function.return_type,
+            function
+                .return_type
+                .map(|dt| Arc::new(Field::new("", dt, true))),
             deterministic,
         );
         // PySpark UDTF is registered as a scalar UDF since it will be used as a stream UDF

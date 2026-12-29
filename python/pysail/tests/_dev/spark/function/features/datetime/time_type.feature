@@ -1115,3 +1115,164 @@ Feature: TIME data type support
         SELECT map(CAST(TIME '12:34:56.12' AS TIME(2)), 'ok')[CAST(TIME '12:34:56.12000001' AS TIME(8))]
         """
       Then query error DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE
+
+  Rule: VALUES and UNPIVOT reject cross-category temporal, numeric, and interval mixes
+
+    @spark-4.1
+    Scenario Outline: VALUES rejects cross-category <case>
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT * FROM VALUES <rows>
+        """
+      Then query error (?i)(INVALID_INLINE_TABLE\.INCOMPATIBLE_TYPES_IN_INLINE_TABLE|incompatible (interval )?types)
+
+      Examples:
+        | case                       | rows                                                    |
+        | DATE and INT               | (DATE '2024-07-15'), (1)                                |
+        | DATE and BIGINT            | (DATE '2024-07-15'), (100L)                             |
+        | ARRAY<DATE> and ARRAY<INT> | (array(DATE '2024-07-15')), (array(1))                  |
+        | DATE and TIME              | (DATE '2024-07-15'), (TIME '12:34:56')                  |
+        | INTERVAL YEAR and DAY      | (INTERVAL '1' YEAR), (INTERVAL '1' DAY)                 |
+
+    @spark-4.1
+    Scenario Outline: UNPIVOT rejects cross-category <case>
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT col, val
+        FROM (SELECT 1 AS id, <c1> AS a, <c2> AS b)
+        UNPIVOT (val FOR col IN (a, b))
+        """
+      Then query error UNPIVOT_VALUE_DATA_TYPE_MISMATCH
+
+      Examples:
+        | case                       | c1                       | c2                 |
+        | DATE and INT               | DATE '2024-07-15'        | 1                  |
+        | ARRAY<DATE> and ARRAY<INT> | array(DATE '2024-07-15') | array(1)           |
+        | INTERVAL YEAR and DAY      | INTERVAL '1' YEAR        | INTERVAL '1' DAY   |
+        | DATE and TIME              | DATE '2024-07-15'        | TIME '12:34:56'    |
+
+  Rule: Persistent CREATE VIEW preserves TIME(0..9) column precision metadata
+
+    @spark-4.1
+    Scenario: Persistent CREATE VIEW preserves TIME(0..9) across DESCRIBE TABLE and CREATE TABLE LIKE
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.storeAssignmentPolicy = LEGACY
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_table_like_view
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS time_persistent_view_cols
+        """
+      Given final statement
+        """
+        DROP VIEW IF EXISTS time_persistent_view
+        """
+      Given statement
+        """
+        CREATE VIEW time_persistent_view AS
+        SELECT
+          CAST(TIME '12:34:56' AS TIME(0)) AS t0,
+          CAST(TIME '12:34:56.789' AS TIME(3)) AS t3,
+          TIME '12:34:56.789123' AS t6,
+          CAST(TIME '12:34:56.78912345' AS TIME(8)) AS t8
+        """
+      When query
+        """
+        DESCRIBE TABLE time_persistent_view
+        """
+      Then query result
+        | col_name | data_type | comment |
+        | t0       | time(0)   | NULL    |
+        | t3       | time(3)   | NULL    |
+        | t6       | time(6)   | NULL    |
+        | t8       | time(8)   | NULL    |
+      Given statement
+        """
+        CREATE VIEW time_persistent_view_cols (c0 COMMENT 'sec', c3 COMMENT 'ms') AS
+        SELECT
+          CAST(TIME '12:34:56' AS TIME(0)),
+          CAST(TIME '12:34:56.789' AS TIME(3))
+        """
+      When query
+        """
+        DESCRIBE TABLE time_persistent_view_cols
+        """
+      Then query result
+        | col_name | data_type | comment |
+        | c0       | time(0)   | sec     |
+        | c3       | time(3)   | ms      |
+      Given statement
+        """
+        CREATE TABLE time_table_like_view LIKE time_persistent_view_cols USING parquet
+        """
+      Given statement
+        """
+        INSERT INTO time_table_like_view VALUES (TIME '01:02:03.456789', TIME '01:02:03.456789')
+        """
+      When query
+        """
+        SELECT typeof(c0) AS ty0, CAST(c0 AS STRING) AS s0, typeof(c3) AS ty3, CAST(c3 AS STRING) AS s3
+        FROM time_table_like_view
+        """
+      Then query result
+        | ty0     | s0       | ty3     | s3           |
+        | time(0) | 01:02:03 | time(3) | 01:02:03.456 |
+
+  Rule: CAST and TRY_CAST on containers combining UUID and TIME(p) truncate sub-precision digits
+
+    @sail-only
+    @spark-4.1
+    Scenario: CAST and TRY_CAST on STRUCT, ARRAY, and MAP with UUID and TIME(p) truncate toward zero
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(st) AS st_ty,
+          typeof(st.u) AS st_u_ty,
+          (st.u = CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID)) AS st_u_ok,
+          CAST(st.t0 AS STRING) AS st_t0,
+          CAST(st.t3 AS STRING) AS st_t3,
+          typeof(arr) AS arr_ty,
+          CAST(arr[0].t2 AS STRING) AS arr_t2,
+          typeof(mp) AS mp_ty,
+          CAST(mp[CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID)] AS STRING) AS mp_t7,
+          CAST(try_st.t0 AS STRING) AS try_t0
+        FROM (
+          SELECT
+            CAST(
+              named_struct(
+                'u', '550e8400-e29b-41d4-a716-446655440000',
+                't0', TIME '12:34:56.987654',
+                't3', TIME '12:34:56.987654'
+              )
+              AS STRUCT<u: UUID, t0: TIME(0), t3: TIME(3)>
+            ) AS st,
+            CAST(
+              array(
+                named_struct(
+                  'u', '550e8400-e29b-41d4-a716-446655440000',
+                  't2', TIME '12:34:56.987654'
+                )
+              )
+              AS ARRAY<STRUCT<u: UUID, t2: TIME(2)>>
+            ) AS arr,
+            CAST(
+              map('550e8400-e29b-41d4-a716-446655440000', TIME '12:34:56.987654321')
+              AS MAP<UUID, TIME(7)>
+            ) AS mp,
+            TRY_CAST(
+              named_struct(
+                'u', '550e8400-e29b-41d4-a716-446655440000',
+                't0', TIME '12:34:56.987654'
+              )
+              AS STRUCT<u: UUID, t0: TIME(0)>
+            ) AS try_st
+        )
+        """
+      Then query result
+        | st_ty                                | st_u_ty | st_u_ok | st_t0    | st_t3        | arr_ty                           | arr_t2      | mp_ty             | mp_t7            | try_t0   |
+        | struct<u:uuid,t0:time(0),t3:time(3)> | uuid    | true    | 12:34:56 | 12:34:56.987 | array<struct<u:uuid,t2:time(2)>> | 12:34:56.98 | map<uuid,time(7)> | 12:34:56.9876543 | 12:34:56 |

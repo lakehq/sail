@@ -498,6 +498,7 @@ fn view_columns(columns: Vec<PyColumnDefinition>) -> PyResult<Vec<CreateViewColu
         .into_iter()
         .map(|(name, data_type, nullable, comment)| {
             Ok(CreateViewColumnOptions {
+                metadata: Default::default(),
                 name,
                 data_type: parse_data_type(&data_type)?,
                 nullable,

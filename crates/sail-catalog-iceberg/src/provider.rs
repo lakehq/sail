@@ -3631,6 +3631,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let mut fields = Vec::new();
         for col in columns.iter() {
             let CreateViewColumnOptions {
+                metadata: _,
                 name,
                 data_type,
                 nullable,
@@ -7172,6 +7173,7 @@ mod tests {
         CreateViewOptions {
             resolution_context: None,
             columns: vec![CreateViewColumnOptions {
+                metadata: Default::default(),
                 name: "x".to_string(),
                 data_type: DataType::Int64,
                 nullable: false,

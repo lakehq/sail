@@ -112,7 +112,8 @@ impl PlanResolver<'_> {
             let data_type = target.data_type().clone();
             // UUID conversion matches fields by name, just like Arrow casts. Apply
             // the ordinary Spark positional rename before either conversion.
-            let source_type = expr.get_type(schema)?;
+            let source_field = expr.to_field(schema)?.1;
+            let source_type = source_field.data_type().clone();
             let renamed_type = build_rename_target_type(&source_type, &data_type);
             let expr = if renamed_type != source_type {
                 ScalarUDF::new_from_impl(StructRename::new(renamed_type)).call(vec![expr])
@@ -120,8 +121,10 @@ impl PlanResolver<'_> {
                 expr
             };
             let target = Arc::new(target);
-            let uuid_cast =
-                ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(target, is_try));
+            let uuid_cast = ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
+                Arc::clone(&target),
+                is_try,
+            ));
             let expr = uuid_cast.call(vec![expr]);
             let expr = if expr.get_type(schema)? != data_type {
                 let source_type = expr.get_type(schema)?;
@@ -132,6 +135,8 @@ impl PlanResolver<'_> {
             } else {
                 expr
             };
+            let expr =
+                truncate_time_expr_if_needed(expr, Some(source_field.as_ref()), target.as_ref());
             return Ok(NamedExpr::new(name, expr).with_metadata(metadata));
         }
 
@@ -261,16 +266,6 @@ impl PlanResolver<'_> {
                 to @ (DataType::Time32(_) | DataType::Time64(_)),
                 is_try,
             ) => cast_timestamp_ltz_to_time(expr, unit, to, &self.config.session_timezone, is_try),
-            // Spark takes the date in the session time zone, whatever zone labels the values. The
-            // analyzer converts a cast, and unwraps it in a comparison with a DATE constant, but
-            // not a `try_cast`.
-            (DataType::Timestamp(unit, Some(_)), DataType::Date32, true) => try_cast(
-                cast(
-                    expr,
-                    DataType::Timestamp(unit, Some(Arc::clone(&session_timezone))),
-                ),
-                DataType::Date32,
-            ),
             (_, to, is_try) if expr_is_variant => {
                 let service = self.ctx.extension::<PlanService>()?;
                 let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;

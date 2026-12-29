@@ -69,48 +69,18 @@ impl TimeZone for SparkNamedZone {
     }
 
     fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> MappedLocalTime<Self::Offset> {
-        match self.0 {
-            SparkTimeZone::FixedOffset(secs) => match FixedOffset::east_opt(secs) {
-                Some(fixed) => MappedLocalTime::Single(SparkZoneOffset { tz: self.0, fixed }),
-                None => MappedLocalTime::None,
+        let to_offset = |secs: i32| {
+            FixedOffset::east_opt(secs).map(|fixed| SparkZoneOffset { tz: self.0, fixed })
+        };
+        match self.0.local_offset_secs(local) {
+            MappedLocalTime::Single(s) => {
+                to_offset(s).map_or(MappedLocalTime::None, MappedLocalTime::Single)
+            }
+            MappedLocalTime::Ambiguous(e, l) => match (to_offset(e), to_offset(l)) {
+                (Some(e), Some(l)) => MappedLocalTime::Ambiguous(e, l),
+                _ => MappedLocalTime::None,
             },
-            SparkTimeZone::Iana(tz) => {
-                tz.offset_from_local_datetime(local)
-                    .map(|off| SparkZoneOffset {
-                        tz: self.0,
-                        fixed: off.fix(),
-                    })
-            }
-            SparkTimeZone::SystemV(std_secs) => {
-                let dst_secs = std_secs.saturating_add(3_600);
-                let (Some(std_fixed), Some(dst_fixed)) = (
-                    FixedOffset::east_opt(std_secs),
-                    FixedOffset::east_opt(dst_secs),
-                ) else {
-                    return MappedLocalTime::None;
-                };
-                let local_secs = local.and_utc().timestamp();
-                let u_dst = local_secs.saturating_sub(i64::from(dst_secs));
-                let u_std = local_secs.saturating_sub(i64::from(std_secs));
-                let valid_dst =
-                    self.0.offset_secs_at_utc_ticks(u_dst, TimeUnit::Second) == dst_secs;
-                let valid_std =
-                    self.0.offset_secs_at_utc_ticks(u_std, TimeUnit::Second) == std_secs;
-                let dst_off = SparkZoneOffset {
-                    tz: self.0,
-                    fixed: dst_fixed,
-                };
-                let std_off = SparkZoneOffset {
-                    tz: self.0,
-                    fixed: std_fixed,
-                };
-                match (valid_dst, valid_std) {
-                    (true, true) => MappedLocalTime::Ambiguous(dst_off, std_off),
-                    (true, false) => MappedLocalTime::Single(dst_off),
-                    (false, true) => MappedLocalTime::Single(std_off),
-                    (false, false) => MappedLocalTime::None,
-                }
-            }
+            MappedLocalTime::None => MappedLocalTime::None,
         }
     }
 

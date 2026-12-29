@@ -1211,3 +1211,116 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | America/New_York | 1705296600 | 1721017800 | 1705294800 |
         | SystemV/EST5EDT  | 1705296600 | 1721017800 | 1705294800 |
         | +05:30:45        | 1705258755 | 1720983555 | 1705256955 |
+
+    @spark-4.1
+    Scenario Outline: Post-2099 DST literals and top-level temporal casts round-trip consistently in <zone>
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          unix_seconds(TIMESTAMP '2100-07-15 12:00:00') AS noon_lit,
+          (TIMESTAMP '2100-07-15 12:00:00' = CAST('2100-07-15 12:00:00' AS TIMESTAMP)) AS eq_str,
+          (TIMESTAMP '2100-07-15 12:00:00' = CAST(TIMESTAMP_NTZ '2100-07-15 12:00:00' AS TIMESTAMP)) AS eq_ntz,
+          CAST(TIMESTAMP '2100-07-15 12:00:00' AS STRING) AS lit_str,
+          CAST(CAST(TIMESTAMP '2100-07-15 12:34:56' AS TIME) AS STRING) AS lit_time,
+          unix_seconds(CAST(DATE '2100-07-15' AS TIMESTAMP)) AS mid_d2ts,
+          CAST(CAST(DATE '2100-07-15' AS TIMESTAMP) AS STRING) AS mid_str,
+          CAST(CAST('2100-07-15 02:00:00Z' AS TIMESTAMP) AS DATE) AS utc02_date,
+          CAST(TRY_CAST(CAST('2100-07-15 02:00:00Z' AS TIMESTAMP) AS DATE) AS STRING) AS utc02_try_date,
+          CAST(CAST(CAST('2100-07-15 02:00:00Z' AS TIMESTAMP) AS TIME) AS STRING) AS utc02_time
+        """
+      Then query result
+        | noon_lit   | eq_str | eq_ntz | lit_str             | lit_time | mid_d2ts   | mid_str             | utc02_date   | utc02_try_date | utc02_time   |
+        | <noon_lit> | true   | true   | 2100-07-15 12:00:00 | 12:34:56 | <mid_d2ts> | 2100-07-15 00:00:00 | <utc02_date> | <utc02_date>   | <utc02_time> |
+
+      Examples:
+        | zone                | noon_lit   | mid_d2ts   | utc02_date | utc02_time |
+        | America/Los_Angeles | 4119361200 | 4119318000 | 2100-07-14 | 19:00:00   |
+        | America/New_York    | 4119350400 | 4119307200 | 2100-07-14 | 22:00:00   |
+        | Europe/London       | 4119332400 | 4119289200 | 2100-07-15 | 03:00:00   |
+        | Asia/Gaza           | 4119325200 | 4119282000 | 2100-07-15 | 05:00:00   |
+        | PST                 | 4119361200 | 4119318000 | 2100-07-14 | 19:00:00   |
+        | SystemV/EST5EDT     | 4119350400 | 4119307200 | 2100-07-14 | 22:00:00   |
+        | +05:30:45           | 4119316155 | 4119272955 | 2100-07-15 | 07:30:45   |
+
+    @spark-4
+    Scenario: Post-2099 DST transitions, date predicate unwrapping, and midnight fall-back overlap honor Spark rules
+      Given variable location for temporary directory set_tz_post_2099_parquet
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_post_2099_parquet
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_post_2099_parquet (id INT, ts TIMESTAMP)
+        USING parquet LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_post_2099_parquet VALUES
+          (1, TIMESTAMP '2100-07-15 06:30:00'),
+          (2, TIMESTAMP '2100-07-15 07:30:00'),
+          (3, TIMESTAMP '2100-07-16 06:30:00'),
+          (4, TIMESTAMP '2100-07-16 07:30:00')
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        SELECT
+          unix_seconds(TIMESTAMP '2100-03-14 02:30:00') AS la_gap_lit,
+          CAST(TIMESTAMP '2100-03-14 02:30:00' AS STRING) AS la_gap_str,
+          unix_seconds(CAST(TIMESTAMP_NTZ '2100-03-14 02:30:00' AS TIMESTAMP)) AS la_gap_ntz,
+          unix_seconds(TIMESTAMP '2100-11-07 01:30:00') AS la_ovl_lit,
+          CAST(TIMESTAMP '2100-11-07 01:30:00' AS STRING) AS la_ovl_str,
+          unix_seconds(CAST(TIMESTAMP_NTZ '2100-11-07 01:30:00' AS TIMESTAMP)) AS la_ovl_ntz,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_post_2099_parquet WHERE CAST(ts AS DATE) = DATE '2100-07-15' ORDER BY id)) AS direct_ids,
+          (SELECT collect_list(id) FROM (SELECT id, d FROM (SELECT id, CAST(ts AS DATE) AS d FROM set_tz_post_2099_parquet) WHERE d = DATE '2100-07-15' ORDER BY id)) AS subq_ids
+        """
+      Then query result
+        | la_gap_lit | la_gap_str          | la_gap_ntz | la_ovl_lit | la_ovl_str          | la_ovl_ntz | direct_ids | subq_ids |
+        | 4108703400 | 2100-03-14 03:30:00 | 4108703400 | 4129259400 | 2100-11-07 01:30:00 | 4129259400 | [2, 3]     | [2, 3]   |
+      Given statement
+        """
+        SET TIME ZONE 'Pacific/Auckland'
+        """
+      When query
+        """
+        SELECT
+          unix_seconds(TIMESTAMP '2101-01-15 12:00:00') AS auck_ep,
+          CAST(TIMESTAMP '2101-01-15 12:00:00' AS STRING) AS auck_str,
+          (TIMESTAMP '2101-01-15 12:00:00' = CAST('2101-01-15 12:00:00' AS TIMESTAMP)) AS auck_eq
+        """
+      Then query result
+        | auck_ep    | auck_str            | auck_eq |
+        | 4135186800 | 2101-01-15 12:00:00 | true    |
+      Given statement
+        """
+        SET TIME ZONE 'America/Havana'
+        """
+      When query
+        """
+        SELECT
+          unix_seconds(CAST(DATE '2024-11-03' AS TIMESTAMP)) AS hav_d2ts,
+          unix_seconds(TRY_CAST(DATE '2024-11-03' AS TIMESTAMP)) AS hav_try_d2ts,
+          unix_seconds(CAST(TIMESTAMP_NTZ '2024-11-03 00:00:00' AS TIMESTAMP)) AS hav_ntz2ts
+        """
+      Then query result
+        | hav_d2ts   | hav_try_d2ts | hav_ntz2ts |
+        | 1730606400 | 1730606400   | 1730606400 |

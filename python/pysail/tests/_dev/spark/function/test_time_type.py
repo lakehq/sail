@@ -2050,3 +2050,270 @@ def test_spark_connect_na_fill_and_replace_preserve_time_precision(spark):
         spark,
     )
     assert [tuple(r) for r in rep_null.selectExpr("typeof(t2)", "CAST(t2 AS STRING)").collect()] == [("time(2)", None)]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="SPARK-62223: JVM Spark 4.3.0 Connect LiteralExpression rejects non-6 TimeType(p) elements",
+)
+def test_spark_connect_array_struct_and_null_container_time_literals(spark):
+    import pyspark.sql.connect.proto as pb2
+    from pyspark.sql.connect.column import Column as ConnectColumn
+    from pyspark.sql.connect.expressions import Expression, LiteralExpression
+    from pyspark.sql.connect.types import pyspark_types_to_proto_types
+
+    class RawProtoExpr(Expression):
+        def __init__(self, proto_expr):
+            super().__init__()
+            self._p = proto_expr
+
+        def to_plan(self, _session):
+            return self._p
+
+    a0 = ConnectColumn(LiteralExpression([datetime.time(12, 34, 56)], T.ArrayType(T.TimeType(0))))
+    a3 = ConnectColumn(LiteralExpression([datetime.time(12, 34, 56, 789000)], T.ArrayType(T.TimeType(3))))
+    a0_empty = ConnectColumn(LiteralExpression([], T.ArrayType(T.TimeType(2))))
+    a0_null = ConnectColumn(LiteralExpression(None, T.ArrayType(T.TimeType(0))))
+    m_null = ConnectColumn(
+        RawProtoExpr(
+            pb2.Expression(
+                literal=pb2.Expression.Literal(
+                    null=pyspark_types_to_proto_types(T.MapType(T.StringType(), T.TimeType(3)))
+                )
+            )
+        )
+    )
+
+    df_arr = spark.range(1).select(
+        a0.alias("a0"),
+        a3.alias("a3"),
+        a0_empty.alias("a2_empty"),
+        a0_null.alias("a0_null"),
+        m_null.alias("m_null"),
+    )
+    assert df_arr.schema == T.StructType(
+        [
+            T.StructField("a0", T.ArrayType(T.TimeType(0), True), False),
+            T.StructField("a3", T.ArrayType(T.TimeType(3), True), False),
+            T.StructField("a2_empty", T.ArrayType(T.TimeType(2), True), False),
+            T.StructField("a0_null", T.ArrayType(T.TimeType(0), True), True),
+            T.StructField("m_null", T.MapType(T.StringType(), T.TimeType(3), True), True),
+        ]
+    )
+    row = df_arr.selectExpr(
+        "typeof(a0) AS tp0",
+        "typeof(a3) AS tp3",
+        "typeof(a2_empty) AS tp2",
+        "typeof(a0_null) AS tpn0",
+        "typeof(m_null) AS tpm",
+        "a0_null IS NULL AS n_arr",
+        "m_null IS NULL AS n_map",
+    ).collect()[0]
+    assert tuple(row) == (
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(2)>",
+        "array<time(0)>",
+        "map<string,time(3)>",
+        True,
+        True,
+    )
+
+    assert (
+        spark.sql("SELECT MAP(ARRAY(CAST(TIME '12:34:56' AS TIME(0))), 42) AS m").select(F.col("m")[a0]).collect()[0][0]
+        == 42
+    )
+    assert (
+        spark.sql("SELECT MAP(ARRAY(CAST(TIME '12:34:56.789' AS TIME(3))), 99) AS m")
+        .select(F.col("m")[a3])
+        .collect()[0][0]
+        == 99
+    )
+
+    # Raw Spark Connect Struct literal containing TimeType(0) and ArrayType(TimeType(8))
+    st = T.StructType(
+        [
+            T.StructField("a", T.TimeType(0)),
+            T.StructField("arr", T.ArrayType(T.TimeType(8))),
+        ]
+    )
+    pe = pb2.Expression()
+    pe.literal.struct.struct_type.CopyFrom(pyspark_types_to_proto_types(st))
+    e0 = pe.literal.struct.elements.add()
+    e0.time.nano = 45_296_987_654_000
+    e0.time.precision = 0
+    e1 = pe.literal.struct.elements.add()
+    e1.array.element_type.CopyFrom(pyspark_types_to_proto_types(T.TimeType(8)))
+    ae = e1.array.elements.add()
+    ae.time.nano = 45_296_123_456_789
+    ae.time.precision = 8
+
+    df_s = spark.range(1).select(ConnectColumn(RawProtoExpr(pe)).alias("s"))
+    s_row = df_s.selectExpr(
+        "typeof(s) AS tp", "CAST(s.a AS STRING) AS sa", "CAST(s.arr[0] AS STRING) AS sarr"
+    ).collect()[0]
+    assert tuple(s_row) == ("struct<a:time(0),arr:array<time(8)>>", "12:34:56", "12:34:56.12345678")
+
+
+def test_parameterized_sql_preserves_time_and_interval_metadata(spark):
+    from pyspark.sql.connect.column import Column as ConnectColumn
+    from pyspark.sql.connect.expressions import LiteralExpression
+
+    null_t0 = ConnectColumn(LiteralExpression(None, T.TimeType(0)))
+    null_t3 = ConnectColumn(LiteralExpression(None, T.TimeType(3)))
+
+    df_null = spark.sql(
+        "SELECT :n0 AS c0, :n3 AS c3, typeof(:n0) AS tp0, typeof(:n3) AS tp3",
+        args={"n0": null_t0, "n3": null_t3},
+    )
+    assert df_null.schema["c0"].dataType == T.TimeType(0)
+    assert df_null.schema["c3"].dataType == T.TimeType(3)
+    assert tuple(df_null.collect()[0]) == (None, None, "time(0)", "time(3)")
+
+    assert (
+        spark.sql(
+            "SELECT m[:k] AS val FROM (SELECT MAP(CAST(TIME '12:34:56' AS TIME(0)), 42) AS m)",
+            args={"k": null_t0},
+        ).collect()[0][0]
+        is None
+    )
+
+    df_expr = spark.sql(
+        "SELECT :t7 AS c7, :t8 AS c8, typeof(:t7) AS tp7, typeof(:t8) AS tp8",
+        args={
+            "t7": F.expr("TIME '12:34:56.1234567'"),
+            "t8": F.expr("TIME '12:34:56.12345678'"),
+        },
+    )
+    assert df_expr.schema["c7"].dataType == T.TimeType(7)
+    assert df_expr.schema["c8"].dataType == T.TimeType(8)
+    assert tuple(df_expr.selectExpr("CAST(c7 AS STRING)", "CAST(c8 AS STRING)", "tp7", "tp8").collect()[0]) == (
+        "12:34:56.1234567",
+        "12:34:56.12345678",
+        "time(7)",
+        "time(8)",
+    )
+    assert (
+        spark.sql(
+            "SELECT m[:k] AS val FROM (SELECT MAP(CAST(TIME '12:34:56.1234567' AS TIME(7)), 42) AS m)",
+            args={"k": F.expr("TIME '12:34:56.1234567'")},
+        ).collect()[0][0]
+        == 42
+    )
+
+    df_pos = spark.sql(
+        "WITH cte AS (SELECT ? AS t0, ? AS iv) SELECT t0, typeof(t0) AS tp0, iv, CAST(iv AS STRING) AS iv_s FROM cte UNION ALL SELECT t0, typeof(t0), iv, CAST(iv AS STRING) FROM cte",
+        args=[
+            F.expr("CAST(TIME '12:34:56' AS TIME(0))"),
+            F.expr("INTERVAL '01:02' HOUR TO MINUTE"),
+        ],
+    )
+    assert df_pos.schema["t0"].dataType == T.TimeType(0)
+    assert df_pos.schema["iv"].dataType == T.DayTimeIntervalType(
+        T.DayTimeIntervalType.HOUR, T.DayTimeIntervalType.MINUTE
+    )
+    pos_rows = df_pos.selectExpr("tp0", "CAST(t0 AS STRING)", "iv_s").collect()
+    assert [tuple(r) for r in pos_rows] == [
+        ("time(0)", "12:34:56", "INTERVAL '01:02' HOUR TO MINUTE"),
+        ("time(0)", "12:34:56", "INTERVAL '01:02' HOUR TO MINUTE"),
+    ]
+
+
+def test_persistent_view_catalog_list_columns_preserves_time_precision(spark):
+    view_name = "test_persistent_view_list_cols_time"
+    spark.sql(f"DROP VIEW IF EXISTS {view_name}")
+    try:
+        spark.sql(
+            f"""
+            CREATE VIEW {view_name} AS
+            SELECT
+              CAST(TIME '12:34:56' AS TIME(0)) AS t0,
+              CAST(TIME '12:34:56.789' AS TIME(3)) AS t3,
+              TIME '12:34:56.789123' AS t6,
+              CAST(TIME '12:34:56.78912345' AS TIME(8)) AS t8
+            """
+        )
+        cols = [(c.name, c.dataType) for c in spark.catalog.listColumns(view_name)]
+        assert cols == [("t0", "time(0)"), ("t3", "time(3)"), ("t6", "time(6)"), ("t8", "time(8)")]
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view_name}")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="SPARK-62223: JVM Spark 4.3.0 Arrow/Connect Python UDF serializer rejects non-6 TimeType(p)",
+)
+def test_python_udfs_preserve_time_precision_and_truncate_values(spark):
+    for p, expected_str in [(0, "12:34:56"), (2, "12:34:56.78"), (3, "12:34:56.789")]:
+        u_top = F.udf(lambda _x: datetime.time(12, 34, 56, 789123), T.TimeType(p))
+        df_top = spark.range(1).select(u_top(F.col("id")).alias("t"))
+        assert df_top.schema["t"].dataType == T.TimeType(p)
+        r_top = df_top.selectExpr("typeof(t)", "CAST(t AS STRING)").collect()[0]
+        assert tuple(r_top) == (f"time({p})", expected_str)
+
+        st = T.StructType([T.StructField("t", T.TimeType(p))])
+        u_st = F.udf(lambda _x: (datetime.time(12, 34, 56, 789123),), st)
+        df_st = spark.range(1).select(u_st(F.col("id")).alias("s"))
+        assert df_st.schema["s"].dataType == st
+        r_st = df_st.selectExpr(
+            "typeof(s)",
+            "CAST(s.t AS STRING)",
+            f"s = NAMED_STRUCT('t', CAST(TIME '{expected_str}' AS TIME({p})))",
+        ).collect()[0]
+        assert tuple(r_st) == (f"struct<t:time({p})>", expected_str, True)
+
+        at = T.ArrayType(T.TimeType(p))
+        u_arr = F.udf(lambda _x: [datetime.time(12, 34, 56, 789123)], at)
+        df_arr = spark.range(1).select(u_arr(F.col("id")).alias("a"))
+        assert df_arr.schema["a"].dataType == at
+        r_arr = df_arr.selectExpr(
+            "typeof(a)",
+            "CAST(a[0] AS STRING)",
+            f"a = ARRAY(CAST(TIME '{expected_str}' AS TIME({p})))",
+        ).collect()[0]
+        assert tuple(r_arr) == (f"array<time({p})>", expected_str, True)
+
+    # Registered SQL Python UDF returning TimeType(0)
+    spark.udf.register("reg_udf_time0", lambda _x: datetime.time(12, 34, 56, 789123), T.TimeType(0))
+    df_reg = spark.sql("SELECT reg_udf_time0(1) AS t")
+    assert df_reg.schema["t"].dataType == T.TimeType(0)
+    assert tuple(df_reg.selectExpr("typeof(t)", "CAST(t AS STRING)").collect()[0]) == ("time(0)", "12:34:56")
+
+    # Arrow-native UDF returning TimeType(7) from pa.time64("ns")
+    ns_val = (12 * 3600 + 34 * 60 + 56) * 1_000_000_000 + 987_654_321
+
+    @F.arrow_udf(T.TimeType(7))
+    def arrow_time7(arr: pa.Array) -> pa.Array:
+        return pa.array([ns_val] * len(arr), type=pa.time64("ns"))
+
+    df_arrow_udf = spark.range(2).select(arrow_time7(F.col("id")).alias("t7"))
+    assert df_arrow_udf.schema["t7"].dataType == T.TimeType(7)
+    assert [tuple(r) for r in df_arrow_udf.selectExpr("typeof(t7)", "CAST(t7 AS STRING)").collect()] == [
+        ("time(7)", "12:34:56.9876543"),
+        ("time(7)", "12:34:56.9876543"),
+    ]
+
+    # Grouped map applyInArrow returning TimeType(2) and TimeType(7)
+    out_schema = T.StructType(
+        [
+            T.StructField("k", T.LongType(), True),
+            T.StructField("t2", T.TimeType(2), True),
+            T.StructField("t7", T.TimeType(7), True),
+        ]
+    )
+
+    def group_arrow(table: pa.Table) -> pa.Table:
+        n = table.num_rows
+        return pa.table(
+            {
+                "k": table.column("id"),
+                "t2": pa.array([ns_val] * n, type=pa.time64("ns")),
+                "t7": pa.array([ns_val] * n, type=pa.time64("ns")),
+            }
+        )
+
+    df_gmap = spark.range(1).groupBy("id").applyInArrow(group_arrow, schema=out_schema)
+    assert df_gmap.schema == out_schema
+    assert tuple(
+        df_gmap.selectExpr("typeof(t2)", "CAST(t2 AS STRING)", "typeof(t7)", "CAST(t7 AS STRING)").collect()[0]
+    ) == ("time(2)", "12:34:56.98", "time(7)", "12:34:56.9876543")

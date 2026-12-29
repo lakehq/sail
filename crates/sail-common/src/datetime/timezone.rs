@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use arrow::datatypes::TimeUnit;
-use chrono::{DateTime, LocalResult, Offset, TimeZone};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::{GapInfo, OffsetComponents, OffsetName};
 
 use crate::datetime::calendar::{
@@ -1005,6 +1005,55 @@ impl SparkTimeZone {
         match ticks_to_micros_i64(utc_ticks, unit) {
             Some(us) => self.offset_secs_at_utc_micros(us),
             None => self.offset_secs_at_utc_secs_i128(ticks_to_secs_i128(utc_ticks, unit)),
+        }
+    }
+
+    /// Evaluates the local UTC offset(s) in seconds for a wall-clock `NaiveDateTime`, applying
+    /// OpenJDK 17 / Spark pre-1800 LMT clamping and post-2099 recurring DST folding.
+    pub fn local_offset_secs(&self, local: &NaiveDateTime) -> LocalResult<i32> {
+        match self.resolve() {
+            ResolvedTz::Fixed(secs) => LocalResult::Single(secs),
+            ResolvedTz::SystemV(std_secs) => {
+                let dst_secs = std_secs.saturating_add(3_600);
+                let local_secs = local.and_utc().timestamp();
+                let u_dst = local_secs.saturating_sub(i64::from(dst_secs));
+                let u_std = local_secs.saturating_sub(i64::from(std_secs));
+                let valid_dst = self.offset_secs_at_utc_ticks(u_dst, TimeUnit::Second) == dst_secs;
+                let valid_std = self.offset_secs_at_utc_ticks(u_std, TimeUnit::Second) == std_secs;
+                match (valid_dst, valid_std) {
+                    (true, true) => LocalResult::Ambiguous(dst_secs, std_secs),
+                    (true, false) => LocalResult::Single(dst_secs),
+                    (false, true) => LocalResult::Single(std_secs),
+                    (false, false) => LocalResult::None,
+                }
+            }
+            ResolvedTz::Iana(tz) => {
+                let year = i64::from(local.year());
+                if year < 1800 {
+                    LocalResult::Single(iana_spans(tz).lmt_offset_secs(tz))
+                } else if year >= 2100 {
+                    let spans = iana_spans(tz);
+                    if !spans.has_recurring_dst_after_2099(tz) {
+                        return LocalResult::Single(spans.final_state(tz).0);
+                    }
+                    let utc = local.and_utc();
+                    let Some((folded_secs, _, _)) =
+                        fold_post_2099_secs(tz, i128::from(utc.timestamp()))
+                    else {
+                        return LocalResult::None;
+                    };
+                    let Some(folded_dt) =
+                        DateTime::from_timestamp(folded_secs, utc.timestamp_subsec_nanos())
+                    else {
+                        return LocalResult::None;
+                    };
+                    tz.offset_from_local_datetime(&folded_dt.naive_utc())
+                        .map(|off| off.fix().local_minus_utc())
+                } else {
+                    tz.offset_from_local_datetime(local)
+                        .map(|off| off.fix().local_minus_utc())
+                }
+            }
         }
     }
 

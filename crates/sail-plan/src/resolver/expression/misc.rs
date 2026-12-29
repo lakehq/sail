@@ -74,9 +74,13 @@ impl PlanResolver<'_> {
         state: &PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let name = placeholder.clone();
-        let field = state
-            .placeholder_value(&placeholder)
-            .map(|value| Arc::new(Field::new("", value.data_type(), true)));
+        let field = state.placeholder_value(&placeholder).map(|param| {
+            let field = Field::new("", param.value.data_type(), true);
+            Arc::new(match &param.metadata {
+                Some(meta) => field.with_metadata(meta.to_hashmap()),
+                None => field,
+            })
+        });
         let expr = expr::Expr::Placeholder(expr::Placeholder::new_with_field(placeholder, field));
         Ok(NamedExpr::new(vec![name], expr))
     }

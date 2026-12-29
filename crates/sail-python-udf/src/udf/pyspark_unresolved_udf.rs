@@ -17,9 +17,9 @@ pub struct PySparkUnresolvedUDF {
     python_version: String,
     eval_type: spec::PySparkUdfType,
     command: Vec<u8>,
-    /// The output type of the UDF. `None` for UDTFs that use an `analyze` static method
-    /// to determine the return type dynamically at query analysis time.
-    output_type: Option<DataType>,
+    /// The output field of the UDF (including logical-type metadata). `None` for UDTFs that use
+    /// an `analyze` static method to determine the return type dynamically at query analysis time.
+    output_field: Option<FieldRef>,
     deterministic: bool,
 }
 
@@ -29,7 +29,7 @@ impl PySparkUnresolvedUDF {
         python_version: String,
         eval_type: spec::PySparkUdfType,
         command: Vec<u8>,
-        output_type: Option<DataType>,
+        output_field: Option<FieldRef>,
         deterministic: bool,
     ) -> Self {
         Self {
@@ -41,7 +41,7 @@ impl PySparkUnresolvedUDF {
             python_version,
             eval_type,
             command,
-            output_type,
+            output_field,
             deterministic,
         }
     }
@@ -58,8 +58,12 @@ impl PySparkUnresolvedUDF {
         &self.command
     }
 
+    pub fn output_field(&self) -> Option<&FieldRef> {
+        self.output_field.as_ref()
+    }
+
     pub fn output_type(&self) -> Option<&DataType> {
-        self.output_type.as_ref()
+        self.output_field.as_deref().map(Field::data_type)
     }
 
     pub fn deterministic(&self) -> bool {
@@ -83,8 +87,8 @@ impl ScalarUDFImpl for PySparkUnresolvedUDF {
     }
 
     fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        match &self.output_type {
-            Some(t) => Ok(Arc::new(Field::new(self.name(), t.clone(), true))),
+        match &self.output_field {
+            Some(f) => Ok(Arc::new(f.as_ref().clone().with_name(self.name()))),
             None => internal_err!(
                 "unresolved UDF {} has no scalar return type; \
                  dynamic-return UDTFs must be resolved during query analysis before scalar use",

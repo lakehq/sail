@@ -987,39 +987,80 @@ pub fn set_operation_coercion(
     }
 }
 
-/// Spark inline-table (`VALUES`) column type unification (`TypeCoercion.findWiderTypeWithoutStringPromotion`).
-/// Widens compatible temporal, interval, numeric, and container types (`DATE` + `TIMESTAMP_NTZ` / `TIMESTAMP`,
-/// `TIME(p1)` + `TIME(p2)`, `NULL` + temporal, empty `map()` + `MAP<...>`) without promoting strings
-/// against non-string types.
+/// Spark inline-table (`VALUES`) and `UNPIVOT` column type unification
+/// (`TypeCoercion.findWiderTypeWithoutStringPromotion`).
+/// Widens compatible temporal, interval, numeric, string, binary, and container types
+/// (`DATE` + `TIMESTAMP_NTZ` / `TIMESTAMP`, `TIME(p1)` + `TIME(p2)`, `NULL` + any type,
+/// empty `map()` + `MAP<...>`) without cross-category promotions (`DATE` + `INT`, `DATE` + `TIME`,
+/// `INTERVAL YEAR` + `INTERVAL DAY`, `STRING` + non-`STRING`, or `BINARY` + `STRING`).
 pub fn values_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    session_timezone: &str,
+) -> Option<DataType> {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+    }
+    let recurse =
+        |left: &DataType, right: &DataType| values_coercion(left, right, session_timezone);
+    dictionary_coercion(lhs_type, rhs_type, true, recurse)
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, recurse))
+        .or_else(|| null_coercion(lhs_type, rhs_type))
+        .or_else(|| binary_numeric_coercion(lhs_type, rhs_type))
+        .or_else(|| values_temporal_coercion(lhs_type, rhs_type, session_timezone))
+        .or_else(|| string_coercion(lhs_type, rhs_type))
+        .or_else(|| pure_binary_coercion(lhs_type, rhs_type))
+        .or_else(|| list_coercion(lhs_type, rhs_type, recurse))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, recurse))
+        .or_else(|| map_coercion(lhs_type, rhs_type, recurse))
+        .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
+}
+
+fn values_temporal_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
     session_timezone: &str,
 ) -> Option<DataType> {
     use DataType::*;
 
-    let lhs_leaf = crate::data_type::unwrap_dictionary_and_ree(lhs_type);
-    let rhs_leaf = crate::data_type::unwrap_dictionary_and_ree(rhs_type);
-    if (lhs_leaf.is_string() && !rhs_leaf.is_string() && !rhs_leaf.is_null())
-        || (rhs_leaf.is_string() && !lhs_leaf.is_string() && !lhs_leaf.is_null())
-    {
-        return None;
-    }
     match (lhs_type, rhs_type) {
-        (Date32 | Date64, Timestamp(_, timezone)) | (Timestamp(_, timezone), Date32 | Date64) => {
+        (Date32, Date64) | (Date64, Date32) => Some(Date64),
+        (Timestamp(u1, tz1), Timestamp(u2, tz2)) => {
+            let unit = timeunit_coercion(u1, u2);
+            let tz = match (tz1, tz2) {
+                (Some(l), Some(r)) if l == r => Some(Arc::clone(l)),
+                (Some(_), _) | (_, Some(_)) => Some(Arc::from(session_timezone)),
+                (None, None) => None,
+            };
+            Some(Timestamp(unit, tz))
+        }
+        (Date32 | Date64, Timestamp(u, tz)) | (Timestamp(u, tz), Date32 | Date64) => {
             Some(Timestamp(
-                Microsecond,
-                timezone.as_ref().map(|_| session_timezone.into()),
+                timeunit_coercion(&TimeUnit::Microsecond, u),
+                tz.as_ref().map(|_| Arc::from(session_timezone)),
             ))
         }
-        (Timestamp(u1, Some(_)), Timestamp(u2, None))
-        | (Timestamp(u1, None), Timestamp(u2, Some(_))) => Some(Timestamp(
-            timeunit_coercion(u1, u2),
-            Some(session_timezone.into()),
-        )),
-        _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
-            values_coercion(left, right, session_timezone)
-        }),
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
+        (Duration(u1), Duration(u2)) => Some(Duration(timeunit_coercion(u1, u2))),
+        (Interval(u1), Interval(u2)) if u1 == u2 => Some(Interval(*u1)),
+        _ => None,
+    }
+}
+
+fn pure_binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (BinaryView, Binary | LargeBinary | BinaryView | FixedSizeBinary(_))
+        | (Binary | LargeBinary | FixedSizeBinary(_), BinaryView) => Some(BinaryView),
+        (LargeBinary, Binary | LargeBinary | FixedSizeBinary(_))
+        | (Binary | FixedSizeBinary(_), LargeBinary) => Some(LargeBinary),
+        (FixedSizeBinary(l), FixedSizeBinary(r)) if l == r => Some(FixedSizeBinary(*l)),
+        (Binary | FixedSizeBinary(_), Binary | FixedSizeBinary(_)) => Some(Binary),
+        _ => None,
     }
 }
 

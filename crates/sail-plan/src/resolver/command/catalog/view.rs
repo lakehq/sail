@@ -75,6 +75,11 @@ impl PlanResolver<'_> {
                 .map(|(x, field)| {
                     let spec::ViewColumnDefinition { name, comment } = x;
                     CreateViewColumnOptions {
+                        metadata: field
+                            .metadata()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
                         name,
                         data_type: field.data_type().clone(),
                         nullable: field.is_nullable(),
@@ -87,6 +92,11 @@ impl PlanResolver<'_> {
                 .into_iter()
                 .zip(schema.fields().iter())
                 .map(|(name, field)| CreateViewColumnOptions {
+                    metadata: field
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
                     name,
                     data_type: field.data_type().clone(),
                     nullable: field.is_nullable(),

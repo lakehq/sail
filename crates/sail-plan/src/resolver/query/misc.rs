@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::catalog::MemTable;
+use datafusion_common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
+use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, Extension, LogicalPlan, UNNAMED_TABLE};
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
@@ -18,6 +19,7 @@ use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitio
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -70,10 +72,9 @@ impl PlanResolver<'_> {
         let named_params = {
             let mut params = HashMap::new();
             for (name, arg) in named {
-                let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = evaluator
-                    .evaluate(&expr)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let param = self
+                    .evaluate_query_parameter(arg, &schema, &evaluator, state)
+                    .await?;
                 params.insert(name, param);
             }
             params
@@ -82,10 +83,9 @@ impl PlanResolver<'_> {
         let positional_params = {
             let mut params = vec![];
             for arg in positional {
-                let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = evaluator
-                    .evaluate(&expr)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let param = self
+                    .evaluate_query_parameter(arg, &schema, &evaluator, state)
+                    .await?;
                 params.push(param);
             }
             params
@@ -101,15 +101,38 @@ impl PlanResolver<'_> {
         // Binding the parameters rewrites the plan, including the first references.
         let input = Self::scan_shared_cte_references(input, state)?;
         let input = if !positional_params.is_empty() {
-            input.with_param_values(ParamValues::from(positional_params))?
+            input.with_param_values(ParamValues::List(positional_params))?
         } else {
             input
         };
         if !named_params.is_empty() {
-            Ok(input.with_param_values(ParamValues::from(named_params))?)
+            Ok(input.with_param_values(ParamValues::Map(named_params))?)
         } else {
             Ok(input)
         }
+    }
+
+    async fn evaluate_query_parameter(
+        &self,
+        arg: spec::Expr,
+        schema: &DFSchemaRef,
+        evaluator: &LiteralEvaluator,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ScalarAndMetadata> {
+        let NamedExpr { expr, metadata, .. } =
+            self.resolve_named_expression(arg, schema, state).await?;
+        let (_, field) = expr.to_field(schema)?;
+        let mut merged = field.metadata().clone();
+        for (k, v) in metadata {
+            merged.insert(k, v);
+        }
+        let type_meta =
+            sail_common_datafusion::metadata::type_metadata(&FieldMetadata::from(merged));
+        let opt_meta = (!type_meta.is_empty()).then_some(type_meta);
+        let value = evaluator
+            .evaluate(&expr)
+            .map_err(|e| PlanError::invalid(e.to_string()))?;
+        Ok(ScalarAndMetadata::new(value, opt_meta))
     }
 
     pub(super) async fn resolve_query_local_relation(
