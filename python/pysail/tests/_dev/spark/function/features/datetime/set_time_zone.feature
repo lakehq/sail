@@ -1378,3 +1378,181 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | eq_06  | ne_06        | lt_06 | le_06     | gt_06     | ge_06           | eq_07  | ne_07        | lt_07     | le_07           | gt_07 | ge_07     |
         | [1, 3] | [0, 2, 4, 5] | [0]   | [0, 1, 3] | [2, 4, 5] | [1, 2, 3, 4, 5] | [2, 4] | [0, 1, 3, 5] | [0, 1, 3] | [0, 1, 2, 3, 4] | [5]   | [2, 4, 5] |
+
+    @spark-4.1
+    Scenario: Correlated subqueries decorrelate session-timezone temporal casts across non-UTC zones
+      Given variable loc_tz_sq_o for temporary directory tz_corr_sq_outer
+      Given variable loc_tz_sq_i for temporary directory tz_corr_sq_inner
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_corr_sq_outer
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_corr_sq_inner
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE tz_corr_sq_outer (
+          id INT,
+          v INT,
+          d DATE,
+          t3 TIME(3),
+          ntz TIMESTAMP_NTZ,
+          ts TIMESTAMP,
+          ts_str STRING
+        ) USING parquet LOCATION {{ loc_tz_sq_o.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE tz_corr_sq_inner (
+          v INT,
+          ts TIMESTAMP,
+          ntz TIMESTAMP_NTZ
+        ) USING parquet LOCATION {{ loc_tz_sq_i.sql }}
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      Given statement
+        """
+        INSERT INTO tz_corr_sq_outer VALUES
+          (1, 10, DATE '2024-07-15', CAST(TIME '01:30:00.123' AS TIME(3)), TIMESTAMP_NTZ '2024-07-15 01:30:00.123456', TIMESTAMP '2024-07-15 01:30:00.123456', '2024-07-15 01:30:00.123456'),
+          (2, 50, DATE '2024-07-16', CAST(TIME '05:00:00.456' AS TIME(3)), TIMESTAMP_NTZ '2024-07-16 05:00:00.456789', TIMESTAMP '2024-07-16 05:00:00.456789', '2024-07-16 05:00:00.456789')
+        """
+      Given statement
+        """
+        INSERT INTO tz_corr_sq_inner VALUES
+          (10, TIMESTAMP '2024-07-15 01:30:00.123456', TIMESTAMP_NTZ '2024-07-15 01:30:00.123456'),
+          (20, TIMESTAMP '2024-07-15 23:30:00.000000', TIMESTAMP_NTZ '2024-07-15 23:30:00.000000'),
+          (50, TIMESTAMP '2024-07-16 05:00:00.456789', TIMESTAMP_NTZ '2024-07-16 05:00:00.456789')
+        """
+      When query
+        """
+        SELECT o.id
+        FROM tz_corr_sq_outer o
+        WHERE EXISTS (
+          SELECT 1 FROM tz_corr_sq_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+          HAVING COUNT(*) = 2
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT o.id
+        FROM tz_corr_sq_outer o
+        WHERE o.v IN (
+          SELECT MIN(i.v) FROM tz_corr_sq_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+          GROUP BY CAST(i.ts AS DATE)
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+        | 2  |
+      When query
+        """
+        SELECT
+          o.id,
+          (
+            SELECT SUM(w.rn)
+            FROM (SELECT v, ts, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM tz_corr_sq_inner) w
+            WHERE CAST(w.ts AS DATE) = o.d
+          ) AS sq_win_date_la,
+          (
+            SELECT SUM(w.rn)
+            FROM (SELECT v, ts, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM tz_corr_sq_inner) w
+            WHERE CAST(w.ts AS TIME(3)) = o.t3
+          ) AS sq_win_time3_la,
+          (
+            SELECT SUM(u.v)
+            FROM (SELECT v, ts FROM tz_corr_sq_inner UNION ALL SELECT v, ts FROM tz_corr_sq_inner) u
+            WHERE CAST(u.ts AS DATE) = o.d
+          ) AS sq_union_date_la,
+          (
+            SELECT MIN(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY CAST(i.ts AS DATE)
+          ) AS sq_gb_date_la,
+          (
+            SELECT SUM(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz
+          ) AS sq_ts_to_ntz_la,
+          (
+            SELECT SUM(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ntz AS TIMESTAMP) = o.ts
+          ) AS sq_ntz_to_ts_la,
+          (
+            SELECT SUM(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS STRING) = o.ts_str
+          ) AS sq_ts_to_str_la,
+          lat.lat_date_sum
+        FROM tz_corr_sq_outer o,
+        LATERAL (
+          SELECT SUM(i.v) AS lat_date_sum
+          FROM tz_corr_sq_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+        ) lat
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sq_win_date_la | sq_win_time3_la | sq_union_date_la | sq_gb_date_la | sq_ts_to_ntz_la | sq_ntz_to_ts_la | sq_ts_to_str_la | lat_date_sum |
+        | 1  | 3              | 1               | 60               | 10            | 10              | 10              | 10              | 30           |
+        | 2  | 3              | 3               | 100              | 50            | 50              | 50              | 50              | 50           |
+      Given statement
+        """
+        SET TIME ZONE 'SystemV/EST5EDT'
+        """
+      When query
+        """
+        SELECT
+          o.id,
+          (
+            SELECT COUNT(*) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS DATE) = o.d
+          ) AS cnt_est,
+          (
+            SELECT SUM(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS TIME(3)) = CAST(TIME '04:30:00.123' AS TIME(3))
+              AND CAST(i.ts AS DATE) = o.d
+          ) AS sum_time3_est
+        FROM tz_corr_sq_outer o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | cnt_est | sum_time3_est |
+        | 1  | 1       | 10            |
+        | 2  | 2       | NULL          |
+      Given statement
+        """
+        SET TIME ZONE '+05:30:45'
+        """
+      When query
+        """
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v) FROM tz_corr_sq_inner i
+            WHERE CAST(i.ts AS TIME(3)) = CAST(TIME '14:00:45.123' AS TIME(3))
+              AND CAST(i.ts AS DATE) = o.d
+          ) AS sum_submin
+        FROM tz_corr_sq_outer o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sum_submin |
+        | 1  | 10         |
+        | 2  | NULL       |

@@ -2384,3 +2384,219 @@ def test_python_udfs_preserve_time_precision_and_truncate_values(spark):
     assert tuple(
         df_gmap.selectExpr("typeof(t2)", "CAST(t2 AS STRING)", "typeof(t7)", "CAST(t7 AS STRING)").collect()[0]
     ) == ("time(2)", "12:34:56.98", "time(7)", "12:34:56.9876543")
+
+
+def test_lateral_python_udtf_preserves_passthrough_time_and_interval_metadata(spark):
+    @F.udtf(returnType="u INT")
+    class RowEchoUdtf:
+        def eval(self, x: int):
+            yield (x * 10,)
+
+    @F.udtf(returnType="u BIGINT", useArrow=True)
+    class UseArrowEchoUdtf:
+        def eval(self, x: int):
+            yield (x + 100,)
+
+    @F.arrow_udtf(returnType="u BIGINT")
+    class ArrowBatchEchoUdtf:
+        def eval(self, xs: pa.Array):
+            yield pa.table({"u": pa.array([int(v.as_py()) + 200 for v in xs], type=pa.int64())})
+
+    spark.udtf.register("row_echo_time_udtf", RowEchoUdtf)
+    spark.udtf.register("use_arrow_echo_time_udtf", UseArrowEchoUdtf)
+    spark.udtf.register("arrow_batch_echo_time_udtf", ArrowBatchEchoUdtf)
+
+    for udtf_name, expected_u in [
+        ("row_echo_time_udtf", 10),
+        ("use_arrow_echo_time_udtf", 101),
+        ("arrow_batch_echo_time_udtf", 201),
+    ]:
+        df = spark.sql(
+            f"""
+            SELECT p0, p2, p3, p6, st, iv, u.u
+            FROM (
+                SELECT
+                    1 AS id,
+                    CAST(TIME '01:02:03' AS TIME(0)) AS p0,
+                    CAST(TIME '01:02:03.45' AS TIME(2)) AS p2,
+                    CAST(TIME '01:02:03.456' AS TIME(3)) AS p3,
+                    TIME '01:02:03.456789' AS p6,
+                    NAMED_STRUCT('t3', CAST(TIME '12:34:56.789' AS TIME(3))) AS st,
+                    INTERVAL '5' HOUR AS iv
+            ) t,
+            LATERAL {udtf_name}(t.id) u
+            """  # noqa: S608
+        )
+        assert df.dtypes == [
+            ("p0", "time(0)"),
+            ("p2", "time(2)"),
+            ("p3", "time(3)"),
+            ("p6", "time(6)"),
+            ("st", "struct<t3:time(3)>"),
+            ("iv", "interval hour"),
+            ("u", "int" if udtf_name == "row_echo_time_udtf" else "bigint"),
+        ]
+        row = df.selectExpr(
+            "typeof(p0)",
+            "CAST(p0 AS STRING)",
+            "typeof(p2)",
+            "CAST(p2 AS STRING)",
+            "typeof(p3)",
+            "CAST(p3 AS STRING)",
+            "typeof(st)",
+            "CAST(st.t3 AS STRING)",
+            "CAST(iv AS STRING)",
+            "u",
+        ).collect()[0]
+        assert tuple(row) == (
+            "time(0)",
+            "01:02:03",
+            "time(2)",
+            "01:02:03.45",
+            "time(3)",
+            "01:02:03.456",
+            "struct<t3:time(3)>",
+            "12:34:56.789",
+            "INTERVAL '05' HOUR",
+            expected_u,
+        )
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests Sail TIME(7) passthrough and PySparkUdtf protobuf serialization in SAIL_MODE=local-cluster",
+)
+def test_lateral_python_udtf_passthrough_time_metadata_local_cluster():
+    @F.udtf(returnType="u INT")
+    class ClusterEchoUdtf:
+        def eval(self, x: int):
+            yield (x + 1,)
+
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        cluster_spark = sessions.create()
+        cluster_spark.conf.set("spark.sql.timeType.enabled", "true")
+        cluster_spark.udtf.register("cluster_echo_time_udtf", ClusterEchoUdtf)
+        (
+            cluster_spark.range(0, 2, 1, 2)
+            .selectExpr(
+                "CAST(id AS INT) AS id",
+                "CAST(TIME '01:02:03' AS TIME(0)) AS p0",
+                "CAST(TIME '01:02:03.456' AS TIME(3)) AS p3",
+                "CAST(TIME '12:34:56.123456789' AS TIME(7)) AS p7",
+                "INTERVAL '02:03' HOUR TO MINUTE AS iv",
+            )
+            .repartition(2, "id")
+            .createOrReplaceTempView("cluster_udtf_src")
+        )
+        df = cluster_spark.sql(
+            """
+            SELECT p0, p3, p7, iv, u.u
+            FROM cluster_udtf_src t,
+            LATERAL cluster_echo_time_udtf(t.id) u
+            """
+        )
+        assert df.dtypes == [
+            ("p0", "time(0)"),
+            ("p3", "time(3)"),
+            ("p7", "time(7)"),
+            ("iv", "interval hour to minute"),
+            ("u", "int"),
+        ]
+        rows = (
+            df.selectExpr(
+                "u",
+                "typeof(p0) AS ty0",
+                "CAST(p0 AS STRING) AS s0",
+                "typeof(p3) AS ty3",
+                "CAST(p3 AS STRING) AS s3",
+                "typeof(p7) AS ty7",
+                "CAST(p7 AS STRING) AS s7",
+                "CAST(iv AS STRING) AS s_iv",
+            )
+            .orderBy("u")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [
+            (
+                1,
+                "time(0)",
+                "01:02:03",
+                "time(3)",
+                "01:02:03.456",
+                "time(7)",
+                "12:34:56.1234567",
+                "INTERVAL '02:03' HOUR TO MINUTE",
+            ),
+            (
+                2,
+                "time(0)",
+                "01:02:03",
+                "time(3)",
+                "01:02:03.456",
+                "time(7)",
+                "12:34:56.1234567",
+                "INTERVAL '02:03' HOUR TO MINUTE",
+            ),
+        ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail TIME(0..9) multi-row INSERT INTO VALUES mixing DEFAULT across all 10 precisions",
+)
+def test_insert_values_default_all_time_precisions(spark, tmp_path):
+    expected_def = [
+        "09:30:45",
+        "09:30:45.1",
+        "09:30:45.12",
+        "09:30:45.123",
+        "09:30:45.1234",
+        "09:30:45.12345",
+        "09:30:45.123456",
+        "09:30:45.1234567",
+        "09:30:45.12345678",
+        "09:30:45.123456789",
+    ]
+    expected_lit = [
+        "12:34:56",
+        "12:34:56.9",
+        "12:34:56.98",
+        "12:34:56.987",
+        "12:34:56.9876",
+        "12:34:56.98765",
+        "12:34:56.987654",
+        "12:34:56.9876543",
+        "12:34:56.98765432",
+        "12:34:56.987654321",
+    ]
+    for p in range(10):
+        loc = (tmp_path / f"insert_def_time_p{p}").as_posix()
+        try:
+            spark.sql("DROP TABLE IF EXISTS insert_def_time_tbl")
+            spark.sql(
+                f"CREATE TABLE insert_def_time_tbl ("
+                f"  id INT, "
+                f"  t_imp TIME({p}), "
+                f"  t_exp TIME({p}) DEFAULT TIME '09:30:45.123456789'"
+                f") USING parquet LOCATION '{loc}'"
+            )
+            spark.sql(
+                f"""
+                INSERT INTO insert_def_time_tbl VALUES
+                  (1, DEFAULT, DEFAULT),
+                  (2, CAST(TIME '12:34:56.987654321' AS TIME({p})), TIME '12:34:56.987654321')
+                """  # noqa: S608
+            )
+            rows = spark.sql(
+                "SELECT id, typeof(t_imp), CAST(t_imp AS STRING), typeof(t_exp), CAST(t_exp AS STRING) "
+                "FROM insert_def_time_tbl ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in rows] == [
+                (1, f"time({p})", None, f"time({p})", expected_def[p]),
+                (2, f"time({p})", expected_lit[p], f"time({p})", expected_lit[p]),
+            ]
+        finally:
+            spark.sql("DROP TABLE IF EXISTS insert_def_time_tbl")

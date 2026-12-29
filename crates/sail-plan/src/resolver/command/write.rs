@@ -13,7 +13,7 @@ use datafusion_expr::expr::{FieldMetadata, Sort};
 use datafusion_expr::expr_rewriter::unnormalize_col;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, ScalarUDF, col, lit, when,
+    Projection, ScalarUDF, SubqueryAlias, col, lit, when,
 };
 use sail_catalog::command::{CatalogCommand, staged_lake_source_create_table_info};
 use sail_catalog::error::{CatalogError, CatalogObject};
@@ -61,7 +61,7 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
-use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
+use sail_function::scalar::r#struct::struct_rename::{StructRename, cast_struct_positionally};
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -3854,6 +3854,14 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
+    pub(super) fn typed_null_literal(field: &Field) -> PlanResult<Expr> {
+        let meta = type_metadata(&FieldMetadata::new_from_field(field));
+        Ok(Expr::Literal(
+            ScalarValue::try_from(field.data_type())?,
+            (!meta.is_empty()).then_some(meta),
+        ))
+    }
+
     pub(super) async fn resolve_default_input_expressions(
         &self,
         info: &TableInfo,
@@ -3862,14 +3870,17 @@ impl PlanResolver<'_> {
         let empty_schema = Arc::new(DFSchema::empty());
         let mut out = Vec::with_capacity(info.columns.len());
         for column in &info.columns {
+            let target_field = column.field();
             let expr = if let Some(value) = info.default_values.get(&column.name) {
-                lit(value.clone())
+                let meta = type_metadata(&FieldMetadata::new_from_field(&target_field));
+                Expr::Literal(value.clone(), (!meta.is_empty()).then_some(meta))
             } else if let Some(default) = column.default.as_deref() {
                 self.resolve_column_default_expression(default, &empty_schema, state)
                     .await?
             } else {
-                lit(ScalarValue::try_from(column.field().data_type())?)
+                Self::typed_null_literal(&target_field)?
             };
+            let expr = self.cast_to_column(expr, &target_field, &empty_schema)?;
             out.push(expr);
         }
         Ok(out)
@@ -3915,20 +3926,19 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
 
-        let input_cols = input.schema().columns();
-        let mut target_by_input = vec![None; input_cols.len()];
+        let input_schema = input.schema();
+        let mut target_by_input = vec![None; input_schema.fields().len()];
         for (target_idx, provided) in provided_by_input.iter().enumerate() {
             let Some(Expr::Column(column)) = provided else {
                 continue;
             };
-            let Some(input_idx) = input_cols.iter().position(|input_col| input_col == column)
-            else {
+            let Ok(input_idx) = input_schema.index_of_column(column) else {
                 continue;
             };
             target_by_input[input_idx] = Some(target_idx);
         }
 
-        let input = Self::rewrite_values_default_column_values(
+        let input = self.rewrite_values_default_column_values(
             input,
             &target_by_input,
             default_input_exprs,
@@ -3942,6 +3952,7 @@ impl PlanResolver<'_> {
     }
 
     fn rewrite_values_default_column_values(
+        &self,
         input: LogicalPlan,
         target_by_input: &[Option<usize>],
         default_input_exprs: &[Expr],
@@ -3975,11 +3986,11 @@ impl PlanResolver<'_> {
                             .collect::<PlanResult<Vec<_>>>()
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::values(rows)?.build()?)
+                self.build_coerced_values_plan(rows)
             }
             LogicalPlan::Projection(projection) => {
-                let mut child_targets = vec![None; projection.input.schema().fields().len()];
-                let child_cols = projection.input.schema().columns();
+                let child_schema = projection.input.schema();
+                let mut child_targets = vec![None; child_schema.fields().len()];
                 for (output_idx, target_idx) in target_by_input.iter().enumerate() {
                     let Some(target_idx) = target_idx else {
                         continue;
@@ -3998,21 +4009,30 @@ impl PlanResolver<'_> {
                     let Some(child_column) = child_column else {
                         continue;
                     };
-                    let Some(child_idx) =
-                        child_cols.iter().position(|column| column == child_column)
-                    else {
+                    let Ok(child_idx) = child_schema.index_of_column(child_column) else {
                         continue;
                     };
                     child_targets[child_idx] = Some(*target_idx);
                 }
-                let input = Self::rewrite_values_default_column_values(
-                    projection.input.as_ref().clone(),
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(projection.input),
                     &child_targets,
                     default_input_exprs,
                 )?;
                 Ok(LogicalPlan::Projection(Projection::try_new(
                     projection.expr,
                     Arc::new(input),
+                )?))
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(alias.input),
+                    target_by_input,
+                    default_input_exprs,
+                )?;
+                Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                    Arc::new(input),
+                    alias.alias,
                 )?))
             }
             other => Ok(other),
@@ -4036,14 +4056,10 @@ impl PlanResolver<'_> {
 
     fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
         if field.is_nullable() && !expr.nullable(schema)? {
-            let meta = type_metadata(&FieldMetadata::new_from_field(field));
             let has_top_type_meta = TYPE_METADATA_KEYS
                 .iter()
                 .any(|&key| field.metadata().contains_key(key));
-            let null = Expr::Literal(
-                ScalarValue::try_from(field.data_type())?,
-                (!meta.is_empty()).then_some(meta),
-            );
+            let null = Self::typed_null_literal(field)?;
             let widened = when(lit(true), expr).otherwise(null)?;
             Ok(if has_top_type_meta {
                 cast_with_type_metadata(widened, field)
@@ -4075,12 +4091,21 @@ impl PlanResolver<'_> {
             return true;
         }
         match expr {
-            Expr::Cast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            Expr::TryCast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            Expr::ScalarFunction(f) if f.func.inner().is::<TimeTruncate>() => f
-                .args
-                .first()
-                .is_some_and(Self::is_standalone_default_column_value_expr),
+            Expr::Cast(cast) => Self::is_standalone_default_column_value_expr(cast.expr.as_ref()),
+            Expr::TryCast(cast) => {
+                Self::is_standalone_default_column_value_expr(cast.expr.as_ref())
+            }
+            Expr::Alias(alias) if alias.name.starts_with("__sail_values_interval_") => {
+                Self::is_standalone_default_column_value_expr(alias.expr.as_ref())
+            }
+            Expr::ScalarFunction(f)
+                if (f.func.inner().is::<TimeTruncate>() || f.func.inner().is::<StructRename>())
+                    && f.args.len() == 1 =>
+            {
+                f.args
+                    .first()
+                    .is_some_and(Self::is_standalone_default_column_value_expr)
+            }
             _ => false,
         }
     }

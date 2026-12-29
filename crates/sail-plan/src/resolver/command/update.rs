@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, lit};
+use datafusion_common::{DFSchema, DFSchemaRef};
+use datafusion_expr::expr::FieldMetadata;
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::column_features::ColumnFeatures;
@@ -13,6 +14,7 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, UpdateAssignment, U
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::type_metadata;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
 
@@ -185,7 +187,8 @@ impl PlanResolver<'_> {
                 value = if let Some(default) =
                     ColumnFeatures::from_field(target_field).current_default_value()?
                 {
-                    lit(default)
+                    let meta = type_metadata(&FieldMetadata::new_from_field(target_field));
+                    Expr::Literal(default, (!meta.is_empty()).then_some(meta))
                 } else if let Some(default) =
                     ColumnFeatures::from_field(target_field).current_default()
                 {
@@ -202,7 +205,7 @@ impl PlanResolver<'_> {
                         "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Can't determine the default value for `{column}` since it is not nullable and it has no default value."
                     )));
                 } else {
-                    lit(ScalarValue::try_from(target_field.data_type())?)
+                    Self::typed_null_literal(target_field)?
                 };
             }
             let write_type = value.get_type(&input_schema)?;

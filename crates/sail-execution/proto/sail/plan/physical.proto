@@ -731,16 +731,16 @@ message PySparkMapIterUdf {
 }
 
 message PySparkUdtf {
+  reserved 4, 5;
   PySparkUdtfKind kind = 1;
   string name = 2;
   bytes payload = 3;
-  repeated string input_names = 4;
-  repeated bytes input_types = 5;
   uint64 passthrough_columns = 6;
   bytes function_return_type = 7;
   repeated string function_output_names = 8;
   bool deterministic = 9;
   PySparkUdfConfig config = 10;
+  repeated bytes input_fields = 11;
 }
 
 enum PySparkUdfKind {

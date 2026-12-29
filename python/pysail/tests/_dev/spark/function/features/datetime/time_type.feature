@@ -1276,3 +1276,298 @@ Feature: TIME data type support
       Then query result
         | st_ty                                | st_u_ty | st_u_ok | st_t0    | st_t3        | arr_ty                           | arr_t2      | mp_ty             | mp_t7            | try_t0   |
         | struct<u:uuid,t0:time(0),t3:time(3)> | uuid    | true    | 12:34:56 | 12:34:56.987 | array<struct<u:uuid,t2:time(2)>> | 12:34:56.98 | map<uuid,time(7)> | 12:34:56.9876543 | 12:34:56 |
+
+  Rule: Multi-row INSERT INTO VALUES mixes DEFAULT with TIME(p) and qualified intervals
+
+    @spark-4.1
+    Scenario: Multi-row INSERT INTO VALUES resolves implicit and explicit DEFAULT across TIME(0..6) and intervals
+      Given variable loc_def for temporary directory time_insert_default_pq
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_insert_default_pq
+        """
+      Given statement template
+        """
+        CREATE TABLE time_insert_default_pq (
+          id INT,
+          t_null TIME(3) COMMENT 'implicit null default',
+          t_def TIME(2) DEFAULT TIME '09:30:45.6789' COMMENT 'explicit time default',
+          iv INTERVAL DAY TO HOUR DEFAULT INTERVAL '01 02' DAY TO HOUR
+        ) USING parquet LOCATION {{ loc_def.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO time_insert_default_pq VALUES
+          (1, DEFAULT, DEFAULT, DEFAULT),
+          (2, CAST(TIME '12:34:56.789' AS TIME(3)), TIME '01:02:03.456789', INTERVAL '3' DAY),
+          (3, NULL, DEFAULT, NULL)
+        """
+      Given statement
+        """
+        INSERT INTO time_insert_default_pq (id, t_null, t_def, iv) VALUES
+          (4, TIME '23:59:59.999999', DEFAULT, DEFAULT),
+          (5, DEFAULT, CAST(TIME '04:05:06' AS TIME(0)), INTERVAL '5' HOUR)
+        """
+      Given statement
+        """
+        INSERT INTO time_insert_default_pq BY NAME
+        SELECT * FROM VALUES
+          (CAST(TIME '07:08:09.1' AS TIME(1)), DEFAULT, 6, DEFAULT),
+          (DEFAULT, TIME '10:11:12.345', 7, INTERVAL '2' DAY)
+        AS v(t_def, t_null, id, iv)
+        """
+      Given statement with error INVALID_INLINE_TABLE\.INCOMPATIBLE_TYPES_IN_INLINE_TABLE
+        """
+        INSERT INTO time_insert_default_pq VALUES
+          (8, DEFAULT, DEFAULT, DEFAULT),
+          (9, 'not_a_time', DEFAULT, DEFAULT)
+        """
+      When query
+        """
+        SELECT
+          id,
+          typeof(t_null) AS ty_null,
+          CAST(t_null AS STRING) AS s_null,
+          typeof(t_def) AS ty_def,
+          CAST(t_def AS STRING) AS s_def,
+          CAST(iv AS STRING) AS s_iv
+        FROM time_insert_default_pq
+        ORDER BY id
+        """
+      Then query result
+        | id | ty_null | s_null       | ty_def  | s_def       | s_iv                        |
+        | 1  | time(3) | NULL         | time(2) | 09:30:45.67 | INTERVAL '1 02' DAY TO HOUR |
+        | 2  | time(3) | 12:34:56.789 | time(2) | 01:02:03.45 | INTERVAL '3 00' DAY TO HOUR |
+        | 3  | time(3) | NULL         | time(2) | 09:30:45.67 | NULL                        |
+        | 4  | time(3) | 23:59:59.999 | time(2) | 09:30:45.67 | INTERVAL '1 02' DAY TO HOUR |
+        | 5  | time(3) | NULL         | time(2) | 04:05:06    | INTERVAL '0 05' DAY TO HOUR |
+        | 6  | time(3) | NULL         | time(2) | 07:08:09.1  | INTERVAL '1 02' DAY TO HOUR |
+        | 7  | time(3) | 10:11:12.345 | time(2) | 09:30:45.67 | INTERVAL '2 00' DAY TO HOUR |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Multi-row INSERT INTO VALUES resolves cross-tier TIME(6) and TIME(9) DEFAULT columns
+      Given variable loc_def9 for temporary directory time_insert_default_ns_pq
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_insert_default_ns_pq
+        """
+      Given statement template
+        """
+        CREATE TABLE time_insert_default_ns_pq (
+          id INT,
+          c9 TIME(9) DEFAULT TIME '09:30:45.123456',
+          c3 TIME(3) DEFAULT TIME '08:15:30.987654321',
+          c7_null TIME(7)
+        ) USING parquet LOCATION {{ loc_def9.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO time_insert_default_ns_pq VALUES
+          (1, DEFAULT, DEFAULT, DEFAULT),
+          (2, TIME '12:34:56.123456789', TIME '12:34:56.987654321', TIME '01:02:03.123456789')
+        """
+      Given statement with error standalone INSERT value
+        """
+        INSERT INTO time_insert_default_ns_pq VALUES
+          (3, DEFAULT + INTERVAL '1' SECOND, DEFAULT, DEFAULT)
+        """
+      When query
+        """
+        SELECT
+          id,
+          typeof(c9) AS ty9,
+          CAST(c9 AS STRING) AS s9,
+          typeof(c3) AS ty3,
+          CAST(c3 AS STRING) AS s3,
+          typeof(c7_null) AS ty7,
+          CAST(c7_null AS STRING) AS s7
+        FROM time_insert_default_ns_pq
+        ORDER BY id
+        """
+      Then query result
+        | id | ty9     | s9                 | ty3     | s3           | ty7     | s7               |
+        | 1  | time(9) | 09:30:45.123456    | time(3) | 08:15:30.987 | time(7) | NULL             |
+        | 2  | time(9) | 12:34:56.123456789 | time(3) | 12:34:56.987 | time(7) | 01:02:03.1234567 |
+
+  Rule: Correlated subqueries decorrelate precision-truncating TIME(p) casts
+
+    @spark-4.1
+    Scenario: Correlated EXISTS, IN, ScalarSubquery, and LATERAL subqueries filter on CAST to TIME(0) and TIME(3)
+      Given variable loc_sq_o for temporary directory time_corr_sq_outer
+      Given variable loc_sq_i for temporary directory time_corr_sq_inner
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_corr_sq_outer
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_corr_sq_inner
+        """
+      Given statement template
+        """
+        CREATE TABLE time_corr_sq_outer (id INT, v INT, t0 TIME(0), t3 TIME(3))
+        USING parquet LOCATION {{ loc_sq_o.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE time_corr_sq_inner (v INT, t6 TIME(6), s STRING)
+        USING parquet LOCATION {{ loc_sq_i.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO time_corr_sq_outer VALUES
+          (1, 30, CAST(TIME '12:34:56' AS TIME(0)), CAST(TIME '12:34:56.789' AS TIME(3))),
+          (2, 50, CAST(TIME '01:02:03' AS TIME(0)), CAST(TIME '01:02:03.456' AS TIME(3))),
+          (3, 99, CAST(TIME '09:09:09' AS TIME(0)), CAST(TIME '09:09:09.999' AS TIME(3)))
+        """
+      Given statement
+        """
+        INSERT INTO time_corr_sq_inner VALUES
+          (10, TIME '12:34:56.789123', '12:34:56.789999'),
+          (20, TIME '12:34:56.789987', 'bad_time'),
+          (40, TIME '12:34:56.100000', '12:34:56.100'),
+          (50, TIME '01:02:03.456999', '01:02:03.456111')
+        """
+      When query
+        """
+        SELECT o.id
+        FROM time_corr_sq_outer o
+        WHERE EXISTS (
+          SELECT 1 FROM time_corr_sq_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+          HAVING COUNT(*) = 2
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT o.id
+        FROM time_corr_sq_outer o
+        WHERE o.v IN (
+          SELECT SUM(i.v) FROM time_corr_sq_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+        | 2  |
+      When query
+        """
+        SELECT o.id
+        FROM time_corr_sq_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM (
+            SELECT ROW_NUMBER() OVER (ORDER BY v) AS rn
+            FROM time_corr_sq_inner i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+          ) w
+          WHERE w.rn = 2
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT
+          o.id,
+          (
+            SELECT SUM(w.rn)
+            FROM (SELECT v, t6, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM time_corr_sq_inner) w
+            WHERE CAST(w.t6 AS TIME(3)) = o.t3
+          ) AS sq_win_above,
+          (
+            SELECT SUM(w.rn)
+            FROM (
+              SELECT v, ROW_NUMBER() OVER (ORDER BY v) AS rn
+              FROM time_corr_sq_inner i
+              WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            ) w
+          ) AS sq_win_below,
+          (
+            SELECT SUM(u.v)
+            FROM (
+              SELECT v, t6 FROM time_corr_sq_inner
+              UNION ALL
+              SELECT v, t6 FROM time_corr_sq_inner
+            ) u
+            WHERE CAST(u.t6 AS TIME(0)) = o.t0
+          ) AS sq_union_t0,
+          (
+            SELECT MIN(i.v)
+            FROM time_corr_sq_inner i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            GROUP BY CAST(i.t6 AS TIME(3))
+          ) AS sq_groupby,
+          (
+            SELECT SUM(i.v)
+            FROM time_corr_sq_inner i
+            WHERE TRY_CAST(i.s AS TIME(3)) = o.t3
+          ) AS sq_try_cast,
+          lat.lat_sum
+        FROM time_corr_sq_outer o,
+        LATERAL (
+          SELECT SUM(i.v) AS lat_sum
+          FROM time_corr_sq_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+        ) lat
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sq_win_above | sq_win_below | sq_union_t0 | sq_groupby | sq_try_cast | lat_sum |
+        | 1  | 3            | 3            | 140         | 10         | 10          | 30      |
+        | 2  | 4            | 1            | 100         | 50         | 50          | 50      |
+        | 3  | NULL         | NULL         | NULL        | NULL       | NULL        | NULL    |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Correlated subqueries filter on sub-nanosecond CAST to TIME(7)
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT 1 AS id, CAST(TIME '12:34:56.1234567' AS TIME(7)) AS t7
+          UNION ALL
+          SELECT 2 AS id, CAST(TIME '01:02:03.9876543' AS TIME(7)) AS t7
+        ),
+        inner_t AS (
+          SELECT 10 AS v, TIME '12:34:56.123456789' AS t9
+          UNION ALL
+          SELECT 25 AS v, TIME '12:34:56.123456701' AS t9
+          UNION ALL
+          SELECT 40 AS v, TIME '12:34:56.123456800' AS t9
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v) FROM inner_t i
+            WHERE CAST(i.t9 AS TIME(7)) = o.t7
+          ) AS sum7,
+          lat.lat7
+        FROM outer_t o,
+        LATERAL (
+          SELECT COUNT(*) AS lat7 FROM inner_t i
+          WHERE CAST(i.t9 AS TIME(7)) = o.t7
+        ) lat
+        WHERE EXISTS (
+          SELECT 1 FROM inner_t i
+          WHERE CAST(i.t9 AS TIME(7)) = o.t7
+          HAVING COUNT(*) = 2
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sum7 | lat7 |
+        | 1  | 35   | 2    |

@@ -183,7 +183,7 @@ impl PlanResolver<'_> {
                 if let Some(values) = values {
                     let arr = self.resolve_literal_elements_array(values, &item_field, state)?;
                     Ok(ScalarValue::FixedSizeList(Arc::new(
-                        FixedSizeListArray::try_new(item_field, length, arr, None)?,
+                        FixedSizeListArray::try_new_with_length(item_field, length, arr, None, 1)?,
                     )))
                 } else {
                     let list_type = adt::DataType::FixedSizeList(item_field, length);

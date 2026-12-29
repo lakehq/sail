@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, ScalarValue};
+use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, build_join_schema, lit};
 use datafusion_functions::core::get_field;
@@ -17,6 +18,7 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, MergeInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::type_metadata;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::merge::{
     MergeAssignment, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
@@ -1699,7 +1701,11 @@ impl PlanResolver<'_> {
         let mut defaults = Vec::new();
         for (field, target_name) in target_schema.fields().iter().zip(target_names) {
             if let Some(default) = ColumnFeatures::from_field(field).current_default_value()? {
-                defaults.push((target_name.clone(), lit(default)));
+                let meta = type_metadata(&FieldMetadata::new_from_field(field));
+                defaults.push((
+                    target_name.clone(),
+                    Expr::Literal(default, (!meta.is_empty()).then_some(meta)),
+                ));
                 continue;
             }
             let Some(default) = ColumnFeatures::from_field(field).current_default() else {
@@ -1840,7 +1846,7 @@ impl PlanResolver<'_> {
                 "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Can't determine the default value for `{target_name}` since it is not nullable and it has no default value."
             )));
         }
-        Ok(Some(lit(ScalarValue::try_from(target_field.data_type())?)))
+        Ok(Some(Self::typed_null_literal(target_field)?))
     }
 
     #[expect(clippy::too_many_arguments)]

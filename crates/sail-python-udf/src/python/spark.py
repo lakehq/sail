@@ -1246,43 +1246,58 @@ class PySparkTableUdf:
             msg = f"invalid batch size: {self._batch_size}"
             raise ValueError(msg)
         self._output_schema = output_schema
-        self._input_converters = [_get_converter(t) for t in input_types]
-        self._output_converter = StructConverter(
-            pa.struct([output_schema.field(i) for i in range(len(output_schema.names))])
-        )
+        self._passthrough_fields = [output_schema.field(i) for i in range(passthrough_columns)]
+        self._return_fields = [output_schema.field(i) for i in range(passthrough_columns, len(output_schema.names))]
+        self._arg_converters = [_get_converter(t) for t in input_types[passthrough_columns:]]
+        self._return_converter = StructConverter(pa.struct(self._return_fields))
 
     def __call__(self, args: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
-        for output in batched(self._iter_output_rows(args), self._batch_size):
-            yield pa.RecordBatch.from_struct_array(self._output_converter.from_pyspark(output))
-
-    def _iter_input_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple]:
-        for batch in args:
-            arrays = batch.to_struct_array().flatten()
-            if len(arrays) > 0:
-                inputs = tuple(c.to_pyspark(a) for a, c in zip(arrays, self._input_converters, strict=True))
-                yield from zip(*inputs, strict=True)
+        for chunk in batched(self._iter_output_rows(args), self._batch_size):
+            passthrough_rows = [p for p, _ in chunk]
+            return_rows = [r for _, r in chunk]
+            passthrough_arrays = [
+                pa.concat_arrays([pa.nulls(1, type=field.type) if p is None else p[i] for p in passthrough_rows])
+                for i, field in enumerate(self._passthrough_fields)
+            ]
+            if len(self._return_fields) > 0:
+                return_batch = pa.RecordBatch.from_struct_array(self._return_converter.from_pyspark(return_rows))
+                return_arrays = list(return_batch.columns)
             else:
-                yield ()
+                return_arrays = []
+            yield pa.RecordBatch.from_arrays(passthrough_arrays + return_arrays, schema=self._output_schema)
 
-    def _iter_output_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[list]:
+    def _iter_input_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[tuple[pa.Array, ...], tuple]]:
+        for batch in args:
+            passthrough_cols = [batch.column(i) for i in range(self._passthrough_columns)]
+            arg_cols = [batch.column(i) for i in range(self._passthrough_columns, batch.num_columns)]
+            if len(arg_cols) > 0:
+                converted_args = tuple(c.to_pyspark(a) for a, c in zip(arg_cols, self._arg_converters, strict=True))
+                for row_idx, arg_row in enumerate(zip(*converted_args, strict=True)):
+                    yield tuple(col.slice(row_idx, 1) for col in passthrough_cols), arg_row
+            else:
+                for row_idx in range(batch.num_rows):
+                    yield tuple(col.slice(row_idx, 1) for col in passthrough_cols), ()
+
+    def _iter_output_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[tuple[pa.Array, ...] | None, tuple]]:
         args1, args2 = itertools.tee(args)
         if sum(1 for _ in args2) == 0:
             return
         (rows1, rows2) = itertools.tee(self._iter_input_rows(args1))
-        inputs = (x[self._passthrough_columns :] for x in rows2)
+        inputs = (arg_row for _, arg_row in rows2)
         outputs = self._udf(None, inputs)
-        empty = tuple([None] * len(self._output_schema.names))
-        last = tuple([None] * len(self._input_converters))
+        empty = tuple([None] * len(self._return_fields))
+        last_passthrough: tuple[pa.Array, ...] | None = None
         for row, it in itertools.zip_longest(rows1, outputs):
             if row is None:
-                row = last  # noqa: PLW2901
-            passthrough = row[: self._passthrough_columns]
+                passthrough = last_passthrough
+            else:
+                passthrough, _ = row
+                last_passthrough = passthrough
             for out in it:
                 if out is None:
-                    yield passthrough + empty
+                    yield passthrough, empty
                 else:
-                    yield passthrough + tuple(out)
-            last = row
+                    yield passthrough, tuple(out)
 
 
 class PySparkArrowTableUdf:
@@ -1355,10 +1370,17 @@ class PySparkArrowTableUdf:
 
             batches_for_mapper = (strip_passthrough(batch) for batch in batches_for_mapper)
         outputs = self._udf(None, batches_for_mapper)
-        # Extract passthrough values from raw arrow batches (no pandas)
-        columns = (tuple(batch.column(i) for i in range(batch.num_columns)) for batch in batches_for_passthrough)
-        last = None
-        for passthrough, result in itertools.zip_longest(self._iter_passthrough(columns), outputs):
+
+        # Extract 1-row Arrow slices for passthrough columns so sub-microsecond TIME(7..9)
+        # and Arrow-native nested types are preserved without Python round-tripping.
+        def iter_passthrough_slices() -> Iterator[tuple[pa.Array, ...]]:
+            for batch in batches_for_passthrough:
+                cols = [batch.column(i) for i in range(self._passthrough_columns)]
+                for row_idx in range(batch.num_rows):
+                    yield tuple(col.slice(row_idx, 1) for col in cols)
+
+        last: tuple[pa.Array, ...] | None = None
+        for passthrough, result in itertools.zip_longest(iter_passthrough_slices(), outputs):
             # terminate() inherits the last input row even when eval() emitted no rows.
             if passthrough is None:
                 passthrough = last  # noqa: PLW2901
@@ -1374,13 +1396,12 @@ class PySparkArrowTableUdf:
             num_rows = out_batch.num_rows
             passthrough_arrays = []
             passthrough_fields = []
-            for i, name in enumerate(self._input_names[: self._passthrough_columns]):
-                field = self._output_schema.field(self._output_schema.get_field_index(name))
+            for i in range(self._passthrough_columns):
+                field = self._output_schema.field(i)
                 if passthrough is not None:
-                    val = passthrough[i].as_py() if isinstance(passthrough[i], pa.Scalar) else passthrough[i]
-                    passthrough_arrays.append(pa.array([val] * num_rows, type=field.type))
+                    passthrough_arrays.append(pa.concat_arrays([passthrough[i]] * num_rows))
                 else:
-                    passthrough_arrays.append(pa.nulls(num_rows).cast(field.type))
+                    passthrough_arrays.append(pa.nulls(num_rows, type=field.type))
                 passthrough_fields.append(field)
             yield pa.RecordBatch.from_arrays(
                 passthrough_arrays + [out_batch.column(i) for i in range(out_batch.num_columns)],

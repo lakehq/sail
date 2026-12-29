@@ -41,16 +41,38 @@ impl PlanResolver<'_> {
                 results.push(value);
             }
             Self::resolve_values_interval_metadata(&mut results, &schema)?;
-            let mut results = results
-                .into_iter()
-                .map(|row| row.into_iter().map(|value| value.expr).collect())
-                .collect::<Vec<Vec<Expr>>>();
-            let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
-            self.resolve_values_map_and_temporal_types(&mut results, &schema)?;
-            Ok::<_, PlanError>(results)
+            Ok::<_, PlanError>(
+                results
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|value| value.expr).collect())
+                    .collect::<Vec<Vec<Expr>>>(),
+            )
         }
         .await?;
-        let plan = match LogicalPlanBuilder::values(values)?.build()? {
+        let plan = self.build_coerced_values_plan(values)?;
+        let expr = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .enumerate()
+            .map(|(i, col)| {
+                Expr::Column(col).alias(state.register_field_name(format!("col{}", i + 1)))
+            })
+            .collect::<Vec<_>>();
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            expr,
+            Arc::new(plan),
+        )?))
+    }
+
+    pub(in crate::resolver) fn build_coerced_values_plan(
+        &self,
+        mut values: Vec<Vec<Expr>>,
+    ) -> PlanResult<LogicalPlan> {
+        let schema = Arc::new(DFSchema::empty());
+        let _nan_column_indices = Self::resolve_values_nan_types(&mut values, &schema)?;
+        self.resolve_values_map_and_temporal_types(&mut values, &schema)?;
+        Ok(match LogicalPlanBuilder::values(values)?.build()? {
             // Spark casts the values of an inline table to the type of their column
             // (`EvaluateUnresolvedInlineTable`). Nested values are cast even if they have the
             // column type already, since constant folding can make their nested fields
@@ -69,20 +91,7 @@ impl PlanResolver<'_> {
                 LogicalPlan::Values(Values { schema, values })
             }
             plan => plan,
-        };
-        let expr = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .enumerate()
-            .map(|(i, col)| {
-                Expr::Column(col).alias(state.register_field_name(format!("col{}", i + 1)))
-            })
-            .collect::<Vec<_>>();
-        Ok(LogicalPlan::Projection(Projection::try_new(
-            expr,
-            Arc::new(plan),
-        )?))
+        })
     }
 
     fn resolve_values_interval_metadata(

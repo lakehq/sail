@@ -7112,8 +7112,7 @@ impl RemoteExecutionCodec {
                 kind,
                 name,
                 payload,
-                input_names,
-                input_types,
+                input_fields,
                 passthrough_columns,
                 function_return_type,
                 function_output_names,
@@ -7121,9 +7120,9 @@ impl RemoteExecutionCodec {
                 config,
             }) => {
                 let kind = self.try_decode_pyspark_udtf_kind(*kind)?;
-                let input_types = input_types
+                let input_fields = input_fields
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| try_decode_field_ref(x))
                     .collect::<Result<Vec<_>>>()?;
                 let function_return_type = self.try_decode_data_type(function_return_type)?;
                 let function_output_names = if function_output_names.is_empty() {
@@ -7139,8 +7138,7 @@ impl RemoteExecutionCodec {
                     kind,
                     name.clone(),
                     payload.clone(),
-                    input_names.clone(),
-                    input_types,
+                    input_fields,
                     *passthrough_columns as usize,
                     function_return_type,
                     function_output_names,
@@ -7175,10 +7173,10 @@ impl RemoteExecutionCodec {
             })
         } else if let Some(func) = udf.downcast_ref::<PySparkUDTF>() {
             let kind = self.try_encode_pyspark_udtf_kind(func.kind())?;
-            let input_types = func
-                .input_types()
+            let input_fields = func
+                .input_fields()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(try_encode_field_ref)
                 .collect::<Result<Vec<_>>>()?;
             let function_return_type = self.try_encode_data_type(func.function_return_type())?;
             let function_output_names = func
@@ -7191,8 +7189,7 @@ impl RemoteExecutionCodec {
                 kind,
                 name: func.name().to_string(),
                 payload: func.payload().to_vec(),
-                input_names: func.input_names().to_vec(),
-                input_types,
+                input_fields,
                 passthrough_columns: func.passthrough_columns() as u64,
                 function_return_type,
                 function_output_names,
