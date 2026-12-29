@@ -328,6 +328,21 @@ def test_parquet_dimension_payload(tmp_path, remote, write_statistics):
         assert join_modes(spark, wide) == ["Partitioned"]
         assert spark.sql(narrow).first()[0] == 32 * 5
         assert spark.sql(wide).first()[0] == 32 * 4096
+        # A semi/anti join estimates output bytes even when the retained
+        # scan has only Parquet payload sizes. All 32 strings could pass.
+        subset = """
+            SELECT sum(length(d.{column})) FROM range(0, 1000000, 1, 4) a
+            JOIN (
+                SELECT k, label, padding FROM dimension
+                LEFT {kind} JOIN range(0, 200000, 2, 4) m ON k = m.id
+            ) d ON a.id = d.k
+        """
+        for kind in ["SEMI", "ANTI"]:
+            for column, mode, length in [("label", "CollectLeft", 5), ("padding", "Partitioned", 4096)]:
+                sql = subset.format(column=column, kind=kind)
+                assert join_modes(spark, sql)[0] == mode
+                assert spark.sql(sql).first()[0] == 16 * length
+
         # A single copy fits now, but two retained aliases must be charged twice.
         spark.conf.set(KEY, "192k")
         assert join_modes(spark, wide) == ["CollectLeft"]

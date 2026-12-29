@@ -64,26 +64,26 @@ data:
                         SharedCteScanExec: cte=wswscs#0, projection=[0, 1, 2, 3, 4, 5, 6, 7]
         ProjectionExec: expr=[#78@0 as #102, sum(CASE WHEN date_dim.#88 = Utf8("Sunday") THEN wscs.#73 ELSE NULL END)@1 as #103, sum(CASE WHEN date_dim.#88 = Utf8("Monday") THEN wscs.#73 ELSE NULL END)@2 as #104, sum(CASE WHEN date_dim.#88 = Utf8("Tuesday") THEN wscs.#73 ELSE NULL END)@3 as #105, sum(CASE WHEN date_dim.#88 = Utf8("Wednesday") THEN wscs.#73 ELSE NULL END)@4 as #106, sum(CASE WHEN date_dim.#88 = Utf8("Thursday") THEN wscs.#73 ELSE NULL END)@5 as #107, sum(CASE WHEN date_dim.#88 = Utf8("Friday") THEN wscs.#73 ELSE NULL END)@6 as #108, sum(CASE WHEN date_dim.#88 = Utf8("Saturday") THEN wscs.#73 ELSE NULL END)@7 as #109]
           AggregateExec: mode=FinalPartitioned, gby=[#78@0 as #78], aggr=[sum(CASE WHEN date_dim.#88 = Sunday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Sunday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Monday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Monday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Tuesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Tuesday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Wednesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Wednesday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Thursday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Thursday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Friday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Friday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Saturday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Saturday") THEN wscs.#73 ELSE NULL END)]
-            RepartitionExec: partitioning=Hash([#78@0], 4), input_partitions=1
+            RepartitionExec: partitioning=Hash([#78@0], 4), input_partitions=2
               AggregateExec: mode=Partial, gby=[#78@1 as #78], aggr=[sum(CASE WHEN date_dim.#88 = Sunday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Sunday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Monday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Monday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Tuesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Tuesday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Wednesday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Wednesday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Thursday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Thursday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Friday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Friday") THEN wscs.#73 ELSE NULL END), sum(CASE WHEN date_dim.#88 = Saturday THEN wscs.#73 ELSE NULL END) as sum(CASE WHEN date_dim.#88 = Utf8("Saturday") THEN wscs.#73 ELSE NULL END)]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#72@0, #74@0)], projection=[#73@1, #78@3, #88@4]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#74@0, #72@0)], projection=[#73@4, #78@1, #88@2]
                   CoalescePartitionsExec
-                    ProjectionExec: expr=[#34@0 as #72, #35@1 as #73]
-                      UnionExec
-                        DataSourceExec: file_groups={1 group: [[<tmp>/web_sales.parquet]]}, projection=[ws_sold_date_sk@0 as #34, ws_ext_sales_price@23 as #35], file_type=parquet
-                        DataSourceExec: file_groups={1 group: [[<tmp>/catalog_sales.parquet:<range>]]}, projection=[cs_sold_date_sk@0 as #34, cs_ext_sales_price@23 as #35], file_type=parquet
-                  ProjectionExec: expr=[d_date_sk@0 as #74, d_week_seq@1 as #78, d_day_name@2 as #88]
-                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__early_join_key_0@0, d_week_seq@1)]
-                      AggregateExec: mode=Single, gby=[__early_join_key_0@0 as __early_join_key_0], aggr=[]
-                        CoalescePartitionsExec
-                          UnionExec
-                            ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
-                              FilterExec: d_year@1 = 2000, projection=[d_week_seq@0]
-                                DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_week_seq, d_year], file_type=parquet, predicate=d_year@6 = 2000, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2000 AND 2000 <= d_year_max@1, required_guarantees=[d_year in (2000)]
-                            ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
-                              FilterExec: d_year@1 = 2001, projection=[d_week_seq@0]
-                                DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_week_seq, d_year], file_type=parquet, predicate=d_year@6 = 2001, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001)]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_date_sk, d_week_seq, d_day_name], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    ProjectionExec: expr=[d_date_sk@0 as #74, d_week_seq@1 as #78, d_day_name@2 as #88]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__early_join_key_0@0, d_week_seq@1)]
+                        AggregateExec: mode=Single, gby=[__early_join_key_0@0 as __early_join_key_0], aggr=[]
+                          CoalescePartitionsExec
+                            UnionExec
+                              ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
+                                FilterExec: d_year@1 = 2000, projection=[d_week_seq@0]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_week_seq, d_year], file_type=parquet, predicate=d_year@6 = 2000, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2000 AND 2000 <= d_year_max@1, required_guarantees=[d_year in (2000)]
+                              ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
+                                FilterExec: d_year@1 = 2001, projection=[d_week_seq@0]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_week_seq, d_year], file_type=parquet, predicate=d_year@6 = 2001, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001)]
+                        DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_date_sk, d_week_seq, d_day_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  ProjectionExec: expr=[#34@0 as #72, #35@1 as #73]
+                    UnionExec
+                      DataSourceExec: file_groups={1 group: [[<tmp>/web_sales.parquet]]}, projection=[ws_sold_date_sk@0 as #34, ws_ext_sales_price@23 as #35], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      DataSourceExec: file_groups={1 group: [[<tmp>/catalog_sales.parquet:<range>]]}, projection=[cs_sold_date_sk@0 as #34, cs_ext_sales_price@23 as #35], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_derived_tpcds_query_plan[03]"
 data:
@@ -3041,21 +3041,21 @@ data:
           AggregateExec: mode=FinalPartitioned, gby=[#27@0 as #27, #7@1 as #7], aggr=[sum(CASE WHEN date_dim.#37 = Sunday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Sunday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Monday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Monday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Tuesday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Tuesday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Wednesday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Wednesday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Thursday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Thursday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Friday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Friday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Saturday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Saturday") THEN store_sales.#13 ELSE NULL END)]
             RepartitionExec: partitioning=Hash([#27@0, #7@1], 4), input_partitions=1
               AggregateExec: mode=Partial, gby=[#27@2 as #27, #7@0 as #7], aggr=[sum(CASE WHEN date_dim.#37 = Sunday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Sunday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Monday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Monday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Tuesday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Tuesday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Wednesday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Wednesday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Thursday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Thursday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Friday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Friday") THEN store_sales.#13 ELSE NULL END), sum(CASE WHEN date_dim.#37 = Saturday THEN store_sales.#13 ELSE NULL END) as sum(CASE WHEN date_dim.#37 = Utf8("Saturday") THEN store_sales.#13 ELSE NULL END)]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#0@0, #23@0)], projection=[#7@1, #13@2, #27@4, #37@5]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#23@0, #0@0)], projection=[#7@4, #13@5, #27@1, #37@2]
                   CoalescePartitionsExec
-                    DataSourceExec: file_groups={1 group: [[<tmp>/store_sales.parquet:<range>]]}, projection=[ss_sold_date_sk@0 as #0, ss_store_sk@7 as #7, ss_sales_price@13 as #13], file_type=parquet
-                  ProjectionExec: expr=[d_date_sk@0 as #23, d_week_seq@1 as #27, d_day_name@2 as #37]
-                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__early_join_key_0@0, d_week_seq@1)]
-                      AggregateExec: mode=Single, gby=[__early_join_key_0@0 as __early_join_key_0], aggr=[]
-                        CoalescePartitionsExec
-                          UnionExec
-                            ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
-                              FilterExec: d_month_seq@0 >= 1218 AND d_month_seq@0 <= 1229, projection=[d_week_seq@1]
-                                DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_month_seq, d_week_seq], file_type=parquet, predicate=d_month_seq@3 >= 1218 AND d_month_seq@3 <= 1229, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1218 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1229, required_guarantees=[]
-                            ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
-                              FilterExec: d_month_seq@0 >= 1206 AND d_month_seq@0 <= 1217, projection=[d_week_seq@1]
-                                DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_month_seq, d_week_seq], file_type=parquet, predicate=d_month_seq@3 >= 1206 AND d_month_seq@3 <= 1217, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1206 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1217, required_guarantees=[]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_date_sk, d_week_seq, d_day_name], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    ProjectionExec: expr=[d_date_sk@0 as #23, d_week_seq@1 as #27, d_day_name@2 as #37]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__early_join_key_0@0, d_week_seq@1)]
+                        AggregateExec: mode=Single, gby=[__early_join_key_0@0 as __early_join_key_0], aggr=[]
+                          CoalescePartitionsExec
+                            UnionExec
+                              ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
+                                FilterExec: d_month_seq@0 >= 1218 AND d_month_seq@0 <= 1229, projection=[d_week_seq@1]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_month_seq, d_week_seq], file_type=parquet, predicate=d_month_seq@3 >= 1218 AND d_month_seq@3 <= 1229, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1218 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1229, required_guarantees=[]
+                              ProjectionExec: expr=[d_week_seq@0 as __early_join_key_0]
+                                FilterExec: d_month_seq@0 >= 1206 AND d_month_seq@0 <= 1217, projection=[d_week_seq@1]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_month_seq, d_week_seq], file_type=parquet, predicate=d_month_seq@3 >= 1206 AND d_month_seq@3 <= 1217, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1206 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1217, required_guarantees=[]
+                        DataSourceExec: file_groups={1 group: [[<tmp>/date_dim.parquet:<range>]]}, projection=[d_date_sk, d_week_seq, d_day_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  DataSourceExec: file_groups={1 group: [[<tmp>/store_sales.parquet:<range>]]}, projection=[ss_sold_date_sk@0 as #0, ss_store_sk@7 as #7, ss_sales_price@13 as #13], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_derived_tpcds_query_plan[60]"
 data:

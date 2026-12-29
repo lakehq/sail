@@ -45,7 +45,15 @@ pub(crate) fn can_collect(
     match stats.total_byte_size {
         Precision::Exact(bytes) => return bytes <= max_bytes,
         Precision::Inexact(bytes) if bytes > max_bytes => return false,
-        Precision::Inexact(_) => {}
+        Precision::Inexact(_) => {
+            // A semi/anti join can estimate output bytes even when the
+            // retained scan only has per-column Parquet payload bounds.
+            if width.is_none()
+                && let Some(bytes) = parquet_build_bytes(plan)
+            {
+                return bytes <= max_bytes;
+            }
+        }
         Precision::Absent => {
             let Some(rows) = stats.num_rows.get_value().copied().or(fallback_rows) else {
                 return false;
