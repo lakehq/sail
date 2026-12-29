@@ -357,6 +357,26 @@ pub(crate) async fn resolve(
                     "CLUSTER BY is only supported for Delta Lake tables".to_string(),
                 ));
             }
+            let mut check_options = planned_def.options.clone();
+            if planned_def.location.is_some() {
+                check_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+            }
+            let check_properties =
+                crate::services::command::write::insert::filter_create_table_properties(
+                    &op.context,
+                    &format,
+                    planned_def.properties.clone(),
+                    &check_options,
+                );
+            crate::services::command::write::insert::validate_write_options_before_create(
+                &op.context,
+                &op.context.state(),
+                &op.config,
+                &format,
+                &check_properties,
+                &check_options,
+                planned_def.mode.is_replace(),
+            )?;
             let schema = if cmd.empty_result {
                 Arc::new(arrow_schema::Schema::empty())
             } else {

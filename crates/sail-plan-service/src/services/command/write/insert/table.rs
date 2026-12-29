@@ -346,7 +346,9 @@ async fn execute_sql_insert_table(
         };
     extra_options.extend(lake_relation_options);
     let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts).await;
+        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     if let Some((refreshed_cols, refreshed_parts, _)) = infer_lake_path_metadata_with_ctx(
         context,
         state,
@@ -665,7 +667,9 @@ async fn execute_positional_insert_table(
         other => other,
     };
     let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts).await;
+        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let (target_columns, live_table_props) = if let Some((refreshed_cols, _, refreshed_props)) =
         infer_lake_path_metadata_with_ctx(
             context,
@@ -872,7 +876,9 @@ async fn execute_name_aligned_table_write(
         }
     };
     let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts).await;
+        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_table_parts)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let target_columns = if let Some((refreshed_cols, _, _)) = infer_lake_path_metadata_with_ctx(
         context,
         state,
@@ -1062,8 +1068,9 @@ async fn execute_existing_table_save(
     let existing_fmt_lower = existing_fmt.to_ascii_lowercase();
     let existing_caps =
         crate::services::command::write::lake_write_capabilities(context, &existing_fmt_lower);
-    let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts).await;
+    let lakehouse_table = resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
     if matches!(save_mode, Some(SaveMode::Overwrite)) && existing_caps.in_place_table_replace {
         validate_write_options_before_create(

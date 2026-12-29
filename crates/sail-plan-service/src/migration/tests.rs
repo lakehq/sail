@@ -2714,12 +2714,12 @@ async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dy
     session
         .extension::<CatalogManager>()?
         .create_table(
-            &["dml_target".to_string()],
+            &["write_target".to_string()],
             CreateTableOptions {
                 columns,
                 comment: None,
                 constraints: Vec::new(),
-                location: Some("/tmp/test_dml_target".to_string()),
+                location: Some("/tmp/test_write_target".to_string()),
                 format: "test_lake".to_string(),
                 partition_by: Vec::new(),
                 sort_by: Vec::new(),
@@ -2732,10 +2732,16 @@ async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dy
             },
         )
         .await?;
-    register_catalog_table(&session, "dml_source", "test_dml_source", source_provider).await?;
+    register_catalog_table(
+        &session,
+        "write_source",
+        "test_write_source",
+        source_provider,
+    )
+    .await?;
 
     // 1. Real SQL DELETE translates directly to CommandKind::Write(Delete) and executes.
-    let del_sql = parse_sql("DELETE FROM dml_target WHERE id > 1")?;
+    let del_sql = parse_sql("DELETE FROM write_target WHERE id > 1")?;
     let del_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
     let del_op_id = del_op.eval_context.operation_id;
     let del_compiled = crate::migration::compile_spec_with_operation(del_op, &del_sql).await?;
@@ -2764,8 +2770,8 @@ async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dy
     // 2. Real SQL UPDATE with correlated subquery predicate uses CommandKind::Write(Update)
     //    inside one enclosing PlanningOperation.
     let upd_sql = parse_sql(
-        "UPDATE dml_target AS t SET val = val + 1 \
-         WHERE EXISTS (SELECT 1 FROM dml_source s WHERE s.id = t.id)",
+        "UPDATE write_target AS t SET val = val + 1 \
+         WHERE EXISTS (SELECT 1 FROM write_source s WHERE s.id = t.id)",
     )?;
     let upd_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
     let upd_op_id = upd_op.eval_context.operation_id;
@@ -2795,8 +2801,8 @@ async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dy
     // 3. Real SQL multi-clause MERGE uses CommandKind::Write(Merge) in one operation,
     //    and backend supplies the compiled source ExecutionPlan directly.
     let merge_sql = parse_sql(
-        "MERGE INTO dml_target AS t \
-         USING (SELECT id, val FROM dml_source) AS s \
+        "MERGE INTO write_target AS t \
+         USING (SELECT id, val FROM write_source) AS s \
          ON t.id = s.id \
          WHEN MATCHED AND t.val > 0 THEN UPDATE SET t.val = s.val + 1 \
          WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val) \
@@ -2832,8 +2838,8 @@ async fn write_commands_plan_and_execute_in_one_operation() -> Result<(), Box<dy
     // 4. Forbidden target reference inside NOT MATCHED BY TARGET is rejected by portable scope
     //    rules during analysis.
     let bad_merge = parse_sql(
-        "MERGE INTO dml_target AS t \
-         USING dml_source AS s \
+        "MERGE INTO write_target AS t \
+         USING write_source AS s \
          ON t.id = s.id \
          WHEN NOT MATCHED THEN INSERT (id, val) VALUES (t.id, s.val)",
     )?;

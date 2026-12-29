@@ -349,17 +349,29 @@ async fn capture_live_catalog_table_source(
     format_required: Option<String>,
     options: &[(String, String)],
     is_global: bool,
-) -> Option<UnifiedViewCapturedSource> {
+) -> PlanServiceResult<Option<UnifiedViewCapturedSource>> {
+    use sail_catalog::error::CatalogError;
+
     let request = ResolveLakehouseTableRequest {
         catalog_table: fqn.to_vec(),
         operation: LakehouseOperation::Read,
         requested_format: None,
         options: Vec::new(),
     };
-    let (status, resolved) = manager
+    let (status, resolved) = match manager
         .get_catalog_lakehouse_table_or_view(fqn, request)
         .await
-        .ok()?;
+    {
+        Ok(res) => res,
+        Err(
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::InvalidNamespace(_)
+            | CatalogError::InvalidArgument(_),
+        ) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let TableKind::Table {
         columns,
         location,
@@ -371,11 +383,15 @@ async fn capture_live_catalog_table_source(
         ..
     } = status.kind
     else {
-        return None;
+        return Ok(None);
     };
     let format = format.to_ascii_lowercase();
-    let registry = context.extension::<DataSourceRegistry>().ok()?;
-    let data_source = registry.get_data_source(&format).ok()?;
+    let Ok(registry) = context.extension::<DataSourceRegistry>() else {
+        return Ok(None);
+    };
+    let Ok(data_source) = registry.get_data_source(&format) else {
+        return Ok(None);
+    };
     let catalog_schema = arrow_schema::Schema::new(
         columns
             .iter()
@@ -384,16 +400,17 @@ async fn capture_live_catalog_table_source(
     );
     let lakehouse_table = if let Some(resolved) = resolved {
         let catalog_table = resolved.execution.catalog_table.clone();
-        begin_table_access_and_install_credentials(
-            context,
-            &catalog_table,
-            None,
-            resolved.execution,
-            TableAccessPurpose::DataRead,
-            resolved.initial_credentials,
+        Some(
+            begin_table_access_and_install_credentials(
+                context,
+                &catalog_table,
+                None,
+                resolved.execution,
+                TableAccessPurpose::DataRead,
+                resolved.initial_credentials,
+            )
+            .await?,
         )
-        .await
-        .ok()
     } else {
         None
     };
@@ -429,7 +446,7 @@ async fn capture_live_catalog_table_source(
     } else {
         None
     };
-    Some(UnifiedViewCapturedSource {
+    Ok(Some(UnifiedViewCapturedSource {
         table_name: Some(fqn.to_vec()),
         format_required,
         paths: Vec::new(),
@@ -437,7 +454,7 @@ async fn capture_live_catalog_table_source(
         schema,
         read_case_sensitive: config.case_sensitive,
         session_catalog,
-    })
+    }))
 }
 
 async fn capture_live_lake_path_source(
@@ -676,32 +693,45 @@ async fn prepare_temp_view_graph(
                     {
                         captured.push(src);
                     }
-                } else if manager.get_table_or_view(&parts).await.is_ok()
-                    && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&parts)
-                {
-                    if parts.len() <= 2 {
-                        let fqn_syms = fqn
-                            .iter()
-                            .map(|p| graph.intern_symbol(p))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(PlanBackendError::from)?;
-                        if let Some(rel) = graph.relation_mut(rel_id)
-                            && let RelationKind::Scan(ref mut scan) = rel.kind
-                            && let Deferred::Pending(SourceSyntax::NamedTable {
-                                ref mut name, ..
-                            }) = scan.source
-                        {
-                            *name = fqn_syms;
-                        }
-                    }
-                    if !is_pinned
-                        && !has_cdf_option_pairs(&opt_pairs)
-                        && let Some(src) = capture_live_catalog_table_source(
-                            context, config, manager, &fqn, None, &opt_pairs, is_global,
-                        )
-                        .await
+                } else {
+                    let table_exists = match manager.get_table_or_view(&parts).await {
+                        Ok(_) => true,
+                        Err(
+                            sail_catalog::error::CatalogError::NotFound(_, _)
+                            | sail_catalog::error::CatalogError::NotSupported(_)
+                            | sail_catalog::error::CatalogError::InvalidNamespace(_)
+                            | sail_catalog::error::CatalogError::InvalidArgument(_),
+                        ) => false,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if table_exists
+                        && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&parts)
                     {
-                        captured.push(src);
+                        if parts.len() <= 2 {
+                            let fqn_syms = fqn
+                                .iter()
+                                .map(|p| graph.intern_symbol(p))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(PlanBackendError::from)?;
+                            if let Some(rel) = graph.relation_mut(rel_id)
+                                && let RelationKind::Scan(ref mut scan) = rel.kind
+                                && let Deferred::Pending(SourceSyntax::NamedTable {
+                                    ref mut name,
+                                    ..
+                                }) = scan.source
+                            {
+                                *name = fqn_syms;
+                            }
+                        }
+                        if !is_pinned
+                            && !has_cdf_option_pairs(&opt_pairs)
+                            && let Some(src) = capture_live_catalog_table_source(
+                                context, config, manager, &fqn, None, &opt_pairs, is_global,
+                            )
+                            .await?
+                        {
+                            captured.push(src);
+                        }
                     }
                 }
             }
@@ -743,7 +773,17 @@ async fn prepare_temp_view_graph(
                     && !looks_like_url_str(path)
                     && let Ok(name_parts) = parse_multipart_identifier(path)
                 {
-                    if manager.get_table_or_view(&name_parts).await.is_ok()
+                    let table_exists = match manager.get_table_or_view(&name_parts).await {
+                        Ok(_) => true,
+                        Err(
+                            sail_catalog::error::CatalogError::NotFound(_, _)
+                            | sail_catalog::error::CatalogError::NotSupported(_)
+                            | sail_catalog::error::CatalogError::InvalidNamespace(_)
+                            | sail_catalog::error::CatalogError::InvalidArgument(_),
+                        ) => false,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if table_exists
                         && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&name_parts)
                     {
                         let mut remaining_opts = opt_pairs.clone();
@@ -790,7 +830,7 @@ async fn prepare_temp_view_graph(
                                 &remaining_opts,
                                 is_global,
                             )
-                            .await
+                            .await?
                         {
                             captured.push(src);
                         }

@@ -286,8 +286,9 @@ pub(crate) async fn execute_table_publication(
         } => (format.to_ascii_lowercase(), loc, partition_by, properties),
         _ => (format, location, partition_by, properties.clone()),
     };
-    let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts).await;
+    let lakehouse_table = resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let out_caps = crate::services::command::write::lake_write_capabilities(context, &out_format);
     let sink_mode = if out_caps.in_place_table_replace
         && (definition.mode.is_replace() || definition.comment.is_some())
@@ -343,7 +344,7 @@ async fn try_prepare_delta_in_place_replace(
         Err(sail_catalog::error::CatalogError::NotFound(_, _)) => return Ok(None),
         Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };
-    let Ok(resolved) = manager
+    let resolved = match manager
         .resolve_lakehouse_table(
             &fqn,
             ResolveLakehouseTableRequest {
@@ -354,8 +355,15 @@ async fn try_prepare_delta_in_place_replace(
             },
         )
         .await
-    else {
-        return Ok(None);
+    {
+        Ok(resolved) => resolved,
+        Err(
+            sail_catalog::error::CatalogError::NotFound(_, _)
+            | sail_catalog::error::CatalogError::NotSupported(_)
+            | sail_catalog::error::CatalogError::UnsupportedCapability(_)
+            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+        ) => return Ok(None),
+        Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };
     let Some(plan) = manager
         .prepare_delta_in_place_replace(

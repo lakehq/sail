@@ -156,7 +156,7 @@ pub(crate) async fn compute_insert_default_fragments(
         .qualify_object_name(table_parts)
         .unwrap_or_else(|| table_parts.to_vec());
     let target_columns =
-        lookup_insert_target_columns(&op.context, &op.config, &qualified_parts).await;
+        lookup_insert_target_columns(&op.context, &op.config, &qualified_parts).await?;
     let mode_columns = match &insert.input.mapping {
         ColumnMapping::ByColumns(cols) => Some(sym_vec(graph, cols)?),
         ColumnMapping::ByPosition | ColumnMapping::ByName => None,

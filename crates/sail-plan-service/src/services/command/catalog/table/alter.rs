@@ -269,7 +269,7 @@ async fn validate_delta_add_check_constraint(
         )));
     }
     let lakehouse_table =
-        resolve_write_lakehouse_table(context, manager.as_ref(), table_parts).await;
+        resolve_write_lakehouse_table(context, manager.as_ref(), table_parts).await?;
     let registry = context.extension::<DataSourceRegistry>()?;
     let lake_source = registry.get_lake_source(format)?;
     let probe_source_info = SourceInfo {
@@ -428,7 +428,7 @@ async fn build_delta_add_check_constraint(
         source.as_deref(),
     )?;
     let lakehouse_table =
-        resolve_write_lakehouse_table(&context, manager.as_ref(), table_parts).await;
+        resolve_write_lakehouse_table(&context, manager.as_ref(), table_parts).await?;
     let registry = context.extension::<DataSourceRegistry>()?;
     let lake_source = registry.get_lake_source(format)?;
     let probe_source_info = SourceInfo {

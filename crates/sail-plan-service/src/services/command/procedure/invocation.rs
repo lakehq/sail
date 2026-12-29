@@ -306,11 +306,10 @@ pub(super) async fn analyze_lake_procedure(
                         &format,
                         invocation.procedure.access,
                     )
-                    .await
-                    .ok();
+                    .await?;
                     let mut info = SourceInfo {
                         paths: vec![loc],
-                        lakehouse_table: planning.map(|p| p.access),
+                        lakehouse_table: Some(planning.access),
                         schema: None,
                         constraints: Default::default(),
                         partition_by: Vec::new(),

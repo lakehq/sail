@@ -395,19 +395,37 @@ pub(crate) async fn resolve_write_lakehouse_table(
     session_ctx: &SessionContext,
     manager: &CatalogManager,
     table_parts: &[String],
-) -> Option<LakehouseExecutionContext> {
-    let fqn = manager
-        .resolve_fully_qualified_object_name(table_parts)
-        .ok()?;
+) -> PlanServiceResult<Option<LakehouseExecutionContext>> {
+    let fqn = match manager.resolve_fully_qualified_object_name(table_parts) {
+        Ok(fqn) => fqn,
+        Err(
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::InvalidNamespace(_)
+            | CatalogError::InvalidArgument(_),
+        ) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let request = ResolveLakehouseTableRequest {
         catalog_table: fqn.clone(),
         operation: LakehouseOperation::Write,
         requested_format: None,
         options: Vec::new(),
     };
-    let (_, resolved) = manager.get_lakehouse_table(&fqn, request).await.ok()?;
+    let (_, resolved) = match manager.get_lakehouse_table(&fqn, request).await {
+        Ok(res) => res,
+        Err(
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::InvalidNamespace(_)
+            | CatalogError::InvalidArgument(_),
+        ) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let catalog_table = resolved.execution.catalog_table.clone();
-    begin_table_access_and_install_credentials(
+    let ctx = begin_table_access_and_install_credentials(
         session_ctx,
         &catalog_table,
         None,
@@ -415,8 +433,8 @@ pub(crate) async fn resolve_write_lakehouse_table(
         TableAccessPurpose::DataWrite,
         resolved.initial_credentials,
     )
-    .await
-    .ok()
+    .await?;
+    Ok(Some(ctx))
 }
 
 pub(crate) async fn infer_lake_path_metadata(
@@ -523,24 +541,27 @@ pub(crate) async fn lookup_insert_target_columns(
     session_ctx: &SessionContext,
     config: &ServicePlanConfig,
     table_parts: &[String],
-) -> Vec<TableColumnStatus> {
+) -> PlanServiceResult<Vec<TableColumnStatus>> {
     let state = session_ctx.state();
     if let [format_part, path_part] = table_parts {
         let format = format_part.to_ascii_lowercase();
         if let Some((cols, _, _)) =
             infer_lake_path_metadata(session_ctx, &state, config, &format, path_part).await
         {
-            return cols;
+            return Ok(cols);
         }
     }
     let Ok(manager) = session_ctx.extension::<CatalogManager>() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok((status, effective_table_parts, _)) =
-        resolve_writable_table_or_lake_relation(session_ctx, manager.as_ref(), table_parts, true)
-            .await
+    let WritableTargetLookup::Found {
+        status,
+        effective_parts: effective_table_parts,
+        ..
+    } = lookup_writable_table_or_lake_relation(session_ctx, manager.as_ref(), table_parts, true)
+        .await?
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     match status.kind {
         TableKind::Table {
@@ -556,7 +577,7 @@ pub(crate) async fn lookup_insert_target_columns(
                     manager.as_ref(),
                     &effective_table_parts,
                 )
-                .await;
+                .await?;
                 if let Some((refreshed, _, _)) = infer_lake_path_metadata_with_ctx(
                     session_ctx,
                     &state,
@@ -569,14 +590,14 @@ pub(crate) async fn lookup_insert_target_columns(
                 .await
                     && !refreshed.is_empty()
                 {
-                    return merge_refreshed_target_columns(
+                    return Ok(merge_refreshed_target_columns(
                         refreshed,
                         &columns,
                         config.case_sensitive,
-                    );
+                    ));
                 }
             }
-            columns
+            Ok(columns)
         }
         TableKind::TemporaryView {
             columns, source, ..
@@ -601,10 +622,14 @@ pub(crate) async fn lookup_insert_target_columns(
                 .await
                 && !refreshed.is_empty()
             {
-                return merge_refreshed_target_columns(refreshed, &columns, config.case_sensitive);
+                return Ok(merge_refreshed_target_columns(
+                    refreshed,
+                    &columns,
+                    config.case_sensitive,
+                ));
             }
-            columns
+            Ok(columns)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }

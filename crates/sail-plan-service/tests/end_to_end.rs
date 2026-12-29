@@ -1209,7 +1209,7 @@ async fn native_graph_commands_direct_without_spec_or_adapter() -> TestResult {
 }
 
 #[tokio::test]
-async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec() -> TestResult {
+async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec() -> TestResult {
     let context = create_test_context()?;
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -1432,12 +1432,12 @@ async fn native_graph_write_procedure_maintenance_and_dml_commands_without_spec(
         )))?;
         pe(graph.set_command_root(cmd))?;
         let err = match analyze(&mut op, graph).await {
-            Ok(_) => return Err("expected DML error on non-lakehouse table".into()),
+            Ok(_) => return Err("expected write error on non-lakehouse table".into()),
             Err(e) => e,
         };
         assert!(
             !err.to_string().is_empty(),
-            "native DML Delete on non-lakehouse target must fail cleanly"
+            "native WriteCommand::Delete on non-lakehouse target must fail cleanly"
         );
     }
 
@@ -2380,7 +2380,7 @@ async fn native_callable_boundaries_handle_explain_consistently() -> TestResult 
 }
 
 // ---------------------------------------------------------------------------
-// 11. Procedures with embedded expressions, mutating session commands & DML visibility
+// 11. Procedures with embedded expressions, mutating session commands & write visibility
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -2530,7 +2530,7 @@ async fn native_procedure_with_embedded_expressions_and_mutating_session_command
 }
 
 #[tokio::test]
-async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
+async fn native_write_update_and_merge_visibility_scope_checks() -> TestResult {
     let context = create_test_context()?;
     let target_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -2542,7 +2542,7 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
             Arc::new(Int32Array::from(vec![10, 20])),
         ],
     )?;
-    register_mem_table(&context, "dml_target", target_batch).await?;
+    register_mem_table(&context, "write_target", target_batch).await?;
     let source_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
@@ -2553,7 +2553,7 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
             Arc::new(Int32Array::from(vec![100, 300])),
         ],
     )?;
-    register_mem_table(&context, "dml_source", source_batch).await?;
+    register_mem_table(&context, "write_source", source_batch).await?;
 
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
@@ -2563,8 +2563,8 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
     {
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
-        let target_scan = add_named_scan(&mut graph, &["dml_target"], Origin::none())?;
-        let tbl_sym = pe(graph.intern_symbol("dml_target"))?;
+        let target_scan = add_named_scan(&mut graph, &["write_target"], Origin::none())?;
+        let tbl_sym = pe(graph.intern_symbol("write_target"))?;
         let bad_col_sym = pe(graph.intern_symbol("nonexistent_col"))?;
         let rhs = add_int32_lit(&mut graph, 99, Origin::none())?;
         let site = pe(graph.allocate_site_id())?;
@@ -2597,9 +2597,9 @@ async fn native_dml_update_and_merge_visibility_scope_checks() -> TestResult {
     {
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
         let mut graph = PlanGraph::from_empty(op.plan_context(), false, Origin::none());
-        let target_scan = add_named_scan(&mut graph, &["dml_target"], Origin::none())?;
-        let source_scan = add_named_scan(&mut graph, &["dml_source"], Origin::none())?;
-        let tbl_sym = pe(graph.intern_symbol("dml_target"))?;
+        let target_scan = add_named_scan(&mut graph, &["write_target"], Origin::none())?;
+        let source_scan = add_named_scan(&mut graph, &["write_source"], Origin::none())?;
+        let tbl_sym = pe(graph.intern_symbol("write_target"))?;
         let t_alias = pe(graph.intern_symbol("t"))?;
         let s_alias = pe(graph.intern_symbol("s"))?;
         let t_id = add_col(&mut graph, &["t"], "id", Origin::none())?;

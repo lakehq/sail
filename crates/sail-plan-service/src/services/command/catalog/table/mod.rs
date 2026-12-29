@@ -445,7 +445,8 @@ async fn validate_show_partitions_target(
                     && let Some(loc) = location
                 {
                     let lakehouse_table =
-                        resolve_write_lakehouse_table(context, manager.as_ref(), table_parts).await;
+                        resolve_write_lakehouse_table(context, manager.as_ref(), table_parts)
+                            .await?;
                     if let Some((inferred_cols, inferred_parts, _)) =
                         infer_lake_path_metadata_with_ctx(
                             context,
@@ -903,7 +904,8 @@ impl ExecutionPlan for ShowTablePropertiesExec {
                         let fmt = format.to_ascii_lowercase();
                         let lakehouse_table =
                             resolve_write_lakehouse_table(&session_ctx, manager.as_ref(), &table)
-                                .await;
+                                .await
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
                         registry
                             .get_lake_source(&fmt)?
                             .table_properties(

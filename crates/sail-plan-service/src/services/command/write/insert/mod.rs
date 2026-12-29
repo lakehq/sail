@@ -30,7 +30,8 @@ use sail_plan_engine::runtime::CommandPrepareResponse;
 pub(crate) use sink::{
     DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
     PreparedTablePublication, PreparedWritePlan, TableDataSemantics,
-    build_streaming_writer_metadata_only,
+    build_streaming_writer_metadata_only, filter_create_table_properties,
+    validate_write_options_before_create,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -148,7 +149,7 @@ async fn resolve_insert_target_meta(
                     let fmt = format.to_ascii_lowercase();
                     let lakehouse_table =
                         resolve_write_lakehouse_table(context, manager.as_ref(), &effective_parts)
-                            .await;
+                            .await?;
                     let (cols, parts, live_props) =
                         if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
                             infer_lake_path_metadata_with_ctx(
@@ -365,6 +366,16 @@ async fn resolve_path_or_sink_insert(
         target_schema.as_deref(),
         CommandEffects::data_only(),
         true,
+    )?;
+
+    validate_write_options_before_create(
+        &op.context,
+        &op.context.state(),
+        &op.config,
+        &format,
+        &live_props,
+        &options,
+        false,
     )?;
 
     let normalized = normalize_insert_options(
@@ -628,6 +639,17 @@ async fn resolve_table_insert(
     .await?;
     let caps =
         crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
+    if matches!(table_action, CommandResolutionAction::Keep) && target_meta.has_existing_target {
+        validate_write_options_before_create(
+            &op.context,
+            &op.context.state(),
+            &op.config,
+            &target_meta.format,
+            &target_meta.live_properties,
+            &options,
+            false,
+        )?;
+    }
 
     let insert_defaults = if cmd.is_sql_insert && graph_has_default_column_value(graph) {
         compute_insert_default_fragments(op, graph, &qualified_parts, cmd).await?
