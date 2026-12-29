@@ -25,8 +25,7 @@ use sail_plan_core::rewrite::{
 use sail_plan_macro::rule;
 
 use crate::analysis::command::{
-    CommandExprRewriter, command_primary_input, reachable_commands_with_expressions,
-    rewrite_command_expressions,
+    CommandExprRewriter, reachable_commands_with_expressions, rewrite_command_expressions,
 };
 use crate::analysis::helpers::{
     rebuild_expression_preserving_bound_fn, rebuild_expression_with_mapped_children,
@@ -170,15 +169,12 @@ fn resolve_scope_input_info(
                     let target_scope = require_scope(scopes, target_rel, Origin::none())?;
                     inherit_scope_qualifier_and_plan_ids(&mut info, &target_scope);
                 }
-                return Ok(info);
+                Ok(info)
+            } else {
+                Err(PlanError::InvalidIndex {
+                    origin: Origin::none(),
+                })
             }
-            if let Some(primary) = command_primary_input(graph, command_id) {
-                return Ok(require_scope(scopes, primary, Origin::none())?.clone());
-            }
-            Ok(ScopeInfo {
-                columns: Vec::new(),
-                transparent_parent: None,
-            })
         }
     }
 }

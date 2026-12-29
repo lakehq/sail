@@ -45,18 +45,10 @@ fn resolve_single_scope_input(
         }
         ScopeInput::Schema { index, .. } => {
             if let Some(binding) = graph.command_schema_binding(command_id, index) {
-                return Ok(binding.schema.clone());
+                Ok(binding.schema.clone())
+            } else {
+                Err(sail_plan_core::error::PlanError::InvalidIndex { origin })
             }
-            if let Some(primary) = command_primary_input(graph, command_id) {
-                let effective = match mapped {
-                    Some(map) => require_mapped_relation(map, primary, origin)?,
-                    None => primary,
-                };
-                if let Some(schema) = graph.relation_schema(effective) {
-                    return Ok(schema.clone());
-                }
-            }
-            Ok(RelationSchema::new(Vec::new()))
         }
     }
 }

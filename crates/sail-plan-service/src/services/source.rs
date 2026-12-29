@@ -342,6 +342,7 @@ pub async fn resolve_source_request(
                 skipped: false,
                 executable_inputs: None,
                 requires_driver_handle: false,
+                physical_requirements: None,
             }))
         }
         SourceLookupSyntax::DynamicTable { .. } => Err(PlanServiceError::Unsupported(
@@ -404,6 +405,7 @@ async fn resolve_relation_extension(
                 skipped: false,
                 executable_inputs: None,
                 requires_driver_handle: false,
+                physical_requirements: None,
             }))
         }
         HostExtension::InlineUdtf(udtf) => {
@@ -488,6 +490,7 @@ async fn resolve_relation_extension(
                 skipped: false,
                 executable_inputs: None,
                 requires_driver_handle: false,
+                physical_requirements: None,
             }))
         }
         HostExtension::Unsupported { kind } => Err(PlanServiceError::Unsupported(format!(
@@ -955,6 +958,7 @@ async fn resolve_inline_udtf_extension(
         skipped: false,
         executable_inputs: None,
         requires_driver_handle: false,
+        physical_requirements: None,
     }))
 }
 
@@ -2614,7 +2618,9 @@ impl PinnedScanProvider for StreamSourceScanAdapter {
             .source
             .scan(state, proj_vec.as_ref(), filters, None)
             .await?;
-        Ok(Arc::new(StreamSourceUnwrapExec::try_new(raw)?))
+        Ok(Arc::new(
+            sail_physical_plan::streaming::source_unwrap::StreamSourceUnwrapExec::try_new(raw)?,
+        ))
     }
 }
 
@@ -2647,7 +2653,9 @@ impl PinnedScanProvider for DataSourceScanAdapter {
                 .source()
                 .scan(state, proj_vec.as_ref(), filters, None)
                 .await?;
-            return Ok(Arc::new(StreamSourceUnwrapExec::try_new(raw)?));
+            return Ok(Arc::new(
+                sail_physical_plan::streaming::source_unwrap::StreamSourceUnwrapExec::try_new(raw)?,
+            ));
         }
         let plan = self
             .data_source
@@ -2660,139 +2668,6 @@ impl PinnedScanProvider for DataSourceScanAdapter {
             )
             .await?;
         Ok(plan)
-    }
-}
-
-/// Lazily unwraps `FlowEvent::Data` batches emitted by a `StreamSource` (such as `rate`),
-/// skipping stream markers so standard relational operators (`Filter`, `Limit`, `Union`) can pull
-/// from unbounded append-only sources.
-#[derive(Debug)]
-struct StreamSourceUnwrapExec {
-    input: Arc<dyn ExecutionPlan>,
-    properties: Arc<datafusion::physical_plan::PlanProperties>,
-}
-
-impl StreamSourceUnwrapExec {
-    fn try_new(input: Arc<dyn ExecutionPlan>) -> datafusion_common::Result<Self> {
-        use datafusion::physical_expr::EquivalenceProperties;
-        use datafusion::physical_plan::{ExecutionPlanProperties, PlanProperties};
-        use sail_common_datafusion::streaming::event::schema::try_from_flow_event_schema;
-
-        let schema = Arc::new(try_from_flow_event_schema(&input.schema())?);
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema),
-            input.output_partitioning().clone(),
-            input.pipeline_behavior(),
-            input.boundedness(),
-        ));
-        Ok(Self { input, properties })
-    }
-}
-
-impl datafusion::physical_plan::DisplayAs for StreamSourceUnwrapExec {
-    fn fmt_as(
-        &self,
-        _t: datafusion::physical_plan::DisplayFormatType,
-        f: &mut std::fmt::Formatter,
-    ) -> std::fmt::Result {
-        write!(f, "StreamSourceUnwrapExec")
-    }
-}
-
-impl std::fmt::Display for StreamSourceUnwrapExec {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "StreamSourceUnwrapExec")
-    }
-}
-
-impl ExecutionPlan for StreamSourceUnwrapExec {
-    fn name(&self) -> &str {
-        "StreamSourceUnwrapExec"
-    }
-
-    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion::common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        mut children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let (Some(child), true) = (children.pop(), children.is_empty()) else {
-            return datafusion_common::plan_err!(
-                "StreamSourceUnwrapExec expects exactly one child"
-            );
-        };
-        Ok(Arc::new(Self::try_new(child)?))
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<datafusion::execution::TaskContext>,
-    ) -> datafusion_common::Result<datafusion::execution::SendableRecordBatchStream> {
-        let raw_stream = self.input.execute(partition, context)?;
-        let decoded =
-            sail_common_datafusion::streaming::event::encoding::DecodedFlowEventStream::try_new(
-                raw_stream,
-            )?;
-        Ok(Box::pin(UnwrapFlowEventStream {
-            schema: self.schema(),
-            inner: decoded,
-        }))
-    }
-}
-
-struct UnwrapFlowEventStream {
-    schema: arrow_schema::SchemaRef,
-    inner: sail_common_datafusion::streaming::event::encoding::DecodedFlowEventStream,
-}
-
-impl futures::Stream for UnwrapFlowEventStream {
-    type Item = datafusion_common::Result<arrow::record_batch::RecordBatch>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        loop {
-            match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
-                std::task::Poll::Ready(Some(Err(e))) => {
-                    return std::task::Poll::Ready(Some(Err(e)));
-                }
-                std::task::Poll::Ready(Some(Ok(
-                    sail_common_datafusion::streaming::event::FlowEvent::Data { batch, .. },
-                ))) => {
-                    return std::task::Poll::Ready(Some(Ok(batch)));
-                }
-                std::task::Poll::Ready(Some(Ok(
-                    sail_common_datafusion::streaming::event::FlowEvent::Marker(_),
-                ))) => continue,
-            }
-        }
-    }
-}
-
-impl datafusion::physical_plan::RecordBatchStream for UnwrapFlowEventStream {
-    fn schema(&self) -> arrow_schema::SchemaRef {
-        Arc::clone(&self.schema)
     }
 }
 

@@ -169,6 +169,20 @@ impl<M> Plan<M> {
         })
     }
 
+    /// Applies a re-entering `ImportCommandAnalysis` without discarding the already-validated
+    /// graph boundary or re-compacting the whole graph.
+    pub(crate) fn apply_command_analysis_for_reanalysis(
+        self,
+        rule: &sail_plan_analyzer::analysis::ImportCommandAnalysis,
+    ) -> PlanResult<Plan<InputValidatedMarker>> {
+        let graph =
+            <sail_plan_analyzer::analysis::ImportCommandAnalysis as Rule>::apply(rule, self.graph)?;
+        Ok(Plan {
+            graph,
+            marker: PhantomData,
+        })
+    }
+
     pub(crate) fn summarize<S>(self) -> Plan<S> {
         Plan {
             graph: self.graph,

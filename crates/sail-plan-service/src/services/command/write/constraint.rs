@@ -601,7 +601,10 @@ pub(crate) async fn collect_table_dynamic_expressions_with_options(
     write_options: &[(String, String)],
     schema_binding_index: u32,
     symbols: &mut SymbolTable,
-) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
+) -> PlanServiceResult<(
+    Vec<ExternalDynamicExpression>,
+    sail_plan_core::graph::CommandPhysicalRequirements,
+)> {
     let caps = lake_source.write_capabilities();
     let req = lake_source
         .write_requirements(
@@ -615,6 +618,8 @@ pub(crate) async fn collect_table_dynamic_expressions_with_options(
             },
         )
         .await?;
+    let physical_reqs =
+        crate::services::command::write::physical_requirements_from_lake(&req, symbols)?;
     let mut out = Vec::new();
 
     if caps.check_constraints {
@@ -669,7 +674,7 @@ pub(crate) async fn collect_table_dynamic_expressions_with_options(
         });
     }
 
-    Ok(out)
+    Ok((out, physical_reqs))
 }
 
 /// Collects portable `ExternalDynamicExpression`s for all provider-declared check constraints,
@@ -682,7 +687,10 @@ pub(crate) async fn collect_table_dynamic_expressions(
     live_properties: &[(String, String)],
     schema_binding_index: u32,
     symbols: &mut SymbolTable,
-) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
+) -> PlanServiceResult<(
+    Vec<ExternalDynamicExpression>,
+    sail_plan_core::graph::CommandPhysicalRequirements,
+)> {
     collect_table_dynamic_expressions_with_options(
         op,
         lake_source,

@@ -17,12 +17,31 @@ pub use crate::analysis::command::catalog::view::is_temp_view_schema_stub_allowe
 pub use crate::analysis::command::scope::{
     combine_relation_schemas, command_primary_input, resolve_expression_scope_schema,
 };
-pub use crate::analysis::command::write::assignment::is_unshadowed_default_keyword;
+pub use crate::analysis::command::write::assignment::{
+    AssignmentDestinationError, ResolvedAssignmentDestination, StoreAssignmentMode,
+    is_store_assignment_compatible, is_unshadowed_default_keyword, resolve_assignment_destinations,
+};
+pub use crate::analysis::command::write::evolution::{
+    EvolvedSchemaPlan, SchemaEvolutionError, evolve_target_schema,
+};
 pub use crate::analysis::command::write::insert::{
-    apply_insert_default_fragments, has_default_column_value, insert_default_slot_count,
+    InsertOptionPolicyContext, NormalizedInsertPolicy, WriteOptionPolicyError,
+    apply_insert_default_fragments, find_command_option_ci, has_default_column_value,
+    has_replace_matching_command_options, insert_default_slot_count,
+    normalize_insert_option_policy,
 };
 pub use crate::analysis::command::write::is_target_required_before_scans;
-pub use crate::analysis::command::write::merge::validate_merge_clause_order;
+pub use crate::analysis::command::write::mapping::{
+    ColumnMappingError, MappedWriteColumn, ResolvedColumnMapping, resolve_column_mapping,
+};
+pub use crate::analysis::command::write::merge::{
+    MergeClauseOrderViolation, check_merge_clause_order, validate_merge_clause_order,
+};
+pub use crate::analysis::command::write::target::{
+    CreateTableTargetDisposition, CreateTableTargetFacts, InsertTargetClassificationError,
+    InsertTargetDisposition, InsertTargetFacts, classify_create_table_target,
+    classify_insert_target,
+};
 
 /// Pushes the analyzer-scoped root expressions of `command`, respecting conditional skip guards.
 pub fn push_analyzed_command_expressions(command: &Command, out: &mut Vec<ExpressionId>) {

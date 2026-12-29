@@ -31,6 +31,15 @@ noncomputable section
 
 namespace sail_plan_analyzer
 
+/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::requires]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2
+    Visibility: public -/
+def
+  analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.requires
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
+
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::preserves]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2
     Visibility: public -/
@@ -56,15 +65,6 @@ def
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
       graph
   else ok false
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2
-    Visibility: public -/
-def
-  analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.requires
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::verify_no_unresolved_columns]: loop body 0:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4061:4-4075:1 -/
@@ -1315,10 +1315,10 @@ def analysis.resolve_columns.flatten_resolved_grouping
   sail_plan_analyzer.analysis.helpers.flatten_grouping_expressions graph
     grouping sail_plan_core.graph.compare.ExprComparePolicy.BoundStructure
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0>}::call_once]:
+/-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_2 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0, '_1, '_2>}::call_once]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4582:52-4582:70 -/
 def
-  analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind.call_once
+  analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RelationRelationKind.call_once
   (c : analysis.resolve_columns.rewrite_outer_struct_in_relation.closure)
   (tupled_args : sail_plan_core.graph.relation.Relation) :
   RustM sail_plan_core.graph.relation.RelationKind
@@ -1326,17 +1326,17 @@ def
   sail_plan_core.graph.relation.RelationKind.Insts.CoreCloneClone.clone
     tupled_args.kind
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_2 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0, '_1, '_2>}]
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4582:52-4582:70 -/
 @[reducible]
 def
-  analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind
+  analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RelationRelationKind
   : core.ops.function.FnOnce
   analysis.resolve_columns.rewrite_outer_struct_in_relation.closure
   sail_plan_core.graph.relation.Relation
   sail_plan_core.graph.relation.RelationKind := {
   call_once :=
-    analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind.call_once
+    analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RelationRelationKind.call_once
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_attribute_field]:
@@ -3253,7 +3253,7 @@ def analysis.resolve_columns.rewrite_outer_struct_in_relation
   let o ← sail_plan_core.graph.access.PlanGraph.relation graph rel_id
   let o1 ←
     core.option.Option.map
-      analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind
+      analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared2RelationRelationKind
       o ()
   match o1 with
   | core.option.Option.None => ok (core.result.Result.Ok (), graph)
@@ -4704,11 +4704,11 @@ def analysis.resolve_columns.bind_outer_refs_in_relation_tree
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph
   let i ← core.slice.Slice.len s
   let rel_visited ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let s1 ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let i1 ← core.slice.Slice.len s1
   let expr_visited ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i1
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i1
   analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop graph
     outer_schema case_sensitive placeholder_null_type ret expr_stack
     visited_rels rel_visited expr_visited false
@@ -5644,25 +5644,25 @@ def analysis.resolve_columns.try_resolve_literal_function
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_0 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0>}::call_once]:
+/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_3 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0, '_1, '_2, '_3>}::call_once]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2056:25-2056:62 -/
 def
-  analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool.call_once
+  analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared3StrBool.call_once
   (c : analysis.resolve_columns.resolve_unqualified_column.closure)
   (tupled_args : Str) :
   RustM Bool
   := do
   core.str.Str.eq_ignore_ascii_case tupled_args (toStr "DEFAULT")
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_0 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_3 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0, '_1, '_2, '_3>}]
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2056:25-2056:62 -/
 @[reducible]
 def
-  analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool
+  analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared3StrBool
   : core.ops.function.FnOnce
   analysis.resolve_columns.resolve_unqualified_column.closure Str Bool := {
   call_once :=
-    analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool.call_once
+    analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared3StrBool.call_once
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column]:
@@ -5736,7 +5736,7 @@ def analysis.resolve_columns.resolve_unqualified_column
                             unresolved.name
                         let b2 ←
                           core.option.Option.is_some_and
-                            analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool
+                            analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared3StrBool
                             o ()
                         if b2
                         then
@@ -5879,7 +5879,7 @@ def analysis.resolve_columns.resolve_unqualified_column
                               unresolved.name
                           let b2 ←
                             core.option.Option.is_some_and
-                              analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool
+                              analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared3StrBool
                               o1 ()
                           if b2
                           then
@@ -7835,7 +7835,8 @@ def analysis.resolve_columns.format_spark_sql_type
   let work ← alloc.vec.Vec.new analysis.resolve_columns.TypeFormatWork
   let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
   let i ← core.slice.Slice.len s
-  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let active ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let work1 ←
     alloc.vec.Vec.push work (analysis.resolve_columns.TypeFormatWork.Type
       type_id)
@@ -9125,7 +9126,7 @@ def analysis.resolve_columns.unwrap_cast_projection_root
         let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
         let i ← core.slice.Slice.len s
         let visited ←
-          alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+          alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
         analysis.resolve_columns.unwrap_cast_projection_root_loop graph
           cast.expression root visited false
     | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok root
@@ -9262,7 +9263,8 @@ def analysis.resolve_columns.format_spark_expression_name
   let work ← alloc.vec.Vec.new analysis.resolve_columns.FormatWork
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let i ← core.slice.Slice.len s
-  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let active ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let work1 ←
     alloc.vec.Vec.push work (analysis.resolve_columns.FormatWork.Expr
       effective_root)
@@ -14819,7 +14821,8 @@ def analysis.resolve_columns.select_item_references_pending_lateral
     let stack ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
     let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
     let i ← core.slice.Slice.len s
-    let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+    let visited ←
+      alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
     let stack1 ← alloc.vec.Vec.push stack expression
     analysis.resolve_columns.select_item_references_pending_lateral_loop stack1
       graph input_schema pending_laterals case_sensitive visited
@@ -14985,7 +14988,7 @@ def analysis.resolve_columns.extract_qualified_unresolved_leaf
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       sail_plan_core.graph.id.SymbolId residual
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0>}::call_once]:
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_once]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1853:38-1853:65 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item.closure.Insts.CoreOpsFunctionFnOnceTupleSymbolIdPairSymbolIdAttributeId.call_once
@@ -14997,7 +15000,7 @@ def
   := do
   ok (tupled_args, c)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}]
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1853:38-1853:65 -/
 @[reducible]
 def
@@ -18751,7 +18754,8 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph
         sail_plan_core.graph.id.LambdaId)
     let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
     let i ← core.slice.Slice.len s
-    let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+    let active ←
+      alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
     let stack ←
       alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Std.Usize ×
         Bool)
@@ -19008,7 +19012,8 @@ def analysis.resolve_columns.ResolveColumns.run
               sail_plan_analyzer.analysis.command.reachable_commands_with_expressions
                 graph6
             let v ←
-              alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+              alloc.vec.from_elem_global
+                (core.option.Option.Insts.CoreCloneClone
                 sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone)
                 core.option.Option.None rel_count
             let b ← alloc.vec.Vec.is_empty cmd_ids
@@ -19183,20 +19188,6 @@ def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleApplicable
     analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2 -/
-@[reducible]
-def
-  analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMDesugared
-  (M : Type _) : sail_plan_core.rule.Provides
-  analysis.resolve_columns.ResolveColumns M
-  sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst :=
-    analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-}
-
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2 -/
 @[reducible]
@@ -19209,6 +19200,20 @@ def
     analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-50:2 -/
+@[reducible]
+def
+  analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMDesugared
+  (M : Type _) : sail_plan_core.rule.Provides
+  analysis.resolve_columns.ResolveColumns M
+  sail_plan_core.constraint.syntax.Desugared := {
+  RuleInst :=
+    analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
 end sail_plan_analyzer

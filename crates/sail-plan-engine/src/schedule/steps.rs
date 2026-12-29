@@ -475,9 +475,19 @@ pub(crate) fn build_prepared_subquery_requests(
     let mut requests = Vec::with_capacity(specs.len());
     let mut idx = 0u32;
     for spec in specs {
-        let site = SiteId(base_site.saturating_add(idx));
+        let Some(site_raw) = base_site.checked_add(idx) else {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        };
+        let site = SiteId(site_raw);
         requests.push(build_prepared_subquery_request(site, spec)?);
-        idx = idx.saturating_add(1);
+        let Some(next_idx) = idx.checked_add(1) else {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        };
+        idx = next_idx;
     }
     Ok(requests)
 }

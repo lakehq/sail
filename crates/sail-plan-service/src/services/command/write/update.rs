@@ -66,7 +66,7 @@ pub(crate) async fn resolve(
         CommandEffects::data_only(),
         false,
     )?;
-    desc.dynamic_expressions = collect_table_dynamic_expressions(
+    let (dynamic_exprs, physical_reqs) = collect_table_dynamic_expressions(
         op,
         lake_source.as_ref(),
         &target_schema,
@@ -75,6 +75,8 @@ pub(crate) async fn resolve(
         &mut desc.symbols,
     )
     .await?;
+    desc.dynamic_expressions = dynamic_exprs;
+    desc.physical_requirements = Some(physical_reqs);
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
 }

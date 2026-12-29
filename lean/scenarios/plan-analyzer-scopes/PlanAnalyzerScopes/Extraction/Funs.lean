@@ -31,6 +31,14 @@ noncomputable section
 
 namespace sail_plan_analyzer
 
+/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::requires]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
+    Visibility: public -/
+def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
+
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::preserves]:
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
     Visibility: public -/
@@ -45,14 +53,6 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.preserves
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.ensures
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
-
-/-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 27:0-32:2
-    Visibility: public -/
-def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
     graph
@@ -190,7 +190,7 @@ def analysis.bind_scopes.lookup_rel_map
       map
   analysis.bind_scopes.lookup_rel_map_loop iter target
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0>}::call_once]:
+/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0, '_1>}::call_once]:
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 532:47-532:71 -/
 def
   analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
@@ -200,7 +200,7 @@ def
   := do
   core.num.Usize.checked_add tupled_args c
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0, '_1>}]
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 532:47-532:71 -/
 @[reducible]
 def
@@ -1391,7 +1391,7 @@ def analysis.bind_scopes.bind_window_spec
           sail_plan_core.error.PlanError) residual
       ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0>}::call_once]:
+/-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_once]:
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1606:29-1606:64 -/
 def
   analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId.call_once
@@ -1401,7 +1401,7 @@ def
   := do
   analysis.bind_scopes.lookup_rel_map c tupled_args
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0, '_1, '_2, '_3, '_4>}]
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1606:29-1606:64 -/
 @[reducible]
 def
@@ -5166,7 +5166,7 @@ def analysis.bind_scopes.bind_relation_iterative
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph
   let i ← core.slice.Slice.len s
   let active_relations ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let (r, graph1, _, _, value_stack1, _) ←
     analysis.bind_scopes.run_bind_work_loop graph ret ret1 value_stack
       active_relations

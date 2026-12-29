@@ -101,6 +101,58 @@ pub(crate) fn lake_output_schema(
         .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()))
 }
 
+pub(crate) fn physical_requirements_from_lake(
+    requirements: &sail_common_datafusion::lakesource::LakeWriteRequirements,
+    symbols: &mut sail_plan_core::graph::SymbolTable,
+) -> PlanServiceResult<sail_plan_core::graph::CommandPhysicalRequirements> {
+    use sail_common_datafusion::lakesource::{LakeWriteDistribution, LakeWritePublication};
+    use sail_plan_backend::error::PlanBackendError;
+    use sail_plan_core::graph::{
+        CommandEffects, CommandPhysicalRequirements, WriteDistribution, WritePublication,
+        WriteSortRequirement,
+    };
+
+    let mut required_ordering = Vec::with_capacity(requirements.required_ordering.len());
+    for key in &requirements.required_ordering {
+        required_ordering.push(WriteSortRequirement {
+            column: symbols
+                .intern(&key.column)
+                .map_err(PlanBackendError::from)?,
+            descending: key.descending,
+            nulls_first: key.nulls_first,
+        });
+    }
+    let required_distribution = match &requirements.required_distribution {
+        LakeWriteDistribution::Unspecified => WriteDistribution::Unspecified,
+        LakeWriteDistribution::SinglePartition => WriteDistribution::SinglePartition,
+        LakeWriteDistribution::HashPartitioned(cols) => {
+            let mut syms = Vec::with_capacity(cols.len());
+            for col in cols {
+                syms.push(symbols.intern(col).map_err(PlanBackendError::from)?);
+            }
+            WriteDistribution::HashPartitioned(syms)
+        }
+    };
+    let publication = match requirements.publication {
+        LakeWritePublication::Direct => WritePublication::Direct,
+        LakeWritePublication::Atomic => WritePublication::Atomic,
+        LakeWritePublication::Staged => WritePublication::Staged,
+        LakeWritePublication::InPlaceReplace => WritePublication::InPlaceReplace,
+    };
+    let extra_effects = CommandEffects {
+        session: requirements.extra_effects.session,
+        catalog: requirements.extra_effects.catalog,
+        data: requirements.extra_effects.data,
+        external: requirements.extra_effects.external,
+    };
+    Ok(CommandPhysicalRequirements {
+        required_ordering,
+        required_distribution,
+        publication,
+        extra_effects,
+    })
+}
+
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
     graph: &PlanGraph,

@@ -52,7 +52,10 @@ pub use crate::graph::command::catalog::view::{
     ListViews, ViewColumnDefinition,
 };
 pub use crate::graph::command::display::{DisplayCommand, HtmlString, ShowString};
-pub use crate::graph::command::effect::CommandEffects;
+pub use crate::graph::command::effect::{
+    CommandEffects, CommandPhysicalRequirements, WriteDistribution, WritePublication,
+    WriteSortRequirement,
+};
 pub use crate::graph::command::explain::{Explain, ExplainMode};
 pub use crate::graph::command::maintenance::{
     AnalyzeTable, AnalyzeTables, MaintenanceCommand, RecoverPartitions, RefreshByPath, RefreshTable,
@@ -280,6 +283,9 @@ pub struct Command {
     /// Marks whether scheduled post-input command analysis has completed for this command.
     pub analysis_complete: bool,
     pub requires_driver_handle: bool,
+    /// Portable physical requirements supplied by a storage provider (ordering, distribution,
+    /// publication contract, and extra mutation effects).
+    pub physical_requirements: CommandPhysicalRequirements,
     pub origin: Origin,
 }
 
@@ -300,6 +306,7 @@ impl Command {
             analysis_round: 0,
             analysis_complete: false,
             requires_driver_handle: false,
+            physical_requirements: CommandPhysicalRequirements::default(),
             origin,
         }
     }
@@ -529,6 +536,7 @@ impl Command {
             analysis_round: self.analysis_round,
             analysis_complete: self.analysis_complete,
             requires_driver_handle: self.requires_driver_handle,
+            physical_requirements: self.physical_requirements.clone(),
             origin: self.origin,
         })
     }
@@ -559,6 +567,7 @@ impl Command {
             analysis_round: self.analysis_round,
             analysis_complete: self.analysis_complete,
             requires_driver_handle: self.requires_driver_handle,
+            physical_requirements: self.physical_requirements.clone(),
             origin: self.origin,
         })
     }
@@ -629,11 +638,13 @@ impl Command {
             },
             _ => true,
         };
+        let req_ok = are_physical_requirements_valid(graph, &self.physical_requirements);
         schema_ok
             && exec_ok
             && bindings_ok
             && dynamic_ok
             && merge_binding_ok
+            && req_ok
             && self.kind.is_valid(graph, max_command_rank)
     }
 }
@@ -1217,6 +1228,26 @@ pub(crate) fn are_options_valid(graph: &PlanGraph, options: &[CommandOption]) ->
     while i < options.len() && valid {
         valid = is_symbol_valid(graph, options[i].key) && is_symbol_valid(graph, options[i].value);
         i += 1;
+    }
+    valid
+}
+
+pub(crate) fn are_physical_requirements_valid(
+    graph: &PlanGraph,
+    requirements: &CommandPhysicalRequirements,
+) -> bool {
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < requirements.required_ordering.len() && valid {
+        valid = is_symbol_valid(graph, requirements.required_ordering[i].column);
+        i += 1;
+    }
+    if valid && let WriteDistribution::HashPartitioned(cols) = &requirements.required_distribution {
+        let mut ci = 0usize;
+        while ci < cols.len() && valid {
+            valid = is_symbol_valid(graph, cols[ci]);
+            ci += 1;
+        }
     }
     valid
 }

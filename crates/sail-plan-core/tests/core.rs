@@ -785,3 +785,168 @@ fn test_shared_expression_walker_diamond_dag_linear_visits_and_early_stop() -> R
 
     Ok(())
 }
+
+#[test]
+fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Result<(), PlanError> {
+    use sail_plan_core::graph::{
+        Assignment, ColumnPath, Command, CommandEffects, CommandKind, CommandPhysicalRequirements,
+        Merge, MergeActionKind, MergeClause, MergeClauseKind, ObjectName, Relation, RelationKind,
+        SchemaBinding, ScopeInput, TargetRelation, WriteCommand, WriteDistribution,
+        WritePublication, WriteSortRequirement,
+    };
+
+    // Independent CommandEffects set operations.
+    let read_only = CommandEffects::read_only();
+    assert!(read_only.is_read_only());
+    let combined = CommandEffects::session_only().union(CommandEffects::data_only());
+    assert!(!combined.is_read_only());
+    assert!(combined.contains(CommandEffects::session_only()));
+    assert!(combined.contains(CommandEffects::data_only()));
+    assert!(!combined.contains(CommandEffects::catalog_only()));
+
+    // Merge predicates stay bound to the original target relation even when `target_schema_binding`
+    // is set for evolved update assignment expressions.
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let int_ty = graph.add_data_type(DataType::Int64)?;
+    let t_sym = graph.intern_symbol("target_tbl")?;
+    let col_sym = graph.intern_symbol("id")?;
+    let target_rel = graph.add_relation_detached(Relation::new(
+        RelationKind::Empty(sail_plan_core::graph::Empty {
+            produce_one_row: true,
+        }),
+        Origin::none(),
+    ))?;
+    let source_rel = graph.add_relation_detached(Relation::new(
+        RelationKind::Empty(sail_plan_core::graph::Empty {
+            produce_one_row: true,
+        }),
+        Origin::none(),
+    ))?;
+    let val_true = graph.add_value(Value::Boolean(true))?;
+    let bool_ty = graph.add_data_type(DataType::Boolean)?;
+    let on_expr = graph.build_literal(
+        TypedValue {
+            data_type: bool_ty,
+            value: Some(val_true),
+        },
+        col_sym,
+        Origin::none(),
+    )?;
+    let matched_cond = graph.build_literal(
+        TypedValue {
+            data_type: bool_ty,
+            value: Some(val_true),
+        },
+        col_sym,
+        Origin::none(),
+    )?;
+    let set_val = graph.build_literal(
+        TypedValue {
+            data_type: int_ty,
+            value: None,
+        },
+        col_sym,
+        Origin::none(),
+    )?;
+    let nmbs_cond = graph.build_literal(
+        TypedValue {
+            data_type: bool_ty,
+            value: Some(val_true),
+        },
+        col_sym,
+        Origin::none(),
+    )?;
+    let merge = Merge {
+        target: TargetRelation {
+            name: ObjectName::new(vec![t_sym]),
+            relation: target_rel,
+            alias: None,
+        },
+        source: source_rel,
+        source_alias: None,
+        condition: on_expr,
+        condition_source: None,
+        clauses: vec![
+            MergeClause {
+                kind: MergeClauseKind::Matched,
+                condition: Some(matched_cond),
+                condition_source: None,
+                action: MergeActionKind::UpdateSet(vec![Assignment {
+                    column: ColumnPath::new(vec![col_sym]),
+                    value: set_val,
+                }]),
+            },
+            MergeClause {
+                kind: MergeClauseKind::NotMatchedBySource,
+                condition: Some(nmbs_cond),
+                condition_source: None,
+                action: MergeActionKind::Delete,
+            },
+        ],
+        schema_evolution: true,
+        target_schema_binding: Some(0),
+    };
+    let mut scoped = Vec::new();
+    merge.push_scoped_expressions(&mut scoped);
+    assert_eq!(scoped.len(), 4);
+    assert_eq!(
+        scoped[0].scope.inputs,
+        vec![
+            ScopeInput::Relation(target_rel),
+            ScopeInput::Relation(source_rel)
+        ]
+    );
+    assert_eq!(
+        scoped[1].scope.inputs,
+        vec![
+            ScopeInput::Relation(target_rel),
+            ScopeInput::Relation(source_rel)
+        ]
+    );
+    assert_eq!(
+        scoped[2].scope.inputs,
+        vec![
+            ScopeInput::Schema {
+                index: 0,
+                alias: None
+            },
+            ScopeInput::Relation(source_rel)
+        ]
+    );
+    assert_eq!(
+        scoped[3].scope.inputs,
+        vec![ScopeInput::Relation(target_rel)]
+    );
+
+    // CommandPhysicalRequirements validation and extract_command_subgraph compaction.
+    let mut cmd = Command::new(
+        CommandKind::Write(WriteCommand::Merge(merge)),
+        Origin::none(),
+    );
+    cmd.schema_bindings.push(SchemaBinding {
+        schema: RelationSchema::new(Vec::new()),
+        qualifier: None,
+        plan_id: None,
+    });
+    cmd.physical_requirements = CommandPhysicalRequirements {
+        required_ordering: vec![WriteSortRequirement {
+            column: col_sym,
+            descending: false,
+            nulls_first: true,
+        }],
+        required_distribution: WriteDistribution::HashPartitioned(vec![col_sym]),
+        publication: WritePublication::Atomic,
+        extra_effects: CommandEffects::external_only(),
+    };
+    let cmd_id = graph.add_command(cmd)?;
+    graph.set_command_root(cmd_id)?;
+    assert!(graph.is_valid_storage());
+    let sub = graph.extract_command_subgraph(cmd_id)?;
+    assert!(sub.is_valid_storage());
+    assert_eq!(sub.commands().len(), 1);
+    assert_eq!(
+        sub.commands()[0].physical_requirements.publication,
+        WritePublication::Atomic
+    );
+    Ok(())
+}

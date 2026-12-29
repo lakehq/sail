@@ -1232,7 +1232,7 @@ def logical.rewrite_subqueries.scan_subquery_root_for_prepared_calls
     (core.option.Option sail_plan_core.graph.origin.Origin))
   := do
   let visited ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false rel_count
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false rel_count
   let y ←
     lift (Std.Array.to_slice (Array.make 1#usize [ sub_root ] : Array
       sail_plan_core.graph.id.RelationId 1#usize))
@@ -1544,6 +1544,33 @@ def logical.rewrite_subqueries.prepare_subquery_rewrite_calls
          origin
        } : logical.rewrite_subqueries.PreparedSystemCallSpec)
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.requires
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph1
+  if b
+  then
+    let b1 ←
+      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph1
+    if b1
+    then
+      let b2 ←
+        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+          graph1
+      if b2
+      then
+        sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+          graph1
+      else ok false
+    else ok false
+  else ok false
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::preserves]:
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
     Visibility: public -/
@@ -1584,33 +1611,6 @@ def
           sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
             graph1
         else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2
-    Visibility: public -/
-def
-  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.requires
-  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph1
-  if b
-  then
-    let b1 ←
-      sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph1
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
-      if b2
-      then
-        sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
-          graph1
       else ok false
     else ok false
   else ok false
@@ -13114,7 +13114,8 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter
     alloc.vec.Vec.new logical.rewrite_subqueries.OuterFilterWrapper
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.unwrap_subquery_to_filter_loop graph1 origin
     wrappers subquery visited core.option.Option.None true
 
@@ -14055,7 +14056,8 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort
     alloc.vec.Vec.new sail_plan_core.graph.expression.SortOrderExpr
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let (cur, sort_order1, offset, fetch, has_limit_or_sort) ←
     logical.rewrite_subqueries.extract_top_limit_and_sort_loop graph1 subquery
       sort_order 0#u64 core.option.Option.None false visited true
@@ -16942,7 +16944,8 @@ def logical.rewrite_subqueries.data_type_contains_map
   let ret ← alloc.slice.Slice.into_vec y
   let s ← sail_plan_core.graph.access.PlanGraph.data_types graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.data_type_contains_map_loop graph1 ret visited
     false
 
@@ -17177,7 +17180,8 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop graph1 start
     visited true
 
@@ -22290,7 +22294,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}::call_once]:
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0, '_1, '_2>}::call_once]:
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5256:36-5256:74 -/
 def
   logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure.Insts.CoreOpsFunctionFnOnceTupleExpressionIdBool.call_once
@@ -22300,7 +22304,7 @@ def
   := do
   logical.rewrite_subqueries.expression_has_outer_ref c tupled_args
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0, '_1, '_2>}]
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5256:36-5256:74 -/
 @[reducible]
 def
@@ -22603,7 +22607,8 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.unwrap_one_row_project_relation_loop graph1 origin
     rel_id core.option.Option.None core.option.Option.None
     core.option.Option.None visited false false
@@ -28270,7 +28275,8 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop graph1
     rel_id visited false false
 
@@ -28472,7 +28478,8 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let (cur, offset, zero_limit) ←
     logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop graph1
       subquery 0#u64 false visited true
@@ -29965,7 +29972,8 @@ def logical.rewrite_subqueries.is_zero_on_empty_count_subquery
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop graph1 rel_id
     visited false false
 
@@ -31180,7 +31188,8 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop graph1
     expr_id false core.option.Option.None visited true
 
@@ -34188,26 +34197,26 @@ def logical.rewrite_subqueries.join_condition_contains_subquery
         logical.rewrite_subqueries.join_condition_contains_subquery_loop1
           graph1 cond.equi_keys 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}::call_once]:
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0, '_1>}::call_once]:
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6435:59-6435:73 -/
 def
-  logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool.call_once
+  logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
   (c : logical.rewrite_subqueries.wrap_optional_not.closure)
   (tupled_args : sail_plan_core.graph.data_type.Field) :
   RustM Bool
   := do
   ok tupled_args.nullable
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}]
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_1 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0, '_1>}]
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6435:59-6435:73 -/
 @[reducible]
 def
-  logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool
+  logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
   : core.ops.function.FnOnce
   logical.rewrite_subqueries.wrap_optional_not.closure
   sail_plan_core.graph.data_type.Field Bool := {
   call_once :=
-    logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool.call_once
+    logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool.call_once
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not]:
@@ -34231,7 +34240,7 @@ def logical.rewrite_subqueries.wrap_optional_not
         sail_plan_core.graph.access.PlanGraph.expression_field graph2 expr
       let nullable ←
         core.option.Option.is_none_or
-          logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool
+          logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared1FieldBool
           o ()
       let f ←
         sail_plan_core.graph.data_type.Field.new val boolean_type nullable
@@ -36764,7 +36773,8 @@ def logical.rewrite_subqueries.push_not_into_in_subquery_expr
   let results ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let active ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.push_not_into_in_subquery_expr_loop ret graph1
     boolean_type and_name origin results active
 
@@ -37494,7 +37504,8 @@ def logical.rewrite_subqueries.fold_simple_const
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let ops ← alloc.vec.Vec.new logical.rewrite_subqueries.FoldOp
   let (ops1, result) ←
     logical.rewrite_subqueries.fold_simple_const_loop0 graph1 expr_id visited
@@ -37832,7 +37843,8 @@ def logical.rewrite_subqueries.strip_alias_expr
   := do
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let visited ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   logical.rewrite_subqueries.strip_alias_expr_loop graph1 expr_id visited true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor}::visit]:
@@ -39014,11 +39026,11 @@ def logical.rewrite_subqueries.exprs_membership_equiv
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
   let active_exprs ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let s1 ← sail_plan_core.graph.access.PlanGraph.relations graph1
   let i1 ← core.slice.Slice.len s1
   let active_rels ←
-    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i1
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i1
   logical.rewrite_subqueries.exprs_membership_equiv_loop graph1 ret
     active_exprs active_rels true
 
@@ -43403,20 +43415,6 @@ def
     logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
-@[reducible]
-def
-  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDesugared
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.rewrite_subqueries.RewriteSubqueries M
-  sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst :=
-    logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-}
-
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
     Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
 @[reducible]
@@ -43429,6 +43427,34 @@ def
     logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.rewrite_subqueries.RewriteSubqueries M
+  sail_plan_core.constraint.syntax.Decorrelated := {
+  RuleInst :=
+    logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDesugared
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.rewrite_subqueries.RewriteSubqueries M
+  sail_plan_core.constraint.syntax.Desugared := {
+  RuleInst :=
+    logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
@@ -43457,20 +43483,6 @@ def
     logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 291:0-296:2 -/
-@[reducible]
-def
-  logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.rewrite_subqueries.RewriteSubqueries M
-  sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst :=
-    logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass}::clone]:

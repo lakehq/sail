@@ -625,6 +625,42 @@ pub struct LakeCheckConstraint {
     pub violation: crate::datasource::DeltaConstraintViolation,
 }
 
+/// One required input sort key returned by a storage provider for a write operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LakeWriteSortKey {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// Required input partitioning/distribution returned by a storage provider for a write operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LakeWriteDistribution {
+    #[default]
+    Unspecified,
+    SinglePartition,
+    HashPartitioned(Vec<String>),
+}
+
+/// Publication contract required by a storage provider for a write or table-creation operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LakeWritePublication {
+    #[default]
+    Direct,
+    Atomic,
+    Staged,
+    InPlaceReplace,
+}
+
+/// Additional execution mutation categories declared by a storage provider for a write operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LakeWriteEffects {
+    pub session: bool,
+    pub catalog: bool,
+    pub data: bool,
+    pub external: bool,
+}
+
 /// Portable planning requirements returned by a storage provider for a write or table creation
 /// operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -636,6 +672,14 @@ pub struct LakeWriteRequirements {
     pub generated_columns: Vec<(String, String)>,
     /// Default column expressions `(column_name, sql_expression)` from storage metadata.
     pub default_columns: Vec<(String, String)>,
+    /// Required input ordering for the write stream.
+    pub required_ordering: Vec<LakeWriteSortKey>,
+    /// Required input distribution for the write stream.
+    pub required_distribution: LakeWriteDistribution,
+    /// Storage publication mechanism required for this write.
+    pub publication: LakeWritePublication,
+    /// Additional execution effects beyond the default write effect.
+    pub extra_effects: LakeWriteEffects,
 }
 
 /// A lakehouse data source with table metadata, write, and DDL semantics.
@@ -666,6 +710,14 @@ pub trait LakeSource: DataSource {
             check_constraints: Vec::new(),
             generated_columns: Vec::new(),
             default_columns,
+            required_ordering: Vec::new(),
+            required_distribution: LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                LakeWritePublication::Atomic
+            } else {
+                LakeWritePublication::Direct
+            },
+            extra_effects: LakeWriteEffects::default(),
         })
     }
 

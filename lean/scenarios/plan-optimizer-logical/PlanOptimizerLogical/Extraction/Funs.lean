@@ -1495,31 +1495,11 @@ def logical.helpers.rebuild_analyzed_expression
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::preserves]:
+/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::requires]:
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2
     Visibility: public -/
 def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  let b ←
-    sail_plan_core.rule.preserves
-      sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
-      before after
-  if b
-  then
-    sail_plan_core.rule.preserves
-      sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
-      before after
-  else ok false
-
-/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2
-    Visibility: public -/
-def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.ensures
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -1548,11 +1528,31 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::requires]:
+/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::preserves]:
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2
     Visibility: public -/
 def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.requires
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  let b ←
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+      before after
+  if b
+  then
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
+
+/-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2
+    Visibility: public -/
+def
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -2087,6 +2087,34 @@ def
     logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
 }
 
+/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
+@[reducible]
+def
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.optimize_projections.OptimizeProjections M
+  sail_plan_core.constraint.typing.ColumnsResolved := {
+  RuleInst :=
+    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
+@[reducible]
+def
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.optimize_projections.OptimizeProjections M
+  sail_plan_core.constraint.syntax.Decorrelated := {
+  RuleInst :=
+    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+}
+
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
 @[reducible]
@@ -2101,18 +2129,36 @@ def
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
+/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
 @[reducible]
 def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.optimize_projections.OptimizeProjections M
-  sail_plan_core.constraint.typing.ColumnsResolved := {
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.DomainsConsistent) :
+  sail_plan_core.rule.Provides logical.optimize_projections.OptimizeProjections
+  M sail_plan_core.constraint.strategies.DomainsConsistent := {
   RuleInst :=
     logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
-    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
+@[reducible]
+def
+  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  {M : Type _} (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.syntax.EffectsPlanned) :
+  sail_plan_core.rule.Provides logical.optimize_projections.OptimizeProjections
+  M sail_plan_core.constraint.syntax.EffectsPlanned := {
+  RuleInst :=
+    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
@@ -2143,52 +2189,6 @@ def
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
-@[reducible]
-def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.optimize_projections.OptimizeProjections M
-  sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst :=
-    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
-@[reducible]
-def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
-  {M : Type _} (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.EffectsPlanned) :
-  sail_plan_core.rule.Provides logical.optimize_projections.OptimizeProjections
-  M sail_plan_core.constraint.syntax.EffectsPlanned := {
-  RuleInst :=
-    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 15:0-20:2 -/
-@[reducible]
-def
-  logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
-  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.DomainsConsistent) :
-  sail_plan_core.rule.Provides logical.optimize_projections.OptimizeProjections
-  M sail_plan_core.constraint.strategies.DomainsConsistent := {
-  RuleInst :=
-    logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
-}
-
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::apply_tracked]:
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 37:4-39:5
     Visibility: public -/
@@ -2214,31 +2214,11 @@ def
     logical.optimize_projections.OptimizeProjections.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
 }
 
-/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::preserves]:
+/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::requires]:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2
     Visibility: public -/
 def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  let b ←
-    sail_plan_core.rule.preserves
-      sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
-      before after
-  if b
-  then
-    sail_plan_core.rule.preserves
-      sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
-      before after
-  else ok false
-
-/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2
-    Visibility: public -/
-def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.ensures
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -2267,11 +2247,31 @@ def
     else ok false
   else ok false
 
-/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::requires]:
+/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::preserves]:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2
     Visibility: public -/
 def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.requires
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  let b ←
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+      before after
+  if b
+  then
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
+
+/-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::ensures]:
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2
+    Visibility: public -/
+def
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule.ensures
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ←
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
@@ -4832,6 +4832,34 @@ def logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleApplicable
     logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
 }
 
+/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
+@[reducible]
+def
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.push_down_filter.PushDownFilter M
+  sail_plan_core.constraint.typing.ColumnsResolved := {
+  RuleInst :=
+    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
+@[reducible]
+def
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDecorrelated
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.push_down_filter.PushDownFilter M
+  sail_plan_core.constraint.syntax.Decorrelated := {
+  RuleInst :=
+    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+}
+
 /-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
 @[reducible]
@@ -4846,18 +4874,36 @@ def
     sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
+/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
 @[reducible]
 def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.push_down_filter.PushDownFilter M
-  sail_plan_core.constraint.typing.ColumnsResolved := {
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.DomainsConsistent) :
+  sail_plan_core.rule.Provides logical.push_down_filter.PushDownFilter M
+  sail_plan_core.constraint.strategies.DomainsConsistent := {
   RuleInst :=
     logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
-    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
+@[reducible]
+def
+  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
+  {M : Type _} (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.syntax.EffectsPlanned) :
+  sail_plan_core.rule.Provides logical.push_down_filter.PushDownFilter M
+  sail_plan_core.constraint.syntax.EffectsPlanned := {
+  RuleInst :=
+    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
@@ -4888,52 +4934,6 @@ def
     sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
-@[reducible]
-def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDecorrelated
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.push_down_filter.PushDownFilter M
-  sail_plan_core.constraint.syntax.Decorrelated := {
-  RuleInst :=
-    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
-@[reducible]
-def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMEffectsPlanned
-  {M : Type _} (sail_plan_coreruleSatisfiesMEffectsPlannedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.EffectsPlanned) :
-  sail_plan_core.rule.Provides logical.push_down_filter.PushDownFilter M
-  sail_plan_core.constraint.syntax.EffectsPlanned := {
-  RuleInst :=
-    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2 -/
-@[reducible]
-def
-  logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
-  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.DomainsConsistent) :
-  sail_plan_core.rule.Provides logical.push_down_filter.PushDownFilter M
-  sail_plan_core.constraint.strategies.DomainsConsistent := {
-  RuleInst :=
-    logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
-}
-
 /-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::apply_tracked]:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 60:4-62:5
     Visibility: public -/
@@ -4957,6 +4957,15 @@ def logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleTrackedRule
   apply_tracked :=
     logical.push_down_filter.PushDownFilter.Insts.Sail_plan_coreRuleTrackedRule.apply_tracked
 }
+
+/-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::requires]:
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
+    Visibility: public -/
+def
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.requires
+  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+    graph1
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::preserves]:
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
@@ -5018,15 +5027,6 @@ def
     Visibility: public -/
 def
   logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.ensures
-  (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
-    graph1
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2
-    Visibility: public -/
-def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule.requires
   (graph1 : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
     graph1
@@ -6279,7 +6279,8 @@ def logical.simplify_predicates.split_disjuncts
   let disjuncts ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let active ←
+    alloc.vec.from_elem_global core.Bool.Insts.CoreCloneClone false i
   let stack ←
     alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Bool)
   let stack1 ← alloc.vec.Vec.push stack (right, false)
@@ -7944,35 +7945,6 @@ def
     logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
-@[reducible]
-def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMWellTyped
-  (M : Type _) : sail_plan_core.rule.Provides
-  logical.simplify_predicates.SimplifyPredicates M
-  sail_plan_core.constraint.typing.WellTyped := {
-  RuleInst :=
-    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
-@[reducible]
-def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDesugared
-  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
-  sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared) :
-  sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
-  sail_plan_core.constraint.syntax.Desugared := {
-  RuleInst :=
-    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
-}
-
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
 @[reducible]
@@ -7987,22 +7959,6 @@ def
     logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
-}
-
-/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
-@[reducible]
-def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
-  {M : Type _} (sail_plan_coreruleSatisfiesMFunctionsResolvedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.syntax.FunctionsResolved) :
-  sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
-  sail_plan_core.constraint.syntax.FunctionsResolved := {
-  RuleInst :=
-    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
-  ConstraintInst :=
-    sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
@@ -8021,20 +7977,35 @@ def
     sail_plan_core.constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
+/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
 @[reducible]
 def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
-  {M : Type _} (sail_plan_coreruleSatisfiesMSourcesPreparedInst :
-  sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.SourcesPrepared) :
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDesugared
+  {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
+  sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared) :
   sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
-  sail_plan_core.constraint.strategies.SourcesPrepared := {
+  sail_plan_core.constraint.syntax.Desugared := {
   RuleInst :=
     logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
-    sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+@[reducible]
+def
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
+  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.DomainsConsistent) :
+  sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
+  sail_plan_core.constraint.strategies.DomainsConsistent := {
+  RuleInst :=
+    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
@@ -8053,20 +8024,50 @@ def
     sail_plan_core.constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
+/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
 @[reducible]
 def
-  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMDomainsConsistent
-  {M : Type _} (sail_plan_coreruleSatisfiesMDomainsConsistentInst :
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
+  {M : Type _} (sail_plan_coreruleSatisfiesMFunctionsResolvedInst :
   sail_plan_core.rule.Satisfies M
-  sail_plan_core.constraint.strategies.DomainsConsistent) :
+  sail_plan_core.constraint.syntax.FunctionsResolved) :
   sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
-  sail_plan_core.constraint.strategies.DomainsConsistent := {
+  sail_plan_core.constraint.syntax.FunctionsResolved := {
   RuleInst :=
     logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
   ConstraintInst :=
-    sail_plan_core.constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+    sail_plan_core.constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+@[reducible]
+def
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMSourcesPrepared
+  {M : Type _} (sail_plan_coreruleSatisfiesMSourcesPreparedInst :
+  sail_plan_core.rule.Satisfies M
+  sail_plan_core.constraint.strategies.SourcesPrepared) :
+  sail_plan_core.rule.Provides logical.simplify_predicates.SimplifyPredicates M
+  sail_plan_core.constraint.strategies.SourcesPrepared := {
+  RuleInst :=
+    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+}
+
+/-- Trait implementation: [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}]
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 22:0-35:2 -/
+@[reducible]
+def
+  logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleProvidesMWellTyped
+  (M : Type _) : sail_plan_core.rule.Provides
+  logical.simplify_predicates.SimplifyPredicates M
+  sail_plan_core.constraint.typing.WellTyped := {
+  RuleInst :=
+    logical.simplify_predicates.SimplifyPredicates.Insts.Sail_plan_coreRuleRule
+  ConstraintInst :=
+    sail_plan_core.constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint
 }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::TrackedRule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::apply_tracked]:

@@ -76,12 +76,19 @@ impl Merge {
     }
 
     pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
+        let original_target = ScopeInput::Relation(self.target.relation);
+        let original_target_and_source = ExpressionScope {
+            inputs: vec![original_target, ScopeInput::Relation(self.source)],
+        };
+        let original_target_only = ExpressionScope {
+            inputs: vec![original_target],
+        };
         let target_input = match self.target_schema_binding {
             Some(index) => ScopeInput::Schema {
                 index,
                 alias: self.target.alias,
             },
-            None => ScopeInput::Relation(self.target.relation),
+            None => original_target,
         };
         let target_and_source = ExpressionScope {
             inputs: vec![target_input, ScopeInput::Relation(self.source)],
@@ -92,14 +99,19 @@ impl Merge {
         let slot = out.len() as u32;
         out.push(ScopedExpression {
             expression: self.condition,
-            scope: target_and_source.clone(),
+            scope: original_target_and_source.clone(),
             context: ExpressionUseContext::predicate(),
             slot,
         });
         let mut ci = 0usize;
         while ci < self.clauses.len() {
             let clause = &self.clauses[ci];
-            let scope = match clause.kind {
+            let predicate_scope = match clause.kind {
+                MergeClauseKind::Matched => original_target_and_source.clone(),
+                MergeClauseKind::NotMatchedByTarget => ExpressionScope::relation(self.source),
+                MergeClauseKind::NotMatchedBySource => original_target_only.clone(),
+            };
+            let action_scope = match clause.kind {
                 MergeClauseKind::Matched => target_and_source.clone(),
                 MergeClauseKind::NotMatchedByTarget => ExpressionScope::relation(self.source),
                 MergeClauseKind::NotMatchedBySource => target_only.clone(),
@@ -108,7 +120,7 @@ impl Merge {
                 let slot = out.len() as u32;
                 out.push(ScopedExpression {
                     expression: cond,
-                    scope: scope.clone(),
+                    scope: predicate_scope,
                     context: ExpressionUseContext::predicate(),
                     slot,
                 });
@@ -123,7 +135,7 @@ impl Merge {
                         let slot = out.len() as u32;
                         out.push(ScopedExpression {
                             expression: assignments[ai].value,
-                            scope: scope.clone(),
+                            scope: action_scope.clone(),
                             context: ExpressionUseContext::assignment(),
                             slot,
                         });
@@ -136,7 +148,7 @@ impl Merge {
                         let slot = out.len() as u32;
                         out.push(ScopedExpression {
                             expression: values[vi],
-                            scope: scope.clone(),
+                            scope: action_scope.clone(),
                             context: ExpressionUseContext::assignment(),
                             slot,
                         });

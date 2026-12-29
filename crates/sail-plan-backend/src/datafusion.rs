@@ -104,7 +104,10 @@ fn compute_root_output_schema(
                         graph.data_types(),
                         schema,
                     )?)),
-                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                    Deferred::Pending(_) => Err(PlanBackendError::Admission(format!(
+                        "command {} output schema is pending",
+                        command_id.0
+                    ))),
                 },
                 CommandKind::Catalog(_)
                 | CommandKind::Write(_)
@@ -128,7 +131,10 @@ fn compute_root_output_schema(
                             graph.data_types(),
                             schema,
                         )?)),
-                        Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                        Deferred::Pending(_) => Err(PlanBackendError::Admission(format!(
+                            "command {} output schema is pending",
+                            command_id.0
+                        ))),
                     }
                 }
             }
@@ -895,7 +901,37 @@ pub fn finalize_execution_plan_output(
 
     // Check output schema compatibility against the expected root schema.
     let actual_schema = root_plan.schema();
-    if !(matches!(graph.root(), PlanRoot::Command(_)) && expected_output_schema.fields().is_empty())
+    let effective_root = match graph.root() {
+        PlanRoot::Command(command_id) => match graph.command(command_id).map(|c| &c.kind) {
+            Some(CommandKind::Explain(explain)) => explain.target,
+            _ => PlanRoot::Command(command_id),
+        },
+        other => other,
+    };
+    let allow_sink_count_for_empty_command = match effective_root {
+        PlanRoot::Command(command_id) if expected_output_schema.fields().is_empty() => {
+            let is_empty_contract = graph.command(command_id).is_some_and(|command| {
+                matches!(
+                    command.result,
+                    Deferred::Ready(contract)
+                        if (if command.skipped {
+                            contract.skipped_production
+                        } else {
+                            contract.production
+                        }) == sail_plan_core::graph::CommandResultProduction::Empty
+                )
+            });
+            let is_single_sink_count = actual_schema.fields().len() == 1
+                && actual_schema.field(0).name() == "count"
+                && matches!(
+                    actual_schema.field(0).data_type(),
+                    arrow_schema::DataType::Int64 | arrow_schema::DataType::UInt64
+                );
+            is_empty_contract && is_single_sink_count
+        }
+        _ => false,
+    };
+    if !allow_sink_count_for_empty_command
         && let Err(error) =
             validate_arrow_schema_match(actual_schema.as_ref(), expected_output_schema)
     {

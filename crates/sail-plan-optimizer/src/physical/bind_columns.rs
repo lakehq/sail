@@ -121,16 +121,10 @@ fn resolve_scope_input_schema(
         ScopeInput::Relation(rel_id) => Ok(graph.require_relation_schema(rel_id, origin)?.clone()),
         ScopeInput::Schema { index, .. } => {
             if let Some(binding) = command.schema_bindings.get(index as usize) {
-                return Ok(binding.schema.clone());
+                Ok(binding.schema.clone())
+            } else {
+                Err(PlanError::InvalidIndex { origin })
             }
-            let mut inputs = Vec::new();
-            command.push_input_relations(&mut inputs);
-            if !inputs.is_empty()
-                && let Some(schema) = graph.relation_schema(inputs[0])
-            {
-                return Ok(schema.clone());
-            }
-            Ok(RelationSchema::new(Vec::new()))
         }
     }
 }

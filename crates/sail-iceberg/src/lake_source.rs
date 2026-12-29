@@ -469,6 +469,55 @@ impl LakeSource for IcebergLakeSource {
         }
     }
 
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        request: sail_common_datafusion::lakesource::LakeWriteRequirementsRequest,
+    ) -> Result<sail_common_datafusion::lakesource::LakeWriteRequirements> {
+        use sail_common_datafusion::column_features::ColumnFeatures;
+        use sail_common_datafusion::lakesource::{
+            LakeWriteDistribution, LakeWriteEffects, LakeWritePublication, LakeWriteRequirements,
+        };
+
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            let features = ColumnFeatures::from_field(field);
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
+            }
+        }
+        Ok(LakeWriteRequirements {
+            check_constraints: Vec::new(),
+            generated_columns: Vec::new(),
+            default_columns,
+            required_ordering: Vec::new(),
+            required_distribution: LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                LakeWritePublication::Staged
+            } else {
+                LakeWritePublication::Atomic
+            },
+            extra_effects: LakeWriteEffects::default(),
+        })
+    }
+
+    fn write_output_schema(
+        &self,
+        kind: sail_common_datafusion::lakesource::WriteOutputKind,
+    ) -> datafusion::arrow::datatypes::SchemaRef {
+        use sail_common_datafusion::lakesource::WriteOutputKind;
+
+        match kind {
+            WriteOutputKind::CreateTableAsSelect => CommandOutput::Count.schema(),
+            WriteOutputKind::Delete
+            | WriteOutputKind::Update
+            | WriteOutputKind::Merge
+            | WriteOutputKind::Insert => Arc::new(ArrowSchema::empty()),
+        }
+    }
+
     fn is_ephemeral_write_option(&self, key: &str) -> bool {
         key.to_ascii_lowercase().starts_with("snapshot-property.")
             || key.eq_ignore_ascii_case("delete-granularity")
@@ -3463,6 +3512,37 @@ mod tests {
         })?;
         assert!(found_writer);
         assert!(store.gets.lock().is_ok_and(|gets| gets.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_write_output_schema_and_changelog_procedure_effects() -> Result<()> {
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedureEffects, LakeProcedureProvider, LakeProcedureResolution,
+        };
+        use sail_common_datafusion::lakesource::{LakeSource, WriteOutputKind};
+
+        let source = IcebergLakeSource;
+        assert_eq!(
+            source.write_output_schema(WriteOutputKind::CreateTableAsSelect),
+            CommandOutput::Count.schema()
+        );
+        assert!(
+            source
+                .write_output_schema(WriteOutputKind::Insert)
+                .fields()
+                .is_empty()
+        );
+        match source.get_procedure("create_changelog_view") {
+            LakeProcedureResolution::Supported(procedure) => {
+                assert_eq!(procedure.effects, LakeProcedureEffects::session_only());
+            }
+            other => {
+                return datafusion_common::plan_err!(
+                    "unexpected procedure resolution for create_changelog_view: {other:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

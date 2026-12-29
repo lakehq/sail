@@ -78,19 +78,10 @@ fn resolve_command_scope_input(
         ScopeInput::Schema { index, .. } => {
             let idx = index as usize;
             if idx < command.schema_bindings.len() {
-                return Some(command.schema_bindings[idx].schema.clone());
-            }
-            let mut inputs = Vec::new();
-            command.push_input_relations(&mut inputs);
-            let first = if !inputs.is_empty() {
-                graph.relation_schema(inputs[0])
+                Some(command.schema_bindings[idx].schema.clone())
             } else {
                 None
-            };
-            if let Some(schema) = first {
-                return Some(schema.clone());
             }
-            Some(RelationSchema::new(Vec::new()))
         }
     }
 }

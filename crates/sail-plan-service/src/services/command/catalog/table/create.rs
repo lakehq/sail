@@ -39,8 +39,9 @@ use sail_common_datafusion::lakesource::{
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::parse_absolute_directory_url;
 use sail_plan_analyzer::analysis::{
-    CommandResolutionAction, ExternalCommandAnalysis, ExternalDynamicExpression,
-    ExternalSchemaDescription,
+    CommandResolutionAction, CreateTableTargetDisposition, CreateTableTargetFacts,
+    ExternalCommandAnalysis, ExternalDynamicExpression, ExternalSchemaDescription,
+    classify_create_table_target,
 };
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
@@ -49,8 +50,8 @@ use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
     CommandEffects, CommandId, CommandResultContract, CreateTable,
     CreateTableMode as GraphCreateTableMode, DynamicExpressionRole, ExpressionFragment,
-    ExpressionScope, ExpressionUseContext, InsertMode, PartitionColumn, PlanGraph,
-    TableColumnDefinition, TableContents, TableDefinition, TableFileFormat, WriteExistencePolicy,
+    ExpressionScope, ExpressionUseContext, PartitionColumn, PlanGraph, TableColumnDefinition,
+    TableContents, TableDefinition, TableFileFormat,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
@@ -332,31 +333,31 @@ pub(crate) async fn resolve(
             )
         }
         TableContents::Query(_) => {
-            // Check two-part `<format>.<path>` resolution when allowed (for example `writeTo`).
-            if cmd.allow_format_path_write
-                && let [format_part, path_part] = table_parts.as_slice()
-            {
+            // Check two-part `<format>.<path>` resolution when allowed (for example `writeTo`),
+            // delegating the classification policy to portable `sail-plan-analyzer`.
+            if let [format_part, path_part] = table_parts.as_slice() {
                 let fmt = format_part.to_ascii_lowercase();
-                if let Ok(registry) = op.context.extension::<DataSourceRegistry>()
-                    && registry.get_data_source(&fmt).is_ok()
-                {
-                    let (mode, existence) = match cmd.mode {
-                        GraphCreateTableMode::Create => {
-                            (InsertMode::Append, WriteExistencePolicy::ErrorIfExists)
-                        }
-                        GraphCreateTableMode::CreateIfNotExists => {
-                            (InsertMode::Append, WriteExistencePolicy::IgnoreIfExists)
-                        }
-                        GraphCreateTableMode::Replace | GraphCreateTableMode::CreateOrReplace => {
-                            (InsertMode::Overwrite, WriteExistencePolicy::CreateIfAbsent)
-                        }
-                    };
+                let is_registered_format_path = op
+                    .context
+                    .extension::<DataSourceRegistry>()
+                    .ok()
+                    .is_some_and(|registry| registry.get_data_source(&fmt).is_ok());
+                if let CreateTableTargetDisposition::RewriteToPathInsert {
+                    mode,
+                    existence,
+                    effects,
+                } = classify_create_table_target(
+                    cmd,
+                    CreateTableTargetFacts {
+                        is_registered_format_path,
+                    },
+                ) {
                     let schema = Arc::new(arrow_schema::Schema::empty());
                     let mut desc = build_schema_description_with_contract(
                         &schema,
                         Some(CommandResultContract::empty()),
                         None,
-                        CommandEffects::data_only(),
+                        effects,
                         true,
                     )?;
                     let fmt_sym = desc.symbols.intern(&fmt).map_err(PlanBackendError::from)?;

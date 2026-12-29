@@ -836,18 +836,65 @@ fn has_pending_command_reanalysis(entries: &[CommandAnalysisEntry]) -> bool {
     false
 }
 
-fn max_command_analysis_round(graph: &PlanGraph, entries: &[CommandAnalysisEntry]) -> u8 {
-    let mut max_round = 0u8;
+fn has_command_analysis_extra_inputs(entries: &[CommandAnalysisEntry]) -> bool {
     let mut i = 0usize;
     while i < entries.len() {
-        if let Some(cmd) = graph.command(entries[i].command)
-            && cmd.analysis_round > max_round
-        {
-            max_round = cmd.analysis_round;
+        if !entries[i].analysis.extra_executable_inputs.is_empty() {
+            return true;
         }
         i += 1;
     }
-    max_round
+    false
+}
+
+fn did_single_command_analysis_make_progress(
+    graph: &PlanGraph,
+    entry: &CommandAnalysisEntry,
+) -> bool {
+    let analysis = &entry.analysis;
+    if !analysis.dynamic_expressions.is_empty()
+        || analysis.schema_bindings.is_some()
+        || analysis.target_relation_schema_override.is_some()
+        || analysis.insert_mode_override.is_some()
+        || !analysis.extra_executable_inputs.is_empty()
+        || analysis.skipped == Some(true)
+    {
+        return true;
+    }
+    if let Some(new_defer) = analysis.defer_command_expressions
+        && let Some(cmd) = graph.command(entry.command)
+        && cmd.defer_command_expressions != new_defer
+    {
+        return true;
+    }
+    false
+}
+
+fn did_command_analysis_make_progress(graph: &PlanGraph, entries: &[CommandAnalysisEntry]) -> bool {
+    let mut i = 0usize;
+    while i < entries.len() {
+        if did_single_command_analysis_make_progress(graph, &entries[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_command_analysis_round_overflow(
+    graph: &PlanGraph,
+    entries: &[CommandAnalysisEntry],
+) -> bool {
+    let mut i = 0usize;
+    while i < entries.len() {
+        if let Some(cmd) = graph.command(entries[i].command)
+            && cmd.analysis_round == u8::MAX
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn step_collect_command_preparations(
@@ -1093,16 +1140,26 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             let entries = decode_command_analysis_responses(waits, batch)?;
             let needs_reanalysis = has_pending_command_reanalysis(entries.as_slice());
             if needs_reanalysis {
-                let max_round = max_command_analysis_round(plan.graph(), entries.as_slice());
-                if max_round >= 4 {
+                if !did_command_analysis_make_progress(plan.graph(), entries.as_slice())
+                    || has_command_analysis_round_overflow(plan.graph(), entries.as_slice())
+                {
                     return Err(PlanError::CycleDetected {
                         origin: Origin::none(),
                     });
                 }
-                let validated = Plan::from_validated_input(plan.into_graph())?;
+                let added_inputs = has_command_analysis_extra_inputs(entries.as_slice());
                 let next_plan =
-                    summarize_input_validated(validated.apply(&ImportCommandAnalysis { entries })?);
-                state.stage = EngineStage::BindScopes(next_plan);
+                    plan.apply_command_analysis_for_reanalysis(&ImportCommandAnalysis { entries })?;
+                if added_inputs {
+                    state.stage = EngineStage::BindScopes(next_plan);
+                } else {
+                    let pending_sources = collect_pending_sources(next_plan.graph())?;
+                    if !pending_sources.is_empty() {
+                        state.stage = EngineStage::CollectSources(next_plan);
+                    } else {
+                        state.stage = EngineStage::Desugar(next_plan);
+                    }
+                }
             } else {
                 let analyzed =
                     plan.apply_final_command_analysis(&ImportCommandAnalysis { entries })?;

@@ -20,15 +20,17 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{LakeWriteRequirementsRequest, WriteOutputKind};
 use sail_plan_analyzer::analysis::{
     CommandResolutionAction, ExternalCommandAnalysis, ExternalInsertMode, ExternalSchemaBinding,
-    ExternalSchemaDescription, has_default_column_value,
+    ExternalSchemaDescription, InsertTargetClassificationError, InsertTargetDisposition,
+    InsertTargetFacts, classify_insert_target, has_default_column_value,
+    has_replace_matching_command_options,
 };
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_from_arrow};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    ColumnMapping, CommandEffects, CommandId, CommandResultContract, CreateTableMode, Deferred,
-    Insert, InsertMode, PlanGraph, RelationId, RelationKind, SiteId, SourceSyntax,
-    WriteExistencePolicy, WriteSaveMode, WriteTarget,
+    ColumnMapping, CommandEffects, CommandId, CommandResultContract, Deferred, Insert, InsertMode,
+    PlanGraph, RelationId, RelationKind, SiteId, SourceSyntax, WriteExistencePolicy, WriteSaveMode,
+    WriteTarget,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 pub(crate) use sink::{
@@ -453,8 +455,8 @@ async fn resolve_path_or_sink_insert(
 
     let normalized = normalize_insert_options(
         op,
+        graph,
         cmd,
-        &options,
         is_overwrite,
         true,
         has_existing_target,
@@ -475,7 +477,15 @@ async fn resolve_path_or_sink_insert(
     if matches!(
         normalized.insert_mode_override,
         Some(ExternalInsertMode::ReplaceOn { .. })
-    ) {
+    ) || (desc.schema_bindings.is_empty()
+        && (matches!(
+            cmd.mode,
+            InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_)
+        ) || matches!(
+            normalized.insert_mode_override,
+            Some(ExternalInsertMode::ReplaceWhere { .. })
+        )))
+    {
         defer_exprs = true;
     }
 
@@ -485,7 +495,7 @@ async fn resolve_path_or_sink_insert(
         && !overwrite_schema
         && let Some(ref lake_source) = lake_source_opt
     {
-        desc.dynamic_expressions = collect_table_dynamic_expressions_with_options(
+        let (dynamic_exprs, physical_reqs) = collect_table_dynamic_expressions_with_options(
             op,
             lake_source.as_ref(),
             ts,
@@ -495,6 +505,8 @@ async fn resolve_path_or_sink_insert(
             &mut desc.symbols,
         )
         .await?;
+        desc.dynamic_expressions = dynamic_exprs;
+        desc.physical_requirements = Some(physical_reqs);
         let extra_defaults = collect_column_status_default_expressions(
             op,
             &target_cols,
@@ -517,6 +529,12 @@ async fn resolve_path_or_sink_insert(
                 },
             )
             .await?;
+        desc.physical_requirements = Some(
+            crate::services::command::write::physical_requirements_from_lake(
+                &req,
+                &mut desc.symbols,
+            )?,
+        );
         deferred_check_constraints = req.check_constraints;
     }
 
@@ -557,47 +575,100 @@ async fn resolve_table_insert(
     let mut effects = CommandEffects::data_only();
     let mut existing_in_place_overwrite = false;
 
-    // Scheduled snapshot qualification and existence resolution for `saveAsTable`.
+    // Scheduled snapshot qualification and existence resolution for `saveAsTable`, delegating
+    // the semantic classification decision to portable `sail-plan-analyzer`.
     if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
-        if let Ok(manager) = op.context.extension::<CatalogManager>() {
-            let is_path_table = manager.delta_table_path(table_parts).await?.is_some()
-                || (table_parts.len() == 2
-                    && op
-                        .context
-                        .extension::<DataSourceRegistry>()
-                        .ok()
-                        .and_then(|reg| {
-                            reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
-                                .ok()
-                        })
-                        .is_some());
-            let existing_table = if is_path_table {
-                None
-            } else {
-                if let Some(fqn) = op
-                    .eval_context
-                    .qualify_object_name(table_parts)
-                    .or_else(|| {
-                        manager
-                            .resolve_fully_qualified_object_name(table_parts)
+        let (has_catalog_manager, is_path_table, existing_table) =
+            if let Ok(manager) = op.context.extension::<CatalogManager>() {
+                let is_path_table = manager.delta_table_path(table_parts).await?.is_some()
+                    || (table_parts.len() == 2
+                        && op
+                            .context
+                            .extension::<DataSourceRegistry>()
                             .ok()
-                    })
-                {
-                    qualified_parts = fqn;
-                }
-                match manager.get_table(&qualified_parts).await {
-                    Ok(status) => Some(status),
-                    Err(CatalogError::NotFound(_, _)) => None,
-                    Err(err) => return Err(err.into()),
-                }
+                            .and_then(|reg| {
+                                reg.get_lake_source(&table_parts[0].to_ascii_lowercase())
+                                    .ok()
+                            })
+                            .is_some());
+                let existing_table = if is_path_table {
+                    None
+                } else {
+                    if let Some(fqn) =
+                        op.eval_context
+                            .qualify_object_name(table_parts)
+                            .or_else(|| {
+                                manager
+                                    .resolve_fully_qualified_object_name(table_parts)
+                                    .ok()
+                            })
+                    {
+                        qualified_parts = fqn;
+                    }
+                    match manager.get_table(&qualified_parts).await {
+                        Ok(status) => Some(status),
+                        Err(CatalogError::NotFound(_, _)) => None,
+                        Err(err) => return Err(err.into()),
+                    }
+                };
+                (true, is_path_table, existing_table)
+            } else {
+                (false, false, None)
             };
-            if matches!(save_mode, Some(WriteSaveMode::IgnoreIfExists)) && existing_table.is_some()
-            {
+        existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
+            && existing_table.as_ref().is_some_and(|status| {
+                let TableKind::Table {
+                    location: Some(_),
+                    format: existing_fmt,
+                    ..
+                } = &status.kind
+                else {
+                    return false;
+                };
+                let caps = lake_write_capabilities(&op.context, existing_fmt);
+                caps.in_place_table_replace
+                    && requested_format
+                        .as_deref()
+                        .is_none_or(|req| req.eq_ignore_ascii_case(existing_fmt))
+            });
+        let fmt = requested_format
+            .as_deref()
+            .unwrap_or(&op.config.default_table_file_format)
+            .to_ascii_lowercase();
+        let fmt_caps = lake_write_capabilities(&op.context, &fmt);
+        let explicit_path = find_option_ci(&options, &["path"]).map(str::to_string);
+        let disposition = classify_insert_target(
+            cmd,
+            InsertTargetFacts {
+                has_catalog_manager,
+                is_path_table,
+                target_exists: existing_table.is_some(),
+                existing_in_place_overwrite,
+                supports_replace_on_or_using: fmt_caps.replace_on || fmt_caps.replace_using,
+                has_replace_matching_options: has_replace_matching_command_options(
+                    graph.symbols(),
+                    cmd.input.options.options.as_slice(),
+                ),
+                has_explicit_path_option: explicit_path.is_some(),
+            },
+        )
+        .map_err(|err| match err {
+            InsertTargetClassificationError::CreateReplaceIncompatibleReplaceOnOrUsing => {
+                PlanServiceError::InvalidInput(
+                    "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                        .to_string(),
+                )
+            }
+        })?;
+        match disposition {
+            InsertTargetDisposition::Skip {
+                effects: skip_effects,
+            } => {
                 let mut desc = build_schema_description_with_contract(
                     output_schema,
                     Some(CommandResultContract::empty()),
                     None,
-                    CommandEffects::read_only(),
+                    skip_effects,
                     false,
                 )?;
                 desc.action = CommandResolutionAction::Skip;
@@ -605,53 +676,16 @@ async fn resolve_table_insert(
                 desc.executable_inputs = Some(Vec::new());
                 return Ok(desc);
             }
-            existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
-                && existing_table.as_ref().is_some_and(|status| {
-                    let TableKind::Table {
-                        location: Some(_),
-                        format: existing_fmt,
-                        ..
-                    } = &status.kind
-                    else {
-                        return false;
-                    };
-                    let caps = lake_write_capabilities(&op.context, existing_fmt);
-                    caps.in_place_table_replace
-                        && requested_format
-                            .as_deref()
-                            .is_none_or(|req| req.eq_ignore_ascii_case(existing_fmt))
-                });
-            let keep_as_insert = is_path_table
-                || (existing_table.is_some()
-                    && (matches!(save_mode, Some(WriteSaveMode::Append))
-                        || existing_in_place_overwrite));
-            if !keep_as_insert {
-                let fmt = requested_format
-                    .as_deref()
-                    .unwrap_or(&op.config.default_table_file_format)
-                    .to_ascii_lowercase();
-                let fmt_caps = lake_write_capabilities(&op.context, &fmt);
-                if (fmt_caps.replace_on || fmt_caps.replace_using)
-                    && has_replace_matching_options(&options)
-                {
-                    return Err(PlanServiceError::InvalidInput(
-                        "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
-                            .to_string(),
-                    ));
-                }
-                let create_mode = match save_mode.unwrap_or(WriteSaveMode::ErrorIfExists) {
-                    WriteSaveMode::Overwrite => CreateTableMode::CreateOrReplace,
-                    WriteSaveMode::IgnoreIfExists | WriteSaveMode::Append => {
-                        CreateTableMode::CreateIfNotExists
-                    }
-                    WriteSaveMode::ErrorIfExists => CreateTableMode::Create,
-                };
-                let explicit_path = find_option_ci(&options, &["path"]).map(str::to_string);
+            InsertTargetDisposition::RewriteToCreateTable {
+                mode: create_mode,
+                external,
+                effects: create_effects,
+            } => {
                 let mut desc = build_schema_description_with_contract(
                     output_schema,
                     Some(CommandResultContract::empty()),
                     None,
-                    CommandEffects::catalog_and_data(),
+                    create_effects,
                     true,
                 )?;
                 let mut name_syms = Vec::with_capacity(qualified_parts.len());
@@ -669,23 +703,17 @@ async fn resolve_table_insert(
                 desc.action = CommandResolutionAction::RewriteInsertToCreateTable {
                     name: name_syms,
                     mode: create_mode,
-                    external: explicit_path.is_some(),
+                    external,
                     location,
                     file_format,
                 };
                 return Ok(desc);
             }
-            effects = if is_path_table
-                || (existing_table.is_some()
-                    && (matches!(save_mode, Some(WriteSaveMode::Append))
-                        || existing_in_place_overwrite))
-            {
-                CommandEffects::data_only()
-            } else {
-                CommandEffects::catalog_and_data()
-            };
-        } else {
-            effects = CommandEffects::catalog_and_data();
+            InsertTargetDisposition::KeepInsert {
+                effects: keep_effects,
+            } => {
+                effects = keep_effects;
+            }
         }
     }
 
@@ -798,7 +826,11 @@ async fn resolve_table_insert(
                 }
                 replace_using_columns = Some(symbol_strings(graph, &replace.columns)?);
             }
-            InsertMode::ReplaceWhere(_) => {}
+            InsertMode::ReplaceWhere(_) => {
+                if desc.schema_bindings.is_empty() {
+                    defer_exprs = true;
+                }
+            }
             InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
         }
     } else {
@@ -829,8 +861,8 @@ async fn resolve_table_insert(
                 is_format_path || (!is_v1_insert_into && !is_table_save_append);
             let norm = normalize_insert_options(
                 op,
+                graph,
                 cmd,
-                &options,
                 is_overwrite,
                 honor_replace_where,
                 target_meta.has_existing_target,
@@ -849,7 +881,15 @@ async fn resolve_table_insert(
             if matches!(
                 norm.insert_mode_override,
                 Some(ExternalInsertMode::ReplaceOn { .. })
-            ) {
+            ) || (desc.schema_bindings.is_empty()
+                && (matches!(
+                    cmd.mode,
+                    InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_)
+                ) || matches!(
+                    norm.insert_mode_override,
+                    Some(ExternalInsertMode::ReplaceWhere { .. })
+                )))
+            {
                 defer_exprs = true;
             }
             desc.insert_mode_override = norm.insert_mode_override.map(Box::new);
@@ -871,7 +911,7 @@ async fn resolve_table_insert(
         && !skip_checks_for_overwrite_schema
     {
         if let Some(ref lake_source) = lake_source_opt {
-            desc.dynamic_expressions = collect_table_dynamic_expressions_with_options(
+            let (dynamic_exprs, physical_reqs) = collect_table_dynamic_expressions_with_options(
                 op,
                 lake_source.as_ref(),
                 ts,
@@ -881,6 +921,8 @@ async fn resolve_table_insert(
                 &mut desc.symbols,
             )
             .await?;
+            desc.dynamic_expressions = dynamic_exprs;
+            desc.physical_requirements = Some(physical_reqs);
         }
         let extra_defaults = collect_column_status_default_expressions(
             op,
@@ -974,7 +1016,12 @@ pub(crate) async fn analyze(
         let mut analysis = ExternalCommandAnalysis::done();
         let mut needs_reanalysis = false;
 
-        if (command.schema_bindings.is_empty() && pre.deferred_replace_where_target_alias.is_some())
+        if (command.schema_bindings.is_empty()
+            && (pre.deferred_replace_where_target_alias.is_some()
+                || matches!(
+                    cmd.mode,
+                    InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_)
+                )))
             || !pre.deferred_check_constraints.is_empty()
         {
             let portable_schema = schema_from_arrow(

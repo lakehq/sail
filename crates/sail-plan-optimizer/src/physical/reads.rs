@@ -161,7 +161,7 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                             current = explain.target;
                         } else {
                             let mut inputs = Vec::new();
-                            command.push_input_relations(&mut inputs);
+                            command.push_executable_relations(&mut inputs);
                             for input in inputs {
                                 seed_relation_demand(graph, input, demanded);
                             }

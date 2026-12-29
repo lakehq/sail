@@ -12,8 +12,7 @@ use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
-    LakeProcedure, LakeProcedureAccess, LakeProcedureProvider, LakeProcedureResolution,
-    LakeProcedureTarget,
+    LakeProcedure, LakeProcedureProvider, LakeProcedureResolution,
 };
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::require_symbol;
@@ -203,12 +202,11 @@ pub(crate) async fn resolve(
     resolved.procedure.validate()?;
     let _ = bind_procedure_arguments(&resolved.procedure, positional, named)?;
     let output_schema = resolved.procedure.schema();
-    let effects = match (resolved.procedure.access, &resolved.procedure.target) {
-        (LakeProcedureAccess::MetadataRead, _) => CommandEffects::read_only(),
-        (LakeProcedureAccess::MetadataCommit, LakeProcedureTarget::Catalog) => {
-            CommandEffects::catalog_and_data()
-        }
-        (LakeProcedureAccess::MetadataCommit, _) => CommandEffects::data_only(),
+    let effects = CommandEffects {
+        session: resolved.procedure.effects.session,
+        catalog: resolved.procedure.effects.catalog,
+        data: resolved.procedure.effects.data,
+        external: resolved.procedure.effects.external,
     };
     build_schema_description(output_schema.as_ref(), None, effects, false)
 }

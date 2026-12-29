@@ -2,8 +2,8 @@
 project-files = false
 
 [tools]
-aeneas = "build-2b9e3ea"
-charon = "nightly-2026.10.31"
+aeneas = "build-cfd79c8"
+charon = "nightly-2026.12.03"
 
 [scenario.common-utils]
 backend = "lean"

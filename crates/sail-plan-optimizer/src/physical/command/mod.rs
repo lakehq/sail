@@ -16,7 +16,8 @@ use sail_plan_macro::rule;
 use crate::physical::command::effect::resolve_command_effects;
 use crate::physical::command::placement::resolve_command_placement;
 use crate::physical::command::write::{
-    resolve_command_executable_inputs, resolve_command_result_contract,
+    enforce_command_physical_requirements, resolve_command_executable_inputs,
+    resolve_command_result_contract,
 };
 
 /// Declares command schema, result contract, independent effects, executable input slots, and
@@ -65,10 +66,17 @@ fn plan_command(graph: &mut PlanGraph, command_id: CommandId) -> PlanResult<()> 
             origin: Origin::none(),
         });
     };
-    let effects = resolve_command_effects(&command)?;
+    let mut executable_inputs = resolve_command_executable_inputs(&command);
+    let effects = resolve_command_effects(graph, &command, executable_inputs.as_slice())?;
     let placement = resolve_command_placement(&command);
     let result = resolve_command_result_contract(&command);
-    let executable_inputs = resolve_command_executable_inputs(&command);
+    enforce_command_physical_requirements(
+        graph,
+        &command.physical_requirements,
+        command.skipped,
+        command.origin,
+        executable_inputs.as_mut_slice(),
+    )?;
     let schema = if command.schema.is_pending() {
         Some(build_default_command_schema(graph, &command.kind)?)
     } else {

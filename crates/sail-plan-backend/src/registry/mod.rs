@@ -300,15 +300,17 @@ fn allocate_checked_u64(counter: &AtomicU64, label: &str) -> PlanBackendResult<u
     }
 }
 
+type ScopedEntries<T> = Vec<(u32, T)>;
+
 /// Per-operation registry holding pinned table providers, local relations, site builders,
 /// bound dynamic function implementations, snapshot pins, and speculative scopes.
 #[derive(Clone)]
 pub struct ResourceRegistry {
     operation_id: Option<u64>,
     pins: LakeSnapshotPins,
-    bindings: HashMap<ResourceBindingKey, PinnedSource>,
-    local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
-    site_builders: HashMap<u32, Arc<dyn PinnedPlanBuilder>>,
+    bindings: HashMap<ResourceBindingKey, ScopedEntries<PinnedSource>>,
+    local_relations: HashMap<String, ScopedEntries<Arc<dyn ExecutionPlan>>>,
+    site_builders: HashMap<u32, ScopedEntries<Arc<dyn PinnedPlanBuilder>>>,
     bound_functions: HashMap<BoundFunctionId, BoundFunctionImplementation>,
     next_bound_function_id: Arc<AtomicU64>,
     scopes: HashMap<u32, HashSet<ResourceBindingKey>>,
@@ -388,7 +390,7 @@ impl ResourceRegistry {
     /// Registers a pinned source under `scope_id`.
     pub fn register_source(&mut self, scope_id: u32, source: PinnedSource) {
         let key = source.binding_key.clone();
-        self.bindings.insert(key.clone(), source);
+        upsert_scoped_entry(&mut self.bindings, key.clone(), scope_id, source);
         self.scopes.entry(scope_id).or_default().insert(key);
     }
 
@@ -400,7 +402,7 @@ impl ResourceRegistry {
         plan: Arc<dyn ExecutionPlan>,
     ) {
         let key = binding_id.into();
-        self.local_relations.insert(key.clone(), plan);
+        upsert_scoped_entry(&mut self.local_relations, key.clone(), scope_id, plan);
         self.local_relation_scopes
             .entry(scope_id)
             .or_default()
@@ -415,7 +417,7 @@ impl ResourceRegistry {
         site: u32,
         builder: Arc<dyn PinnedPlanBuilder>,
     ) {
-        self.site_builders.insert(site, builder);
+        upsert_scoped_entry(&mut self.site_builders, site, scope_id, builder);
         self.site_builder_scopes
             .entry(scope_id)
             .or_default()
@@ -440,11 +442,15 @@ impl ResourceRegistry {
 
     /// Returns a previously pinned source by portable key.
     pub fn source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {
-        self.bindings.get(key)
+        self.bindings
+            .get(key)
+            .and_then(|entries| entries.last().map(|(_, value)| value))
     }
 
     pub fn local_relation(&self, binding_id: &str) -> Option<&Arc<dyn ExecutionPlan>> {
-        self.local_relations.get(binding_id)
+        self.local_relations
+            .get(binding_id)
+            .and_then(|entries| entries.last().map(|(_, value)| value))
     }
 
     pub fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
@@ -471,32 +477,17 @@ impl ResourceRegistry {
     pub fn retire_scope(&mut self, scope_id: u32) {
         if let Some(removed) = self.scopes.remove(&scope_id) {
             for key in removed {
-                let still_used = self.scopes.values().any(|keys| keys.contains(&key));
-                if !still_used {
-                    self.bindings.remove(&key);
-                }
+                remove_scoped_entry(&mut self.bindings, &key, scope_id);
             }
         }
         if let Some(removed) = self.local_relation_scopes.remove(&scope_id) {
             for key in removed {
-                let still_used = self
-                    .local_relation_scopes
-                    .values()
-                    .any(|keys| keys.contains(&key));
-                if !still_used {
-                    self.local_relations.remove(&key);
-                }
+                remove_scoped_entry(&mut self.local_relations, &key, scope_id);
             }
         }
         if let Some(removed) = self.site_builder_scopes.remove(&scope_id) {
             for key in removed {
-                let still_used = self
-                    .site_builder_scopes
-                    .values()
-                    .any(|keys| keys.contains(&key));
-                if !still_used {
-                    self.site_builders.remove(&key);
-                }
+                remove_scoped_entry(&mut self.site_builders, &key, scope_id);
             }
         }
         if let Some(removed) = self.bound_function_scopes.remove(&scope_id) {
@@ -521,12 +512,13 @@ impl ResourceRegistry {
             .sources
             .iter()
             .map(|key| {
-                let pinned = self.bindings.remove(key).ok_or_else(|| {
-                    PlanBackendError::MissingBinding(format!(
-                        "source {}:{} (snapshot {:?}) is not bound in resource registry",
-                        key.format, key.identifier, key.snapshot_version
-                    ))
-                })?;
+                let pinned =
+                    take_active_scoped_entry(&mut self.bindings, key).ok_or_else(|| {
+                        PlanBackendError::MissingBinding(format!(
+                            "source {}:{} (snapshot {:?}) is not bound in resource registry",
+                            key.format, key.identifier, key.snapshot_version
+                        ))
+                    })?;
                 Ok((key.clone(), pinned))
             })
             .collect::<PlanBackendResult<HashMap<_, _>>>()?;
@@ -534,11 +526,12 @@ impl ResourceRegistry {
             .local_relations
             .iter()
             .map(|key| {
-                let plan = self.local_relations.remove(key).ok_or_else(|| {
-                    PlanBackendError::MissingBinding(format!(
-                        "local relation '{key}' is not bound in resource registry"
-                    ))
-                })?;
+                let plan =
+                    take_active_scoped_entry(&mut self.local_relations, key).ok_or_else(|| {
+                        PlanBackendError::MissingBinding(format!(
+                            "local relation '{key}' is not bound in resource registry"
+                        ))
+                    })?;
                 Ok((key.clone(), plan))
             })
             .collect::<PlanBackendResult<HashMap<_, _>>>()?;
@@ -546,11 +539,12 @@ impl ResourceRegistry {
             .site_builders
             .iter()
             .map(|&site| {
-                let builder = self.site_builders.remove(&site).ok_or_else(|| {
-                    PlanBackendError::MissingBinding(format!(
-                        "site builder {site} is not bound in resource registry"
-                    ))
-                })?;
+                let builder =
+                    take_active_scoped_entry(&mut self.site_builders, &site).ok_or_else(|| {
+                        PlanBackendError::MissingBinding(format!(
+                            "site builder {site} is not bound in resource registry"
+                        ))
+                    })?;
                 Ok((site, builder))
             })
             .collect::<PlanBackendResult<HashMap<_, _>>>()?;
@@ -595,6 +589,38 @@ impl Default for ResourceRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn upsert_scoped_entry<K, V>(map: &mut HashMap<K, Vec<(u32, V)>>, key: K, scope_id: u32, value: V)
+where
+    K: std::hash::Hash + Eq,
+{
+    let entries = map.entry(key).or_default();
+    if let Some((_, existing)) = entries.iter_mut().find(|(scope, _)| *scope == scope_id) {
+        *existing = value;
+    } else {
+        entries.push((scope_id, value));
+    }
+}
+
+fn remove_scoped_entry<K, V>(map: &mut HashMap<K, Vec<(u32, V)>>, key: &K, scope_id: u32)
+where
+    K: std::hash::Hash + Eq,
+{
+    if let Some(entries) = map.get_mut(key) {
+        entries.retain(|(scope, _)| *scope != scope_id);
+        if entries.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+fn take_active_scoped_entry<K, V>(map: &mut HashMap<K, Vec<(u32, V)>>, key: &K) -> Option<V>
+where
+    K: std::hash::Hash + Eq,
+{
+    map.remove(key)
+        .and_then(|mut entries| entries.pop().map(|(_, value)| value))
 }
 
 /// Immutable lease retaining only the pinned provider, local relation, site builder, and dynamic

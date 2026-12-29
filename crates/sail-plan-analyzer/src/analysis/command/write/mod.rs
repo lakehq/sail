@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod assignment;
+pub mod evolution;
 pub mod insert;
+pub mod mapping;
 pub mod merge;
+pub mod target;
 
 use sail_plan_core::graph::{Command, CommandKind, PlanGraph, WriteCommand};
 

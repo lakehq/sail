@@ -1132,6 +1132,7 @@ mod tests {
                     output: vec![],
                     access: LakeProcedureAccess::MetadataCommit,
                     target: LakeProcedureTarget::Catalog,
+                    effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(),
                 },
                 arguments: vec![LakeProcedureValue::Utf8(
                     "files.default.wrong_catalog".to_string(),

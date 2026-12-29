@@ -7,27 +7,28 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression,
-    CatalogCommand, CommandEffects, CommandId, CommandKind, CommandResultContract, CreateTable,
-    CreateTableMode, DataType, DataTypeId, Deferred, DynamicExpression, DynamicExpressionRole,
-    DynamicExpressionStatus, Expression, ExpressionFragment, ExpressionId, ExpressionKind,
-    ExpressionScope, ExpressionUseContext, Field, Filter, FunctionCall, FunctionDefinition,
-    FunctionId, FunctionKey, FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField,
-    GroupingSetExpr, Hint, InListExpression, Insert, InsertMode, Join, JoinCondition,
-    JoinCriteriaSyntax, JoinKeyPair, LambdaExpression, LambdaParam, LateralJoin, LikeExpression,
-    Limit, Metadata, MetadataEntry, MonotonicId, MultiAliasSyntax, NamedWindows, ObjectName,
-    Origin, PartitionColumn, PartitionSpec, PathTarget, PivotSyntax, PivotValueSyntax, PlanGraph,
-    PlanIdScope, PlanRoot, Project, PushedFilter, Relation, RelationExtension, RelationId,
-    RelationKind, RelationSchema, Repartition, RepartitionKind, ReplaceOn, ReplaceUsing,
-    ReplaceWhere, Sample, SampleFraction, Scan, ScanRead, Schema, SchemaBinding, SchemaPivot,
-    ScopeInput, SeededRandom, SelectItem, SetOperation, SiteId, SnapshotDefinition, SnapshotId,
-    SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
-    SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
-    SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableContents, TableDefinition,
-    TableFileFormat, TableSampleMethod, Tail, TimestampZone, TypedValue, UnionField, UnpivotSyntax,
-    UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value, ValueId, ValueReplacement, Values,
-    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
-    WindowItem, WindowRelation, WindowSpec, WithCtes, WithParameters, WithRelations, WriteCommand,
-    WriteExistencePolicy, WriteTarget,
+    CatalogCommand, CommandEffects, CommandId, CommandKind, CommandPhysicalRequirements,
+    CommandResultContract, CreateTable, CreateTableMode, DataType, DataTypeId, Deferred,
+    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Expression,
+    ExpressionFragment, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, Field,
+    Filter, FunctionCall, FunctionDefinition, FunctionId, FunctionKey, FunctionPrimitiveKey,
+    FunctionSyntax, Generate, GetStructField, GroupingSetExpr, Hint, InListExpression, Insert,
+    InsertMode, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LambdaExpression,
+    LambdaParam, LateralJoin, LikeExpression, Limit, Metadata, MetadataEntry, MonotonicId,
+    MultiAliasSyntax, NamedWindows, ObjectName, Origin, PartitionColumn, PartitionSpec, PathTarget,
+    PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot, Project, PushedFilter,
+    Relation, RelationExtension, RelationId, RelationKind, RelationSchema, Repartition,
+    RepartitionKind, ReplaceOn, ReplaceUsing, ReplaceWhere, Sample, SampleFraction, Scan, ScanRead,
+    Schema, SchemaBinding, SchemaPivot, ScopeInput, SeededRandom, SelectItem, SetOperation, SiteId,
+    SnapshotDefinition, SnapshotId, SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort,
+    SortOrderExpr, SourceCapabilities, SourceDefinition, SourceId, SourceKey, SourceOption,
+    SourceSyntax, SparkPartitionId, SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable,
+    TableContents, TableDefinition, TableFileFormat, TableSampleMethod, Tail, TimestampZone,
+    TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields,
+    Value, ValueId, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn,
+    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    WithCtes, WithParameters, WithRelations, WriteCommand, WriteDistribution, WriteExistencePolicy,
+    WriteSortRequirement, WriteTarget,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -179,6 +180,7 @@ pub struct ExternalCommandAnalysis {
     pub schema: Option<Schema>,
     pub result: Option<CommandResultContract>,
     pub skipped: Option<bool>,
+    pub physical_requirements: Option<CommandPhysicalRequirements>,
     pub needs_reanalysis: bool,
 }
 
@@ -197,6 +199,7 @@ impl ExternalCommandAnalysis {
             schema: None,
             result: None,
             skipped: None,
+            physical_requirements: None,
             needs_reanalysis: false,
         }
     }
@@ -249,6 +252,7 @@ pub struct ExternalSchemaDescription {
     pub skipped: bool,
     pub executable_inputs: Option<Vec<RelationId>>,
     pub requires_driver_handle: bool,
+    pub physical_requirements: Option<CommandPhysicalRequirements>,
 }
 
 /// Resolved payload for one pending source or metadata request.
@@ -608,9 +612,14 @@ fn import_resolved_source(
                 relation.schema = Deferred::Ready(relation_schema);
                 Ok(())
             } else if let Some(command_id) = entry.command {
+                let has_req_symbols = match &description.physical_requirements {
+                    Some(req) => req.has_symbols(),
+                    None => false,
+                };
                 let needs_symbol_map = !description.schema_bindings.is_empty()
                     || !description.dynamic_expressions.is_empty()
                     || description.insert_mode_override.is_some()
+                    || has_req_symbols
                     || !matches!(
                         description.action,
                         CommandResolutionAction::Keep | CommandResolutionAction::Skip
@@ -654,6 +663,10 @@ fn import_resolved_source(
                     description.dynamic_expressions.as_slice(),
                     symbol_map.as_slice(),
                 )?;
+                let imported_requirements = match &description.physical_requirements {
+                    Some(req) => Some(remap_physical_requirements(req, symbol_map.as_slice())?),
+                    None => None,
+                };
                 let Some(command) = graph.command_mut(command_id) else {
                     return Err(PlanError::InvalidResponse {
                         origin: Origin::none(),
@@ -681,6 +694,9 @@ fn import_resolved_source(
                     command.executable_inputs = Deferred::Ready(exec_inputs.clone());
                 }
                 command.requires_driver_handle = description.requires_driver_handle;
+                if let Some(req) = imported_requirements {
+                    command.physical_requirements = req;
+                }
                 if let Some(slot_defaults) = &description.insert_defaults {
                     crate::analysis::command::apply_insert_default_fragments(
                         graph,
@@ -938,6 +954,11 @@ fn command_analysis_has_symbols(analysis: &ExternalCommandAnalysis) -> bool {
     if analysis.insert_mode_override.is_some() {
         return true;
     }
+    if let Some(req) = &analysis.physical_requirements
+        && req.has_symbols()
+    {
+        return true;
+    }
     analysis.schema.is_some()
 }
 
@@ -949,6 +970,76 @@ fn command_analysis_needs_types(analysis: &ExternalCommandAnalysis) -> bool {
         return true;
     }
     analysis.schema.is_some()
+}
+
+fn apply_command_analysis_bindings(
+    cmd: &mut sail_plan_core::graph::Command,
+    new_bindings: Option<Vec<SchemaBinding>>,
+    evolved_binding: Option<SchemaBinding>,
+    new_schema: Option<Schema>,
+    imported_requirements: Option<CommandPhysicalRequirements>,
+) {
+    if let Some(bindings) = new_bindings {
+        cmd.schema_bindings = bindings;
+    }
+    if let Some(binding) = evolved_binding {
+        let binding_idx = cmd.schema_bindings.len() as u32;
+        cmd.schema_bindings.push(binding);
+        set_merge_target_schema_binding(&mut cmd.kind, binding_idx);
+    }
+    if let Some(schema) = new_schema {
+        cmd.schema = Deferred::Ready(schema);
+    }
+    if let Some(req) = imported_requirements {
+        cmd.physical_requirements = req;
+    }
+}
+
+fn apply_command_analysis_outcomes(
+    cmd: &mut sail_plan_core::graph::Command,
+    result: Option<CommandResultContract>,
+    effects: Option<CommandEffects>,
+    skipped: Option<bool>,
+    defer: Option<bool>,
+) {
+    if let Some(res) = result {
+        cmd.result = Deferred::Ready(res);
+    }
+    if let Some(eff) = effects {
+        cmd.effects = Deferred::Ready(eff);
+    }
+    if let Some(is_skipped) = skipped {
+        cmd.skipped = is_skipped;
+        if is_skipped {
+            cmd.effects = Deferred::Ready(CommandEffects::read_only());
+            cmd.executable_inputs = Deferred::Ready(Vec::new());
+        }
+    }
+    if let Some(defer_exprs) = defer {
+        cmd.defer_command_expressions = defer_exprs;
+        if !defer_exprs {
+            drop_schema_evolution_proposals(&mut cmd.dynamic_expressions);
+        }
+    }
+}
+
+fn append_command_executable_inputs(
+    cmd: &mut sail_plan_core::graph::Command,
+    imported_inputs: &[RelationId],
+) {
+    if imported_inputs.is_empty() {
+        return;
+    }
+    let mut current = match &cmd.executable_inputs {
+        Deferred::Ready(existing) => existing.clone(),
+        Deferred::Pending(_) => cmd.default_executable_inputs(),
+    };
+    let mut j = 0usize;
+    while j < imported_inputs.len() {
+        current.push(imported_inputs[j]);
+        j += 1;
+    }
+    cmd.executable_inputs = Deferred::Ready(current);
 }
 
 fn import_one_command_analysis(
@@ -1005,55 +1096,32 @@ fn import_one_command_analysis(
     )?;
     let imported_inputs =
         import_extra_executable_inputs(graph, analysis.extra_executable_inputs.as_slice())?;
+    let imported_requirements = match &analysis.physical_requirements {
+        Some(req) => Some(remap_physical_requirements(req, symbol_map.as_slice())?),
+        None => None,
+    };
 
     let Some(cmd) = graph.command_mut(entry.command) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         });
     };
-    if let Some(bindings) = new_bindings {
-        cmd.schema_bindings = bindings;
-    }
-    if let Some(binding) = evolved_binding {
-        let binding_idx = cmd.schema_bindings.len() as u32;
-        cmd.schema_bindings.push(binding);
-        set_merge_target_schema_binding(&mut cmd.kind, binding_idx);
-    }
-    if let Some(schema) = new_schema {
-        cmd.schema = Deferred::Ready(schema);
-    }
-    if let Some(result) = analysis.result {
-        cmd.result = Deferred::Ready(result);
-    }
-    if let Some(effects) = analysis.effects {
-        cmd.effects = Deferred::Ready(effects);
-    }
-    if let Some(skipped) = analysis.skipped {
-        cmd.skipped = skipped;
-        if skipped {
-            cmd.effects = Deferred::Ready(CommandEffects::read_only());
-            cmd.executable_inputs = Deferred::Ready(Vec::new());
-        }
-    }
-    if let Some(defer) = analysis.defer_command_expressions {
-        cmd.defer_command_expressions = defer;
-        if !defer {
-            drop_schema_evolution_proposals(&mut cmd.dynamic_expressions);
-        }
-    }
+    apply_command_analysis_bindings(
+        cmd,
+        new_bindings,
+        evolved_binding,
+        new_schema,
+        imported_requirements,
+    );
+    apply_command_analysis_outcomes(
+        cmd,
+        analysis.result,
+        analysis.effects,
+        analysis.skipped,
+        analysis.defer_command_expressions,
+    );
     append_dynamic_expressions(&mut cmd.dynamic_expressions, imported_dynamic);
-    if !imported_inputs.is_empty() {
-        let mut current = match &cmd.executable_inputs {
-            Deferred::Ready(existing) => existing.clone(),
-            Deferred::Pending(_) => cmd.default_executable_inputs(),
-        };
-        let mut j = 0usize;
-        while j < imported_inputs.len() {
-            current.push(imported_inputs[j]);
-            j += 1;
-        }
-        cmd.executable_inputs = Deferred::Ready(current);
-    }
+    append_command_executable_inputs(cmd, imported_inputs.as_slice());
     cmd.analysis_round = cmd.analysis_round.saturating_add(1);
     cmd.analysis_complete = !analysis.needs_reanalysis;
     Ok(())
@@ -1108,6 +1176,36 @@ fn remap_symbol_slice(syms: &[SymbolId], symbol_map: &[SymbolId]) -> PlanResult<
         i += 1;
     }
     Ok(out)
+}
+
+fn remap_physical_requirements(
+    req: &CommandPhysicalRequirements,
+    symbol_map: &[SymbolId],
+) -> PlanResult<CommandPhysicalRequirements> {
+    let mut ordering = Vec::with_capacity(req.required_ordering.len());
+    let mut i = 0usize;
+    while i < req.required_ordering.len() {
+        let item = req.required_ordering[i];
+        ordering.push(WriteSortRequirement {
+            column: require_mapped_symbol(item.column, symbol_map)?,
+            descending: item.descending,
+            nulls_first: item.nulls_first,
+        });
+        i += 1;
+    }
+    let distribution = match &req.required_distribution {
+        WriteDistribution::Unspecified => WriteDistribution::Unspecified,
+        WriteDistribution::SinglePartition => WriteDistribution::SinglePartition,
+        WriteDistribution::HashPartitioned(cols) => {
+            WriteDistribution::HashPartitioned(remap_symbol_slice(cols.as_slice(), symbol_map)?)
+        }
+    };
+    Ok(CommandPhysicalRequirements {
+        required_ordering: ordering,
+        required_distribution: distribution,
+        publication: req.publication,
+        extra_effects: req.extra_effects,
+    })
 }
 
 fn apply_command_resolution_action(

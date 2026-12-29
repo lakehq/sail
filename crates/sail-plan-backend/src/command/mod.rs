@@ -4,7 +4,7 @@ pub mod display;
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::BooleanArray;
+use datafusion::arrow::array::{BooleanArray, Int64Array};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::SessionState;
@@ -21,21 +21,47 @@ pub(crate) fn build_skipped_or_noop_plan(
     command: &Command,
     output_schema: Arc<arrow_schema::Schema>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let production = match command.result {
-        Deferred::Ready(contract) => {
-            if command.skipped {
-                contract.skipped_production
-            } else {
-                contract.production
-            }
+    let contract = match command.result {
+        Deferred::Ready(contract) => contract,
+        Deferred::Pending(()) => {
+            return Err(PlanBackendError::Admission(
+                "command result contract is pending".to_string(),
+            ));
         }
-        Deferred::Pending(()) => CommandResultProduction::Empty,
+    };
+    let production = if command.skipped {
+        contract.skipped_production
+    } else {
+        contract.production
     };
     match production {
-        CommandResultProduction::ConstantBool(value) if output_schema.fields().len() == 1 => {
+        CommandResultProduction::Empty => Ok(Arc::new(EmptyExec::new(output_schema))),
+        CommandResultProduction::ConstantBool(value) => {
+            if output_schema.fields().len() != 1
+                || output_schema.field(0).data_type() != &arrow_schema::DataType::Boolean
+            {
+                return Err(PlanBackendError::Admission(
+                    "ConstantBool command result requires a single Boolean output field"
+                        .to_string(),
+                ));
+            }
             let batch = RecordBatch::try_new(
                 Arc::clone(&output_schema),
                 vec![Arc::new(BooleanArray::from(vec![value]))],
+            )?;
+            Ok(MemorySourceConfig::try_new_exec(
+                &[vec![batch]],
+                output_schema,
+                None,
+            )?)
+        }
+        CommandResultProduction::AffectedRows
+            if output_schema.fields().len() == 1
+                && output_schema.field(0).data_type() == &arrow_schema::DataType::Int64 =>
+        {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&output_schema),
+                vec![Arc::new(Int64Array::from(vec![0i64]))],
             )?;
             Ok(MemorySourceConfig::try_new_exec(
                 &[vec![batch]],

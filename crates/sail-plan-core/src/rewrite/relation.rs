@@ -175,6 +175,9 @@ fn remap_subquery_relations_in_expr_tree(
                 ExpressionKind::InSubquery { subquery, .. } => {
                     *subquery = lookup_mapped_relation(mapped, *subquery);
                 }
+                ExpressionKind::TableArgument { relation } => {
+                    *relation = lookup_mapped_relation(mapped, *relation);
+                }
                 _ => {}
             }
         }

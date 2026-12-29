@@ -260,5 +260,6 @@ pub(crate) fn build_schema_description_with_contract(
         skipped: false,
         executable_inputs: None,
         requires_driver_handle,
+        physical_requirements: None,
     })
 }

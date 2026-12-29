@@ -712,6 +712,15 @@ impl LakeSource for DeltaLakeSource {
             check_constraints,
             generated_columns,
             default_columns,
+            required_ordering: Vec::new(),
+            required_distribution:
+                sail_common_datafusion::lakesource::LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                sail_common_datafusion::lakesource::LakeWritePublication::InPlaceReplace
+            } else {
+                sail_common_datafusion::lakesource::LakeWritePublication::Atomic
+            },
+            extra_effects: sail_common_datafusion::lakesource::LakeWriteEffects::default(),
         })
     }
 

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec::Vec;
+
+use crate::graph::id::SymbolId;
+
 /// Independent execution mutation flags declared or resolved for a command.
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
@@ -106,5 +110,55 @@ impl CommandEffects {
             && (!other.catalog || self.catalog)
             && (!other.data || self.data)
             && (!other.external || self.external)
+    }
+}
+
+/// One portable sort key required on a write command executable input.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct WriteSortRequirement {
+    pub column: SymbolId,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// Portable input distribution required on a write command executable input.
+#[derive(Clone, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum WriteDistribution {
+    #[default]
+    Unspecified,
+    SinglePartition,
+    HashPartitioned(Vec<SymbolId>),
+}
+
+/// Portable publication contract supplied by a storage provider for a write command.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum WritePublication {
+    #[default]
+    Direct,
+    Atomic,
+    Staged,
+    InPlaceReplace,
+}
+
+/// Portable physical requirements supplied by a storage provider for command planning and
+/// physical enforcement.
+#[derive(Clone, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct CommandPhysicalRequirements {
+    pub required_ordering: Vec<WriteSortRequirement>,
+    pub required_distribution: WriteDistribution,
+    pub publication: WritePublication,
+    pub extra_effects: CommandEffects,
+}
+
+impl CommandPhysicalRequirements {
+    pub fn has_symbols(&self) -> bool {
+        if !self.required_ordering.is_empty() {
+            return true;
+        }
+        matches!(self.required_distribution, WriteDistribution::HashPartitioned(ref cols) if !cols.is_empty())
     }
 }

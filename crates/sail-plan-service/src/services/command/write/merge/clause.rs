@@ -9,7 +9,7 @@ use datafusion_expr::{Expr, lit};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::MergeAssignment;
 use sail_logical_plan::row_level::rebuild_row_level_struct;
-use sail_plan_core::graph::{Assignment, MergeClause, MergeClauseKind, PlanGraph, RelationSchema};
+use sail_plan_core::graph::{Assignment, MergeClause, PlanGraph, RelationSchema};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
@@ -158,39 +158,25 @@ pub(crate) fn merge_name_key(name: &str, case_sensitive: bool) -> String {
 }
 
 pub(crate) fn validate_merge_clause_order(clauses: &[MergeClause]) -> PlanServiceResult<()> {
-    let mut matched_unconditional = false;
-    let mut not_matched_by_source_unconditional = false;
-    let mut not_matched_by_target_unconditional = false;
-
-    for clause in clauses {
-        match clause.kind {
-            MergeClauseKind::Matched => {
-                if matched_unconditional {
-                    return Err(PlanServiceError::InvalidInput(
-                        "[NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION] When there are more than one MATCHED clauses in a MERGE statement, only the last MATCHED clause can omit the condition.".to_string(),
-                    ));
-                }
-                matched_unconditional = clause.condition.is_none();
+    sail_plan_analyzer::analysis::check_merge_clause_order(clauses).map_err(|violation| {
+        match violation {
+            sail_plan_analyzer::analysis::MergeClauseOrderViolation::Matched => {
+                PlanServiceError::InvalidInput(
+                    "[NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION] When there are more than one MATCHED clauses in a MERGE statement, only the last MATCHED clause can omit the condition.".to_string(),
+                )
             }
-            MergeClauseKind::NotMatchedBySource => {
-                if not_matched_by_source_unconditional {
-                    return Err(PlanServiceError::InvalidInput(
-                        "[NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED BY SOURCE clauses in a MERGE statement, only the last NOT MATCHED BY SOURCE clause can omit the condition.".to_string(),
-                    ));
-                }
-                not_matched_by_source_unconditional = clause.condition.is_none();
+            sail_plan_analyzer::analysis::MergeClauseOrderViolation::NotMatchedBySource => {
+                PlanServiceError::InvalidInput(
+                    "[NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED BY SOURCE clauses in a MERGE statement, only the last NOT MATCHED BY SOURCE clause can omit the condition.".to_string(),
+                )
             }
-            MergeClauseKind::NotMatchedByTarget => {
-                if not_matched_by_target_unconditional {
-                    return Err(PlanServiceError::InvalidInput(
-                        "[NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED [BY TARGET] clauses in a MERGE statement, only the last NOT MATCHED [BY TARGET] clause can omit the condition.".to_string(),
-                    ));
-                }
-                not_matched_by_target_unconditional = clause.condition.is_none();
+            sail_plan_analyzer::analysis::MergeClauseOrderViolation::NotMatchedByTarget => {
+                PlanServiceError::InvalidInput(
+                    "[NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION] When there are more than one NOT MATCHED [BY TARGET] clauses in a MERGE statement, only the last NOT MATCHED [BY TARGET] clause can omit the condition.".to_string(),
+                )
             }
         }
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn merge_catalog_default_metadata(

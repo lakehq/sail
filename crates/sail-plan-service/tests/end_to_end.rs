@@ -4854,6 +4854,8 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
                     output: vec![LakeProcedureField::new("val", DataType::Int64, true)],
                     access: LakeProcedureAccess::MetadataRead,
                     target: LakeProcedureTarget::Catalog,
+                    effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::read_only(
+                    ),
                 })
             } else {
                 LakeProcedureResolution::Unrecognized
@@ -7456,6 +7458,278 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
             "EXPLAIN wrapping DELETE/UPDATE with subquery predicate must satisfy Decorrelated"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_registry_scope_isolation_and_portable_write_rules() -> TestResult {
+    use sail_plan_analyzer::analysis::{
+        ColumnMappingError, InsertOptionPolicyContext, InsertTargetDisposition, InsertTargetFacts,
+        NormalizedInsertPolicy, StoreAssignmentMode, WriteOptionPolicyError,
+        classify_insert_target, evolve_target_schema, is_store_assignment_compatible,
+        normalize_insert_option_policy, resolve_column_mapping,
+    };
+    use sail_plan_backend::registry::{PinnedPlanBuilder, ReachableResources, ResourceRegistry};
+    use sail_plan_core::graph::{
+        ColumnMapping, Command, CommandEffects, CommandKind, CommandOption,
+        CommandPhysicalRequirements, CreateTableMode, DataType, Deferred, Empty, Field, Insert,
+        InsertMode, ObjectName, Origin, PartitionSpec, PlanContext, PlanGraph, Relation,
+        RelationKind, RelationSchema, WriteCommand, WriteDistribution, WriteExistencePolicy,
+        WriteInput, WriteOptions, WritePublication, WriteSaveMode, WriteSortRequirement,
+        WriteTarget,
+    };
+    use sail_plan_core::rule::Rule;
+    use sail_plan_optimizer::physical::PlanEffects;
+
+    fn pe<T>(
+        r: Result<T, sail_plan_core::error::PlanError>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        r.map_err(|e| format!("{e:?}").into())
+    }
+
+    // 1. ResourceRegistry keeps parent scope site builder intact when speculative child scope retires.
+    struct LabelBuilder(&'static str);
+
+    #[async_trait::async_trait]
+    impl PinnedPlanBuilder for LabelBuilder {
+        async fn build(
+            &self,
+            _inputs: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+            _state: &datafusion::execution::SessionState,
+        ) -> sail_plan_backend::error::PlanBackendResult<
+            Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        > {
+            let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+                arrow::datatypes::Field::new(self.0, arrow::datatypes::DataType::Int64, false),
+            ]));
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                schema,
+            )))
+        }
+    }
+
+    let mut registry = ResourceRegistry::for_operation(42);
+    registry.register_site_builder(0, 7, Arc::new(LabelBuilder("parent_builder")));
+    registry.register_site_builder(1, 7, Arc::new(LabelBuilder("speculative_builder")));
+    registry.retire_scope(1);
+    let mut reachable = ReachableResources::default();
+    reachable.site_builders.insert(7);
+    let lease = registry.into_execution_lease(&reachable)?;
+    let ctx = datafusion::prelude::SessionContext::new();
+    let built = lease
+        .site_builder(7)
+        .ok_or("missing site builder 7")?
+        .build(Vec::new(), &ctx.state())
+        .await?;
+    assert_eq!(built.schema().field(0).name(), "parent_builder");
+
+    // 2. Portable analyzer target classification, option normalization, column mapping,
+    //    store assignment compatibility, and schema evolution.
+    let mut g = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let tbl_sym = pe(g.intern_symbol("t"))?;
+    let opt_k1 = pe(g.intern_symbol("replaceOn"))?;
+    let opt_v1 = pe(g.intern_symbol("t.id = s.id"))?;
+    let opt_k2 = pe(g.intern_symbol("replaceUsing"))?;
+    let opt_v2 = pe(g.intern_symbol("id"))?;
+    let input_rel = pe(g.add_relation_detached(Relation::new(
+        RelationKind::Empty(Empty {
+            produce_one_row: true,
+        }),
+        Origin::none(),
+    )))?;
+    let insert = Insert {
+        target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+        input: WriteInput {
+            relation: input_rel,
+            mapping: ColumnMapping::ByPosition,
+            options: WriteOptions {
+                options: vec![
+                    CommandOption {
+                        key: opt_k1,
+                        value: opt_v1,
+                    },
+                    CommandOption {
+                        key: opt_k2,
+                        value: opt_v2,
+                    },
+                ],
+                ..WriteOptions::default()
+            },
+        },
+        mode: InsertMode::Overwrite,
+        partition: PartitionSpec::default(),
+        existence: WriteExistencePolicy::TableSave {
+            save_mode: Some(WriteSaveMode::Overwrite),
+        },
+        is_sql_insert: false,
+        resolve_format_path: false,
+    };
+    let disp = classify_insert_target(
+        &insert,
+        InsertTargetFacts {
+            has_catalog_manager: true,
+            is_path_table: false,
+            target_exists: false,
+            existing_in_place_overwrite: false,
+            supports_replace_on_or_using: false,
+            has_replace_matching_options: false,
+            has_explicit_path_option: false,
+        },
+    )
+    .map_err(|e| format!("classification error: {e:?}"))?;
+    assert_eq!(
+        disp,
+        InsertTargetDisposition::RewriteToCreateTable {
+            mode: CreateTableMode::CreateOrReplace,
+            external: false,
+            effects: CommandEffects::catalog_and_data(),
+        }
+    );
+    let conflict = normalize_insert_option_policy(
+        g.symbols(),
+        &insert,
+        InsertOptionPolicyContext {
+            is_overwrite: true,
+            honor_replace_where: true,
+            has_existing_target: true,
+            supports_replace_on: true,
+            default_dynamic_partition_overwrite: false,
+        },
+    );
+    assert_eq!(
+        conflict,
+        Err(WriteOptionPolicyError::IncompatibleReplaceOnUsingOrOverwriteSchema)
+    );
+    let mut single_opt_insert = insert.clone();
+    single_opt_insert.input.options.options.pop();
+    let norm = normalize_insert_option_policy(
+        g.symbols(),
+        &single_opt_insert,
+        InsertOptionPolicyContext {
+            is_overwrite: true,
+            honor_replace_where: true,
+            has_existing_target: true,
+            supports_replace_on: true,
+            default_dynamic_partition_overwrite: false,
+        },
+    )
+    .map_err(|e| format!("option policy error: {e:?}"))?;
+    assert!(matches!(
+        norm,
+        NormalizedInsertPolicy::ReplaceOnText {
+            apply_override: true,
+            ..
+        }
+    ));
+
+    let i32_ty = pe(g.add_data_type(DataType::Int32))?;
+    let i64_ty = pe(g.add_data_type(DataType::Int64))?;
+    let id_sym = pe(g.intern_symbol("id"))?;
+    let extra_sym = pe(g.intern_symbol("extra"))?;
+    let target_fields = vec![Field::new(id_sym, i32_ty, false)];
+    let proposed_fields = vec![
+        Field::new(id_sym, i64_ty, false),
+        Field::new(extra_sym, i64_ty, false),
+    ];
+    assert!(is_store_assignment_compatible(
+        g.data_types(),
+        i32_ty,
+        i64_ty,
+        StoreAssignmentMode::Strict
+    ));
+    assert!(!is_store_assignment_compatible(
+        g.data_types(),
+        i64_ty,
+        i32_ty,
+        StoreAssignmentMode::Strict
+    ));
+    let mapped_err = resolve_column_mapping(
+        g.symbols(),
+        &ColumnMapping::ByPosition,
+        &target_fields,
+        &proposed_fields,
+        &[],
+        false,
+        false,
+    );
+    assert_eq!(
+        mapped_err,
+        Err(ColumnMappingError::ColumnCountMismatch {
+            expected: 1,
+            actual: 2
+        })
+    );
+    let evolved = pe(evolve_target_schema(
+        &mut g,
+        &target_fields,
+        &proposed_fields,
+        false,
+        true,
+    ))?
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(evolved.changed);
+    assert_eq!(evolved.fields.len(), 2);
+    assert_eq!(evolved.fields[0].data_type, i64_ty);
+    assert!(evolved.fields[1].nullable);
+
+    // 3. PlanEffects enforces CommandPhysicalRequirements (Repartition + Sort + extra_effects).
+    let attrs = pe(g.allocate_attributes(&[Field::new(id_sym, i64_ty, false)]))?;
+    let mut input_node = Relation::new(
+        RelationKind::Empty(Empty {
+            produce_one_row: true,
+        }),
+        Origin::none(),
+    );
+    input_node.schema = Deferred::Ready(RelationSchema::new(attrs));
+    let exec_input = pe(g.add_relation_detached(input_node))?;
+    let mut cmd = Command::new(
+        CommandKind::Write(WriteCommand::Insert(Insert {
+            target: WriteTarget::Table(ObjectName::new(vec![tbl_sym])),
+            input: WriteInput {
+                relation: exec_input,
+                mapping: ColumnMapping::ByPosition,
+                options: WriteOptions::default(),
+            },
+            mode: InsertMode::Append,
+            partition: PartitionSpec::default(),
+            existence: WriteExistencePolicy::RequireExisting,
+            is_sql_insert: true,
+            resolve_format_path: false,
+        })),
+        Origin::none(),
+    );
+    cmd.analysis_complete = true;
+    cmd.physical_requirements = CommandPhysicalRequirements {
+        required_ordering: vec![WriteSortRequirement {
+            column: id_sym,
+            descending: true,
+            nulls_first: false,
+        }],
+        required_distribution: WriteDistribution::HashPartitioned(vec![id_sym]),
+        publication: WritePublication::Atomic,
+        extra_effects: CommandEffects::external_only(),
+    };
+    let cmd_id = pe(g.add_command(cmd))?;
+    pe(g.set_command_root(cmd_id))?;
+    let planned = pe(PlanEffects.apply(g))?;
+    let planned_cmd = planned.command(cmd_id).ok_or("missing planned command")?;
+    assert_eq!(
+        planned_cmd.effects,
+        Deferred::Ready(CommandEffects::data_only().union(CommandEffects::external_only()))
+    );
+    let Deferred::Ready(exec_inputs) = &planned_cmd.executable_inputs else {
+        return Err("expected ready executable_inputs".into());
+    };
+    assert_eq!(exec_inputs.len(), 1);
+    let sort_rel = planned.relation(exec_inputs[0]).ok_or("missing sort rel")?;
+    let RelationKind::Sort(sort_node) = &sort_rel.kind else {
+        return Err("expected Sort wrapper for required_ordering".into());
+    };
+    let repart_rel = planned
+        .relation(sort_node.input)
+        .ok_or("missing repartition rel")?;
+    assert!(matches!(repart_rel.kind, RelationKind::Repartition(_)));
 
     Ok(())
 }

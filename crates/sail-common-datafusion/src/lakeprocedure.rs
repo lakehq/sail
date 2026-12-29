@@ -152,6 +152,68 @@ pub enum LakeProcedureAccess {
     MetadataCommit,
 }
 
+/// Execution mutation categories declared by a lake procedure.
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct LakeProcedureEffects {
+    pub session: bool,
+    pub catalog: bool,
+    pub data: bool,
+    pub external: bool,
+}
+
+impl LakeProcedureEffects {
+    pub const fn read_only() -> Self {
+        Self {
+            session: false,
+            catalog: false,
+            data: false,
+            external: false,
+        }
+    }
+
+    pub const fn session_only() -> Self {
+        Self {
+            session: true,
+            catalog: false,
+            data: false,
+            external: false,
+        }
+    }
+
+    pub const fn data_only() -> Self {
+        Self {
+            session: false,
+            catalog: false,
+            data: true,
+            external: false,
+        }
+    }
+
+    pub const fn catalog_and_data() -> Self {
+        Self {
+            session: false,
+            catalog: true,
+            data: true,
+            external: false,
+        }
+    }
+
+    pub fn from_access_and_target(
+        access: LakeProcedureAccess,
+        target: &LakeProcedureTarget,
+    ) -> Self {
+        match (access, target) {
+            (LakeProcedureAccess::MetadataRead, _) => Self::read_only(),
+            (LakeProcedureAccess::MetadataCommit, LakeProcedureTarget::Catalog) => {
+                Self::catalog_and_data()
+            }
+            (LakeProcedureAccess::MetadataCommit, _) => Self::data_only(),
+        }
+    }
+}
+
 /// Object selected by a procedure descriptor.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LakeProcedureTarget {
@@ -182,6 +244,8 @@ pub struct LakeProcedure {
     pub output: Vec<LakeProcedureField>,
     pub access: LakeProcedureAccess,
     pub target: LakeProcedureTarget,
+    #[serde(default)]
+    pub effects: LakeProcedureEffects,
 }
 
 impl LakeProcedure {
@@ -529,6 +593,7 @@ mod tests {
             )],
             access: LakeProcedureAccess::MetadataRead,
             target: LakeProcedureTarget::Catalog,
+            effects: LakeProcedureEffects::read_only(),
         }
     }
 

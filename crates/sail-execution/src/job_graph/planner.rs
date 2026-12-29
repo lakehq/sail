@@ -2308,6 +2308,8 @@ mod tests {
                 output: vec![],
                 access: LakeProcedureAccess::MetadataCommit,
                 target: LakeProcedureTarget::Catalog,
+                effects:
+                    sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(),
             };
             let implementation = Arc::new(EmptyExec::new(procedure.schema()));
             let call = LakeProcedureCall {
@@ -2381,6 +2383,8 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
+            effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(
+            ),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("stats-dist".to_string()),

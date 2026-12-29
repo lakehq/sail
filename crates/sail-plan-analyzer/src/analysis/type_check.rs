@@ -958,6 +958,17 @@ fn collect_known_attributes(graph: &PlanGraph) -> Vec<Option<Field>> {
         }
         r += 1;
     }
+    let commands = graph.commands();
+    let mut c = 0;
+    while c < commands.len() {
+        let bindings = &commands[c].schema_bindings;
+        let mut b = 0;
+        while b < bindings.len() {
+            record_schema_attributes(graph, &bindings[b].schema, &mut out);
+            b += 1;
+        }
+        c += 1;
+    }
     out
 }
 
@@ -3188,11 +3199,7 @@ impl TypeCheckRelationRewriter {
                 GroupingSetExpr::Cube(remap_mapped_exprs(items.as_slice(), mapped, origin)?)
             }
             GroupingSetExpr::GroupingSets(sets) => {
-                let mut out = Vec::with_capacity(sets.len());
-                for set in sets {
-                    out.push(remap_mapped_exprs(set.as_slice(), mapped, origin)?);
-                }
-                GroupingSetExpr::GroupingSets(out)
+                GroupingSetExpr::GroupingSets(remap_grouping_sets(sets, mapped, origin)?)
             }
         };
         graph.add_expression(Expression {
@@ -4534,32 +4541,63 @@ fn literal_bool_state(graph: &PlanGraph, id: ExpressionId) -> Option<Option<bool
     }
 }
 
-fn combine_case_properties(
+fn remap_grouping_sets(
+    sets: Vec<Vec<ExpressionId>>,
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(sets.len());
+    let mut i = 0usize;
+    while i < sets.len() {
+        out.push(remap_mapped_exprs(sets[i].as_slice(), mapped, origin)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn combine_when_then_properties(
     graph: &PlanGraph,
-    operand: Option<ExpressionId>,
+    mut props: ExpressionProperties,
+    when_then: &[(ExpressionId, ExpressionId)],
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    let mut i = 0usize;
+    while i < when_then.len() {
+        let (when_expr, then_expr) = when_then[i];
+        let when_props = require_expression_properties(graph, when_expr, origin)?;
+        props = props.combine(when_props);
+        let then_props = require_expression_properties(graph, then_expr, origin)?;
+        props = props.combine(then_props);
+        i += 1;
+    }
+    Ok(props)
+}
+
+fn combine_operand_case_properties(
+    graph: &PlanGraph,
+    op: ExpressionId,
     when_then: &[(ExpressionId, ExpressionId)],
     else_expr: Option<ExpressionId>,
     origin: Origin,
 ) -> PlanResult<ExpressionProperties> {
     let mut props = ExpressionProperties::constant_total();
-    if let Some(op) = operand {
-        let op_props = require_expression_properties(graph, op, origin)?;
-        props = props.combine(op_props);
-        let mut i = 0usize;
-        while i < when_then.len() {
-            let (when_expr, then_expr) = when_then[i];
-            let when_props = require_expression_properties(graph, when_expr, origin)?;
-            props = props.combine(when_props);
-            let then_props = require_expression_properties(graph, then_expr, origin)?;
-            props = props.combine(then_props);
-            i += 1;
-        }
-        if let Some(el) = else_expr {
-            let el_props = require_expression_properties(graph, el, origin)?;
-            props = props.combine(el_props);
-        }
-        return Ok(props);
+    let op_props = require_expression_properties(graph, op, origin)?;
+    props = props.combine(op_props);
+    props = combine_when_then_properties(graph, props, when_then, origin)?;
+    if let Some(el) = else_expr {
+        let el_props = require_expression_properties(graph, el, origin)?;
+        props = props.combine(el_props);
     }
+    Ok(props)
+}
+
+fn combine_searched_case_properties(
+    graph: &PlanGraph,
+    when_then: &[(ExpressionId, ExpressionId)],
+    else_expr: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    let mut props = ExpressionProperties::constant_total();
     let mut always_matched = false;
     let mut i = 0usize;
     while i < when_then.len() && !always_matched {
@@ -4585,6 +4623,19 @@ fn combine_case_properties(
         props = props.combine(el_props);
     }
     Ok(props)
+}
+
+fn combine_case_properties(
+    graph: &PlanGraph,
+    operand: Option<ExpressionId>,
+    when_then: &[(ExpressionId, ExpressionId)],
+    else_expr: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    match operand {
+        Some(op) => combine_operand_case_properties(graph, op, when_then, else_expr, origin),
+        None => combine_searched_case_properties(graph, when_then, else_expr, origin),
+    }
 }
 
 fn combine_expr_list_properties(

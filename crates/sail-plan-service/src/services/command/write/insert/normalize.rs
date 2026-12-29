@@ -9,12 +9,15 @@ use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::SinkMode;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::variant::is_variant_storage_field;
-use sail_plan_analyzer::analysis::{ExternalInsertMode, combine_relation_schemas};
+use sail_plan_analyzer::analysis::{
+    ExternalInsertMode, InsertOptionPolicyContext, NormalizedInsertPolicy, WriteOptionPolicyError,
+    combine_relation_schemas, normalize_insert_option_policy,
+};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_core::graph::{
     ColumnReference, DataType, Expression, ExpressionFragment, ExpressionId, ExpressionKind,
-    Insert, InsertMode, Origin, PlanContext, PlanGraph, RelationSchema, SymbolTable, TypedValue,
+    Insert, Origin, PlanContext, PlanGraph, RelationSchema, SymbolTable, TypedValue,
     UnresolvedColumn, Value,
 };
 
@@ -116,110 +119,144 @@ pub(crate) struct NormalizedInsertOptions {
 /// planning before expression analysis so downstream stages consume only typed semantic policies.
 pub(crate) fn normalize_insert_options(
     op: &mut PlanningOperation,
+    graph: &PlanGraph,
     cmd: &Insert,
-    options: &[(String, String)],
     is_overwrite: bool,
     honor_replace_where: bool,
     has_existing_target: bool,
     supports_replace_on: bool,
     symbols: &mut SymbolTable,
 ) -> PlanServiceResult<NormalizedInsertOptions> {
-    let has_replace_where = honor_replace_where
-        && find_option_ci(options, &["replaceWhere", "replace_where"]).is_some();
-    let replace_using_opt = find_option_ci(options, &["replaceUsing", "replace_using"]);
-    let replace_on_opt = find_option_ci(options, &["replaceOn", "replace_on"]);
-
-    if replace_using_opt.is_some() || replace_on_opt.is_some() {
-        if has_replace_where || matches!(cmd.mode, InsertMode::ReplaceWhere(_)) {
-            return Err(PlanServiceError::InvalidInput(
+    let policy = normalize_insert_option_policy(
+        graph.symbols(),
+        cmd,
+        InsertOptionPolicyContext {
+            is_overwrite,
+            honor_replace_where,
+            has_existing_target,
+            supports_replace_on,
+            default_dynamic_partition_overwrite: op.config.dynamic_partition_overwrite,
+        },
+    )
+    .map_err(|err| match err {
+        WriteOptionPolicyError::OverwriteByFilterIncompatibleReplaceOnOrUsing => {
+            PlanServiceError::InvalidInput(
                 "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine overwrite by filter and replaceUsing or replaceOn"
                     .to_string(),
-            ));
-        }
-        if matches!(cmd.mode, InsertMode::OverwritePartitions)
-            || find_option_ci(
-                options,
-                &["partitionOverwriteMode", "partition_overwrite_mode"],
             )
-            .is_some()
-        {
-            return Err(PlanServiceError::InvalidInput(
+        }
+        WriteOptionPolicyError::DynamicPartitionOverwriteIncompatibleReplaceOnOrUsing => {
+            PlanServiceError::InvalidInput(
                 "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine dynamic partition overwrite and replaceUsing or replaceOn"
                     .to_string(),
-            ));
+            )
         }
-        let overwrite_schema = find_option_ci(options, &["overwriteSchema", "overwrite_schema"])
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        if (replace_using_opt.is_some() && replace_on_opt.is_some())
-            || (is_overwrite && overwrite_schema)
-        {
-            return Err(PlanServiceError::InvalidInput(
+        WriteOptionPolicyError::IncompatibleReplaceOnUsingOrOverwriteSchema => {
+            PlanServiceError::InvalidInput(
                 "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing, replaceOn or overwriteSchema"
                     .to_string(),
-            ));
+            )
         }
-        if find_option_ci(options, &["dataChange", "data_change"])
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-        {
-            return Err(PlanServiceError::InvalidInput(
-                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false"
-                    .to_string(),
-            ));
+        WriteOptionPolicyError::IncompatibleDataChangeFalse => PlanServiceError::InvalidInput(
+            "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false"
+                .to_string(),
+        ),
+        WriteOptionPolicyError::ReplaceOnRequiresExistingTarget => {
+            PlanServiceError::InvalidInput("REPLACE ON requires an existing Delta table".to_string())
         }
-        if let Some(raw_cols) = replace_using_opt {
+        WriteOptionPolicyError::InvalidPartitionOverwriteMode(sym) => {
+            let other = graph.symbols().get(sym).unwrap_or("");
+            PlanServiceError::InvalidInput(format!("Invalid partitionOverwriteMode: {other}"))
+        }
+    })?;
+
+    match policy {
+        NormalizedInsertPolicy::KeepMode => Ok(NormalizedInsertOptions {
+            insert_mode_override: None,
+            target_alias: None,
+            normalized_overwrite_mode: None,
+            replace_using_columns: None,
+        }),
+        NormalizedInsertPolicy::DynamicPartitionOverwrite => Ok(NormalizedInsertOptions {
+            insert_mode_override: None,
+            target_alias: None,
+            normalized_overwrite_mode: Some(SinkMode::OverwritePartitions),
+            replace_using_columns: None,
+        }),
+        NormalizedInsertPolicy::ReplaceUsingText {
+            raw_columns,
+            apply_override,
+        } => {
+            let raw_cols = graph.symbols().get(raw_columns).ok_or_else(|| {
+                PlanServiceError::InvalidInput("missing replaceUsing symbol".to_string())
+            })?;
             let cols = parse_replace_using_columns(op, raw_cols)?;
-            if is_overwrite {
+            if apply_override {
                 let mut col_syms = Vec::with_capacity(cols.len());
                 for c in &cols {
                     col_syms.push(symbols.intern(c).map_err(PlanBackendError::from)?);
                 }
-                return Ok(NormalizedInsertOptions {
+                Ok(NormalizedInsertOptions {
                     insert_mode_override: Some(ExternalInsertMode::ReplaceUsing {
                         columns: col_syms,
                     }),
                     target_alias: None,
                     normalized_overwrite_mode: None,
                     replace_using_columns: Some(cols),
-                });
+                })
+            } else {
+                Ok(NormalizedInsertOptions {
+                    insert_mode_override: None,
+                    target_alias: None,
+                    normalized_overwrite_mode: None,
+                    replace_using_columns: None,
+                })
             }
         }
-        if let Some(raw_cond) = replace_on_opt {
-            if is_overwrite && supports_replace_on && !has_existing_target {
-                return Err(PlanServiceError::InvalidInput(
-                    "REPLACE ON requires an existing Delta table".to_string(),
-                ));
-            }
+        NormalizedInsertPolicy::ReplaceOnText {
+            raw_condition,
+            target_alias,
+            apply_override,
+        } => {
+            let raw_cond = graph.symbols().get(raw_condition).ok_or_else(|| {
+                PlanServiceError::InvalidInput("missing replaceOn symbol".to_string())
+            })?;
             let cond_frag = parse_replace_on_expression(op, raw_cond)?;
-            if is_overwrite {
-                let target_alias =
-                    find_option_ci(options, &["targetAlias", "target_alias"]).map(str::to_string);
+            if apply_override {
+                let alias_str = target_alias
+                    .and_then(|s| graph.symbols().get(s))
+                    .map(str::to_string);
                 let src_sym = symbols.intern(raw_cond).map_err(PlanBackendError::from)?;
-                let alias_sym = target_alias
+                let alias_sym = alias_str
                     .as_deref()
                     .map(|a| symbols.intern(a).map_err(PlanBackendError::from))
                     .transpose()?;
-                return Ok(NormalizedInsertOptions {
+                Ok(NormalizedInsertOptions {
                     insert_mode_override: Some(ExternalInsertMode::ReplaceOn {
                         condition: cond_frag,
                         condition_source: Some(src_sym),
                         target_alias: alias_sym,
                     }),
-                    target_alias,
+                    target_alias: alias_str,
                     normalized_overwrite_mode: None,
                     replace_using_columns: None,
-                });
+                })
+            } else {
+                Ok(NormalizedInsertOptions {
+                    insert_mode_override: None,
+                    target_alias: None,
+                    normalized_overwrite_mode: None,
+                    replace_using_columns: None,
+                })
             }
         }
-    }
-
-    if !matches!(
-        cmd.mode,
-        InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_) | InsertMode::ReplaceUsing(_)
-    ) && is_overwrite
-    {
-        if honor_replace_where
-            && let Some(raw) = find_option_ci(options, &["replaceWhere", "replace_where"])
-        {
+        NormalizedInsertPolicy::ReplaceWhereText {
+            raw_condition,
+            target_alias,
+        } => {
+            let raw = graph.symbols().get(raw_condition).ok_or_else(|| {
+                PlanServiceError::InvalidInput("missing replaceWhere symbol".to_string())
+            })?;
             let frontend = op.require_sql_frontend()?;
             let mut child_catalog = op.catalog_state.clone();
             let frag = frontend
@@ -227,53 +264,21 @@ pub(crate) fn normalize_insert_options(
                 .map_err(|e| {
                     PlanServiceError::InvalidInput(format!("invalid replaceWhere: {e}"))
                 })?;
-            let target_alias =
-                find_option_ci(options, &["targetAlias", "target_alias"]).map(str::to_string);
+            let alias_str = target_alias
+                .and_then(|s| graph.symbols().get(s))
+                .map(str::to_string);
             let src_sym = symbols.intern(raw).map_err(PlanBackendError::from)?;
-            return Ok(NormalizedInsertOptions {
+            Ok(NormalizedInsertOptions {
                 insert_mode_override: Some(ExternalInsertMode::ReplaceWhere {
                     condition: frag,
                     condition_source: Some(src_sym),
                 }),
-                target_alias,
+                target_alias: alias_str,
                 normalized_overwrite_mode: None,
                 replace_using_columns: None,
-            });
-        }
-        let dynamic_opt = find_option_ci(
-            options,
-            &["partitionOverwriteMode", "partition_overwrite_mode"],
-        );
-        let is_dynamic = match dynamic_opt {
-            Some(v) if v.eq_ignore_ascii_case("dynamic") => true,
-            Some(v) if v.eq_ignore_ascii_case("static") => false,
-            Some(other) => {
-                return Err(PlanServiceError::InvalidInput(format!(
-                    "Invalid partitionOverwriteMode: {other}"
-                )));
-            }
-            None => match find_option_ci(options, &["overwrite-mode"]) {
-                Some(v) if v.eq_ignore_ascii_case("dynamic") => true,
-                Some(v) if v.eq_ignore_ascii_case("static") => false,
-                _ => op.config.dynamic_partition_overwrite,
-            },
-        };
-        if is_dynamic {
-            return Ok(NormalizedInsertOptions {
-                insert_mode_override: None,
-                target_alias: None,
-                normalized_overwrite_mode: Some(SinkMode::OverwritePartitions),
-                replace_using_columns: None,
-            });
+            })
         }
     }
-
-    Ok(NormalizedInsertOptions {
-        insert_mode_override: None,
-        target_alias: None,
-        normalized_overwrite_mode: None,
-        replace_using_columns: None,
-    })
 }
 
 fn is_orderable_arrow_field(field: &arrow_schema::Field) -> bool {

@@ -367,6 +367,7 @@ use sail_physical_plan::streaming::collector::StreamCollectorExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
+use sail_physical_plan::streaming::source_unwrap::StreamSourceUnwrapExec;
 use sail_physical_plan::tail::TailExec;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
@@ -1995,6 +1996,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(StreamSourceAdapterExec::new(input)))
+            }
+            NodeKind::StreamSourceUnwrap(r#gen::StreamSourceUnwrapExecNode { input }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                Ok(Arc::new(StreamSourceUnwrapExec::try_new(input)?))
             }
             NodeKind::MergeCardinalityCheck(r#gen::MergeCardinalityCheckExecNode {
                 input,
@@ -3900,6 +3906,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 stream_source_adapter.input().clone(),
             )?;
             NodeKind::StreamSourceAdapter(r#gen::StreamSourceAdapterExecNode { input })
+        } else if let Some(stream_source_unwrap) = node.downcast_ref::<StreamSourceUnwrapExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                stream_source_unwrap.input().clone(),
+            )?;
+            NodeKind::StreamSourceUnwrap(r#gen::StreamSourceUnwrapExecNode { input })
         } else if let Some(cardinality_check) = node.downcast_ref::<MergeCardinalityCheckExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -8614,6 +8627,8 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
+            effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(
+            ),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("invocation-1".to_string()),
@@ -8723,6 +8738,8 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
+            effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(
+            ),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("stats-1".to_string()),
@@ -8826,6 +8843,7 @@ mod tests {
                     output: vec![],
                     access: LakeProcedureAccess::MetadataCommit,
                     target: LakeProcedureTarget::Catalog,
+                    effects: sail_common_datafusion::lakeprocedure::LakeProcedureEffects::catalog_and_data(),
                 },
                 arguments: vec![],
             },
@@ -14029,6 +14047,28 @@ mod tests {
             .downcast_ref::<CsvSource>()
             .ok_or_else(|| plan_datafusion_err!("expected CsvSource"))?;
         assert_eq!(decoded_csv.eq_filters(), eq_filters.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_stream_source_unwrap_exec() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let adapted: Arc<dyn ExecutionPlan> = Arc::new(StreamSourceAdapterExec::new(base));
+        let unwrapped: Arc<dyn ExecutionPlan> = Arc::new(StreamSourceUnwrapExec::try_new(adapted)?);
+        assert_eq!(unwrapped.schema(), schema);
+
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, unwrapped)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded_unwrap = decoded
+            .downcast_ref::<StreamSourceUnwrapExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not StreamSourceUnwrapExec"))?;
+        assert_eq!(decoded_unwrap.schema(), schema);
+        assert!(decoded_unwrap.input().is::<StreamSourceAdapterExec>());
         Ok(())
     }
 }
