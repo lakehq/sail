@@ -18,7 +18,6 @@ use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};

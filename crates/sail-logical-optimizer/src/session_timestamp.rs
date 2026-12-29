@@ -19,10 +19,7 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::{
-    has_unique_field_names, struct_fields_by_name, struct_names_same_unique_set,
-    unwrap_dictionary_and_ree,
-};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
@@ -31,7 +28,6 @@ use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time;
-use sail_function::scalar::r#struct::struct_rename::all_nested_structs_coercible_by_name;
 
 /// Converts the casts of TIMESTAMP_NTZ to TIMESTAMP, which type coercion adds, like Spark.
 ///
@@ -192,6 +188,13 @@ impl Rewriter<'_> {
         let source_field = value.to_field(schema)?.1;
         let value_type = source_field.data_type();
         let value_leaf = unwrap_dictionary_and_ree(value_type);
+        let unpack_top = |value: Expr| {
+            if value_type == value_leaf {
+                value
+            } else {
+                cast(value, value_leaf.clone())
+            }
+        };
 
         // Scalar functions may acquire string casts during type coercion, after the Spark
         // resolver has handled explicit casts. Render their timestamps in the same zone.
@@ -203,7 +206,7 @@ impl Rewriter<'_> {
                 _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
             };
             return Ok(Transformed::new(
-                udf.call(vec![value]),
+                udf.call(vec![unpack_top(value)]),
                 true,
                 TreeNodeRecursion::Jump,
             ));
@@ -214,7 +217,7 @@ impl Rewriter<'_> {
         {
             if self.is_non_arrow_zone {
                 let date32 = ScalarUDF::from(Date::new(is_try))
-                    .call(vec![value, lit(self.session_timezone)]);
+                    .call(vec![unpack_top(value), lit(self.session_timezone)]);
                 let out = if *field.data_type() == DataType::Date32 && field.metadata().is_empty() {
                     date32
                 } else {
@@ -226,7 +229,7 @@ impl Rewriter<'_> {
                 // Spark takes the date in the session time zone, whatever zone labels the
                 // values. Arrow takes it in the zone of the label, which keeps the instants.
                 let relabeled = cast(
-                    value,
+                    unpack_top(value),
                     DataType::Timestamp(*unit, Some(Arc::from(self.timezone))),
                 );
                 return Ok(Transformed::new(
@@ -242,7 +245,7 @@ impl Rewriter<'_> {
             && (self.converts || label.as_ref() != self.timezone)
         {
             let time_expr = cast_timestamp_ltz_to_time(
-                value,
+                unpack_top(value),
                 *unit,
                 field.data_type().clone(),
                 self.session_timezone,
@@ -258,18 +261,18 @@ impl Rewriter<'_> {
             return Ok(Transformed::new(truncated, true, TreeNodeRecursion::Jump));
         }
 
-        if self.converts
-            && let DataType::Timestamp(unit, Some(label)) = field.data_type()
-            && label.as_ref() == self.timezone
-        {
+        if let DataType::Timestamp(unit, Some(label)) = field.data_type() {
             let unit = *unit;
-            if matches!(value_leaf, DataType::Timestamp(_, None))
-                || (self.is_non_arrow_zone
-                    && matches!(value_leaf, DataType::Date32 | DataType::Date64))
+            let matches_timezone = label.as_ref() == self.timezone;
+            if self.converts
+                && matches_timezone
+                && (matches!(value_leaf, DataType::Timestamp(_, None))
+                    || (self.is_non_arrow_zone
+                        && matches!(value_leaf, DataType::Date32 | DataType::Date64)))
             {
                 let instant = self.session_timestamp(
                     cast_or_try_cast(
-                        value,
+                        unpack_top(value),
                         DataType::Timestamp(TimeUnit::Microsecond, None),
                         is_try,
                     ),
@@ -293,13 +296,16 @@ impl Rewriter<'_> {
                     ansi_mode,
                     is_try,
                 )?);
-                let instant = udf.call(vec![value]);
-                let leaf_target = if (!ansi_mode || is_try) && !field.is_nullable() {
+                let instant = udf.call(vec![unpack_top(value)]);
+                let leaf_target = if !field.is_nullable() {
                     Arc::new(field.as_ref().clone().with_nullable(true))
                 } else {
                     field
                 };
-                let out = if unit == TimeUnit::Microsecond && leaf_target.metadata().is_empty() {
+                let out = if unit == TimeUnit::Microsecond
+                    && matches_timezone
+                    && leaf_target.metadata().is_empty()
+                {
                     instant
                 } else {
                     cast_or_try_cast_field(instant, leaf_target, is_try)
@@ -308,25 +314,23 @@ impl Rewriter<'_> {
             }
         }
 
-        if self.converts
-            && let Some(types) = nested_session_cast_types(
-                value_type,
-                field.data_type(),
-                self.timezone,
-                self.is_non_arrow_zone,
-            )
+        if !is_try
+            && self.converts
+            && let Some(types) =
+                nested_session_cast_types(value_type, field.data_type(), self.timezone)
             && types.converted
         {
-            // ConvertTz converts the TIMESTAMP_NTZ values of a nested value together.
+            // The TIMESTAMP_NTZ values convert in a nested value too, and the other
+            // values cast to their target type first.
             let instant = self.session_timestamp(
-                cast_or_try_cast(value, types.timestamp_ntz, is_try),
+                cast(value, types.timestamp_ntz),
                 &Arc::from(self.timezone),
-                is_try,
+                false,
             );
             let out = if types.timestamp_is_target && field.metadata().is_empty() {
                 instant
             } else {
-                cast_or_try_cast_field(instant, field, is_try)
+                Expr::Cast(Cast::new_from_field(Box::new(instant), field))
             };
             return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
         }
@@ -569,37 +573,29 @@ struct NestedSessionCastTypes {
     timestamp_is_target: bool,
 }
 
-/// The intermediate TIMESTAMP_NTZ container type for a nested cast whose session-dependent leaves
-/// are TIMESTAMP_NTZ -> TIMESTAMP (or DATE -> TIMESTAMP under `convert_dates`), or `None` when the
-/// cast has no nested container or cannot be converted together by [`ConvertTz`].
+/// Returns `None` when a value becomes TIMESTAMP_NTZ, which `ConvertTz` would convert, unless it is
+/// a TIMESTAMP_NTZ value of the same unit, which passes the conversion as its integer.
 fn nested_session_cast_types(
     from: &DataType,
     to: &DataType,
     timezone: &str,
-    convert_dates: bool,
 ) -> Option<NestedSessionCastTypes> {
     if !to.is_nested() {
         return None;
     }
-    nested_session_cast_types_inner(from, to, timezone, convert_dates)
+    nested_session_cast_types_inner(from, to, timezone)
 }
 
 fn nested_session_cast_types_inner(
     from: &DataType,
     to: &DataType,
     timezone: &str,
-    convert_dates: bool,
 ) -> Option<NestedSessionCastTypes> {
     let with_type = |field: &FieldRef, data_type: DataType| {
         Arc::new(field.as_ref().clone().with_data_type(data_type))
     };
     let nested = |from: &FieldRef, to: &FieldRef, f: &dyn Fn(FieldRef) -> DataType| {
-        let types = nested_session_cast_types_inner(
-            from.data_type(),
-            to.data_type(),
-            timezone,
-            convert_dates,
-        )?;
+        let types = nested_session_cast_types_inner(from.data_type(), to.data_type(), timezone)?;
         Some(NestedSessionCastTypes {
             timestamp_ntz: f(with_type(to, types.timestamp_ntz)),
             converted: types.converted,
@@ -609,15 +605,6 @@ fn nested_session_cast_types_inner(
     match (from, to) {
         (DataType::Timestamp(_, None), DataType::Timestamp(unit, Some(label)))
             if label.as_ref() == timezone =>
-        {
-            Some(NestedSessionCastTypes {
-                timestamp_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
-                converted: true,
-                timestamp_is_target: *unit == TimeUnit::Microsecond,
-            })
-        }
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(unit, Some(label)))
-            if convert_dates && label.as_ref() == timezone =>
         {
             Some(NestedSessionCastTypes {
                 timestamp_ntz: DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -639,59 +626,40 @@ fn nested_session_cast_types_inner(
         (DataType::LargeList(from), DataType::LargeList(to)) => {
             nested(from, to, &DataType::LargeList)
         }
-        (DataType::FixedSizeList(from, from_size), DataType::FixedSizeList(to, to_size))
-            if from_size == to_size =>
+        (DataType::FixedSizeList(from, size), DataType::FixedSizeList(to, to_size))
+            if size == to_size =>
         {
-            nested(from, to, &|field| DataType::FixedSizeList(field, *to_size))
+            nested(from, to, &|field| DataType::FixedSizeList(field, *size))
         }
         (DataType::Map(from, _), DataType::Map(to, sorted)) => {
             nested(from, to, &|field| DataType::Map(field, *sorted))
         }
-        (DataType::Struct(from), DataType::Struct(to))
-            if struct_names_same_unique_set(from, to) =>
-        {
-            let by_name = struct_fields_by_name(to, from, has_unique_field_names(to));
-            let fields = to
+        (DataType::Struct(from), DataType::Struct(to)) if from.len() == to.len() => {
+            let fields = from
                 .iter()
-                .enumerate()
-                .map(|(idx, to_field)| {
-                    let from_field = match &by_name {
-                        Some(map) => *map.get(to_field.name().as_str())?,
-                        None => from.get(idx)?,
-                    };
-                    let NestedSessionCastTypes {
-                        timestamp_ntz,
-                        converted,
-                        timestamp_is_target,
-                    } = nested_session_cast_types_inner(
-                        from_field.data_type(),
-                        to_field.data_type(),
-                        timezone,
-                        convert_dates,
-                    )?;
-                    Some((
-                        with_type(to_field, timestamp_ntz),
-                        converted,
-                        timestamp_is_target,
-                    ))
+                .zip(to.iter())
+                .map(|(from, to)| {
+                    nested_session_cast_types_inner(from.data_type(), to.data_type(), timezone)
+                        .map(|types| (to, types))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let converted = fields.iter().any(|(_, converted, _)| *converted);
-            let timestamp_is_target = fields.iter().all(|(_, _, is_target)| *is_target);
             Some(NestedSessionCastTypes {
-                timestamp_ntz: DataType::Struct(fields.into_iter().map(|(f, _, _)| f).collect()),
-                converted,
-                timestamp_is_target,
+                timestamp_ntz: DataType::Struct(
+                    fields
+                        .iter()
+                        .map(|(to, types)| with_type(to, types.timestamp_ntz.clone()))
+                        .collect(),
+                ),
+                converted: fields.iter().any(|(_, types)| types.converted),
+                timestamp_is_target: fields.iter().all(|(_, types)| types.timestamp_is_target),
             })
         }
-        (_, to) if !has_timestamp_ntz(to) && all_nested_structs_coercible_by_name(from, to) => {
-            Some(NestedSessionCastTypes {
-                timestamp_ntz: to.clone(),
-                converted: false,
-                timestamp_is_target: true,
-            })
-        }
-        _ => None,
+        (_, to) if has_timestamp_ntz(to) => None,
+        (_, to) => Some(NestedSessionCastTypes {
+            timestamp_ntz: to.clone(),
+            converted: false,
+            timestamp_is_target: true,
+        }),
     }
 }
 

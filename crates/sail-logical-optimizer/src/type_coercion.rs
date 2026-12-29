@@ -89,8 +89,8 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
 };
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::r#struct::struct_rename::{
-    StructRename, all_nested_structs_coercible_by_name, cast_struct_for_coercion,
-    cast_struct_for_coercion_to_field, unique_struct_field_names,
+    StructRename, all_nested_structs_coercible_by_name, can_cast_struct_for_coercion,
+    cast_struct_for_coercion, cast_struct_for_coercion_to_field, unique_struct_field_names,
 };
 
 use crate::session_timestamp::convert_session_timestamp_casts;
@@ -1615,12 +1615,12 @@ fn cast_preserving_time_precision(
     }
     let casted = if let Some(ref src_field) = src_field
         && !all_nested_structs_coercible_by_name(src_field.data_type(), data_type)
+        && can_cast_struct_for_coercion(src_field.data_type(), data_type)
     {
         cast_struct_for_coercion(expr, src_field.data_type(), data_type, false)
-    } else if src_field
-        .as_ref()
-        .is_some_and(|f| !f.is_nullable() && out_nullable)
-    {
+    } else if src_field.as_ref().is_some_and(|f| {
+        !f.is_nullable() && out_nullable && can_cast_types(f.data_type(), data_type)
+    }) {
         Expr::Cast(Cast::new_from_field(
             Box::new(expr),
             Arc::new(Field::new("cast", data_type.clone(), true)),
@@ -1662,11 +1662,24 @@ pub fn coerce_expr_to_target_field(
     } else {
         cast_expr_to_field(casted, casted_field.as_ref(), target_field)
     };
-    Ok(truncate_time_expr_for_coercion_if_needed(
-        casted,
-        Some(src_field),
-        target_field,
-    ))
+    let truncated =
+        truncate_time_expr_for_coercion_if_needed(casted, Some(src_field), target_field);
+    let (_, out_field) = truncated.to_field(schema)?;
+    if out_field.data_type() != target_field.data_type() {
+        let target = Arc::new(field_with_type_metadata(
+            "cast",
+            target_field,
+            out_field.is_nullable(),
+        ));
+        Ok(cast_struct_for_coercion_to_field(
+            truncated,
+            out_field.data_type(),
+            target,
+            false,
+        ))
+    } else {
+        Ok(truncated)
+    }
 }
 
 fn coerce_scalar_function_argument(
@@ -2131,7 +2144,9 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
     };
     let out_nullable = cast_output_nullable(src_field.as_ref(), dst_field.data_type());
     let casted =
-        if !all_nested_structs_coercible_by_name(src_field.data_type(), dst_field.data_type()) {
+        if !all_nested_structs_coercible_by_name(src_field.data_type(), dst_field.data_type())
+            && can_cast_struct_for_coercion(src_field.data_type(), dst_field.data_type())
+        {
             let cast_meta =
                 sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
             let cast_field = Arc::new(
@@ -2139,10 +2154,11 @@ fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field
                     .with_metadata(cast_meta),
             );
             cast_struct_for_coercion_to_field(inner, src_field.data_type(), cast_field, false)
-        } else if !type_meta_differs
+        } else if (!type_meta_differs
             && !dst_has_type_meta
             && !had_alias_metadata
-            && src_field.is_nullable() == out_nullable
+            && src_field.is_nullable() == out_nullable)
+            || !can_cast_types(src_field.data_type(), dst_field.data_type())
         {
             inner.cast_to(dst_field.data_type(), src_schema)?
         } else {

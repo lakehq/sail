@@ -457,13 +457,16 @@ pub fn field_has_type_metadata(field: &Field) -> bool {
 }
 
 /// Effective outer nullability after casting `src_field` to `target_dt`, accounting for inner
-/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns.
+/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns and for top-level
+/// `STRING -> TIMESTAMP` session casts rewritten to `Timestamp`.
 pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
     src_field.is_nullable()
         || (!matches!(
             target_dt,
             DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-        ) && crate::data_type::unpacked_values_nullable(src_field.data_type()))
+        ) && (crate::data_type::unpacked_values_nullable(src_field.data_type())
+            || (crate::data_type::unwrap_dictionary_and_ree(src_field.data_type()).is_string()
+                && matches!(target_dt, DataType::Timestamp(_, Some(_))))))
 }
 
 /// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)

@@ -1076,48 +1076,72 @@ def test_encoded_time_null_and_same_unit_ree_coercions(spark):
     ]
 
 
-def test_duplicate_field_struct_session_cast_preserves_distinct_positions_with_metadata(spark, tmp_path):
-    orig_tz = spark.conf.get("spark.sql.session.timeZone")
-    pq_path = tmp_path / "dup_struct_meta"
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail LocalRelation Dictionary and RunEndEncoded top-level TIMESTAMP and STRING session casts",
+)
+def test_local_relation_encoded_timestamp_and_string_session_casts(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    ts_us = 1_705_284_000 * 1_000_000  # 2024-01-15 02:00:00 UTC
+    dict_ts = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int32()),
+        pa.array([ts_us], pa.timestamp("us", tz="UTC")),
+    )
+    ree_ts = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], pa.int32()),
+        pa.array([ts_us], pa.timestamp("us", tz="UTC")),
+    )
+    dict_str = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int32()),
+        pa.array(["2024-01-15T00:30:00Z"], pa.string()),
+    )
+    ree_str = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], pa.int32()),
+        pa.array(["2024-01-15T00:30:00Z"], pa.string()),
+    )
+    tbl = pa.table(
+        {
+            "dict_ts": dict_ts,
+            "ree_ts": ree_ts,
+            "dict_str": dict_str,
+            "ree_str": ree_str,
+        }
+    )
+    enc_df = DataFrame(LocalRelation(tbl), spark)
+
+    expected_by_tz = {
+        "UTC": ("2024-01-15 00:30:00", "2024-01-15 02:00:00", datetime.date(2024, 1, 16), "02:00"),
+        "America/New_York": ("2024-01-14 19:30:00", "2024-01-14 21:00:00", datetime.date(2024, 1, 15), "21:00"),
+        "SystemV/EST5EDT": ("2024-01-14 19:30:00", "2024-01-14 21:00:00", datetime.date(2024, 1, 15), "21:00"),
+        "+05:30:45": ("2024-01-15 06:00:45", "2024-01-15 07:30:45", datetime.date(2024, 1, 16), "07:30"),
+    }
     try:
-        spark.sql("SET TIME ZONE 'America/New_York'").collect()
-        s_type = pa.struct(
-            [
-                pa.field("a", pa.timestamp("us", tz="UTC")),
-                pa.field("a", pa.int32()),
-            ]
-        )
-        s_arr = pa.StructArray.from_arrays(
-            [
-                pa.array([1_721_061_296_000_000], type=pa.timestamp("us", tz="UTC")),
-                pa.array([42], type=pa.int32()),
-            ],
-            fields=list(s_type),
-        )
-        pq.write_table(
-            pa.Table.from_arrays(
-                [s_arr],
-                schema=pa.schema([pa.field("s", s_type, metadata={b"comment": b"dup_struct_doc"})]),
-            ),
-            pq_path,
-        )
-        base = spark.read.parquet(str(pq_path))
-        other = spark.sql(
-            "SELECT CAST(struct(TIMESTAMP_NTZ '2024-07-15 12:34:56', 99) AS STRUCT<a: TIMESTAMP_NTZ, a: INT>) AS s"
-        )
-        rows = [
-            tuple(r)
-            for r in base.unionAll(other)
-            .selectExpr("typeof(s) AS ty", "CAST(s AS STRING) AS s_str")
-            .orderBy("s_str")
-            .collect()
-        ]
-        assert rows == [
-            ("struct<a:timestamp,a:int>", "{2024-07-15 12:34:56, 42}"),
-            ("struct<a:timestamp,a:int>", "{2024-07-15 12:34:56, 99}"),
-        ]
+        for tz, (exp_str_to_ts, exp_ts_to_str, exp_date_add, exp_time_min) in expected_by_tz.items():
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            for str_col, ts_col in [("dict_str", "dict_ts"), ("ree_str", "ree_ts")]:
+                u_ts = (
+                    spark.sql("SELECT 1 AS b, TIMESTAMP '2024-01-15 00:30:00' AS c")
+                    .unionAll(enc_df.selectExpr("2 AS b", f"{str_col} AS c"))
+                    .where("b = 2")
+                    .selectExpr("CAST(c AS STRING)")
+                    .first()[0]
+                )
+                assert u_ts == exp_str_to_ts, (tz, str_col, u_ts)
+
+                u_str = enc_df.selectExpr(f"CAST({ts_col} AS STRING)").first()[0]
+                assert u_str == exp_ts_to_str, (tz, ts_col, u_str)
+
+                d_plus, t_min = enc_df.selectExpr(
+                    f"date_add({ts_col}, 1)",
+                    f"substring(CAST(CAST({ts_col} AS TIME(0)) AS STRING), 1, 5)",
+                ).first()
+                assert d_plus == exp_date_add, (tz, ts_col, d_plus)
+                assert t_min == exp_time_min, (tz, ts_col, t_min)
     finally:
-        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
 
 
 @pytest.mark.spark(

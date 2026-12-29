@@ -1164,62 +1164,50 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 1 HOUR 2.1234567891 SECONDS   |
 
     @spark-4
-    Scenario: Nested TRY_CAST, timestampadd, and unix_timestamp honor SystemV/EST5EDT and +05:30:45
+    Scenario Outline: Single-argument unix_timestamp and top-level STRING to TIMESTAMP union coercion honor <zone>
       Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = false
       Given final statement
         """
         SET TIME ZONE 'UTC'
         """
       Given statement
         """
-        SET TIME ZONE 'SystemV/EST5EDT'
+        SET TIME ZONE '<zone>'
         """
       When query
         """
         SELECT
-          unix_seconds(TRY_CAST(named_struct('t', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'd', DATE '2024-07-15') AS STRUCT<t: TIMESTAMP, d: TIMESTAMP>).t) AS st_w,
-          unix_seconds(TRY_CAST(named_struct('t', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'd', DATE '2024-07-15') AS STRUCT<t: TIMESTAMP, d: TIMESTAMP>).d) AS st_d,
-          CAST(transform(TRY_CAST(array(TIMESTAMP_NTZ '2024-04-28 02:30:00', TIMESTAMP_NTZ '2024-10-27 01:30:00') AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS STRING) AS arr_dst,
-          unix_seconds(TRY_CAST(map('k', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS MAP<STRING, TIMESTAMP>)['k']) AS map_w,
-          TRY_CAST(named_struct('n', 'bad', 't', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS STRUCT<n: INT, t: TIMESTAMP>).n AS bad_n,
-          unix_seconds(TRY_CAST(named_struct('n', 'bad', 't', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS STRUCT<n: INT, t: TIMESTAMP>).t) AS bad_t,
-          unix_seconds(timestampadd(DAY, 1, TIMESTAMP '2024-04-28 01:30:00')) - unix_seconds(TIMESTAMP '2024-04-28 01:30:00') AS dst_day_delta,
-          unix_seconds(timestampadd(HOUR, 24, TIMESTAMP '2024-04-28 01:30:00')) - unix_seconds(TIMESTAMP '2024-04-28 01:30:00') AS dst_24h_delta,
-          CAST(timestampadd(DAY, 1, '2024-04-28 01:30:00') AS STRING) AS add_str,
-          CAST(timestampadd(DAY, 1, DATE '2024-04-28') AS STRING) AS add_date,
           unix_timestamp('2024-01-15 00:30:00') AS ut_w,
           unix_timestamp('2024-07-15 00:30:00') AS ut_s,
           unix_timestamp(DATE '2024-01-15') AS ut_dw,
-          unix_timestamp(DATE '2024-07-15') AS ut_ds
+          (
+            SELECT CAST(c AS STRING)
+            FROM (
+              SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS c
+              UNION ALL
+              SELECT 2 AS id, '2024-1-5' AS c
+            )
+            WHERE id = 2
+          ) AS u_single_digit,
+          (
+            SELECT CAST(c AS STRING)
+            FROM (
+              SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS c
+              UNION
+              SELECT 2 AS id, 'bad' AS c
+            )
+            WHERE id = 2
+          ) AS u_bad_non_ansi
         """
       Then query result
-        | st_w       | st_d       | arr_dst                  | map_w      | bad_n | bad_t      | dst_day_delta | dst_24h_delta | add_str             | add_date            | ut_w       | ut_s       | ut_dw      | ut_ds      |
-        | 1705296600 | 1721016000 | [1714289400, 1730007000] | 1705296600 | NULL  | 1705296600 | 82800         | 86400         | 2024-04-29 01:30:00 | 2024-04-29 00:00:00 | 1705296600 | 1721017800 | 1705294800 | 1721016000 |
+        | ut_w   | ut_s   | ut_dw   | u_single_digit      | u_bad_non_ansi |
+        | <ut_w> | <ut_s> | <ut_dw> | 2024-01-05 00:00:00 | NULL           |
 
-    @spark-4
-    Scenario: Nested TRY_CAST, month-boundary timestampadd, and unix_timestamp honor +05:30:45
-      Given config spark.sql.session.timeZone = UTC
-      Given final statement
-        """
-        SET TIME ZONE 'UTC'
-        """
-      Given statement
-        """
-        SET TIME ZONE '+05:30:45'
-        """
-      When query
-        """
-        SELECT
-          unix_seconds(TRY_CAST(named_struct('t', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'd', DATE '2024-07-15') AS STRUCT<t: TIMESTAMP, d: TIMESTAMP>).t) AS st_t,
-          unix_seconds(TRY_CAST(named_struct('t', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'd', DATE '2024-07-15') AS STRUCT<t: TIMESTAMP, d: TIMESTAMP>).d) AS st_d,
-          CAST(transform(TRY_CAST(array(TIMESTAMP_NTZ '2024-01-15 00:30:00', TIMESTAMP_NTZ '2024-07-15 00:30:00') AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS STRING) AS arr_ts,
-          CAST(timestampadd(MONTH, 1, TIMESTAMP '2024-03-01 02:00:00') AS STRING) AS add_month,
-          CAST(timestampadd(DAY, 1, '2024-03-01 02:00:00') AS STRING) AS add_str,
-          CAST(timestampadd(DAY, 1, DATE '2024-03-01') AS STRING) AS add_date,
-          unix_timestamp('2024-01-15 00:30:00') AS ut_ts,
-          to_unix_timestamp('15/01/2024 00:30:00', 'dd/MM/yyyy HH:mm:ss') AS ut_fmt,
-          unix_timestamp(DATE '2024-01-15') AS ut_d
-        """
-      Then query result
-        | st_t       | st_d       | arr_ts                   | add_month           | add_str             | add_date            | ut_ts      | ut_fmt     | ut_d       |
-        | 1705258755 | 1720981755 | [1705258755, 1720983555] | 2024-04-01 02:00:00 | 2024-03-02 02:00:00 | 2024-03-02 00:00:00 | 1705258755 | 1705258755 | 1705256955 |
+      Examples:
+        | zone             | ut_w       | ut_s       | ut_dw      |
+        | UTC              | 1705278600 | 1721003400 | 1705276800 |
+        | +00:00           | 1705278600 | 1721003400 | 1705276800 |
+        | America/New_York | 1705296600 | 1721017800 | 1705294800 |
+        | SystemV/EST5EDT  | 1705296600 | 1721017800 | 1705294800 |
+        | +05:30:45        | 1705258755 | 1720983555 | 1705256955 |

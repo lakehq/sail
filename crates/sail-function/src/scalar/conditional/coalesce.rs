@@ -17,13 +17,13 @@ use datafusion_expr::{
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::array::record_batch::relabel_columnar_to_type;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, data_type_contains_ree_time, unwrap_time_encodings,
     widest_interval_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
-use sail_common_datafusion::array::record_batch::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;

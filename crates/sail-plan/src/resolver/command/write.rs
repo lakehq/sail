@@ -61,9 +61,7 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
-use sail_function::scalar::r#struct::struct_rename::{
-    cast_struct_for_coercion_to_field, cast_struct_positionally,
-};
+use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -2902,18 +2900,12 @@ impl PlanResolver<'_> {
             _ => expr,
         };
         let (_, current_field) = expr.to_field(schema)?;
-        let coerced = coerce_expr_to_target_field(expr, current_field.as_ref(), field, schema)?;
-        let (_, out_field) = coerced.to_field(schema)?;
-        if out_field.data_type() != field.data_type() {
-            Ok(cast_struct_for_coercion_to_field(
-                coerced,
-                out_field.data_type(),
-                Arc::new(field.clone()),
-                false,
-            ))
-        } else {
-            Ok(coerced)
-        }
+        Ok(coerce_expr_to_target_field(
+            expr,
+            current_field.as_ref(),
+            field,
+            schema,
+        )?)
     }
 
     fn delta_write_widening(

@@ -426,7 +426,9 @@ impl PlanResolver<'_> {
         let type_metadata_differs = sail_common_datafusion::metadata::TYPE_METADATA_KEYS
             .iter()
             .any(|&key| current_field.metadata().get(key) != target.metadata().get(key));
-        let expr = if !target_metadata.is_empty() || type_metadata_differs {
+        let expr = if (!target_metadata.is_empty() || type_metadata_differs)
+            && unique_struct_field_names(current_field.data_type()) == *current_field.data_type()
+        {
             // Nested expressions consume the Expr without its NamedExpr metadata.
             // Synchronize TYPE_METADATA_KEYS (including stripping stale time precision when
             // widening to TIME(6)/TIME(9) or casting to non-TIME types) and use a non-empty
@@ -451,18 +453,14 @@ impl PlanResolver<'_> {
                 )
                 .with_metadata(field_metadata),
             );
-            if unique_struct_field_names(current_field.data_type()) != *current_field.data_type() {
-                expr
-            } else {
-                match expr {
-                    expr::Expr::Cast(cast) => {
-                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                    }
-                    expr::Expr::TryCast(cast) => {
-                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                    }
-                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
+            match expr {
+                expr::Expr::Cast(cast) => {
+                    expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
                 }
+                expr::Expr::TryCast(cast) => {
+                    expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+                }
+                expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
             }
         } else {
             expr

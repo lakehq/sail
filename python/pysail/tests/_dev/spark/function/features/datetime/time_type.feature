@@ -951,3 +951,21 @@ Feature: TIME data type support
       Then query result ordered
         | id | ty      | pt_str      |
         | 2  | time(2) | 01:02:03.45 |
+
+  Rule: Single-column and multi-column IN subqueries coerce mixed TIME precisions
+
+    @spark-4.1
+    Scenario: Single-column and multi-column IN subqueries coerce mixed TIME units and sub-precision strings
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(TIME '12:34:56.12' AS TIME(2)) IN (SELECT TIME '12:34:56.120000000') AS in_t2_t9_eq,
+          CAST(TIME '12:34:56.12' AS TIME(2)) IN (SELECT TIME '12:34:56.120000001') AS in_t2_t9_ne,
+          CAST(TIME '12:34:56.12' AS TIME(2)) IN (SELECT '12:34:56.129999') AS in_t2_str_trunc,
+          (1, TIME '01:02:03.123456') IN (SELECT 1, CAST(TIME '01:02:03.12345600' AS TIME(8))) AS multi_in_eq,
+          (1, TIME '01:02:03.123456') IN (SELECT 1, CAST(TIME '01:02:03.12345678' AS TIME(8))) AS multi_in_ne
+        """
+      Then query result
+        | in_t2_t9_eq | in_t2_t9_ne | in_t2_str_trunc | multi_in_eq | multi_in_ne |
+        | true        | false       | true            | true        | false       |

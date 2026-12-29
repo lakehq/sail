@@ -2,15 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::{
-    has_aligned_field_names, has_unique_field_names, list_element_field, struct_fields_by_name,
-    struct_names_same_unique_set, unwrap_dictionary_and_ree,
-};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     coerced_type_field, data_type_contains_time, field_with_type_metadata,
     fields_have_same_logical_type,
@@ -21,7 +17,7 @@ use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterva
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
-use sail_function::scalar::r#struct::struct_rename::cast_struct_for_coercion;
+use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::PlanResult;
@@ -299,26 +295,15 @@ fn common_timestamp_type(
         (DataType::LargeList(left), DataType::LargeList(right)) => {
             field(left, right).map(|(field, mixed)| (DataType::LargeList(field), mixed))
         }
-        (DataType::FixedSizeList(left, ls), DataType::FixedSizeList(right, rs)) if ls == rs => {
-            field(left, right).map(|(field, mixed)| (DataType::FixedSizeList(field, *ls), mixed))
-        }
         (DataType::Map(left, sorted), DataType::Map(right, _)) => {
             field(left, right).map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
-            let fields = if has_aligned_field_names(left, right) {
-                left.iter()
-                    .zip(right.iter())
-                    .map(|(l, r)| field(l, r))
-                    .collect::<Option<Vec<_>>>()?
-            } else if struct_names_same_unique_set(left, right) {
-                let by_name = struct_fields_by_name(left, right, true)?;
-                left.iter()
-                    .map(|l| field(l, by_name.get(l.name().as_str())?))
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                return None;
-            };
+            let fields = left
+                .iter()
+                .zip(right.iter())
+                .map(|(left, right)| (left.name() == right.name()).then(|| field(left, right))?)
+                .collect::<Option<Vec<_>>>()?;
             let mixed = fields.iter().any(|(_, mixed)| *mixed);
             Some((
                 DataType::Struct(
@@ -382,7 +367,7 @@ fn cast_session_timestamps(
             if &target == data_type {
                 value
             } else {
-                cast_struct_for_coercion(value, data_type, &target, false)
+                cast(value, target)
             }
         })
         .collect()
@@ -391,34 +376,21 @@ fn cast_session_timestamps(
 /// Whether two types mix TIMESTAMP_NTZ and TIMESTAMP values in the same position, whatever their
 /// other positions are.
 fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
-    match (
-        unwrap_dictionary_and_ree(left),
-        unwrap_dictionary_and_ree(right),
-    ) {
+    match (left, right) {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
         | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => true,
-        (left_list, right_list)
-            if let (Some(left), Some(right)) =
-                (list_element_field(left_list), list_element_field(right_list)) =>
-        {
-            mixes_timestamp_ntz(left.data_type(), right.data_type())
-        }
-        (DataType::Map(left, _), DataType::Map(right, _)) => {
+        (
+            DataType::List(left) | DataType::LargeList(left),
+            DataType::List(right) | DataType::LargeList(right),
+        )
+        | (DataType::Map(left, _), DataType::Map(right, _)) => {
             mixes_timestamp_ntz(left.data_type(), right.data_type())
         }
         (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => {
-            if let Some(by_name) = struct_fields_by_name(left, right, has_unique_field_names(left))
-            {
-                left.iter().any(|l| {
-                    by_name
-                        .get(l.name().as_str())
-                        .is_some_and(|r| mixes_timestamp_ntz(l.data_type(), r.data_type()))
-                })
-            } else {
-                left.iter()
-                    .zip(right.iter())
-                    .any(|(l, r)| mixes_timestamp_ntz(l.data_type(), r.data_type()))
-            }
+            left.iter().zip(right.iter()).any(|(left, right)| {
+                left.name() == right.name()
+                    && mixes_timestamp_ntz(left.data_type(), right.data_type())
+            })
         }
         _ => false,
     }
@@ -446,78 +418,45 @@ fn with_session_timestamps(
     fn elements<'a>(others: &[&'a DataType]) -> Vec<&'a DataType> {
         others
             .iter()
-            .filter_map(|other| {
-                let unwrapped = unwrap_dictionary_and_ree(other);
-                list_element_field(unwrapped)
-                    .map(|inner| inner.data_type())
-                    .or_else(|| match unwrapped {
-                        DataType::Map(inner, _) => Some(inner.data_type()),
-                        _ => None,
-                    })
+            .filter_map(|other| match other {
+                DataType::List(inner) | DataType::LargeList(inner) | DataType::Map(inner, _) => {
+                    Some(inner.data_type())
+                }
+                _ => None,
             })
             .collect()
     }
     match data_type {
         DataType::Timestamp(_, Some(_)) => session_timestamp_type(session_timezone),
         DataType::Timestamp(_, None)
-            if others.iter().any(|other| {
-                matches!(
-                    unwrap_dictionary_and_ree(other),
-                    DataType::Timestamp(_, Some(_))
-                )
-            }) =>
+            if others
+                .iter()
+                .any(|other| matches!(other, DataType::Timestamp(_, Some(_)))) =>
         {
             session_timestamp_type(session_timezone)
         }
         DataType::List(inner) => DataType::List(field(inner, &elements(others))),
         DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others))),
-        DataType::FixedSizeList(inner, size) => {
-            DataType::FixedSizeList(field(inner, &elements(others)), *size)
-        }
-        DataType::ListView(inner) => DataType::ListView(field(inner, &elements(others))),
-        DataType::LargeListView(inner) => DataType::LargeListView(field(inner, &elements(others))),
         DataType::Map(inner, sorted) => DataType::Map(field(inner, &elements(others)), *sorted),
-        DataType::Dictionary(key, inner) => DataType::Dictionary(
-            key.clone(),
-            Box::new(with_session_timestamps(inner, others, session_timezone)),
-        ),
-        DataType::RunEndEncoded(run_ends, inner) => {
-            DataType::RunEndEncoded(Arc::clone(run_ends), field(inner, others))
-        }
-        DataType::Struct(fields) => {
-            let unique_names = has_unique_field_names(fields);
-            let struct_others = others
+        DataType::Struct(fields) => DataType::Struct(
+            fields
                 .iter()
-                .filter_map(|other| match unwrap_dictionary_and_ree(other) {
-                    DataType::Struct(other_fields) if other_fields.len() == fields.len() => {
-                        let by_name = struct_fields_by_name(fields, other_fields, unique_names);
-                        Some((other_fields, by_name))
-                    }
-                    _ => None,
+                .enumerate()
+                .map(|(i, inner)| {
+                    let others = others
+                        .iter()
+                        .filter_map(|other| match other {
+                            DataType::Struct(other) => other
+                                .get(i)
+                                .filter(|other| other.name() == inner.name())
+                                .map(|other| other.data_type()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    field(inner, &others)
                 })
-                .collect::<Vec<_>>();
-            DataType::Struct(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, inner)| {
-                        let child_others = struct_others
-                            .iter()
-                            .filter_map(|(other_fields, by_name)| {
-                                by_name
-                                    .as_ref()
-                                    .map_or_else(
-                                        || other_fields.get(i),
-                                        |map| map.get(inner.name().as_str()).copied(),
-                                    )
-                                    .map(|f| f.data_type())
-                            })
-                            .collect::<Vec<_>>();
-                        field(inner, &child_others)
-                    })
-                    .collect(),
-            )
-        }
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -532,7 +471,7 @@ pub(crate) fn cast_to_common_timestamp_type(
     match data_type {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
         _ if data_type == target => value,
-        _ => cast_struct_for_coercion(value, data_type, target, false),
+        _ => cast(value, target.clone()),
     }
 }
 
@@ -578,7 +517,7 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
         _ => DataType::List(field),
     };
     Ok((
-        cast_struct_for_coercion(array, &array_type, &array_target, false),
+        cast(array, array_target),
         cast_to_common_timestamp_type(element, &element_type, &element_target, session_timezone),
     ))
 }
@@ -608,48 +547,72 @@ pub(crate) fn coerce_time_comparison_operands(
     ansi_mode: bool,
     session_timezone_label: Option<&str>,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
-    let (_, left_field) = left.to_field(schema)?;
-    let (_, right_field) = right.to_field(schema)?;
+    let (left, right, _, _) = coerce_time_comparison_operands_with_schemas(
+        left,
+        schema,
+        right,
+        schema,
+        ansi_mode,
+        session_timezone_label,
+    )?;
+    Ok((left, right))
+}
+
+/// Two-schema variant of [`coerce_time_comparison_operands`] for `IN` subqueries whose left and
+/// right operands belong to separate logical plans, returning whether each side changed.
+pub(crate) fn coerce_time_comparison_operands_with_schemas(
+    left: expr::Expr,
+    left_schema: &DFSchema,
+    right: expr::Expr,
+    right_schema: &DFSchema,
+    ansi_mode: bool,
+    session_timezone_label: Option<&str>,
+) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
+    let (_, left_field) = left.to_field(left_schema)?;
+    let (_, right_field) = right.to_field(right_schema)?;
     let left_dt = left_field.data_type();
     let right_dt = right_field.data_type();
     if (!data_type_contains_time(left_dt) && !data_type_contains_time(right_dt))
         || left_dt == right_dt
     {
-        return Ok((left, right));
+        return Ok((left, right, false, false));
     }
     let Some(common_dt) =
         comparison_coercion_with_session_timezone(left_dt, right_dt, session_timezone_label)
     else {
-        return Ok((left, right));
+        return Ok((left, right, false, false));
     };
     if !data_type_contains_time(&common_dt)
-        || !can_cast_types(left_dt, &common_dt)
-        || !can_cast_types(right_dt, &common_dt)
+        || !can_cast_struct_for_coercion(left_dt, &common_dt)
+        || !can_cast_struct_for_coercion(right_dt, &common_dt)
     {
-        return Ok((left, right));
+        return Ok((left, right, false, false));
     }
     let coerced_target = coerced_type_field(
         &Field::new("cmp", common_dt, true),
         &[left_field.as_ref(), right_field.as_ref()],
     )?;
-    let coerce_side = |operand: expr::Expr, src_field: &Field| -> DataFusionResult<expr::Expr> {
+    let coerce_side = |operand: expr::Expr,
+                       src_field: &Field,
+                       side_schema: &DFSchema|
+     -> DataFusionResult<(expr::Expr, bool)> {
         if fields_have_same_logical_type(src_field, &coerced_target) {
-            return Ok(operand);
+            return Ok((operand, false));
         }
         if !ansi_mode && unwrap_dictionary_and_ree(src_field.data_type()).is_string() {
             let field = Arc::new(field_with_type_metadata("cast", &coerced_target, true));
             let casted =
                 expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(operand), field));
-            return Ok(truncate_time_expr_for_coercion_if_needed(
-                casted,
-                Some(src_field),
-                &coerced_target,
+            return Ok((
+                truncate_time_expr_for_coercion_if_needed(casted, Some(src_field), &coerced_target),
+                true,
             ));
         }
-        coerce_expr_to_target_field(operand, src_field, &coerced_target, schema)
+        let coerced =
+            coerce_expr_to_target_field(operand, src_field, &coerced_target, side_schema)?;
+        Ok((coerced, true))
     };
-    Ok((
-        coerce_side(left, left_field.as_ref())?,
-        coerce_side(right, right_field.as_ref())?,
-    ))
+    let (left, left_changed) = coerce_side(left, left_field.as_ref(), left_schema)?;
+    let (right, right_changed) = coerce_side(right, right_field.as_ref(), right_schema)?;
+    Ok((left, right, left_changed, right_changed))
 }

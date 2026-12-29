@@ -756,8 +756,10 @@ pub fn data_types_have_aligned_struct_names(left: &adt::DataType, right: &adt::D
                 })
         }
         (left_list, right_list)
-            if let (Some(l), Some(r)) =
-                (list_element_field(left_list), list_element_field(right_list)) =>
+            if let (Some(l), Some(r)) = (
+                list_element_field(left_list),
+                list_element_field(right_list),
+            ) =>
         {
             data_types_have_aligned_struct_names(l.data_type(), r.data_type())
         }

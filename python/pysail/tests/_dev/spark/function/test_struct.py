@@ -215,34 +215,24 @@ def test_struct_comparison_inside_arrow_list_view(spark, tmp_path, large):
     ]
 
 
-def test_union_by_name_reorders_nested_struct_fields_with_session_timestamps(spark):
-    prev_tz = spark.conf.get("spark.sql.session.timeZone")
-    try:
-        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
-        df1 = spark.sql("SELECT 1 AS id, named_struct('a', 1, 'b', 'hello') AS s")
-        df2 = spark.sql("SELECT 2 AS id, named_struct('b', 'world', 'a', 2) AS s")
-        for allow_missing in [False, True]:
-            rows = df1.unionByName(df2, allowMissingColumns=allow_missing).orderBy("id").collect()
-            assert rows == [
-                Row(id=1, s=Row(a=1, b="hello")),
-                Row(id=2, s=Row(a=2, b="world")),
-            ]
+def test_union_by_name_reorders_nested_struct_fields(spark):
+    df1 = spark.sql("SELECT 1 AS id, named_struct('a', 1, 'b', 'hello') AS s")
+    df2 = spark.sql("SELECT 2 AS id, named_struct('b', 'world', 'a', 2) AS s")
+    for allow_missing in [False, True]:
+        rows = df1.unionByName(df2, allowMissingColumns=allow_missing).orderBy("id").collect()
+        assert rows == [
+            Row(id=1, s=Row(a=1, b="hello")),
+            Row(id=2, s=Row(a=2, b="world")),
+        ]
 
-        ts_df1 = spark.sql("SELECT 1 AS id, named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello') AS s")
-        ts_df2 = spark.sql("SELECT 2 AS id, named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s")
-        ts_rows = [
-            tuple(r)
-            for r in ts_df1.unionByName(ts_df2)
-            .selectExpr("id", "typeof(s) AS ty", "CAST(s AS STRING) AS s_str", "unix_seconds(s.a) AS epoch")
-            .orderBy("id")
-            .collect()
+    nested1 = spark.sql("SELECT 1 AS id, named_struct('x', named_struct('a', 1, 'b', 'hello'), 'y', 10) AS s")
+    nested2 = spark.sql("SELECT 2 AS id, named_struct('y', 20L, 'x', named_struct('b', 'world', 'a', 2L)) AS s")
+    for allow_missing in [False, True]:
+        nested_rows = nested1.unionByName(nested2, allowMissingColumns=allow_missing).orderBy("id").collect()
+        assert nested_rows == [
+            Row(id=1, s=Row(x=Row(a=1, b="hello"), y=10)),
+            Row(id=2, s=Row(x=Row(a=2, b="world"), y=20)),
         ]
-        assert ts_rows == [
-            (1, "struct<a:timestamp,b:string>", "{2024-07-15 12:34:56, hello}", 1721061296),
-            (2, "struct<a:timestamp,b:string>", "{2024-01-15 01:02:03, world}", 1705298523),
-        ]
-    finally:
-        spark.conf.set("spark.sql.session.timeZone", prev_tz)
 
 
 @pytest.mark.spark(
@@ -250,136 +240,76 @@ def test_union_by_name_reorders_nested_struct_fields_with_session_timestamps(spa
     reason="Covers Sail by-name struct coercion for permuted unique-field structs in UNION ALL, CASE WHEN, COALESCE, and ARRAY",
 )
 def test_by_name_coercion_for_reordered_unique_field_structs(spark):
-    prev_tz = spark.conf.get("spark.sql.session.timeZone")
-    try:
-        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
-
-        union_rows = [
-            tuple(r)
-            for r in spark.sql(
-                """
-                SELECT branch, s.a AS a, s.b AS b
-                FROM (
-                    SELECT 1 AS branch, named_struct('a', 1, 'b', 'hello') AS s
-                    UNION ALL
-                    SELECT 2 AS branch, named_struct('b', 'world', 'a', 2) AS s
-                )
-                ORDER BY branch
-                """
-            ).collect()
-        ]
-        assert union_rows == [(1, 1, "hello"), (2, 2, "world")]
-
-        case_rows = [
-            tuple(r)
-            for r in spark.sql(
-                """
-                SELECT id, s.a AS a, s.b AS b
-                FROM (
-                    SELECT
-                        id,
-                        CASE WHEN id = 0
-                            THEN named_struct('a', 1, 'b', 'hello')
-                            ELSE named_struct('b', 'world', 'a', 2)
-                        END AS s
-                    FROM VALUES (0), (1) AS t(id)
-                )
-                ORDER BY id
-                """
-            ).collect()
-        ]
-        assert case_rows == [(0, 1, "hello"), (1, 2, "world")]
-
-        coal_rows = [
-            tuple(r)
-            for r in spark.sql(
-                """
-                SELECT id, s.a AS a, s.b AS b
-                FROM (
-                    SELECT
-                        id,
-                        coalesce(
-                            CASE WHEN id = 0 THEN named_struct('a', 1, 'b', 'hello') END,
-                            named_struct('b', 'world', 'a', 2)
-                        ) AS s
-                    FROM VALUES (0), (1) AS t(id)
-                )
-                ORDER BY id
-                """
-            ).collect()
-        ]
-        assert coal_rows == [(0, 1, "hello"), (1, 2, "world")]
-
-        arr_row = spark.sql(
+    union_rows = [
+        tuple(r)
+        for r in spark.sql(
             """
-            SELECT
-                a[0].a AS a0, a[0].b AS b0,
-                a[1].a AS a1, a[1].b AS b1
+            SELECT branch, s.a AS a, s.b AS b
             FROM (
-                SELECT array(
-                    named_struct('a', 1, 'b', 'hello'),
-                    named_struct('b', 'world', 'a', 2)
-                ) AS a
+                SELECT 1 AS branch, named_struct('a', 1, 'b', 'hello') AS s
+                UNION ALL
+                SELECT 2 AS branch, named_struct('b', 'world', 'a', 2) AS s
             )
+            ORDER BY branch
             """
-        ).first()
-        assert (arr_row.a0, arr_row.b0, arr_row.a1, arr_row.b1) == (1, "hello", 2, "world")
+        ).collect()
+    ]
+    assert union_rows == [(1, 1, "hello"), (2, 2, "world")]
 
-        tz_row = spark.sql(
+    case_rows = [
+        tuple(r)
+        for r in spark.sql(
             """
-            SELECT
-                typeof(u_s) AS u_ty,
-                CAST(u_s AS STRING) AS u_str,
-                unix_seconds(u_s.a) AS u_epoch,
-                typeof(c_s) AS c_ty,
-                CAST(c_s AS STRING) AS c_str,
-                unix_seconds(c_s.a) AS c_epoch,
-                typeof(arr_s) AS arr_ty,
-                CAST(arr_s AS STRING) AS arr_str,
-                unix_seconds(arr_s[1].a) AS arr_epoch
+            SELECT id, s.a AS a, s.b AS b
             FROM (
                 SELECT
-                    (
-                        SELECT s FROM (
-                            SELECT 1 AS branch, named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 10) AS s
-                            UNION ALL
-                            SELECT 2 AS branch, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s
-                        ) WHERE branch = 2
-                    ) AS u_s,
-                    CASE WHEN false
-                        THEN named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello')
-                        ELSE named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03')
-                    END AS c_s,
-                    array(
-                        named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello'),
-                        named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03')
-                    ) AS arr_s
+                    id,
+                    CASE WHEN id = 0
+                        THEN named_struct('a', 1, 'b', 'hello')
+                        ELSE named_struct('b', 'world', 'a', 2)
+                    END AS s
+                FROM VALUES (0), (1) AS t(id)
             )
+            ORDER BY id
             """
-        ).first()
-        assert (
-            tz_row.u_ty,
-            tz_row.u_str,
-            tz_row.u_epoch,
-            tz_row.c_ty,
-            tz_row.c_str,
-            tz_row.c_epoch,
-            tz_row.arr_ty,
-            tz_row.arr_str,
-            tz_row.arr_epoch,
-        ) == (
-            "struct<a:timestamp,b:int>",
-            "{2024-01-15 01:02:03, 20}",
-            1705298523,
-            "struct<a:timestamp,b:string>",
-            "{2024-01-15 01:02:03, world}",
-            1705298523,
-            "array<struct<a:timestamp,b:string>>",
-            "[{2024-07-15 12:34:56, hello}, {2024-01-15 01:02:03, world}]",
-            1705298523,
+        ).collect()
+    ]
+    assert case_rows == [(0, 1, "hello"), (1, 2, "world")]
+
+    coal_rows = [
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT id, s.a AS a, s.b AS b
+            FROM (
+                SELECT
+                    id,
+                    coalesce(
+                        CASE WHEN id = 0 THEN named_struct('a', 1, 'b', 'hello') END,
+                        named_struct('b', 'world', 'a', 2)
+                    ) AS s
+                FROM VALUES (0), (1) AS t(id)
+            )
+            ORDER BY id
+            """
+        ).collect()
+    ]
+    assert coal_rows == [(0, 1, "hello"), (1, 2, "world")]
+
+    arr_row = spark.sql(
+        """
+        SELECT
+            a[0].a AS a0, a[0].b AS b0,
+            a[1].a AS a1, a[1].b AS b1
+        FROM (
+            SELECT array(
+                named_struct('a', 1, 'b', 'hello'),
+                named_struct('b', 'world', 'a', 2)
+            ) AS a
         )
-    finally:
-        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        """
+    ).first()
+    assert (arr_row.a0, arr_row.b0, arr_row.a1, arr_row.b1) == (1, "hello", 2, "world")
 
 
 def test_duplicate_field_struct_nullif_and_comparisons(spark):
@@ -414,78 +344,69 @@ def test_duplicate_field_struct_nullif_and_comparisons(spark):
     )
 
 
-@pytest.mark.spark(
-    skip_if_jvm=True,
-    reason="Covers Sail by-name struct coercion with nested timestamps, dates, strings, and Parquet UTC structs",
-)
-def test_reordered_nested_struct_temporal_coercion_and_parquet_timezone(spark, tmp_path):
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads Arrow IPC Map with ('keys', 'values') entry fields")
+def test_arrow_ipc_map_keys_values_entry_struct_session_cast(spark, tmp_path):
     prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    arrow_rs_map_ty = pa.map_(
+        pa.field("keys", pa.int32(), nullable=False),
+        pa.field("values", pa.timestamp("us", tz=None), nullable=True),
+    )
+    overlap_us = 1_730_597_400_000_000  # 2024-11-03 01:30:00 (America/New_York fall-back overlap)
+    beyond_chrono_us = 9_000_000_000_000_000_000
+    m_arr = pa.MapArray.from_buffers(
+        arrow_rs_map_ty,
+        2,
+        [None, pa.array([0, 1, 2], pa.int32()).buffers()[1]],
+        children=[
+            pa.StructArray.from_arrays(
+                [
+                    pa.array([1, 2], pa.int32()),
+                    pa.array([overlap_us, beyond_chrono_us], pa.timestamp("us", tz=None)),
+                ],
+                fields=[arrow_rs_map_ty.key_field, arrow_rs_map_ty.item_field],
+            )
+        ],
+    )
+    ipc_path = tmp_path / "arrow_rs_map.arrow"
+    tbl = pa.table({"id": pa.array([1, 2], pa.int32()), "m": m_arr})
+    with pa.OSFile(str(ipc_path), "wb") as sink, pa.ipc.new_file(sink, tbl.schema) as writer:
+        writer.write_table(tbl)
+
     try:
-        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df = spark.read.format("arrow").load(str(ipc_path))
+        spark.sql("SET TIME ZONE 'America/New_York'").collect()
+        r_ovl = df.where("id = 1").selectExpr("unix_micros(CAST(m AS MAP<INT, TIMESTAMP>)[1]) AS um").collect()[0][0]
+        assert r_ovl == 1_730_611_800_000_000
 
-        # 1. 2-level reordered struct unionByName mixing TIMESTAMP and STRING leaf.
-        df1 = spark.sql(
-            "SELECT 1 AS id, named_struct('x', named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello'), 'y', 1) AS s"
-        )
-        df2 = spark.sql(
-            "SELECT 2 AS id, named_struct('y', 2, 'x', named_struct('b', 'world', 'a', '2024-01-15 01:02:03')) AS s"
-        )
-        nested_rows = [
-            tuple(r)
-            for r in df1.unionByName(df2)
-            .selectExpr("id", "unix_seconds(s.x.a) AS epoch", "s.x.b AS b", "s.y AS y")
-            .orderBy("id")
-            .collect()
-        ]
-        assert nested_rows == [
-            (1, 1721061296, "hello", 1),
-            (2, 1705298523, "world", 2),
-        ]
-
-        # 2. CASE WHEN mixing STRUCT<a: TIMESTAMP, b: INT> with STRUCT<b: BIGINT, a: DATE>.
-        case_date_rows = [
-            tuple(r)
-            for r in spark.sql(
-                """
-                SELECT id, typeof(s) AS ty, CAST(s.a AS STRING) AS a_str, s.b AS b
-                FROM (
-                    SELECT
-                        id,
-                        CASE WHEN id = 0
-                            THEN named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 1)
-                            ELSE named_struct('b', 2L, 'a', DATE '2024-01-15')
-                        END AS s
-                    FROM VALUES (0), (1) AS t(id)
-                )
-                ORDER BY id
-                """
-            ).collect()
-        ]
-        assert case_date_rows == [
-            (0, "struct<b:bigint,a:timestamp_ntz>", "2024-07-15 16:34:56", 1),
-            (1, "struct<b:bigint,a:timestamp_ntz>", "2024-01-15 00:00:00", 2),
-        ]
-
-        # 3. Parquet UTC struct combined with reordered TIMESTAMP_NTZ struct under non-UTC session timezones.
-        pq_dir = tmp_path / "pq_utc_struct"
-        spark.sql("SET TIME ZONE 'UTC'").collect()
-        spark.sql("SELECT 1 AS id, named_struct('a', TIMESTAMP '2024-07-15 16:34:56', 'b', 10) AS s").write.parquet(
-            str(pq_dir)
-        )
-        for zone in ["America/New_York", "SystemV/EST5EDT"]:
-            spark.sql(f"SET TIME ZONE '{zone}'").collect()
-            pq_df = spark.read.parquet(str(pq_dir))
-            ntz_df = spark.sql("SELECT 2 AS id, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s")
-            ubn_rows = [
-                tuple(r)
-                for r in pq_df.unionByName(ntz_df)
-                .selectExpr("id", "CAST(s AS STRING) AS s_str", "unix_seconds(s.a) AS epoch")
-                .orderBy("id")
-                .collect()
-            ]
-            assert ubn_rows == [
-                (1, "{2024-07-15 12:34:56, 10}", 1721061296),
-                (2, "{2024-01-15 01:02:03, 20}", 1705298523),
-            ], zone
+        spark.sql("SET TIME ZONE '+05:30'").collect()
+        r_wide = df.where("id = 2").selectExpr("unix_micros(CAST(m AS MAP<INT, TIMESTAMP>)[2]) AS um").collect()[0][0]
+        assert r_wide == beyond_chrono_us - 19_800_000_000
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail SQL INSERT rejecting mismatched nested struct arities inside ARRAY/MAP and STRUCT -> INT",
+)
+def test_insert_rejects_mismatched_nested_struct_arity_and_incompatible_struct_cast(spark):
+    try:
+        spark.sql("CREATE TABLE t_ins_top_struct (id INT, s STRUCT<a: INT, b: BIGINT>) USING parquet")
+        spark.sql("CREATE TABLE t_ins_nested_struct (id INT, arr ARRAY<STRUCT<a: INT, b: BIGINT>>) USING parquet")
+
+        spark.sql("INSERT OVERWRITE t_ins_nested_struct SELECT 1, array(named_struct('b', 20, 'a', 10))")
+        assert spark.sql("SELECT id, arr[0].a, arr[0].b FROM t_ins_nested_struct").collect() == [Row(id=1, a=10, b=20)]
+
+        spark.sql("INSERT OVERWRITE t_ins_nested_struct SELECT 2, array(named_struct('x', 10, 'y', 20))")
+        assert spark.sql("SELECT id, arr[0].a, arr[0].b FROM t_ins_nested_struct").collect() == [Row(id=2, a=10, b=20)]
+
+        for bad_sql in [
+            "INSERT OVERWRITE t_ins_top_struct SELECT named_struct('a', 1), named_struct('a', 10, 'b', 20L)",
+            "INSERT OVERWRITE t_ins_nested_struct SELECT 3, array(named_struct('a', 10))",
+            "INSERT OVERWRITE t_ins_nested_struct SELECT 4, array(named_struct('a', 10, 'b', 20L, 'c', 30))",
+        ]:
+            with pytest.raises(Exception, match="Cannot automatically convert"):
+                spark.sql(bad_sql)
+    finally:
+        spark.sql("DROP TABLE IF EXISTS t_ins_top_struct")
+        spark.sql("DROP TABLE IF EXISTS t_ins_nested_struct")

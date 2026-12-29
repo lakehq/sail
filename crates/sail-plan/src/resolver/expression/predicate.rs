@@ -31,7 +31,9 @@ use sail_logical_optimizer::type_coercion::{
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
-use crate::function::datetime_utils::coerce_time_comparison_operands;
+use crate::function::datetime_utils::{
+    coerce_time_comparison_operands, coerce_time_comparison_operands_with_schemas,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -1172,6 +1174,24 @@ pub(super) fn coerce_in_subquery_pair(
         config.ansi_mode,
         config.case_sensitive,
     ) else {
+        if data_type_contains_time(&left_type) || data_type_contains_time(&right_type) {
+            let tz_label = config.session_timezone_label();
+            let (left, right, left_time, right_time) =
+                coerce_time_comparison_operands_with_schemas(
+                    left,
+                    left_schema.as_ref(),
+                    right,
+                    right_schema.as_ref(),
+                    config.ansi_mode,
+                    Some(tz_label.as_ref()),
+                )?;
+            return Ok((
+                left,
+                right,
+                left_numeric || left_renamed || left_time,
+                right_numeric || right_renamed || right_time,
+            ));
+        }
         return Ok((
             left,
             right,

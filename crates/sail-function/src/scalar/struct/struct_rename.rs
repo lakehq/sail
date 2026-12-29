@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
     make_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType,
 };
@@ -639,27 +639,34 @@ fn build_rename_target_type_with_mode(
             Arc::clone(re),
             rebuild_child(src_val, orig_tgt_val, uniq_tgt_val, uniq_tgt_val.name()),
         ),
-        (DataType::RunEndEncoded(re, src_val), orig_tgt, uniq_tgt) => DataType::RunEndEncoded(
-            Arc::clone(re),
-            Arc::new(src_val.as_ref().clone().with_data_type(
-                build_rename_target_type_with_mode(src_val.data_type(), orig_tgt, uniq_tgt, mode),
-            )),
-        ),
+        (DataType::RunEndEncoded(re, src_val), orig_tgt, uniq_tgt) => {
+            DataType::RunEndEncoded(
+                Arc::clone(re),
+                Arc::new(src_val.as_ref().clone().with_data_type(
+                    build_rename_target_type_with_mode(
+                        src_val.data_type(),
+                        orig_tgt,
+                        uniq_tgt,
+                        mode,
+                    ),
+                )),
+            )
+        }
         (src, DataType::Dictionary(_, orig_tgt_val), DataType::Dictionary(_, uniq_tgt_val))
             if mode == StructCastMode::Coercion =>
         {
             build_rename_target_type_with_mode(src, orig_tgt_val, uniq_tgt_val, mode)
         }
-        (src, DataType::RunEndEncoded(_, orig_tgt_val), DataType::RunEndEncoded(_, uniq_tgt_val))
-            if mode == StructCastMode::Coercion =>
-        {
-            build_rename_target_type_with_mode(
-                src,
-                orig_tgt_val.data_type(),
-                uniq_tgt_val.data_type(),
-                mode,
-            )
-        }
+        (
+            src,
+            DataType::RunEndEncoded(_, orig_tgt_val),
+            DataType::RunEndEncoded(_, uniq_tgt_val),
+        ) if mode == StructCastMode::Coercion => build_rename_target_type_with_mode(
+            src,
+            orig_tgt_val.data_type(),
+            uniq_tgt_val.data_type(),
+            mode,
+        ),
         (
             DataType::Struct(src_fields),
             DataType::Struct(orig_tgt_fields),
@@ -835,6 +842,15 @@ fn cast_struct_with_mode(
 /// temporary unique field names during Arrow's name-based `cast` when `to` repeats field names.
 pub fn cast_struct_positionally(expr: Expr, from: &DataType, to: &DataType, is_try: bool) -> Expr {
     cast_struct_with_mode(expr, from, to, None, is_try, StructCastMode::Positional)
+}
+
+/// Returns whether `from` can be coerced to `to` via [`cast_struct_for_coercion`] (requiring
+/// matching field counts and Arrow-castable child types after positional/by-name alignment).
+pub fn can_cast_struct_for_coercion(from: &DataType, to: &DataType) -> bool {
+    let unique_to = unique_struct_field_names(to);
+    let renamed_type =
+        build_rename_target_type_with_mode(from, to, &unique_to, StructCastMode::Coercion);
+    can_cast_types(&renamed_type, &unique_to)
 }
 
 /// Casts `expr` from `from` to `to` for implicit type coercion: reorders unique-field structs
