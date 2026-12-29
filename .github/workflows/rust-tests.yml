@@ -36,41 +36,41 @@ jobs:
           cache-key: rust-tests
 
       - name: Prepare coverage directories
-        run: mkdir -p target/llvm-profiles/rust-build target/llvm-profiles/rust-unit target/llvm-profiles/rust-unit-ignored
+        run: mkdir -p target/llvm-profiles/rust-build target/llvm-profiles/rust-tests target/llvm-profiles/rust-ignored-tests
 
       - name: Build Cargo Test
         run: cargo nextest run --no-run
 
       - name: Run Cargo Test
         env:
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit/sail-%p-%m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-tests/sail-%p-%m.profraw
         run: cargo nextest run --no-fail-fast
 
       - name: Run Cargo Test (ignored tests)
         if: ${{ inputs.run_ignored_tests }}
         env:
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-unit-ignored/sail-%p-%m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%p-%m.profraw
         run: cargo nextest run --no-fail-fast --run-ignored only
 
-      # Generate coverage report after unit tests (runs in PRs, pushes, and scheduled builds)
-      - name: Generate Rust unit coverage report
+      # Generate coverage report after Rust tests (runs in PRs, pushes, and scheduled builds)
+      - name: Generate Rust test coverage report
         run: |
           LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
-          grcov target/llvm-profiles/rust-unit --binary-path target/debug/ -s . \
+          grcov target/llvm-profiles/rust-build target/llvm-profiles/rust-tests --binary-path target/debug/ -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-rust-unit.info
+            -o coverage-rust-tests.info
 
-      - name: Generate Rust unit coverage report (ignored tests)
+      - name: Generate Rust test coverage report (ignored tests)
         if: ${{ inputs.run_ignored_tests }}
         run: |
           LLVM_PATH=$(.github/scripts/find-llvm-profdata.sh)
-          grcov target/llvm-profiles/rust-unit-ignored --binary-path target/debug/ -s . \
+          grcov target/llvm-profiles/rust-ignored-tests --binary-path target/debug/ -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-rust-unit-ignored.info
+            -o coverage-rust-ignored-tests.info
 
-      - name: Upload Rust unit coverage to Codecov
+      - name: Upload Rust test coverage to Codecov
         # Dependabot does not operate from a fork of the repository, so a token
         # is required to upload coverage reports to Codecov. However, Dependabot
         # cannot access Actions secrets. Instead of configuring Dependabot secrets
@@ -80,19 +80,19 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-rust-unit.info
-          flags: rust-unit-tests
-          name: rust-unit-tests
+          files: coverage-rust-tests.info
+          flags: rust-tests
+          name: rust-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS
 
-      - name: Upload Rust unit coverage to Codecov (ignored tests)
+      - name: Upload Rust test coverage to Codecov (ignored tests)
         if: ${{ inputs.run_ignored_tests && github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-rust-unit-ignored.info
-          flags: rust-ignored-unit-tests
-          name: rust-ignored-unit-tests
+          files: coverage-rust-ignored-tests.info
+          flags: rust-ignored-tests
+          name: rust-ignored-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS

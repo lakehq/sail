@@ -12,9 +12,9 @@ ignore:
   - "crates/sail-gold-test"
 
 flags:
-  rust-unit-tests:
+  rust-tests:
     carryforward: true
-  rust-ignored-unit-tests:
+  rust-ignored-tests:
     carryforward: true
   python-partial-tests:
     carryforward: false
