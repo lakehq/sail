@@ -109,13 +109,11 @@ impl DeltaMetadataStatsExec {
     }
 
     fn parse_stats_array(&self, batch: &RecordBatch) -> Result<ArrayRef> {
-        // Priority 1: if the batch already has a typed `stats_parsed` struct column
-        // (e.g. read from a checkpoint that persists stats in struct form), normalize it
-        // directly and only parse `stats_json` for rows where `stats_parsed` is null
-        // (such as incremental JSON commit tail rows).
+        // The replay projection retains JSON for tail rows and incomplete checkpoint
+        // statistics. Prefer typed values and fill missing leaves from the same Add.
         // After overwriteSchema, all checkpoint adds may have been removed. A batch of
         // JSON adds still carries the old checkpoint type in an entirely null column.
-        if let Some(existing) = batch.column_by_name(FIELD_NAME_STATS_PARSED)
+        let typed = if let Some(existing) = batch.column_by_name(FIELD_NAME_STATS_PARSED)
             && existing.null_count() < batch.num_rows()
         {
             let stats_struct = existing
@@ -132,44 +130,21 @@ impl DeltaMetadataStatsExec {
                 self.stats_schema.fields(),
                 FIELD_NAME_STATS_PARSED,
             )?;
-            if normalized.null_count() == 0 {
-                return Ok(widen_timestamp_max_values(normalized));
-            }
-            if let Some(stats_json_col) = batch.column_by_name(REPLAY_STATS_JSON_COLUMN) {
-                let stats_json_col = cast(stats_json_col, &DataType::Utf8)
-                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-                let stats_json = stats_json_col
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "metadata stats exec expects Utf8-compatible stats_json column"
-                                .to_string(),
-                        )
-                    })?;
-                let masked_json = StringArray::from_iter((0..batch.num_rows()).map(|row| {
-                    if normalized.is_null(row) && !stats_json.is_null(row) {
-                        Some(stats_json.value(row))
-                    } else {
-                        None
-                    }
-                }));
-                if masked_json.null_count() < batch.num_rows() {
-                    let parsed_fallback: ArrayRef =
-                        Arc::new(parse_stats_json_array(&masked_json, &self.stats_schema)?);
-                    let merged = coalesce_struct_arrays(&normalized, &parsed_fallback)?;
-                    return Ok(widen_timestamp_max_values(merged));
-                }
-            }
-            return Ok(widen_timestamp_max_values(normalized));
-        }
+            Some(normalized)
+        } else {
+            None
+        };
 
-        // Priority 2: parse from the replay pipeline's `stats_json` column.
-        let Some(stats_json_col) = batch.column_by_name(REPLAY_STATS_JSON_COLUMN) else {
-            return Ok(new_null_array(
-                &DataType::Struct(self.stats_schema.fields().clone()),
-                batch.num_rows(),
-            ));
+        let Some(stats_json_col) = batch
+            .column_by_name(REPLAY_STATS_JSON_COLUMN)
+            .filter(|col| col.null_count() < batch.num_rows())
+        else {
+            return Ok(typed.map(widen_timestamp_max_values).unwrap_or_else(|| {
+                new_null_array(
+                    &DataType::Struct(self.stats_schema.fields().clone()),
+                    batch.num_rows(),
+                )
+            }));
         };
 
         let stats_json_col = cast(stats_json_col, &DataType::Utf8)
@@ -183,9 +158,12 @@ impl DeltaMetadataStatsExec {
                 )
             })?;
 
-        let stats_array: ArrayRef =
-            Arc::new(parse_stats_json_array(stats_json, &self.stats_schema)?);
-        Ok(widen_timestamp_max_values(stats_array))
+        let json: ArrayRef = Arc::new(parse_stats_json_array(stats_json, &self.stats_schema)?);
+        let stats = match typed {
+            Some(typed) => coalesce_stats(&typed, &json)?,
+            None => json,
+        };
+        Ok(widen_timestamp_max_values(stats))
     }
 }
 
@@ -331,46 +309,44 @@ fn retag_timestamp_timezone(array: ArrayRef, timezone: Option<Arc<str>>) -> Arra
     }
 }
 
-/// Per-row coalesce of two identically-typed `StructArray`s: selects `fallback` where
-/// `primary` is null at the top level and `primary` otherwise.
-fn coalesce_struct_arrays(primary: &ArrayRef, fallback: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::BooleanArray;
-
-    let mask = BooleanArray::from_iter((0..primary.len()).map(|row| Some(primary.is_null(row))));
-    coalesce_arrays_with_mask(&mask, primary, fallback)
-}
-
-fn coalesce_arrays_with_mask(
-    take_fallback: &datafusion::arrow::array::BooleanArray,
-    primary: &ArrayRef,
-    fallback: &ArrayRef,
-) -> Result<ArrayRef> {
+/// Propagate parent validity before combining children. Values underneath a null
+/// struct are unspecified and must not become bounds when the other struct is valid.
+fn coalesce_stats(primary: &ArrayRef, fallback: &ArrayRef) -> Result<ArrayRef> {
     use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::compute::is_null;
     use datafusion::arrow::compute::kernels::zip::zip;
 
-    if let (Some(p_struct), Some(f_struct)) = (
+    if primary.null_count() == primary.len() {
+        return Ok(Arc::clone(fallback));
+    }
+    if fallback.null_count() == fallback.len() {
+        return Ok(Arc::clone(primary));
+    }
+    if let (Some(p), Some(f)) = (
         primary.as_any().downcast_ref::<StructArray>(),
         fallback.as_any().downcast_ref::<StructArray>(),
     ) {
-        let mut cols = Vec::with_capacity(p_struct.num_columns());
-        for (p_col, f_col) in p_struct.columns().iter().zip(f_struct.columns()) {
-            cols.push(coalesce_arrays_with_mask(take_fallback, p_col, f_col)?);
-        }
-        let nulls = NullBuffer::from_iter((0..p_struct.len()).map(|row| {
-            if take_fallback.value(row) {
-                f_struct.is_valid(row)
-            } else {
-                p_struct.is_valid(row)
-            }
-        }));
+        let (_, p_children) = p.flatten();
+        let (_, f_children) = f.flatten();
+        let cols = p_children
+            .iter()
+            .zip(&f_children)
+            .map(|(left, right)| coalesce_stats(left, right))
+            .collect::<Result<Vec<_>>>()?;
+        let nulls = (p.null_count() > 0 && f.null_count() > 0).then(|| {
+            NullBuffer::from_iter((0..p.len()).map(|row| p.is_valid(row) || f.is_valid(row)))
+        });
         return Ok(Arc::new(StructArray::try_new_with_length(
-            p_struct.fields().clone(),
+            p.fields().clone(),
             cols,
-            Some(nulls),
-            p_struct.len(),
+            nulls,
+            p.len(),
         )?));
     }
-    Ok(zip(take_fallback, fallback, primary)?)
+    if primary.null_count() == 0 {
+        return Ok(Arc::clone(primary));
+    }
+    Ok(zip(&is_null(primary.as_ref())?, fallback, primary)?)
 }
 
 fn widen_timestamp_max_values(stats: ArrayRef) -> ArrayRef {
@@ -870,13 +846,13 @@ mod tests {
         let target_stats_schema = stats_schema();
         let min_struct = StructArray::try_new(
             vec![Arc::new(Field::new("value", DataType::Int16, true))].into(),
-            vec![Arc::new(Int16Array::from(vec![Some(10), None])) as ArrayRef],
+            vec![Arc::new(Int16Array::from(vec![Some(10), Some(99)])) as ArrayRef],
             Some(NullBuffer::from(vec![true, false])),
         )?;
         let max_struct = StructArray::try_new(
             vec![Arc::new(Field::new("value", DataType::Int16, true))].into(),
-            vec![Arc::new(Int16Array::from(vec![Some(20), None])) as ArrayRef],
-            Some(NullBuffer::from(vec![true, false])),
+            vec![Arc::new(Int16Array::from(vec![Some(99), Some(99)])) as ArrayRef],
+            Some(NullBuffer::from(vec![false, true])),
         )?;
         let typed_stats = StructArray::try_new(
             vec![
@@ -894,15 +870,16 @@ mod tests {
             ]
             .into(),
             vec![
-                Arc::new(Int64Array::from(vec![Some(5), None])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(5), Some(99)])) as ArrayRef,
                 Arc::new(min_struct) as ArrayRef,
                 Arc::new(max_struct) as ArrayRef,
             ],
             Some(NullBuffer::from(vec![true, false])),
         )?;
-        // Row 0 comes from checkpoint stats_parsed (no JSON needed), row 1 comes from JSON commit tail.
+        // The checkpoint lacks a max bound and the tail lacks typed stats altogether.
+        // Values under null structs (99) must stay hidden when JSON fills the gaps.
         let json_col: ArrayRef = Arc::new(StringArray::from(vec![
-            None,
+            Some(r#"{"numRecords":7,"minValues":{"value":8},"maxValues":{"value":20}}"#),
             Some(r#"{"numRecords":9,"minValues":{"value":30},"maxValues":{"value":40}}"#),
         ]));
         let input_schema = Arc::new(Schema::new(vec![
@@ -933,6 +910,13 @@ mod tests {
             .ok_or_else(|| DataFusionError::Internal("expected minValues.value".to_string()))?;
         assert_eq!(min_v.value(0), 10);
         assert_eq!(min_v.value(1), 30);
+        let max_v = stats
+            .column_by_name(STATS_FIELD_MAX_VALUES)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            .and_then(|s| s.column_by_name("value"))
+            .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+            .ok_or_else(|| DataFusionError::Internal("expected maxValues.value".to_string()))?;
+        assert_eq!(max_v, &Int32Array::from(vec![20, 40]));
         Ok(())
     }
 }

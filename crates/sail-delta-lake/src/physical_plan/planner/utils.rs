@@ -89,11 +89,13 @@ fn struct_field_expr(struct_expr: Expr, field_name: &str) -> Expr {
 
 /// Build a `named_struct(...)` expression that extracts only the fields required by
 /// `target_fields` from a wider checkpoint `add.stats_parsed` struct.
+/// The flag indicates whether every requested field is available in the projection.
 fn build_pruned_stats_parsed_expr(
     source_expr: Expr,
     source_fields: &Fields,
     target_fields: &Fields,
-) -> Option<Expr> {
+) -> Option<(Expr, bool)> {
+    let mut complete = true;
     let mut args = Vec::with_capacity(target_fields.len() * 2);
     for target_field in target_fields {
         let Some((_, source_field)) = source_fields.find(target_field.name()) else {
@@ -102,11 +104,12 @@ fn build_pruned_stats_parsed_expr(
         let child_expr = struct_field_expr(source_expr.clone(), target_field.name());
         let projected_child = match (source_field.data_type(), target_field.data_type()) {
             (DataType::Struct(src_children), DataType::Struct(tgt_children)) => {
-                let Some(nested) =
+                let Some((nested, nested_complete)) =
                     build_pruned_stats_parsed_expr(child_expr.clone(), src_children, tgt_children)
                 else {
                     continue;
                 };
+                complete &= nested_complete;
                 Expr::Case(Case::new(
                     None,
                     vec![(Box::new(child_expr.is_not_null()), Box::new(nested))],
@@ -124,7 +127,11 @@ fn build_pruned_stats_parsed_expr(
     if args.is_empty() {
         return None;
     }
-    Some(datafusion::functions::core::expr_fn::named_struct(args))
+    complete &= args.len() == target_fields.len() * 2;
+    Some((
+        datafusion::functions::core::expr_fn::named_struct(args),
+        complete,
+    ))
 }
 
 fn concat_utf8(args: Vec<Expr>) -> Expr {
@@ -744,6 +751,7 @@ async fn build_log_replay_pipeline_with_files(
         vec![mod_time_expr_i64, lit_i64(0)],
     )))?;
 
+    let mut complete_projection = false;
     let direct_stats_parsed_expr = if let Some(target_stats_schema) = &options.stats_parsed_schema
         && let Some((_, stats_parsed_field)) = add_struct_fields.find(FIELD_NAME_STATS_PARSED)
         && let DataType::Struct(source_stats_fields) = stats_parsed_field.data_type()
@@ -754,7 +762,8 @@ async fn build_log_replay_pipeline_with_files(
             source_stats_fields,
             target_stats_schema.fields(),
         )
-        .map(|pruned| {
+        .map(|(pruned, complete)| {
+            complete_projection = complete;
             simplify(guard_with(
                 add_is_not_null.clone().and(raw_stats_parsed.is_not_null()),
                 pruned,
@@ -767,9 +776,9 @@ async fn build_log_replay_pipeline_with_files(
 
     let stats_expr = if options.include_stats_json {
         let raw_stats = match stats_field {
-            Some(field) if direct_stats_parsed_expr.is_some() => {
-                // Only carry JSON stats for rows where checkpoint `stats_parsed` is null
-                // (e.g. incremental JSON commit tail rows).
+            Some(field) if complete_projection => {
+                // A partial projection can omit bounds stored only in JSON, e.g. Variant.
+                // Only a complete projection may discard JSON for typed checkpoint rows.
                 guard_with(
                     add_is_not_null
                         .clone()

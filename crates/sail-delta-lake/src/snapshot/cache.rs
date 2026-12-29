@@ -33,6 +33,7 @@ use moka::sync::Cache;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use parquet::basic::{Encoding, Type as ParquetType};
 use parquet::file::metadata::ParquetMetaData;
 use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
@@ -936,11 +937,25 @@ fn remaining_projection_budget(
     for group in metadata.row_groups() {
         for &leaf in leaves {
             let chunk = group.columns().get(leaf)?;
-            // Decoding dictionary-encoded JSON can expand beyond the page sizes.
-            let size = chunk
-                .uncompressed_size()
-                .max(chunk.unencoded_byte_array_data_bytes().unwrap_or(0));
-            bytes = bytes.checked_sub(u64::try_from(size).ok()?)?;
+            // Dictionary and prefix encodings can expand far beyond the uncompressed pages.
+            let mut size = u64::try_from(chunk.uncompressed_size()).ok()?;
+            if chunk.column_type() == ParquetType::BYTE_ARRAY {
+                if let Some(expanded) = chunk.unencoded_byte_array_data_bytes() {
+                    size = size.max(u64::try_from(expanded).ok()?);
+                } else if chunk.dictionary_page_offset().is_some()
+                    || chunk.encodings().any(|encoding| {
+                        matches!(
+                            encoding,
+                            Encoding::PLAIN_DICTIONARY
+                                | Encoding::RLE_DICTIONARY
+                                | Encoding::DELTA_BYTE_ARRAY
+                        )
+                    })
+                {
+                    return None;
+                }
+            }
+            bytes = bytes.checked_sub(size)?;
         }
     }
     Some(bytes)
@@ -1275,24 +1290,23 @@ fn extract_partition_key_for_row(
         return Some(Vec::new());
     }
     if let Some(pv_parsed) = pv_parsed {
+        // The projection omitted the raw map. A missing struct is not a NULL partition.
+        if pv_parsed.is_null(row) {
+            return None;
+        }
         let mut key = Vec::with_capacity(partition_cols.len());
         for (col, expected_dt) in partition_cols.iter().zip(partition_types) {
-            let sv = if pv_parsed.is_null(row) {
+            let arr = pv_parsed.column_by_name(&col.physical_name)?;
+            let sv = if arr.is_null(row) {
                 ScalarValue::try_new_null(expected_dt).ok()?
-            } else if let Some(arr) = pv_parsed.column_by_name(&col.physical_name) {
-                if arr.is_null(row) {
-                    ScalarValue::try_new_null(expected_dt).ok()?
-                } else {
-                    let raw = ScalarValue::try_from_array(arr.as_ref(), row).ok()?;
-                    let casted = if raw.data_type() == *expected_dt {
-                        raw
-                    } else {
-                        raw.cast_to(expected_dt).ok()?
-                    };
-                    canonicalize_float_scalar(casted)
-                }
             } else {
-                ScalarValue::try_new_null(expected_dt).ok()?
+                let raw = ScalarValue::try_from_array(arr.as_ref(), row).ok()?;
+                let casted = if raw.data_type() == *expected_dt {
+                    raw
+                } else {
+                    raw.cast_to(expected_dt).ok()?
+                };
+                canonicalize_float_scalar(casted)
             };
             key.push(sv);
         }
@@ -1565,6 +1579,53 @@ mod tests {
         );
         cache.run_pending_tasks();
         assert!(cache.weighted_size() > bytes as u64);
+    }
+
+    #[test]
+    fn checkpoint_budget_requires_expanded_string_size() -> DeltaResult<()> {
+        use datafusion::arrow::array::{ArrayRef, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let value = "x".repeat(4096);
+        let batch = RecordBatch::try_from_iter([(
+            "stats",
+            Arc::new(StringArray::from(vec![value.as_str(); 64])) as ArrayRef,
+        )])?;
+        let expanded = (value.len() * batch.num_rows()) as u64;
+        for (dictionary, encoding, statistics) in [
+            (true, Encoding::PLAIN, EnabledStatistics::Chunk),
+            (true, Encoding::PLAIN, EnabledStatistics::None),
+            (false, Encoding::DELTA_BYTE_ARRAY, EnabledStatistics::None),
+            (false, Encoding::PLAIN, EnabledStatistics::None),
+        ] {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .set_encoding(encoding)
+                .set_statistics_enabled(statistics)
+                .build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+            writer.write(&batch)?;
+            let metadata = writer.close()?;
+            let chunk = metadata.row_group(0).column(0);
+            assert_eq!(chunk.dictionary_page_offset().is_some(), dictionary);
+            let encoded = chunk.uncompressed_size() as u64;
+            if !dictionary && encoding == Encoding::PLAIN {
+                assert_eq!(
+                    remaining_projection_budget(encoded, &metadata, &[0]),
+                    Some(0)
+                );
+                continue;
+            }
+            assert!(encoded < expanded);
+            assert_eq!(remaining_projection_budget(encoded, &metadata, &[0]), None);
+            let expected = (statistics == EnabledStatistics::Chunk).then_some(0);
+            assert_eq!(
+                remaining_projection_budget(expanded, &metadata, &[0]),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -4,6 +4,8 @@
 import json
 import re
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -602,3 +604,64 @@ def test_replay_with_all_files_does_not_cast_deleted_bounds(spark, tmp_path):
     frame = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path))
     assert frame.where("cast(v as tinyint) = 2").select("id").collect() == [(0,)]
     assert frame.where("try_cast(id as boolean) < true").select("id").collect() == [(0,)]
+
+
+def test_replay_checkpoint_missing_parsed_partition(spark, tmp_path):
+    path = tmp_path / "partial_partitions"
+    with _settings(spark, **{_ALL_FILES: "false"}):
+        for i in range(2):
+            (
+                spark.range(i, i + 1, numPartitions=1)
+                .selectExpr("id", "CASE WHEN id > 0 THEN int(id) END AS p")
+                .write.format("delta")
+                .partitionBy("p")
+                .mode("append")
+                .option("delta.checkpointInterval", "1")
+                .option("delta.checkpoint.writeStatsAsStruct", "true")
+                .save(str(path))
+            )
+    checkpoint = path / "_delta_log" / f"{1:020}.checkpoint.parquet"
+    table = pq.read_table(checkpoint)
+    actions = table.to_pylist()
+    for row in actions:
+        if row["add"] and dict(row["add"]["partitionValues"])["p"] == "1":
+            assert row["add"]["partitionValues_parsed"] is not None
+            row["add"]["partitionValues_parsed"] = None
+    pq.write_table(pa.Table.from_pylist(actions, schema=table.schema), checkpoint)
+    pointer = path / "_delta_log" / "_last_checkpoint"
+    info = json.loads(pointer.read_text())
+    info.pop("checksum", None)
+    info["sizeInBytes"] = checkpoint.stat().st_size
+    pointer.write_text(json.dumps(info))
+    df = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path))
+    for condition in ("p = 1", "p BETWEEN 1 AND 2", "p IN (1, 3)", "p IS NOT NULL"):
+        assert df.where(condition).select("id").collect() == [(1,)], condition
+    assert df.where("p IS NULL").select("id").collect() == [(0,)]
+
+
+def test_replay_checkpoint_variant_json_bounds(spark, tmp_path):
+    path = tmp_path / "variant_checkpoint"
+    with _settings(spark, **{_ALL_FILES: "false"}):
+        for i in range(2):
+            (
+                spark.range(i * 10, i * 10 + 5, numPartitions=1)
+                .selectExpr("id", "parse_json(concat('{\\\"k\\\":', cast(id as string), '}')) AS v")
+                .write.format("delta")
+                .mode("append")
+                .option("delta.enableVariantShredding", "true")
+                .option("delta.checkpointInterval", "1")
+                .option("delta.checkpoint.writeStatsAsStruct", "true")
+                .option("delta.checkpoint.writeStatsAsJson", "true")
+                .save(str(path))
+            )
+    assert (path / "_delta_log" / f"{1:020}.checkpoint.parquet").exists()
+    view = "replay_variant_bounds"
+    spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path)).createOrReplaceTempView(view)
+    try:
+        sql = f"SELECT id FROM {view} WHERE variant_get(v, '$.k', 'int') = 3"
+        assert spark.sql(sql).collect() == [(3,)]
+        plan = spark.sql("EXPLAIN ANALYZE " + sql).first()[0]
+        scan = next(line for line in plan.splitlines() if "DeltaScanByAddsExec" in line)
+        assert "files_opened=1," in scan, scan
+    finally:
+        spark.catalog.dropTempView(view)

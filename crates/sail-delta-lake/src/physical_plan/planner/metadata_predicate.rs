@@ -1168,7 +1168,7 @@ impl CheckpointParquetPredicateRewriter<'_> {
         Some(dt)
     }
 
-    fn partition_parsed_expr(&self, logical_name: &str) -> Option<(Expr, ArrowDataType)> {
+    fn partition_parsed_expr(&self, logical_name: &str) -> Option<Expr> {
         let pv_fields = self.partition_values_parsed_fields?;
         let logical_dt = self
             .logical_schema
@@ -1190,7 +1190,18 @@ impl CheckpointParquetPredicateRewriter<'_> {
             get_field(column_expr("add"), FIELD_NAME_PARTITION_VALUES_PARSED),
             physical_name,
         );
-        Some((expr, field.data_type().clone()))
+        Some(expr)
+    }
+
+    fn partition_predicate(
+        &self,
+        logical_name: &str,
+        predicate: impl FnOnce(Expr) -> Expr,
+    ) -> Option<Expr> {
+        let expr = self.partition_parsed_expr(logical_name)?;
+        // A null leaf can also mean the optional parsed struct is absent. Keep
+        // the Add for the authoritative raw partition-map filter after replay.
+        Some(or(expr.clone().is_null(), predicate(expr)))
     }
 
     fn stats_num_records_expr(&self) -> Option<Expr> {
@@ -1274,13 +1285,14 @@ impl CheckpointParquetPredicateRewriter<'_> {
             return None;
         }
         if self.is_partition_column(&template) {
-            let (pv_expr, _) = self.partition_parsed_expr(template.root_name())?;
-            return Some(Expr::Between(Between::new(
-                Box::new(pv_expr),
-                negated,
-                Box::new(low),
-                Box::new(high),
-            )));
+            return self.partition_predicate(template.root_name(), |pv| {
+                Expr::Between(Between::new(
+                    Box::new(pv),
+                    negated,
+                    Box::new(low),
+                    Box::new(high),
+                ))
+            });
         }
         let TemplateTarget::Column(logical_path) = &template.target else {
             return None;
@@ -1313,8 +1325,9 @@ impl CheckpointParquetPredicateRewriter<'_> {
             return None;
         }
         if self.is_partition_column(&template) {
-            let (pv_expr, _) = self.partition_parsed_expr(template.root_name())?;
-            return Some(Expr::InList(InList::new(Box::new(pv_expr), list, negated)));
+            return self.partition_predicate(template.root_name(), |pv| {
+                Expr::InList(InList::new(Box::new(pv), list, negated))
+            });
         }
         let mut rewritten = Vec::with_capacity(list.len());
         for value in list {
@@ -1338,12 +1351,10 @@ impl CheckpointParquetPredicateRewriter<'_> {
             return None;
         }
         if self.is_partition_column(&template) {
-            let (pv_expr, _) = self.partition_parsed_expr(template.root_name())?;
-            return Some(if is_not_null {
-                pv_expr.is_not_null()
-            } else {
-                pv_expr.is_null()
-            });
+            if is_not_null {
+                return None;
+            }
+            return Some(self.partition_parsed_expr(template.root_name())?.is_null());
         }
         let TemplateTarget::Column(logical_path) = &template.target else {
             return None;
@@ -1377,8 +1388,7 @@ impl CheckpointParquetPredicateRewriter<'_> {
         value: Expr,
     ) -> Option<Expr> {
         if self.is_partition_column(&template) {
-            let (pv_expr, _) = self.partition_parsed_expr(template.root_name())?;
-            return Some(binary(pv_expr, op, value));
+            return self.partition_predicate(template.root_name(), |pv| binary(pv, op, value));
         }
         let TemplateTarget::Column(logical_path) = &template.target else {
             return None;
