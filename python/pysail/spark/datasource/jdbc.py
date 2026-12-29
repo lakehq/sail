@@ -156,6 +156,11 @@ class JdbcInputPartition(InputPartition):
         self.conn_str = conn_str
         self.access_token = access_token
 
+    def __repr__(self) -> str:
+        # The default ``InputPartition.__repr__`` prints all attributes, which would expose the token.
+        attributes = {**self.__dict__, "access_token": "<redacted>" if self.access_token is not None else None}
+        return f"{self.__class__.__name__}({', '.join(f'{k}={v!r}' for k, v in attributes.items())})"
+
 
 # ============================================================================
 # DataSourceReader
