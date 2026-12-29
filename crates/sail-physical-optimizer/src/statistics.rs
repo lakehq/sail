@@ -701,18 +701,19 @@ pub(crate) fn estimate_join_byte_size(
             return 0;
         }
         let mut fixed_sum = 0usize;
-        let mut has_var = false;
+        let mut uses = HashMap::new();
         for &idx in retained {
             if let Some(field) = side_schema.fields().get(idx) {
-                match fixed_data_type_width(field.data_type()) {
-                    Some(w) => fixed_sum = fixed_sum.saturating_add(w),
-                    None => has_var = true,
+                if let Some(w) = fixed_data_type_width(field.data_type()) {
+                    fixed_sum = fixed_sum.saturating_add(w);
+                } else {
+                    *uses.entry(idx).or_insert(0usize) += 1;
                 }
             }
         }
-        if !has_var {
+        let Some(copies) = uses.into_values().max() else {
             return fixed_sum;
-        }
+        };
         let fallback_width: usize = retained
             .iter()
             .filter_map(|&idx| side_schema.fields().get(idx))
@@ -736,10 +737,11 @@ pub(crate) fn estimate_join_byte_size(
         // When any variable-width column is retained, conservatively keep
         // the full per-row variable-width payload rather than dividing
         // evenly across variable-width columns, since one retained column
-        // may hold nearly all of the payload bytes.
+        // may hold nearly all of the payload bytes. An embedded projection
+        // can emit that column more than once, so use the largest copy count.
         let var_bytes_per_row = side_avg_width.saturating_sub(total_fixed_width);
         fixed_sum
-            .saturating_add(var_bytes_per_row)
+            .saturating_add(var_bytes_per_row.saturating_mul(copies))
             .max(fallback_width)
     };
 

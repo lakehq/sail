@@ -333,3 +333,52 @@ fn semi_and_anti_build_size_uses_the_projected_retained_side() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn repeated_join_projection_counts_each_copy_of_a_string() -> Result<()> {
+    use datafusion::physical_plan::filter::FilterExec;
+
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+        Field::new("keep", DataType::Boolean, false),
+    ]);
+    let mut stats = Statistics::new_unknown(&schema);
+    stats.num_rows = Exact(32);
+    stats.total_byte_size = Exact(32 * (8 + 512 + 1));
+    stats.column_statistics[0].distinct_count = Exact(1);
+    let side = || -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(FilterExec::try_new(
+            Arc::new(Column::new("keep", 2)),
+            Arc::new(StatisticsExec::new(stats.clone(), schema.clone())),
+        )?))
+    };
+    let mut config = ConfigOptions::new();
+    config.optimizer.hash_join_single_partition_threshold = 768 * 1024;
+    let context = ConfigOnlyContext::new(&config);
+    // 32 x 32 matches. A single payload from either side fits, two copies do not.
+    for (indices, expected) in [(vec![1], true), (vec![1, 1], false), (vec![4, 4], false)] {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            side()?,
+            side()?,
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+            None,
+            &JoinType::Inner,
+            Some(indices.clone()),
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let mut estimate = Statistics::new_unknown(&plan.schema());
+        estimate.num_rows = Inexact(32);
+        estimate.total_byte_size = Inexact(32 * 1024);
+        assert_eq!(
+            broadcast::can_collect(&plan, &estimate, None, &config.optimizer, |p| get_stats(
+                p, &context
+            )),
+            expected,
+            "{indices:?}",
+        );
+    }
+    Ok(())
+}

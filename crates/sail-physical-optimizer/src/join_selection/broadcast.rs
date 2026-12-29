@@ -233,27 +233,31 @@ fn reduction_bytes(
         || node
             .downcast_ref::<SortExec>()
             .is_some_and(|sort| !sort.preserve_partitioning());
-    if global_fetch
-        && let (Some(rows), Some(width)) = (node.fetch(), width)
-        && let Some(bytes) = rows.checked_mul(width)
-        && bytes <= max_bytes
-    {
-        return Some(Reduction {
-            bytes,
-            unfiltered: None,
-        });
-    }
+    // A fixed-width global fetch caps this subtree, but a parent join may
+    // repeat the retained rows. Replay the fetch on pre-filter statistics
+    // before applying the cap, even if its input exceeds the threshold.
+    let fetch_bytes = node
+        .fetch()
+        .filter(|_| global_fetch)
+        .zip(width)
+        .and_then(|(rows, width)| rows.checked_mul(width))
+        .filter(|&bytes| bytes <= max_bytes);
+    let input_limit = if fetch_bytes.is_some() {
+        usize::MAX
+    } else {
+        max_bytes
+    };
     let union = node.is::<UnionExec>() || node.is::<InterleaveExec>();
     // A fetch scales bytes by the fraction of rows retained. With variable
     // widths the retained rows can carry the entire input payload.
     let variable_fetch =
         width.is_none() && (node.fetch().is_some() || node.is::<GlobalLimitExec>());
     let selection = row_selection(node.as_ref());
-    let reduces = variable_fetch
-        || selection.is_some()
-        || node.is::<HashJoinExec>()
-        || node.is::<SortMergeJoinExec>()
-        || node.is::<NestedLoopJoinExec>();
+    // A join with unknown key statistics can amplify its inputs even if
+    // neither input has a filter. Reuse their statistics for that check.
+    let replay_inputs =
+        selection.is_some() || node.is::<HashJoinExec>() || node.is::<SortMergeJoinExec>();
+    let reduces = variable_fetch || replay_inputs || node.is::<NestedLoopJoinExec>();
     let mut result = Reduction::default();
     let mut inputs = Vec::new();
     let children = match &selection {
@@ -262,33 +266,37 @@ fn reduction_bytes(
     };
     for input in children {
         let mut size = 0;
+        let mut stats = None;
         if reduces || union {
             let before = get_stats(input).ok()?;
             size = match (before.num_rows.get_value(), width) {
                 (Some(&rows), Some(width)) => rows.checked_mul(width)?,
                 _ => *before.total_byte_size.get_value()?,
             };
-            if size > max_bytes {
+            if size > input_limit {
                 return None;
             }
+            if replay_inputs {
+                stats = Some(before);
+            }
         }
-        let child = reduction_bytes(input, width, max_bytes, get_stats, ctes)?;
+        let child = reduction_bytes(input, width, input_limit, get_stats, ctes)?;
         size = size.max(child.bytes);
         result.bytes = if union {
             result.bytes.checked_add(size)?
         } else {
             result.bytes.max(size)
         };
-        if result.bytes > max_bytes {
+        if result.bytes > input_limit {
             return None;
         }
-        inputs.push(child.unfiltered);
+        inputs.push(child.unfiltered.or(stats));
     }
 
     if let Some(selection) = selection {
         // A parent join can still multiply these rows. Replay its estimate
         // with the retained input's pre-selection row count and key domains.
-        let stats = inputs.pop()?.or_else(|| get_stats(selection.input).ok())?;
+        let stats = inputs.pop()??;
         result.unfiltered = Some(match selection.projection {
             Some(indices) => {
                 // Statistics::project preserves total bytes even for duplicates.
@@ -302,11 +310,7 @@ fn reduction_bytes(
             }
             None => stats,
         });
-    } else if inputs.iter().any(Option::is_some)
-        || node
-            .downcast_ref::<HashJoinExec>()
-            .is_some_and(|join| join.filter().is_some())
-    {
+    } else if inputs.iter().any(Option::is_some) {
         let inputs = inputs
             .into_iter()
             .zip(node.children())
@@ -363,6 +367,9 @@ fn reduction_bytes(
         Arc::make_mut(&mut stats).total_byte_size = Precision::Inexact(bytes.max(result.bytes));
         result.unfiltered = Some(stats);
     }
+    if let Some(bytes) = fetch_bytes {
+        result.bytes = bytes;
+    }
     (result.bytes <= max_bytes).then_some(result)
 }
 
@@ -388,24 +395,22 @@ fn replayed_join_bytes(
     ) {
         return Some(0);
     }
-    let rows = *before.num_rows.get_value()?;
-    if let Some(width) = width {
-        return rows.checked_mul(width);
-    }
-
+    let mut rows = *before.num_rows.get_value()?;
     let inputs: &[Arc<Statistics>; 2] = inputs.try_into().ok()?;
-    let children = node.children();
-    let [left, right] = children.as_slice() else {
-        return None;
-    };
-    let rows = if rows > 0 && can_repeat_entire_input(on, inputs) {
+    if rows > 0 && can_repeat_entire_input(on, inputs) {
         let pairs = inputs[0]
             .num_rows
             .get_value()?
             .checked_mul(*inputs[1].num_rows.get_value()?)?;
-        rows.max(pairs)
-    } else {
-        rows
+        rows = rows.max(pairs);
+        Arc::make_mut(before).num_rows = Precision::Inexact(rows);
+    }
+    if let Some(width) = width {
+        return rows.checked_mul(width);
+    }
+    let children = node.children();
+    let [left, right] = children.as_slice() else {
+        return None;
     };
     let size = estimate_join_byte_size(
         join_type,
@@ -416,14 +421,13 @@ fn replayed_join_bytes(
         &node.schema(),
     );
     let size = size.max(before.total_byte_size.get_value().copied().unwrap_or(0));
-    let stats = Arc::make_mut(before);
-    stats.num_rows = Precision::Inexact(rows);
-    stats.total_byte_size = Precision::Inexact(size);
+    Arc::make_mut(before).total_byte_size = Precision::Inexact(size);
     Some(size)
 }
 
-/// Without key statistics DataFusion assumes distinct keys. When the other
-/// input has a single key, every retained string could match that whole input.
+/// Without key statistics DataFusion assumes distinct keys. If both domains
+/// are unknown, or one is unknown and the other a singleton, all pairs may
+/// match. A fetch can downgrade a singleton's exact bounds to inexact.
 fn can_repeat_entire_input(on: JoinOnRef<'_>, inputs: &[Arc<Statistics>; 2]) -> bool {
     let [(left, right)] = on else {
         return false;
@@ -440,8 +444,10 @@ fn can_repeat_entire_input(on: JoinOnRef<'_>, inputs: &[Arc<Statistics>; 2]) -> 
     ) else {
         return false;
     };
-    (left.is_singleton() && column_domain_bound(right).is_none())
-        || (right.is_singleton() && column_domain_bound(left).is_none())
+    matches!(
+        (column_domain_bound(left), column_domain_bound(right)),
+        (None, None | Some(1)) | (Some(1), None)
+    )
 }
 
 /// DataFusion carries input bytes through a mixed-width projection as Inexact.

@@ -268,6 +268,41 @@ def test_join_filter_build_size(tmp_path):
         assert spark.sql(unique).first()[0] == 128
 
 
+def test_fixed_width_join_fanout(tmp_path):
+    data = pa.table({"k": [1] * 128, "id": range(128), "v": ["xyz"] * 128})
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        for name, statistics in [("known_keys", True), ("unknown_keys", False)]:
+            path = tmp_path / f"{name}.parquet"
+            pq.write_table(data, path, write_statistics=statistics)
+            spark.read.parquet(str(path)).createOrReplaceTempView(name)
+        # All filtered rows survive. Each retained id matches 128 copies of k,
+        # even when a fetch caps the input or the input has no key statistics.
+        query = """
+            WITH kept AS (SELECT id, k FROM {source}),
+                 pairs AS (SELECT a.id FROM kept a JOIN {other} b ON a.k = b.k)
+            SELECT count(*) FROM range(100000) r JOIN pairs p ON r.id = p.id
+        """
+        for source, other, rows in [
+            ("known_keys WHERE length(v) > 1 LIMIT 120", "known_keys", 120),
+            ("known_keys WHERE length(v) > 1 ORDER BY id LIMIT 120", "known_keys", 120),
+            ("known_keys WHERE length(v) > 1 LIMIT 120", "unknown_keys", 120),
+            ("unknown_keys WHERE length(v) > 1", "known_keys", 128),
+            ("unknown_keys", "known_keys", 128),
+            ("unknown_keys", "unknown_keys", 128),
+        ]:
+            sql = query.format(source=source, other=other)
+            for threshold, mode in [("64k", "Partitioned"), (f"{rows}k", "CollectLeft")]:
+                spark.conf.set(KEY, threshold)
+                assert join_modes(spark, sql) == [mode, "CollectLeft"], source
+                assert spark.sql(sql).first()[0] == rows * 128
+
+
 @pytest.mark.parametrize("limit", [True, False], ids=["topk", "repeated-alias"])
 def test_repeated_payload_after_join(tmp_path, limit):
     # All 32 matches per key retain the same string payload. The input
