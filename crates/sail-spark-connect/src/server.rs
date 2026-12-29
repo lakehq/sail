@@ -501,13 +501,17 @@ impl SparkConnectService for SparkConnectServer {
         debug!("{request:?}");
         let cancellation = self.session_manager.query_cancellation();
         let stream = shutdown::until_shutdown(cancellation, async {
-            let (ctx, _) = self
-                .resolve_session(
-                    request.session_id,
-                    request.user_context,
-                    request.client_observed_server_side_session_id.as_deref(),
-                )
-                .await?;
+            let session_id = validated_session_id(request.session_id)?;
+            let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
+            let ctx = self
+                .session_manager
+                .get_existing_session_context(session_id, user_id)
+                .await
+                .map_err(SparkError::from)?;
+            validated_server_session_id(
+                &ctx,
+                request.client_observed_server_side_session_id.as_deref(),
+            )?;
             service::handle_reattach_execute(&ctx, request.operation_id, request.last_response_id)
                 .await
                 .map_err(Status::from)

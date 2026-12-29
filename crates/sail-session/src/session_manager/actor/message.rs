@@ -13,9 +13,10 @@ use tokio::time::Instant;
 use crate::error::SessionResult;
 
 pub enum SessionManagerMessage {
-    GetOrCreateSession {
+    GetSession {
         client_session_id: String,
         user_id: String,
+        create_if_missing: bool,
         result: oneshot::Sender<SessionResult<SessionContext>>,
     },
     CompleteSessionCreation {
@@ -49,7 +50,11 @@ pub enum SessionManagerMessage {
 impl SpanAssociation for SessionManagerMessage {
     fn name(&self) -> Cow<'static, str> {
         let name = match self {
-            SessionManagerMessage::GetOrCreateSession { .. } => "GetOrCreateSession",
+            SessionManagerMessage::GetSession {
+                create_if_missing: true,
+                ..
+            } => "GetOrCreateSession",
+            SessionManagerMessage::GetSession { .. } => "GetSession",
             SessionManagerMessage::CompleteSessionCreation { .. } => "CompleteSessionCreation",
             SessionManagerMessage::ProbeIdleSession { .. } => "ProbeIdleSession",
             SessionManagerMessage::DeleteSession { .. } => "DeleteSession",
@@ -63,10 +68,8 @@ impl SpanAssociation for SessionManagerMessage {
     fn properties(&self) -> impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)> {
         let mut p: Vec<(&'static str, String)> = vec![];
         match self {
-            SessionManagerMessage::GetOrCreateSession {
-                client_session_id,
-                user_id: _,
-                result: _,
+            SessionManagerMessage::GetSession {
+                client_session_id, ..
             }
             | SessionManagerMessage::DeleteSession {
                 client_session_id,
