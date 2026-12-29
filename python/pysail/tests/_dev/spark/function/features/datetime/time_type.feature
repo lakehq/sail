@@ -1780,3 +1780,82 @@ Feature: TIME data type support
         | oid | cnt |
         | 1   | 2   |
         | 2   | 0   |
+
+    @spark-4.1
+    Scenario: Correlated TIME(p) cast subqueries decorrelate across projected IN and EXISTS mark joins
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.790' AS TIME(3)))
+          AS t(id, t3)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100),
+            (20, CAST(TIME '12:34:56.789111' AS TIME(6)), 50)
+          AS t(k, t6, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (10) AS t(k)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END)
+            FROM mid_t m
+            WHERE CAST(m.t6 AS TIME(3)) = o.t3
+          ) AS mark_in_sum,
+          (
+            SELECT SUM(sub.val)
+            FROM (
+              SELECT CASE WHEN EXISTS (SELECT 1 FROM inner_t i WHERE i.k = m.k) THEN m.v ELSE 0 END AS val
+              FROM mid_t m
+              WHERE CAST(m.t6 AS TIME(3)) = o.t3
+            ) sub
+          ) AS mark_exists_sum,
+          lat.lat_mark_sum
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END) AS lat_mark_sum
+          FROM mid_t m
+          WHERE CAST(m.t6 AS TIME(3)) = o.t3
+        ) lat ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | mark_in_sum | mark_exists_sum | lat_mark_sum |
+        | 1  | 100         | 100             | 100          |
+        | 2  | NULL        | NULL            | NULL         |
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.790' AS TIME(3)))
+          AS t(id, t3)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100),
+            (10, CAST(TIME '12:34:56.789111' AS TIME(6)), 50)
+          AS t(k, t6, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (10) AS t(k)
+        )
+        SELECT o.id
+        FROM outer_t o
+        WHERE EXISTS (
+          SELECT 1
+          FROM mid_t m
+          WHERE CAST(m.t6 AS TIME(3)) = o.t3
+          HAVING SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END) > 120
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |

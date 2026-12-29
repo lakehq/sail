@@ -1803,3 +1803,105 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | oid | cnt |
         | 1   | 1   |
         | 2   | 0   |
+
+    @spark-4.1
+    Scenario: Correlated non-UTC temporal cast subqueries decorrelate with volatile inner scalar subqueries and mark joins
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-03-09', TIMESTAMP '2024-03-09 00:00:00'),
+            (2, DATE '2024-03-10', TIMESTAMP '2024-03-10 00:00:00')
+          AS t(id, d, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, TIMESTAMP_SECONDS(1710052200), DATE '2024-03-09', 100),
+            (102, 10, TIMESTAMP_SECONDS(1710052200), DATE '2024-03-09', 50)
+          AS t(id, k, ts, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES
+            (101, 10, 40),
+            (102, 20, 45)
+          AS t(m_id, k, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.ts AS DATE) = o.d
+              AND m.v >= (SELECT MIN(i.v) FROM inner_t i WHERE rand() >= 0.0)
+          ) AS uncorr_rand_sum,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.ts AS DATE) = o.d
+              AND m.v >= (SELECT COALESCE(MIN(i.v), 0) FROM inner_t i WHERE i.m_id = m.id AND rand() >= 0.0)
+          ) AS local_rand_sum,
+          (
+            SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+          ) AS mark_in_sum,
+          (
+            SELECT SUM(sub.val)
+            FROM (
+              SELECT CASE WHEN EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id AND i.k = 10) THEN m.v ELSE 0 END AS val
+              FROM mid_t m
+              WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            ) sub
+          ) AS mark_exists_sum,
+          lat.lat_mark_sum
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END) AS lat_mark_sum
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+        ) lat ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | uncorr_rand_sum | local_rand_sum | mark_in_sum | mark_exists_sum | lat_mark_sum |
+        | 1  | 150             | 150            | 150         | 100             | 150          |
+        | 2  | NULL            | NULL           | NULL        | NULL            | NULL         |
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2024-03-09 00:00:00'),
+            (2, TIMESTAMP '2024-03-10 00:00:00')
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (10, DATE '2024-03-09', 100),
+            (10, DATE '2024-03-09', 50)
+          AS t(k, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (10) AS t(k)
+        )
+        SELECT o.id
+        FROM outer_t o
+        WHERE EXISTS (
+          SELECT 1
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+          HAVING SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i) THEN m.v ELSE 0 END) > 120
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |

@@ -36,7 +36,6 @@ use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::float_decimal_keys::restore_cast_keys;
-use crate::scalar_subquery_domain::has_unreproducible_volatile_expression;
 
 mod projection;
 
@@ -612,10 +611,10 @@ impl LiftPreScan {
 }
 
 /// Returns `true` when an embedded `Subquery` (and any deeper subqueries nested inside its
-/// body) has no unreproducible volatile expressions and no `OuterReferenceColumn`s escaping
-/// its immediate host `LogicalPlan` node, so Pass-1 decorrelation (`DecorrelatePredicateSubquery`,
-/// `ScalarSubqueryToJoin`, or physical `ScalarSubqueryExec`) can handle it in place after
-/// `lift_keys` lifts the enclosing subquery's correlation keys.
+/// body) has no `OuterReferenceColumn`s escaping its immediate host `LogicalPlan` node, so
+/// Pass-1 decorrelation (`DecorrelatePredicateSubquery`, `ScalarSubqueryToJoin`, or physical
+/// `ScalarSubqueryExec`) can handle it in place after `lift_keys` lifts the enclosing
+/// subquery's correlation keys.
 fn is_locally_decorrelatable_subquery(
     subquery: &Subquery,
     host_node: &LogicalPlan,
@@ -637,9 +636,7 @@ fn is_locally_decorrelatable_subquery(
                 if host_node.inputs().iter().any(|inp| inp.schema().has_column(col))
         )
     });
-    if !outer_refs_local_to_host
-        || has_unreproducible_volatile_expression(&subquery.subquery, false).unwrap_or(true)
-    {
+    if !outer_refs_local_to_host {
         return false;
     }
     !subquery
@@ -716,12 +713,16 @@ impl LiftEligibility {
             self.eligible = false;
         }
         if let LogicalPlan::Join(join) = node {
-            // Pulling a filter from an outer/semi/anti join's non-preserved side
+            // Pulling a filter from an outer/semi/anti/mark join's non-preserved side
             // changes unmatched rows; native decorrelation cannot carry that key.
             self.eligible &= (join.left.all_out_ref_exprs().is_empty()
                 || matches!(
                     join.join_type,
-                    JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::LeftMark
                 ))
                 && (join.right.all_out_ref_exprs().is_empty()
                     || matches!(
@@ -730,6 +731,7 @@ impl LiftEligibility {
                             | JoinType::Right
                             | JoinType::RightSemi
                             | JoinType::RightAnti
+                            | JoinType::RightMark
                     ));
         }
         let seeded = matches!(
