@@ -93,42 +93,33 @@ fn row_selection(node: &dyn ExecutionPlan) -> Option<RowSelection<'_>> {
             projection: filter.projection().as_deref(),
         });
     }
-    let (kind, left, right, projection) = if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-        (
-            *join.join_type(),
-            join.left(),
-            join.right(),
-            join.projection.as_deref(),
-        )
-    } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
-        (
-            join.join_type(),
-            join.left(),
-            join.right(),
-            join.projection.as_deref(),
-        )
-    } else {
-        let join = node.downcast_ref::<NestedLoopJoinExec>()?;
-        (
-            *join.join_type(),
-            join.left(),
-            join.right(),
-            join.projection().as_deref(),
-        )
-    };
-    let input = match kind {
-        JoinType::LeftSemi | JoinType::LeftAnti => left,
-        JoinType::RightSemi | JoinType::RightAnti => right,
+    let (kind, projection) = join_projection(node)?;
+    let side = match kind {
+        JoinType::LeftSemi | JoinType::LeftAnti => 0,
+        JoinType::RightSemi | JoinType::RightAnti => 1,
         _ => return None,
     };
-    Some(RowSelection { input, projection })
+    Some(RowSelection {
+        input: *node.children().get(side)?,
+        projection,
+    })
 }
 
-/// Bound a variable-width build using the Parquet footer *before* filtering.
-/// Only follow operators that cannot increase the row count. Trace each
-/// retained payload separately so repeated aliases count and unused columns
-/// (including filter-only columns) do not.
-fn parquet_build_bytes(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+fn join_projection(node: &dyn ExecutionPlan) -> Option<(JoinType, Option<&[usize]>)> {
+    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        Some((*join.join_type(), join.projection.as_deref()))
+    } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
+        Some((join.join_type(), join.projection.as_deref()))
+    } else {
+        let join = node.downcast_ref::<NestedLoopJoinExec>()?;
+        Some((*join.join_type(), join.projection().as_deref()))
+    }
+}
+
+/// Bound a variable-width build using Parquet footers before filtering.
+/// Trace each retained payload separately so repeated aliases count and
+/// unused columns (including filter-only columns) do not.
+fn parquet_build_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     let mut width = 0usize;
     let mut payloads = Vec::new();
     for (index, field) in plan.schema().fields().iter().enumerate() {
@@ -150,6 +141,22 @@ fn parquet_build_bytes(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             .checked_add(usize::from(field.is_nullable()))?;
     }
 
+    let bound = parquet_payload(plan, payloads)?;
+    width.checked_mul(bound.rows)?.checked_add(bound.bytes)
+}
+
+#[derive(Default)]
+struct PayloadBound {
+    rows: usize,
+    // Decoded payload only. The final projection determines the fixed bytes
+    // per output row, including views and nullability.
+    bytes: usize,
+}
+
+fn parquet_payload(
+    mut plan: &Arc<dyn ExecutionPlan>,
+    mut payloads: Vec<usize>,
+) -> Option<PayloadBound> {
     let project = |indices: &mut [usize], expressions: &[ProjectionExpr]| {
         for index in indices {
             let expr = &expressions.get(*index)?.expr;
@@ -172,21 +179,74 @@ fn parquet_build_bytes(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             break;
         }
     }
+    if let Some((kind, projection)) = join_projection(plan.as_ref()) {
+        let children = plan.children();
+        let [left, right] = children.as_slice() else {
+            return None;
+        };
+        let split = left.schema().fields().len();
+        let mut left_columns = Vec::new();
+        let mut right_columns = Vec::new();
+        for index in payloads {
+            let index = match projection {
+                Some(indices) => *indices.get(index)?,
+                None => index,
+            };
+            if index < split {
+                left_columns.push(index);
+            } else {
+                right_columns.push(index - split);
+            }
+        }
+        let left = parquet_payload(left, left_columns)?;
+        let right = parquet_payload(right, right_columns)?;
+        return joined_payload(kind, left, right);
+    }
     let source = plan.downcast_ref::<DataSourceExec>()?;
     let scan = source.data_source().downcast_ref::<FileScanConfig>()?;
     if let Some(projection) = scan.file_source.projection() {
         project(&mut payloads, projection.as_ref())?;
     }
-    let mut total = 0usize;
+    let mut bound = PayloadBound::default();
     for file in scan.file_groups.iter().flat_map(|group| group.iter()) {
-        let sizes = file.extensions.get::<ParquetPayloadSizes>()?;
-        total = total.checked_add(width.checked_mul(sizes.rows)?)?;
+        let Some(sizes) = file.extensions.get::<ParquetPayloadSizes>() else {
+            // An input supplying only join keys can still repeat the other
+            // side's strings. Require an exact row count for every such file.
+            if !payloads.is_empty() {
+                return None;
+            }
+            let Precision::Exact(rows) = file.statistics.as_ref()?.num_rows else {
+                return None;
+            };
+            bound.rows = bound.rows.checked_add(rows)?;
+            continue;
+        };
+        bound.rows = bound.rows.checked_add(sizes.rows)?;
         for &index in &payloads {
             let field = scan.file_schema().fields().get(index)?;
-            total = total.checked_add(*sizes.bytes.get(field.name())?)?;
+            bound.bytes = bound.bytes.checked_add(*sizes.bytes.get(field.name())?)?;
         }
     }
-    Some(total)
+    Some(bound)
+}
+
+/// Without a uniqueness guarantee, every pair can match. A preserved row
+/// may instead appear once with nulls, even when the opposite side is empty.
+fn joined_payload(kind: JoinType, left: PayloadBound, right: PayloadBound) -> Option<PayloadBound> {
+    let pairs = left.rows.checked_mul(right.rows)?;
+    let rows = match kind {
+        JoinType::Inner => pairs,
+        JoinType::Left => pairs.max(left.rows),
+        JoinType::Right => pairs.max(right.rows),
+        JoinType::Full => pairs.checked_add(left.rows)?.checked_add(right.rows)?,
+        _ => return None,
+    };
+    let left_bytes = left.bytes.checked_mul(right.rows.max(1))?;
+    let right_bytes = right.bytes.checked_mul(left.rows.max(1))?;
+    Some(PayloadBound {
+        rows,
+        bytes: left_bytes.checked_add(right_bytes)?,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -425,29 +485,18 @@ fn replayed_join_bytes(
     Some(size)
 }
 
-/// Without key statistics DataFusion assumes distinct keys. If both domains
-/// are unknown, or one is unknown and the other a singleton, all pairs may
-/// match. A fetch can downgrade a singleton's exact bounds to inexact.
+/// Without key statistics DataFusion can assume distinct keys. All pairs
+/// may match if every key component has an unknown or singleton domain on
+/// both sides. A fetch can downgrade a singleton's exact bounds to inexact.
 fn can_repeat_entire_input(on: JoinOnRef<'_>, inputs: &[Arc<Statistics>; 2]) -> bool {
-    let [(left, right)] = on else {
-        return false;
-    };
-    let (Some(left), Some(right)) = (
-        left.downcast_ref::<Column>(),
-        right.downcast_ref::<Column>(),
-    ) else {
-        return false;
-    };
-    let (Some(left), Some(right)) = (
-        inputs[0].column_statistics.get(left.index()),
-        inputs[1].column_statistics.get(right.index()),
-    ) else {
-        return false;
-    };
-    matches!(
-        (column_domain_bound(left), column_domain_bound(right)),
-        (None, None | Some(1)) | (Some(1), None)
-    )
+    on.iter().all(|(left, right)| {
+        [left, right].into_iter().zip(inputs).all(|(key, stats)| {
+            key.downcast_ref::<Column>()
+                .and_then(|column| stats.column_statistics.get(column.index()))
+                .and_then(column_domain_bound)
+                .is_none_or(|bound| bound <= 1)
+        })
+    })
 }
 
 /// DataFusion carries input bytes through a mixed-width projection as Inexact.

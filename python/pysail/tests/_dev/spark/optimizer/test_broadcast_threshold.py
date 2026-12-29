@@ -269,7 +269,7 @@ def test_join_filter_build_size(tmp_path):
 
 
 def test_fixed_width_join_fanout(tmp_path):
-    data = pa.table({"k": [1] * 128, "id": range(128), "v": ["xyz"] * 128})
+    data = pa.table({"k": [1] * 128, "k2": [2] * 128, "id": range(128), "v": ["xyz"] * 128})
     with (
         spark_connect_server(
             envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
@@ -284,8 +284,8 @@ def test_fixed_width_join_fanout(tmp_path):
         # All filtered rows survive. Each retained id matches 128 copies of k,
         # even when a fetch caps the input or the input has no key statistics.
         query = """
-            WITH kept AS (SELECT id, k FROM {source}),
-                 pairs AS (SELECT a.id FROM kept a JOIN {other} b ON a.k = b.k)
+            WITH kept AS (SELECT id, k, k2 FROM {source}),
+                 pairs AS (SELECT a.id FROM kept a JOIN {other} b ON a.k = b.k {extra})
             SELECT count(*) FROM range(100000) r JOIN pairs p ON r.id = p.id
         """
         for source, other, rows in [
@@ -296,11 +296,18 @@ def test_fixed_width_join_fanout(tmp_path):
             ("unknown_keys", "known_keys", 128),
             ("unknown_keys", "unknown_keys", 128),
         ]:
-            sql = query.format(source=source, other=other)
+            sql = query.format(source=source, other=other, extra="")
             for threshold, mode in [("64k", "Partitioned"), (f"{rows}k", "CollectLeft")]:
                 spark.conf.set(KEY, threshold)
                 assert join_modes(spark, sql) == [mode, "CollectLeft"], source
                 assert spark.sql(sql).first()[0] == rows * 128
+
+        # Every component of the composite key can match every other row.
+        sql = query.format(source="unknown_keys", other="unknown_keys", extra="AND a.k2 = b.k2")
+        for threshold, mode in [("64k", "Partitioned"), ("128k", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            assert join_modes(spark, sql) == [mode, "CollectLeft"]
+            assert spark.sql(sql).first()[0] == 128 * 128
 
 
 @pytest.mark.parametrize("limit", [True, False], ids=["topk", "repeated-alias"])
@@ -338,6 +345,42 @@ def test_repeated_payload_after_join(tmp_path, limit):
             spark.conf.set(KEY, threshold)
             assert join_modes(spark, query) == [mode, "CollectLeft"]
             assert tuple(spark.sql(query).first()) == expected
+
+
+def test_parquet_join_payload(tmp_path):
+    # The 32 x 32 matches repeat both sides' decoded strings. A single
+    # 512-byte column fits in 768 KiB. Another 256 bytes plus views do not.
+    tables = {
+        "labels": pa.table({"id": range(32), "k": [1] * 32, "v": ["x" * 512] * 32}),
+        "keys": pa.table({"k": [1] * 32}),
+        "wide": pa.table({"k": [1] * 32, "w": ["y" * 256] * 32}),
+    }
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        for name, table in tables.items():
+            path = tmp_path / f"{name}.parquet"
+            pq.write_table(table, path)
+            spark.read.parquet(str(path)).createOrReplaceTempView(name)
+        query = """
+            WITH pairs AS (SELECT a.id, {columns} FROM labels a JOIN {other} b ON a.k = b.k)
+            SELECT {sums} FROM range(0, 1000000, 1, 4) r JOIN pairs p ON r.id = p.id
+        """
+        for other, columns, sizes in [
+            ("keys", "a.v", [512]),
+            ("keys", "a.v, a.v AS w", [512, 512]),
+            ("wide", "a.v, b.w", [512, 256]),
+        ]:
+            sums = "sum(length(v))" if len(sizes) == 1 else "sum(length(v)), sum(length(w))"
+            sql = query.format(columns=columns, other=other, sums=sums)
+            for threshold, fits in [("96k", False), ("768k", len(sizes) == 1), ("2m", True)]:
+                spark.conf.set(KEY, threshold)
+                assert join_modes(spark, sql)[0] == ("CollectLeft" if fits else "Partitioned")
+                assert tuple(spark.sql(sql).first()) == tuple(size * 1024 for size in sizes)
 
 
 @pytest.mark.parametrize("write_statistics", [True, False])
