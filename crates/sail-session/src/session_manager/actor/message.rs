@@ -50,10 +50,6 @@ pub enum SessionManagerMessage {
 impl SpanAssociation for SessionManagerMessage {
     fn name(&self) -> Cow<'static, str> {
         let name = match self {
-            SessionManagerMessage::GetSession {
-                create_if_missing: true,
-                ..
-            } => "GetOrCreateSession",
             SessionManagerMessage::GetSession { .. } => "GetSession",
             SessionManagerMessage::CompleteSessionCreation { .. } => "CompleteSessionCreation",
             SessionManagerMessage::ProbeIdleSession { .. } => "ProbeIdleSession",
