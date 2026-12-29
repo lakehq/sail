@@ -381,6 +381,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    SparkNumericToIntegerUdf spark_numeric_to_integer = 47;
   }
 }
 
@@ -509,6 +510,10 @@ message SparkFloatToDecimalUdf {
   uint32 precision = 1;
   int32 scale = 2;
   bool null_on_overflow = 3;
+}
+
+message SparkNumericToIntegerUdf {
+  bytes target_type = 1;
 }
 
 message SparkDateFormatUdf {

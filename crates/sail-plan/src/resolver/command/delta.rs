@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::functions::core::expr_ext::FieldAccessor;
-use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
+use datafusion::functions::expr_fn::{character_length, concat, lpad, right, to_hex};
 use datafusion::functions::regex::expr_fn::regexp_replace;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, Extension, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder,
-    ScalarUDF, bitwise_shift_left, bitwise_shift_right, cast, col, lit, try_cast, when,
+    ScalarUDF, cast, col, lit, try_cast, when,
 };
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
@@ -36,6 +36,7 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -1873,7 +1874,7 @@ impl PlanResolver<'_> {
                 && to.is_signed_integer()
                 && (from.is_signed_integer() || from.is_floating() || from.is_decimal()) =>
             {
-                legacy_integer_assignment(value, from, to)?
+                ScalarUDF::from(NumericToInteger::new(to.clone())).call(vec![value])
             }
             _ => return Ok(None),
         };
@@ -1902,46 +1903,6 @@ fn legacy_decimal_string(value: Expr, scale: i8) -> PlanResult<Expr> {
     ]);
     Ok(when(small, scientific).otherwise(plain)?)
 }
-
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala#L1138-L1334
-// Spark narrows floating point values to INT or BIGINT with saturation,
-// then uses the low bits for narrower signed types.
-fn legacy_integer_assignment(value: Expr, from: &DataType, to: &DataType) -> PlanResult<Expr> {
-    let integer = if from.is_floating() {
-        let (min, max) = if *to == DataType::Int64 {
-            (i64::MIN, i64::MAX)
-        } else {
-            (i64::from(i32::MIN), i64::from(i32::MAX))
-        };
-        let value = cast(value, DataType::Float64);
-        when(isnan(value.clone()), lit(0_i64))
-            .when(value.clone().gt_eq(lit(max as f64)), lit(max))
-            .when(value.clone().lt_eq(lit(min as f64)), lit(min))
-            .otherwise(try_cast(value, DataType::Int64))?
-    } else if matches!(from, DataType::Decimal128(p, s) if i16::from(*p) - i16::from(*s) >= 19) {
-        // BigDecimal.longValue truncates towards zero and keeps the low 64 bits.
-        let modulus = lit(ScalarValue::Decimal128(Some(1_i128 << 64), 20, 0));
-        let whole = cast(trunc(vec![value]), DataType::Decimal128(38, 0));
-        let rem = whole % modulus.clone();
-        let signed = when(rem.clone().gt(lit(i64::MAX)), rem.clone() - modulus.clone())
-            .when(rem.clone().lt(lit(i64::MIN)), rem.clone() + modulus)
-            .otherwise(rem)?;
-        cast(signed, DataType::Int64)
-    } else {
-        cast(value, DataType::Int64)
-    };
-    let shift = match to {
-        DataType::Int8 => 56_i64,
-        DataType::Int16 => 48,
-        DataType::Int32 => 32,
-        _ => return Ok(integer),
-    };
-    let signed = bitwise_shift_right(bitwise_shift_left(integer, lit(shift)), lit(shift));
-    Ok(cast(signed, to.clone()))
-}
-// SPDX-SnippetEnd
 
 /// Reject case-insensitive duplicate field names anywhere in `fields` (including nested
 /// structs, lists, and maps) before by-name alignment collapses duplicates and silently

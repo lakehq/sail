@@ -14,6 +14,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::{
@@ -251,6 +252,11 @@ impl PlanResolver<'_> {
                 if !self.config.ansi_mode =>
             {
                 ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![expr])
+            }
+            (from, to, false)
+                if !self.config.ansi_mode && NumericToInteger::is_overflow_possible(&from, &to) =>
+            {
+                ScalarUDF::new_from_impl(NumericToInteger::new(to)).call(vec![expr])
             }
             (from, DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), _)
                 if from.is_numeric() =>
@@ -626,7 +632,8 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::Cast(cast) => need_rename_cast(naming, cast.expr.as_ref()),
             expr::Expr::TryCast(try_cast) => need_rename_cast(naming, try_cast.expr.as_ref()),
             expr::Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>() =>
+                if function.func.inner().is::<FloatToDecimal>()
+                    || function.func.inner().is::<NumericToInteger>() =>
             {
                 function
                     .args

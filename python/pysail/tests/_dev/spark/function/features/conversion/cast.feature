@@ -127,7 +127,127 @@ Feature: CAST expressions
         | value |
         | 100   |
 
+  Rule: Legacy numeric to integer casts
+
+    Scenario Outline: overflowing number <value> converts without an error
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          CAST(value AS TINYINT) AS tinyint,
+          CAST(value AS SMALLINT) AS smallint,
+          CAST(value AS INT) AS int,
+          CAST(value AS BIGINT) AS bigint
+        FROM VALUES (<value>) AS data(value)
+        """
+      Then query result
+        | tinyint   | smallint   | int   | bigint   |
+        | <tinyint> | <smallint> | <int> | <bigint> |
+
+      Examples:
+        | value                      | tinyint | smallint | int         | bigint               |
+        | 3000000000D                | -1      | -1       | 2147483647  | 3000000000           |
+        | -3000000000D               | 0       | 0        | -2147483648 | -3000000000          |
+        | 1e30D                      | -1      | -1       | 2147483647  | 9223372036854775807  |
+        | CAST('NaN' AS DOUBLE)      | 0       | 0        | 0           | 0                    |
+        | CAST('Infinity' AS DOUBLE) | -1      | -1       | 2147483647  | 9223372036854775807  |
+        | CAST('-Infinity' AS FLOAT) | 0       | 0        | -2147483648 | -9223372036854775808 |
+        | -1.9D                      | -1      | -1       | -1          | -1                   |
+        | 70000F                     | 112     | 4464     | 70000       | 70000                |
+        | 4294967308L                | 12      | 12       | 12          | 4294967308           |
+        | 300                        | 44      | 300      | 300         | 300                  |
+        | 4294967308.5BD             | 12      | 12       | 12          | 4294967308           |
+        | -1.9BD                     | -1      | -1       | -1          | -1                   |
+        | 99999999999999999999BD     | -1      | -1       | 1661992959  | 7766279631452241919  |
+        | CAST(NULL AS DOUBLE)       | NULL    | NULL     | NULL        | NULL                 |
+
+    Scenario Outline: numbers in array <value> convert like scalars
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT CAST(value AS <type>) AS result
+        FROM VALUES (<value>) AS data(value)
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | value                           | type              | result                 |
+        | array(3000000000D, NULL, -1.5D) | ARRAY<INT>        | [2147483647, NULL, -1] |
+        | array(array(4294967308L), NULL) | ARRAY<ARRAY<INT>> | [[12], NULL]           |
+        | array(4294967308.5BD)           | ARRAY<INT>        | [12]                   |
+        | CAST(array() AS ARRAY<DOUBLE>)  | ARRAY<INT>        | []                     |
+        | CAST(NULL AS ARRAY<DOUBLE>)     | ARRAY<INT>        | NULL                   |
+
+    Scenario: integer cast functions convert numbers like CAST
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          tinyint(value) AS tinyint,
+          smallint(value) AS smallint,
+          int(value) AS int,
+          bigint(value) AS bigint
+        FROM VALUES (1e30D) AS data(value)
+        """
+      Then query result
+        | tinyint | smallint | int        | bigint              |
+        | -1      | -1       | 2147483647 | 9223372036854775807 |
+
+    Scenario: a wrapping integer cast correlates a subquery
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          k,
+          (SELECT max(v) FROM VALUES (4294967308L, 1), (12L, 2), (13L, 3) AS i(b, v)
+           WHERE CAST(b AS INT) = k) AS scalar,
+          EXISTS (SELECT 1 FROM VALUES (4294967308L) AS i(b) WHERE CAST(b AS INT) = k) AS found
+        FROM VALUES (12), (13), (14) AS o(k)
+        ORDER BY k
+        """
+      Then query result ordered
+        | k  | scalar | found |
+        | 12 | 2      | true  |
+        | 13 | 3      | false |
+        | 14 | NULL   | false |
+
   Rule: ANSI and TRY casts stay strict
+
+    Scenario Outline: ANSI CAST rejects overflowing number <value>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT CAST(value AS <type>) AS result
+        FROM VALUES (<value>) AS data(value)
+        """
+      Then query error (CAST_OVERFLOW|[Cc]an't cast|out of range)
+
+      Examples:
+        | value              | type       |
+        | 3000000000D        | INT        |
+        | 4294967308L        | INT        |
+        | array(3000000000D) | ARRAY<INT> |
+
+    Scenario Outline: TRY_CAST returns NULL for overflowing numbers with ANSI <ansi>
+      Given config spark.sql.ansi.enabled = <ansi>
+      When query
+        """
+        SELECT
+          TRY_CAST(d AS INT) AS double,
+          TRY_CAST(b AS INT) AS bigint,
+          TRY_CAST(array(d) AS ARRAY<INT>) AS array
+        FROM VALUES (3000000000D, 4294967308L) AS data(d, b)
+        """
+      Then query result
+        | double | bigint | array  |
+        | NULL   | NULL   | [NULL] |
+
+      Examples:
+        | ansi  |
+        | true  |
+        | false |
 
     Scenario Outline: ANSI CAST rejects <case>
       Given config spark.sql.ansi.enabled = true

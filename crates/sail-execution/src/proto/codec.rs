@@ -198,6 +198,7 @@ use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
@@ -4901,6 +4902,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::SparkNumericToInteger(r#gen::SparkNumericToIntegerUdf { target_type }) => {
+                let target_type = self.try_decode_data_type(&target_type)?;
+                return Ok(Arc::new(ScalarUDF::from(NumericToInteger::new(
+                    target_type,
+                ))));
+            }
             UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
                 session_timezone,
                 nullable,
@@ -5605,6 +5612,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 scale: i32::from(func.scale()),
                 null_on_overflow: func.null_on_overflow(),
             })
+        } else if let Some(func) = node.inner().downcast_ref::<NumericToInteger>() {
+            let target_type = self.try_encode_data_type(func.target_type())?;
+            UdfKind::SparkNumericToInteger(r#gen::SparkNumericToIntegerUdf { target_type })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
             let nullable = func.nullable();
@@ -13870,6 +13880,17 @@ mod tests {
         assert_eq!(decoded.precision(), 38);
         assert_eq!(decoded.scale(), -2);
         assert!(decoded.null_on_overflow());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_numeric_to_integer_preserves_target_type() -> Result<()> {
+        let target_type = DataType::new_list(DataType::Int16, true);
+        let decoded = round_trip_udf(ScalarUDF::from(NumericToInteger::new(target_type.clone())))?;
+
+        let decoded = downcast_udf::<NumericToInteger>(&decoded, "NumericToInteger")?;
+        assert_eq!(decoded.target_type(), &target_type);
 
         Ok(())
     }
