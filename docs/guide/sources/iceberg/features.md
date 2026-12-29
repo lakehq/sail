@@ -92,16 +92,6 @@ Across the supported format versions, Sail reads and writes table metadata, trac
 
 Sail caches immutable Iceberg metadata JSON, manifest list, and manifest files using the `execution.iceberg_metadata_cache.*` application settings (enabled globally by default) and loads manifests in parallel.
 
-### Write-time Statistics
-
-Sail collects distinct-count sketches during eligible writes and publishes them in a Puffin file with the new snapshot. This is enabled by default for CTAS, table replacement, the first write to an empty table, full `INSERT OVERWRITE`, and append. Set `execution.iceberg_statistics.collect_on_write` to `false` to disable this behavior.
-
-The default limits require at least 10,000 rows per commit and allow up to 64 eligible columns. If any writer encounters a variable-length value larger than 16,384 bytes, Sail omits the sketch for that column. To adjust these limits, set `collect_on_write_min_rows`, `collect_on_write_max_columns`, or `collect_on_write_max_value_bytes` under `execution.iceberg_statistics`.
-
-An append to a nonempty table needs sketches covering all rows in its parent snapshot. A smaller write can interrupt this chain. If the snapshot that produced an inherited sketch has expired, Sail skips merging `long`, `double`, `timestamp`, and `timestamp_ns` fields because the original type may have used a different encoding. The planner may still use older estimates, but subsequent appends cannot merge those estimates with new rows. Run `CALL system.compute_table_stats('db.table_name')` to refresh the current snapshot and resume incremental collection.
-
-UUID sketches need a compatible byte encoding. Some writers, including Spark with Iceberg 1.12.0, hash UUIDs as strings. Sail uses Iceberg's 16-byte UUID encoding and skips an incremental merge if the parent sketch lacks an encoding marker. Refresh the UUID column with `compute_table_stats` in Sail to enable subsequent merges.
-
 ### Metadata Retention
 
 Sail keeps at least one previous metadata file in the log. Set `write.metadata.previous-versions-max` to change the limit and `write.metadata.delete-after-commit.enabled` to `true` to delete files when they leave the log. Cleanup is best effort and waits for catalog publication when required.
