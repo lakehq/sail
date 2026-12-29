@@ -38,15 +38,15 @@ jobs:
       - name: Prepare coverage directories
         run: mkdir -p target/llvm-profiles/rust-build target/llvm-profiles/rust-tests target/llvm-profiles/rust-ignored-tests
 
-      - name: Build Cargo test
+      - name: Build Cargo tests
         run: cargo nextest run --no-run
 
-      - name: Run Cargo test
+      - name: Run Cargo tests
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-tests/sail-%p-%m.profraw
         run: cargo nextest run --no-fail-fast
 
-      - name: Run Cargo test (ignored tests)
+      - name: Run Cargo tests (ignored tests)
         if: ${{ inputs.run_ignored_tests }}
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%p-%m.profraw
