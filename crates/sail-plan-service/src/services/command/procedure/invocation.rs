@@ -209,11 +209,8 @@ pub(super) async fn analyze_lake_procedure(
             let table_parts = parse_multipart_identifier(raw_target).ok();
             let path_target = if allow_path && is_procedure_path(raw_target) {
                 Some(raw_target.clone())
-            } else if allow_path
-                && let Some(parts) = table_parts.as_deref()
-                && let Ok(Some(delta_path)) = manager.delta_table_path(parts).await
-            {
-                Some(delta_path.to_string())
+            } else if allow_path && let Some(parts) = table_parts.as_deref() {
+                manager.delta_table_path(parts).await?.map(str::to_string)
             } else {
                 None
             };
@@ -242,25 +239,54 @@ pub(super) async fn analyze_lake_procedure(
                 {
                     Ok(rt) => match manager.get_table_by_reference(&rt).await {
                         Ok(st) => Some((rt, st, None)),
-                        Err(_) => {
+                        Err(
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_),
+                        ) => {
                             if let [base @ .., suffix] = parts.as_slice()
                                 && !base.is_empty()
                                 && let Some(LakeRelationWrite::Options(items)) = provider
                                     .table_relation_write(&invocation.procedure.name, suffix)
-                                && let Ok(base_rt) = manager
-                                    .resolve_table_reference_with_default_catalog(
-                                        &procedure_catalog,
-                                        base,
-                                    )
-                                && let Ok(st) = manager.get_table_by_reference(&base_rt).await
                             {
-                                Some((base_rt, st, Some(items)))
+                                match manager.resolve_table_reference_with_default_catalog(
+                                    &procedure_catalog,
+                                    base,
+                                ) {
+                                    Ok(base_rt) => {
+                                        match manager.get_table_by_reference(&base_rt).await {
+                                            Ok(st) => Some((base_rt, st, Some(items))),
+                                            Err(
+                                                CatalogError::NotFound(_, _)
+                                                | CatalogError::NotSupported(_)
+                                                | CatalogError::InvalidNamespace(_)
+                                                | CatalogError::InvalidArgument(_),
+                                            ) => None,
+                                            Err(err) => return Err(err.into()),
+                                        }
+                                    }
+                                    Err(
+                                        CatalogError::NotFound(_, _)
+                                        | CatalogError::NotSupported(_)
+                                        | CatalogError::InvalidNamespace(_)
+                                        | CatalogError::InvalidArgument(_),
+                                    ) => None,
+                                    Err(err) => return Err(err.into()),
+                                }
                             } else {
                                 None
                             }
                         }
+                        Err(err) => return Err(err.into()),
                     },
-                    Err(_) => None,
+                    Err(
+                        CatalogError::NotFound(_, _)
+                        | CatalogError::NotSupported(_)
+                        | CatalogError::InvalidNamespace(_)
+                        | CatalogError::InvalidArgument(_),
+                    ) => None,
+                    Err(err) => return Err(err.into()),
                 };
                 if let Some((resolved_table, status, relation_opts)) = resolved_opt
                     && let TableKind::Table {

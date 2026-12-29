@@ -289,6 +289,84 @@ pub(crate) async fn resolve_row_level_target(
     })
 }
 
+pub(crate) enum WritableTargetLookup {
+    Found {
+        status: Box<sail_common_datafusion::catalog::TableStatus>,
+        effective_parts: Vec<String>,
+        options: Vec<(String, String)>,
+    },
+    NotFound(CatalogError),
+}
+
+pub(crate) async fn lookup_writable_table_or_lake_relation(
+    session_ctx: &SessionContext,
+    manager: &CatalogManager,
+    table_parts: &[String],
+    allow_view: bool,
+) -> PlanServiceResult<WritableTargetLookup> {
+    let primary = if allow_view {
+        manager.get_table_or_view(table_parts).await
+    } else {
+        manager.get_table(table_parts).await
+    };
+    match primary {
+        Ok(status) => Ok(WritableTargetLookup::Found {
+            status: Box::new(status),
+            effective_parts: table_parts.to_vec(),
+            options: Vec::new(),
+        }),
+        Err(
+            error @ (CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_)),
+        ) => {
+            let Some((candidate_name, base_parts)) = table_parts.split_last() else {
+                return Ok(WritableTargetLookup::NotFound(error));
+            };
+            if base_parts.is_empty() {
+                return Ok(WritableTargetLookup::NotFound(error));
+            }
+            let base_status = match manager.get_table(base_parts).await {
+                Ok(status) => status,
+                Err(
+                    CatalogError::NotFound(_, _)
+                    | CatalogError::NotSupported(_)
+                    | CatalogError::InvalidNamespace(_)
+                    | CatalogError::InvalidArgument(_),
+                ) => return Ok(WritableTargetLookup::NotFound(error)),
+                Err(base_error) => return Err(base_error.into()),
+            };
+            let TableKind::Table { format, .. } = &base_status.kind else {
+                return Ok(WritableTargetLookup::NotFound(error));
+            };
+            let registry = session_ctx.extension::<DataSourceRegistry>()?;
+            let Some(lake_source) = registry.get_lake_source_if_supported(format.as_str())? else {
+                return Ok(WritableTargetLookup::NotFound(error));
+            };
+            let Some(relation_provider) = lake_source.relation_provider() else {
+                return Ok(WritableTargetLookup::NotFound(error));
+            };
+            match relation_provider.resolve_relation(candidate_name) {
+                LakeRelationResolution::Unrecognized => Ok(WritableTargetLookup::NotFound(error)),
+                LakeRelationResolution::Unsupported { reason } => {
+                    Err(PlanServiceError::Unsupported(reason))
+                }
+                LakeRelationResolution::Supported(relation) => match relation.write() {
+                    LakeRelationWrite::Disallowed { reason } => {
+                        Err(PlanServiceError::InvalidInput(reason.clone()))
+                    }
+                    LakeRelationWrite::Options(opts) => Ok(WritableTargetLookup::Found {
+                        status: Box::new(base_status),
+                        effective_parts: base_parts.to_vec(),
+                        options: opts.clone(),
+                    }),
+                },
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) async fn resolve_writable_table_or_lake_relation(
     session_ctx: &SessionContext,
     manager: &CatalogManager,
@@ -299,63 +377,16 @@ pub(crate) async fn resolve_writable_table_or_lake_relation(
     Vec<String>,
     Vec<(String, String)>,
 )> {
-    let primary = if allow_view {
-        manager.get_table_or_view(table_parts).await
-    } else {
-        manager.get_table(table_parts).await
-    };
-    match primary {
-        Ok(status) => Ok((status, table_parts.to_vec(), Vec::new())),
-        Err(
-            error @ (sail_catalog::error::CatalogError::NotFound(_, _)
-            | sail_catalog::error::CatalogError::NotSupported(_)
-            | sail_catalog::error::CatalogError::InvalidNamespace(_)),
-        ) => {
-            let Some((candidate_name, base_parts)) = table_parts.split_last() else {
-                return Err(DataFusionError::Plan(error.to_string()));
-            };
-            if base_parts.is_empty() {
-                return Err(DataFusionError::Plan(error.to_string()));
-            }
-            let base_status = match manager.get_table(base_parts).await {
-                Ok(status) => status,
-                Err(
-                    sail_catalog::error::CatalogError::NotFound(_, _)
-                    | sail_catalog::error::CatalogError::NotSupported(_)
-                    | sail_catalog::error::CatalogError::InvalidNamespace(_)
-                    | sail_catalog::error::CatalogError::InvalidArgument(_),
-                ) => return Err(DataFusionError::Plan(error.to_string())),
-                Err(base_error) => return Err(DataFusionError::Plan(base_error.to_string())),
-            };
-            let TableKind::Table { format, .. } = &base_status.kind else {
-                return Err(DataFusionError::Plan(error.to_string()));
-            };
-            let registry = session_ctx.extension::<DataSourceRegistry>()?;
-            let Some(lake_source) = registry.get_lake_source_if_supported(format.as_str())? else {
-                return Err(DataFusionError::Plan(error.to_string()));
-            };
-            let Some(relation_provider) = lake_source.relation_provider() else {
-                return Err(DataFusionError::Plan(error.to_string()));
-            };
-            match relation_provider.resolve_relation(candidate_name) {
-                sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized => {
-                    Err(DataFusionError::Plan(error.to_string()))
-                }
-                sail_common_datafusion::lakerelation::LakeRelationResolution::Unsupported {
-                    reason,
-                } => Err(DataFusionError::NotImplemented(reason)),
-                sail_common_datafusion::lakerelation::LakeRelationResolution::Supported(
-                    relation,
-                ) => match relation.write() {
-                    sail_common_datafusion::lakerelation::LakeRelationWrite::Disallowed {
-                        reason,
-                    } => Err(DataFusionError::Plan(reason.clone())),
-                    sail_common_datafusion::lakerelation::LakeRelationWrite::Options(opts) => {
-                        Ok((base_status, base_parts.to_vec(), opts.clone()))
-                    }
-                },
-            }
-        }
+    match lookup_writable_table_or_lake_relation(session_ctx, manager, table_parts, allow_view)
+        .await
+    {
+        Ok(WritableTargetLookup::Found {
+            status,
+            effective_parts,
+            options,
+        }) => Ok((*status, effective_parts, options)),
+        Ok(WritableTargetLookup::NotFound(error)) => Err(DataFusionError::Plan(error.to_string())),
+        Err(PlanServiceError::Unsupported(reason)) => Err(DataFusionError::NotImplemented(reason)),
         Err(error) => Err(DataFusionError::Plan(error.to_string())),
     }
 }

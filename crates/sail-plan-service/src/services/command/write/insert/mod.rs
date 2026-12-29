@@ -51,8 +51,9 @@ use crate::services::command::write::partition::{
     validate_insert_partition_literals,
 };
 use crate::services::command::write::target::{
-    infer_lake_path_metadata, infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
-    resolve_writable_table_or_lake_relation, resolve_write_lakehouse_table,
+    WritableTargetLookup, infer_lake_path_metadata, infer_lake_path_metadata_with_ctx,
+    lookup_writable_table_or_lake_relation, merge_refreshed_target_columns,
+    resolve_write_lakehouse_table,
 };
 use crate::services::command::write::{PreAnalyzedWriteMetadata, expr_has_subquery};
 use crate::services::command::{
@@ -84,7 +85,7 @@ async fn resolve_insert_target_meta(
     table_parts: &[String],
     allow_format_path: bool,
     sql_insert: bool,
-) -> ResolvedInsertTargetMeta {
+) -> PlanServiceResult<ResolvedInsertTargetMeta> {
     let context = &op.context;
     let config = &op.config;
     let state = context.state();
@@ -102,124 +103,130 @@ async fn resolve_insert_target_meta(
                         cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
                     ))
                 });
-                return ResolvedInsertTargetMeta {
+                return Ok(ResolvedInsertTargetMeta {
                     format,
                     columns: cols,
                     schema,
                     partition_columns: parts.into_iter().map(|p| p.column).collect(),
                     live_properties: props,
                     has_existing_target: true,
-                };
+                });
             }
-            return ResolvedInsertTargetMeta {
+            return Ok(ResolvedInsertTargetMeta {
                 format,
                 columns: Vec::new(),
                 schema: None,
                 partition_columns: Vec::new(),
                 live_properties: Vec::new(),
                 has_existing_target: false,
-            };
+            });
         }
     }
 
-    if let Ok(manager) = context.extension::<CatalogManager>()
-        && let Ok((status, effective_parts, _)) = resolve_writable_table_or_lake_relation(
+    if let Ok(manager) = context.extension::<CatalogManager>() {
+        match lookup_writable_table_or_lake_relation(
             context,
             manager.as_ref(),
             table_parts,
             sql_insert,
         )
-        .await
-    {
-        match status.kind {
-            TableKind::Table {
-                columns,
-                location: Some(loc),
-                format,
-                partition_by,
-                properties,
+        .await?
+        {
+            WritableTargetLookup::Found {
+                status,
+                effective_parts,
                 ..
-            } => {
-                let fmt = format.to_ascii_lowercase();
-                let lakehouse_table =
-                    resolve_write_lakehouse_table(context, manager.as_ref(), &effective_parts)
-                        .await;
-                let (cols, parts, live_props) =
-                    if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
-                        infer_lake_path_metadata_with_ctx(
-                            context,
-                            &state,
-                            config,
-                            &fmt,
-                            &loc,
-                            lakehouse_table,
-                            &properties,
-                        )
-                        .await
-                    {
-                        let mut merged_props = properties.clone();
-                        merged_props.extend(refreshed_props);
-                        let cols = if refreshed_cols.is_empty() {
-                            columns
-                        } else {
-                            merge_refreshed_target_columns(
-                                refreshed_cols,
-                                &columns,
-                                config.case_sensitive,
-                            )
-                        };
-                        let parts = if refreshed_parts.is_empty() {
-                            partition_by
-                        } else {
-                            refreshed_parts
-                        };
-                        (cols, parts, merged_props)
-                    } else {
-                        (columns, partition_by, properties)
-                    };
-                let schema = (!cols.is_empty()).then(|| {
-                    Arc::new(arrow_schema::Schema::new(
-                        cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                    ))
-                });
-                return ResolvedInsertTargetMeta {
-                    format: fmt,
-                    columns: cols,
-                    schema,
-                    partition_columns: parts.into_iter().map(|p| p.column).collect(),
-                    live_properties: live_props,
-                    has_existing_target: true,
-                };
-            }
-            TableKind::TemporaryView {
-                columns, source, ..
-            }
-            | TableKind::GlobalTemporaryView {
-                columns, source, ..
-            } => {
-                let fmt = source
-                    .map(|s| s.format.to_ascii_lowercase())
-                    .or_else(|| format_hint.map(str::to_ascii_lowercase))
-                    .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase());
-                let schema = (!columns.is_empty()).then(|| {
-                    Arc::new(arrow_schema::Schema::new(
-                        columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
-                    ))
-                });
-                return ResolvedInsertTargetMeta {
-                    format: fmt,
+            } => match status.kind {
+                TableKind::Table {
                     columns,
-                    schema,
-                    partition_columns: Vec::new(),
-                    live_properties: Vec::new(),
-                    has_existing_target: true,
-                };
-            }
-            _ => {}
+                    location: Some(loc),
+                    format,
+                    partition_by,
+                    properties,
+                    ..
+                } => {
+                    let fmt = format.to_ascii_lowercase();
+                    let lakehouse_table =
+                        resolve_write_lakehouse_table(context, manager.as_ref(), &effective_parts)
+                            .await;
+                    let (cols, parts, live_props) =
+                        if let Some((refreshed_cols, refreshed_parts, refreshed_props)) =
+                            infer_lake_path_metadata_with_ctx(
+                                context,
+                                &state,
+                                config,
+                                &fmt,
+                                &loc,
+                                lakehouse_table,
+                                &properties,
+                            )
+                            .await
+                        {
+                            let mut merged_props = properties.clone();
+                            merged_props.extend(refreshed_props);
+                            let cols = if refreshed_cols.is_empty() {
+                                columns
+                            } else {
+                                merge_refreshed_target_columns(
+                                    refreshed_cols,
+                                    &columns,
+                                    config.case_sensitive,
+                                )
+                            };
+                            let parts = if refreshed_parts.is_empty() {
+                                partition_by
+                            } else {
+                                refreshed_parts
+                            };
+                            (cols, parts, merged_props)
+                        } else {
+                            (columns, partition_by, properties)
+                        };
+                    let schema = (!cols.is_empty()).then(|| {
+                        Arc::new(arrow_schema::Schema::new(
+                            cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                        ))
+                    });
+                    return Ok(ResolvedInsertTargetMeta {
+                        format: fmt,
+                        columns: cols,
+                        schema,
+                        partition_columns: parts.into_iter().map(|p| p.column).collect(),
+                        live_properties: live_props,
+                        has_existing_target: true,
+                    });
+                }
+                TableKind::TemporaryView {
+                    columns, source, ..
+                }
+                | TableKind::GlobalTemporaryView {
+                    columns, source, ..
+                } => {
+                    let fmt = source
+                        .map(|s| s.format.to_ascii_lowercase())
+                        .or_else(|| format_hint.map(str::to_ascii_lowercase))
+                        .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase());
+                    let schema = (!columns.is_empty()).then(|| {
+                        Arc::new(arrow_schema::Schema::new(
+                            columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                        ))
+                    });
+                    return Ok(ResolvedInsertTargetMeta {
+                        format: fmt,
+                        columns,
+                        schema,
+                        partition_columns: Vec::new(),
+                        live_properties: Vec::new(),
+                        has_existing_target: true,
+                    });
+                }
+                _ => {}
+            },
+            WritableTargetLookup::NotFound(_) => {}
         }
     }
 
-    ResolvedInsertTargetMeta {
+    Ok(ResolvedInsertTargetMeta {
         format: format_hint
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| config.default_table_file_format.to_ascii_lowercase()),
@@ -228,7 +235,7 @@ async fn resolve_insert_target_meta(
         partition_columns: Vec::new(),
         live_properties: Vec::new(),
         has_existing_target: false,
-    }
+    })
 }
 
 pub(crate) async fn resolve(
@@ -467,12 +474,7 @@ async fn resolve_table_insert(
     // Scheduled snapshot qualification and existence resolution for `saveAsTable`.
     if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
         if let Ok(manager) = op.context.extension::<CatalogManager>() {
-            let is_path_table = manager
-                .delta_table_path(table_parts)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
+            let is_path_table = manager.delta_table_path(table_parts).await?.is_some()
                 || (table_parts.len() == 2
                     && op
                         .context
@@ -623,7 +625,7 @@ async fn resolve_table_insert(
         true,
         cmd.is_sql_insert || is_v1_insert_into,
     )
-    .await;
+    .await?;
     let caps =
         crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
 
