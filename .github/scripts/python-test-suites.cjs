@@ -235,7 +235,7 @@ function parsePullRequestRules(body) {
   return { rules, error: null };
 }
 
-function resolvePullRequestOverrides(suites, rules) {
+function applySuiteRules(suites, rules) {
   const overrides = {};
   for (const { name } of suites) {
     for (const { pattern, enabled } of rules) {
@@ -260,12 +260,39 @@ function findUnmatchedPatterns(suites, rules) {
   return unmatched;
 }
 
+function parseDispatchRules(input) {
+  if (input == null) {
+    return [];
+  }
+  if (typeof input !== "string") {
+    throw new Error("Expected a string for python_test_suites");
+  }
+  const tokens = input.trim().split(/\s+/).filter(Boolean);
+  const rules = [];
+  for (const token of tokens) {
+    const excluded = token.startsWith("!");
+    const pattern = excluded ? token.slice(1) : token;
+    if (!SUITE_PATTERN.test(pattern)) {
+      throw new Error(
+        `Invalid Python test suite pattern "${token}". Use whitespace-separated suite patterns with optional "*" and "?" wildcards, and prefix with "!" to exclude.`,
+      );
+    }
+    rules.push({ pattern, enabled: !excluded });
+  }
+  return rules;
+}
+
 function resolveSuiteChoices(suites, event, overrides = {}) {
-  if (!["pull_request", "push", "schedule"].includes(event)) {
+  if (
+    !["pull_request", "push", "schedule", "workflow_dispatch"].includes(event)
+  ) {
     throw new Error(`Unsupported Python test event: ${event}`);
   }
   return suites
     .filter(({ name }) => {
+      if (event === "workflow_dispatch") {
+        return Object.hasOwn(overrides, name) && overrides[name] === true;
+      }
       if (event === "pull_request" && Object.hasOwn(overrides, name)) {
         return overrides[name];
       }
@@ -452,6 +479,7 @@ function renderSuiteChecklist(
 async function preparePythonTestSuites({
   github,
   context,
+  suiteInput = "",
   inventoryPath,
   reportPath,
 }) {
@@ -463,17 +491,52 @@ async function preparePythonTestSuites({
     readPullRequestRules({ github, context }),
   ]);
   const pullRequestOverrides =
-    context.eventName === "pull_request"
-      ? resolvePullRequestOverrides(suites, rules)
-      : {};
+    context.eventName === "pull_request" ? applySuiteRules(suites, rules) : {};
   const unmatchedPatterns =
     context.eventName === "pull_request"
       ? findUnmatchedPatterns(suites, rules)
       : [];
-  const choices = resolveSuiteChoices(suites, context.eventName, {
-    ...commentOverrides,
-    ...pullRequestOverrides,
-  });
+  const dispatchRules =
+    context.eventName === "workflow_dispatch"
+      ? parseDispatchRules(suiteInput)
+      : [];
+  let dispatchOverrides = {};
+  if (context.eventName === "workflow_dispatch") {
+    const unmatchedDispatchPatterns = findUnmatchedPatterns(
+      suites,
+      dispatchRules,
+    );
+    if (unmatchedDispatchPatterns.length > 0) {
+      throw new Error(
+        `Python test suite ${unmatchedDispatchPatterns.length === 1 ? "pattern" : "patterns"} did not match any discovered suites: ${unmatchedDispatchPatterns.join(", ")}.`,
+      );
+    }
+    dispatchOverrides = applySuiteRules(suites, dispatchRules);
+  }
+  const choices = resolveSuiteChoices(
+    suites,
+    context.eventName,
+    context.eventName === "workflow_dispatch"
+      ? dispatchOverrides
+      : {
+          ...commentOverrides,
+          ...pullRequestOverrides,
+        },
+  );
+  if (
+    context.eventName === "workflow_dispatch" &&
+    dispatchRules.length > 0 &&
+    choices.length === 0
+  ) {
+    throw new Error(
+      'Python test suite patterns did not select any suites. Patterns are evaluated in order starting from an empty selection (for example, "* !integration-*"). Leave the input empty to skip Python tests.',
+    );
+  }
+  const isFullRun =
+    context.eventName === "schedule" ||
+    (context.eventName === "workflow_dispatch" &&
+      choices.length === suites.length);
+  const partial = !isFullRun;
   writeSuiteReport({
     context,
     suites,
@@ -484,13 +547,14 @@ async function preparePythonTestSuites({
     error,
     reportPath,
   });
-  return choices;
+  return { choices, partial };
 }
 
 module.exports = {
   matchSuitePattern,
   parsePullRequestRules,
-  resolvePullRequestOverrides,
+  parseDispatchRules,
+  applySuiteRules,
   findUnmatchedPatterns,
   resolveSuiteChoices,
   validateInventory,
