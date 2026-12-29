@@ -40,18 +40,18 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: pnpm install
 
-      - name: Run Code Formatter
+      - name: Run code formatter
         env:
           FORMAT_OPTIONS: --check
         run: pnpm run format
 
-      - name: Run Code Linter
+      - name: Run code linter
         run: pnpm run lint
 
-      - name: Download Python Package
+      - name: Download Python package
         uses: actions/download-artifact@v7
         with:
           name: python-package
@@ -59,13 +59,13 @@ jobs:
           run-id: ${{ inputs.package_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build Python Documentation
+      - name: Build Python documentation
         run: |
           hatch env create docs
           hatch run docs:install-pysail
           hatch run docs:build
 
-      - name: Build VitePress Site
+      - name: Build VitePress site
         env:
           SAIL_SITE_URL: "https://${{ inputs.stage == 'prod' && 'docs' || 'docs.dev' }}.lakesail.com/sail/${{ inputs.version }}/"
           # The Fathom Analytics script will not be added if the site ID is not set.
@@ -82,7 +82,7 @@ jobs:
           pnpm run docs:build
         shell: bash
 
-      - name: Upload Artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: docs-dist-${{ inputs.stage }}-${{ inputs.version }}
