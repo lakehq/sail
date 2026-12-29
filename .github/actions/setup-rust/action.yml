@@ -33,13 +33,13 @@ runs:
         rustup toolchain install nightly --profile default
       shell: bash
 
-    - name: Install grcov
+    - name: Install testing tools
       if: ${{ inputs.install-testing-tools == 'true' }}
-      uses: taiki-e/install-action@grcov
-
-    - name: Install cargo-nextest
-      if: ${{ inputs.install-testing-tools == 'true' }}
-      uses: taiki-e/install-action@nextest
+      uses: taiki-e/install-action@v2
+      with:
+        tool: |
+          grcov
+          cargo-nextest
 
     - name: Show versions
       id: versions

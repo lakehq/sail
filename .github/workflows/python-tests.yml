@@ -81,7 +81,10 @@ jobs:
           } &
 
       - name: Install grcov
-        uses: taiki-e/install-action@grcov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            grcov
 
       - name: Download Python package
         uses: actions/download-artifact@v7
