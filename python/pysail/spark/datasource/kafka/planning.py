@@ -272,7 +272,7 @@ def resolve_sentinels(
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetComment: Adapted from https://github.com/apache/spark/blob/v4.1.1/connector/kafka-0-10-sql/src/main/scala/org/apache/spark/sql/kafka010/KafkaOffsetRangeCalculator.scala#L48-L135
+# SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/v4.1.1/connector/kafka-0-10-sql/src/main/scala/org/apache/spark/sql/kafka010/KafkaOffsetRangeCalculator.scala#L48-L135
 def split_offset_ranges(
     offset_ranges: list[OffsetRange],
     *,

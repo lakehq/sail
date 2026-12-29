@@ -148,7 +148,9 @@ impl DeltaTable {
         .await
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/SnapshotManagement.scala#L1648-L1682
     pub(crate) async fn check_time_travel_retention(
         &self,
         config: &SessionConfig,
@@ -175,6 +177,7 @@ impl DeltaTable {
         }
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     /// Updates the DeltaTable to the latest version by incrementally applying newer versions.
     /// It assumes that the table is already updated to the current version `self.version`.
@@ -1957,11 +1960,13 @@ pub(crate) async fn find_commit_for_timestamp(
     }
 
     let entries = list_delta_log_entries_from(store, 0).await?;
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
     // Cleanup may leave JSON files older than the first replayable snapshot or
     // gaps before a checkpoint/compacted log. Only include the contiguous suffix
     // of replayable versions that have commit files so unreplayable commits cannot
     // skew timestamp normalization or be selected by timestamp lookup.
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaHistoryManager.scala#L376-L428
     let earliest_version = earliest_searchable_version(&entries, catalog, latest_version)
         .ok_or(DeltaError::MissingVersion)?;
     let snapshot = table.snapshot()?;
@@ -1993,6 +1998,7 @@ pub(crate) async fn find_commit_for_timestamp(
     }
 
     binary_search_ict_timestamp(table, min_version, max_version, target_ts).await
+    // SPDX-SnippetEnd
 }
 
 async fn binary_search_ict_timestamp(

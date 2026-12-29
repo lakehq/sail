@@ -26,5 +26,5 @@ jobs:
       - name: Install Hatch
         uses: pypa/hatch@install
 
-      - name: Format Check
+      - name: Format check
         run: hatch fmt --check

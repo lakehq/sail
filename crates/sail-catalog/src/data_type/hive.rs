@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chumsky::prelude::*;
@@ -7,6 +8,18 @@ use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use sail_common_datafusion::catalog::resolve_storage_column_index;
 
 use crate::error::{CatalogError, CatalogResult};
+
+pub const CHAR_VARCHAR_TYPE_STRING: &str = "__CHAR_VARCHAR_TYPE_STRING";
+
+/// Preserve the declared width of Hive partition keys using Spark's field metadata.
+pub fn partition_column_metadata(raw: &str) -> BTreeMap<String, String> {
+    if let Some((name, _)) = raw.split_once('(')
+        && (name.trim().eq_ignore_ascii_case("char") || name.trim().eq_ignore_ascii_case("varchar"))
+    {
+        return BTreeMap::from([(CHAR_VARCHAR_TYPE_STRING.to_string(), raw.to_string())]);
+    }
+    BTreeMap::new()
+}
 
 /// Catalog-specific defaults for the shared Hive type syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

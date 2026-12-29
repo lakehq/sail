@@ -29,8 +29,12 @@ on:
 
 jobs:
   test:
-    name: Test
+    name: ${{ matrix.integration && 'Test (integration)' || 'Test' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        integration: ${{ fromJSON(contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') && '[false, true]' || '[false]') }}
     env:
       HATCH_ENV: "test.spark-${{ inputs.spark_version }}"
       PYSAIL_SOURCE_PATH: ${{ github.workspace }}/python/pysail
@@ -38,21 +42,22 @@ jobs:
       PYSAIL_TEST_SPARK_VERSIONS: ${{ inputs.spark_versions }}
       PYSAIL_TEST_SUITE_CHOICES: ${{ inputs.suite_choices }}
       # Coverage environment variables
+      COVERAGE_SUFFIX: ${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
-      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/sail-python-${{ inputs.spark_version }}-%p-%m.profraw
+      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/sail-python-${{ matrix.integration && 'integration-' || '' }}${{ inputs.spark_version }}-%p-%m.profraw
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-java@v5
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        if: ${{ matrix.integration }}
         with:
           distribution: "corretto"
           java-version: "17"
 
       - uses: actions/cache/restore@v6
         id: ivy-cache
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
-        name: Restore Ivy Cache
+        if: ${{ matrix.integration }}
+        name: Restore Ivy cache
         with:
           path: |
             ~/.ivy2
@@ -76,20 +81,23 @@ jobs:
           } &
 
       - name: Install grcov
-        uses: taiki-e/install-action@grcov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            grcov
 
-      - name: Download Python Package
+      - name: Download Python package
         uses: actions/download-artifact@v7
         with:
           name: python-package
           path: target/wheels
 
-      - name: Set Up Hatch Environment
+      - name: Set up Hatch environment
         run: |
           hatch run install-pysail
 
       - name: Install Kerberos client
-        if: ${{ contains(fromJSON(inputs.suite_choices), 'integration-hms') }}
+        if: ${{ matrix.integration && contains(fromJSON(inputs.suite_choices), 'integration-hms') }}
         run: |
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes krb5-user
@@ -99,7 +107,7 @@ jobs:
         run: |
           hatch run uv pip freeze || hatch run python -m pip freeze
 
-      - name: Verify Package Version
+      - name: Verify package version
         run: |
           declared_version="$(hatch version)"
           actual_version="$(hatch run python -c 'import pysail; print(pysail.__version__)')"
@@ -110,7 +118,8 @@ jobs:
             exit 1
           fi
 
-      - name: Run Tests
+      - name: Run tests
+        if: ${{ !matrix.integration }}
         run: |
           hatch run pytest -n auto --dist=worksteal -m "not integration" --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
             status=$?
@@ -118,8 +127,8 @@ jobs:
             test "$status" -eq 5
           }
 
-      - name: Run Integration Tests
-        if: ${{ contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+      - name: Run integration tests
+        if: ${{ matrix.integration }}
         run: |
           hatch run pytest -m integration --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
             status=$?
@@ -130,17 +139,17 @@ jobs:
       # Save the Ivy cache only on `main` so pull requests do not create
       # per-PR duplicate entries that exhaust the repository cache limit.
       # Pull requests still restore caches saved on `main`.
-      - name: Resolve Ivy Cache Save Key
+      - name: Resolve Ivy cache save key
         id: ivy-cache-save
-        if: ${{ github.ref == 'refs/heads/main' && contains(format('|{0}', join(fromJSON(inputs.suite_choices), '|')), '|integration-') }}
+        if: ${{ matrix.integration && github.ref == 'refs/heads/main' }}
         env:
           CACHE_PREFIX: ${{ format('python-tests-ivy-{0}-{1}-{2}-{3}', inputs.spark_version, runner.os, runner.arch, hashFiles('python/pysail/testing/_dev/spark/utils/jvm.py')) }}
           MATCHED_KEY: ${{ steps.ivy-cache.outputs.cache-matched-key }}
         run: .github/scripts/resolve-ivy-cache-key.sh >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/save@v6
-        if: ${{ github.ref == 'refs/heads/main' && steps.ivy-cache-save.outputs.save == 'true' }}
-        name: Save Ivy Cache
+        if: ${{ matrix.integration && github.ref == 'refs/heads/main' && steps.ivy-cache-save.outputs.save == 'true' }}
+        name: Save Ivy cache
         with:
           path: |
             ~/.ivy2
@@ -158,15 +167,16 @@ jobs:
           grcov target --binary-path "$BINARY_PATH" -s . \
             --llvm-path "$LLVM_PATH" \
             -t lcov --branch --ignore-not-existing \
-            -o coverage-python-${{ inputs.spark_version }}.info
+            -o "coverage-python-${COVERAGE_SUFFIX}.info"
 
       - name: Upload Python coverage to Codecov
         if: ${{ github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-python-${{ inputs.spark_version }}.info
+          files: coverage-python-${{ env.COVERAGE_SUFFIX }}.info
+          disable_search: true
           flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
-          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ inputs.spark_version }}
+          name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ env.COVERAGE_SUFFIX }}
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS

@@ -26,7 +26,7 @@ jobs:
           install-testing-tools: false
           install-nightly-toolchain: true
 
-      - name: Run Format Check
+      - name: Run format check
         run: cargo +nightly fmt -- --check
 
       - name: Run Clippy

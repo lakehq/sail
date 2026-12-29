@@ -456,7 +456,9 @@ impl ChangeDataFeedSource {
                 });
                 continue;
             }
-            // [CREDIT]: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/cdc/CDCReaderBase.scala#L636-L672
+            // SPDX-SnippetBegin
+            // SPDX-License-Identifier: Apache-2.0
+            // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/cdc/CDCReaderBase.scala#L636-L672
             // Inferred deletes in a replacing commit read files written with the old
             // schema. The start snapshot already reflects the replacement. As in
             // Delta, unavailable older history alone does not invalidate the range.
@@ -481,6 +483,7 @@ impl ChangeDataFeedSource {
                     }
                 }
             }
+            // SPDX-SnippetEnd
             let mut adds = BTreeMap::new();
             let mut removes = Vec::new();
             for action in actions {

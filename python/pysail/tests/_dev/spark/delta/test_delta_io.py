@@ -742,7 +742,8 @@ def test_delta_io_save_as_table_replace_where_completes_omitted_columns(
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/GeneratedColumnSuite.scala#L815-L839
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/GeneratedColumnSuite.scala#L815-L839
 @pytest.mark.parametrize("merge_schema", [None, "false", "true"], ids=["default-option", "no-merge", "merge"])
 @pytest.mark.parametrize("case_sensitive", ["false", "true"])
 @pytest.mark.parametrize(
@@ -1057,7 +1058,8 @@ def test_delta_io_replace_where_check_switch(spark, tmp_path):
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/051aac5e0d4dee202e1a2172437337317b3180a1/spark/src/test/scala/org/apache/spark/sql/delta/schema/SchemaEnforcementSuite.scala#L555-L570
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/051aac5e0d4dee202e1a2172437337317b3180a1/spark/src/test/scala/org/apache/spark/sql/delta/schema/SchemaEnforcementSuite.scala#L555-L570
 @pytest.mark.parametrize("replace_where_check", [None, "false"], indirect=True)
 @pytest.mark.parametrize("not_null", [False, True], ids=["nullable", "not-null"])
 @pytest.mark.parametrize(
@@ -1138,7 +1140,8 @@ def test_delta_io_save_as_table_overwrite_schema_evolution(spark, tmp_path, cond
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/schema/SchemaUtilsSuite.scala#L2382-L2399
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/schema/SchemaUtilsSuite.scala#L2382-L2399
 @pytest.mark.parametrize("api", ["path", "table"])
 @pytest.mark.parametrize("overwrite_schema", [False, True], ids=["merge-only", "both-flags"])
 @pytest.mark.usefixtures("replace_where_check")
@@ -1208,7 +1211,8 @@ def test_delta_io_replace_where_late_failure_does_not_commit(spark, tmp_path, ap
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaSuite.scala#L469-L536
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaSuite.scala#L469-L536
 @pytest.mark.parametrize("partitioned", [False, True], ids=["unpartitioned", "partitioned"])
 @pytest.mark.parametrize("mapping", ["none", "name"])
 @pytest.mark.parametrize(
@@ -1843,7 +1847,7 @@ def test_delta_io_replace_on_single_source_evaluation(spark, tmp_path):
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L255-L353
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L255-L353
 @pytest.mark.parametrize(
     ("api", "keys", "removed", "partitioned"),
     [
@@ -1931,7 +1935,7 @@ def test_delta_io_replace_using(spark, tmp_path, api, keys, removed, partitioned
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterV1InsertIntoSuite.scala#L134-L155
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterV1InsertIntoSuite.scala#L134-L155
 @pytest.mark.parametrize("api", ["sql", "insert", "path"])
 def test_delta_io_replace_using_assignment_casts(spark, tmp_path, api):
     # DeltaInsertReplaceUsingDFWriterV1InsertIntoSuite matches TIMESTAMP keys after assignment to DATE.
@@ -2104,7 +2108,7 @@ def test_delta_io_replace_using_decimal_and_string_casts(spark, tmp_path):
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L764-L786
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L764-L786
 @pytest.mark.parametrize("api", ["save", "table", "insert", "path"])
 def test_delta_io_replace_using_merge_schema(spark, tmp_path, api):
     path = tmp_path / "replace_using_merge"
@@ -2184,7 +2188,7 @@ def test_delta_io_replace_using_merge_schema_generated_column(spark, tmp_path, a
 
 # SPDX-SnippetBegin
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L865-L891
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/DeltaInsertReplaceUsingDFWriterTests.scala#L865-L891
 @pytest.mark.parametrize("api", ["save", "table", "insert", "path"])
 def test_delta_io_replace_using_widens_keys(spark, tmp_path, api):
     path = tmp_path / "replace_using_widen"

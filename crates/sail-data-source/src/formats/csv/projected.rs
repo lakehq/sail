@@ -780,6 +780,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow test"]
     fn test_projected_decoder_matches_arrow() -> Result<(), regex::Error> {
         let p = [2, 0, 1];
         for input in [

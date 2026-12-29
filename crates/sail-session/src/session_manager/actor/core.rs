@@ -89,11 +89,14 @@ impl Actor for SessionManagerActor {
         message: Self::Message,
     ) -> ActorAction {
         match message {
-            SessionManagerMessage::GetOrCreateSession {
+            SessionManagerMessage::GetSession {
                 client_session_id,
                 user_id,
+                create_if_missing,
                 result,
-            } => self.handle_get_or_create_session(ctx, client_session_id, user_id, result),
+            } => {
+                self.handle_get_session(ctx, client_session_id, user_id, create_if_missing, result)
+            }
             SessionManagerMessage::CompleteSessionCreation {
                 session_id,
                 context,

@@ -39,11 +39,12 @@ impl SessionManagerActor {
         ActorAction::Continue
     }
 
-    pub(super) fn handle_get_or_create_session(
+    pub(super) fn handle_get_session(
         &mut self,
         ctx: &mut ActorContext<Self>,
         client_session_id: String,
         user_id: String,
+        create_if_missing: bool,
         result: oneshot::Sender<SessionResult<SessionContext>>,
     ) -> ActorAction {
         let session_key = SessionKey {
@@ -68,6 +69,11 @@ impl SessionManagerActor {
             } else {
                 let _ = result.send(Err(SessionError::NotRunning(session_key.client_session_id)));
             }
+            return ActorAction::Continue;
+        }
+
+        if !create_if_missing {
+            let _ = result.send(Err(SessionError::NotFound(session_key.client_session_id)));
             return ActorAction::Continue;
         }
 
