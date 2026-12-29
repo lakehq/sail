@@ -1324,3 +1324,57 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | hav_d2ts   | hav_try_d2ts | hav_ntz2ts |
         | 1730606400 | 1730606400   | 1730606400 |
+
+    # Spark's `UnwrapCastInBinaryComparison.unwrapDateToTimestamp` optimizer rule unsoundly
+    # rewrites `CAST(ts AS DATE)` across midnight-crossing fall-back transitions (`America/St_Johns`
+    # `00:01 -> 23:01`) to a single UTC interval; Sail evaluates the disconnected preimage per row.
+    @sail-only
+    Scenario: Midnight-crossing fall-back transitions evaluate CAST(ts AS DATE) predicates accurately across all operators
+      Given variable location for temporary directory set_tz_st_johns_parquet
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_st_johns_parquet
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_st_johns_parquet (id INT, ts TIMESTAMP)
+        USING parquet LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_st_johns_parquet VALUES
+          (0, TIMESTAMP '2010-11-05 15:00:00'),
+          (1, TIMESTAMP '2010-11-07 02:29:30'),
+          (2, TIMESTAMP '2010-11-07 02:30:30'),
+          (3, TIMESTAMP '2010-11-07 02:45:00'),
+          (4, TIMESTAMP '2010-11-07 03:30:30'),
+          (5, TIMESTAMP '2010-11-08 15:00:00')
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/St_Johns'
+        """
+      When query
+        """
+        SELECT
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) = DATE '2010-11-06' ORDER BY id)) AS eq_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) != DATE '2010-11-06' ORDER BY id)) AS ne_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) < DATE '2010-11-06' ORDER BY id)) AS lt_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) <= DATE '2010-11-06' ORDER BY id)) AS le_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) > DATE '2010-11-06' ORDER BY id)) AS gt_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) >= DATE '2010-11-06' ORDER BY id)) AS ge_06,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) = DATE '2010-11-07' ORDER BY id)) AS eq_07,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) != DATE '2010-11-07' ORDER BY id)) AS ne_07,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) < DATE '2010-11-07' ORDER BY id)) AS lt_07,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) <= DATE '2010-11-07' ORDER BY id)) AS le_07,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) > DATE '2010-11-07' ORDER BY id)) AS gt_07,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_st_johns_parquet WHERE CAST(ts AS DATE) >= DATE '2010-11-07' ORDER BY id)) AS ge_07
+        """
+      Then query result
+        | eq_06  | ne_06        | lt_06 | le_06     | gt_06     | ge_06           | eq_07  | ne_07        | lt_07     | le_07           | gt_07 | ge_07     |
+        | [1, 3] | [0, 2, 4, 5] | [0]   | [0, 1, 3] | [2, 4, 5] | [1, 2, 3, 4, 5] | [2, 4] | [0, 1, 3, 5] | [0, 1, 3] | [0, 1, 2, 3, 4] | [5]   | [2, 4, 5] |

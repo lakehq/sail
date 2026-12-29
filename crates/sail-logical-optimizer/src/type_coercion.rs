@@ -37,6 +37,10 @@
 //!   wall-clock time repeated in a DST overlap is compared per row, which fixes a Spark bug.
 //!   Spark's `UnwrapCastInBinaryComparison` compares the TIMESTAMP with the earlier instant only,
 //!   which drops the rows of the later one.
+//! - A TIMESTAMP cast to DATE and compared with a DATE constant whose local day or adjacent
+//!   midnight crosses a DST transition is compared per row via `Date::preimage`, which fixes a
+//!   Spark bug where `UnwrapCastInBinaryComparison.unwrapDateToTimestamp` assumes a single UTC
+//!   interval even when a midnight-crossing fall-back disconnects the day's UTC preimage.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -4674,6 +4678,8 @@ mod test {
 
     #[test]
     fn timestamp_date_comparison_uses_session_day_start() -> Result<()> {
+        use datafusion::optimizer::{OptimizerContext, OptimizerRule};
+
         let input = empty_with_type(DataType::Timestamp(
             TimeUnit::Microsecond,
             Some("UTC".into()),
@@ -4688,15 +4694,29 @@ mod test {
         let mut options = ConfigOptions::default();
         options.execution.time_zone = Some("America/Los_Angeles".parse()?);
         let rule = Arc::new(TypeCoercion::new());
-        assert_analyzed_plan_with_config_eq_snapshot!(
-            options,
-            rule,
-            plan,
+        let analyzed =
+            crate::Analyzer::with_rules(vec![rule]).execute_and_check(plan, &options, |_, _| {})?;
+        insta::assert_snapshot!(
+            analyzed,
+            @r#"
+        Filter: spark_date(a, Utf8("America/Los_Angeles")) = Date32("2020-06-14")
+          EmptyRelation: rows=0
+        "#,
+        );
+        let optimized = crate::simplify_expressions::SimplifyExpressions::default()
+            .rewrite(
+                analyzed,
+                &OptimizerContext::new().with_skip_failing_rules(false),
+            )?
+            .data;
+        insta::assert_snapshot!(
+            optimized,
             @r#"
         Filter: a >= TimestampMicrosecond(1592118000000000, Some("UTC")) AND a < TimestampMicrosecond(1592204400000000, Some("UTC"))
           EmptyRelation: rows=0
         "#,
-        )
+        );
+        Ok(())
     }
 
     #[test]

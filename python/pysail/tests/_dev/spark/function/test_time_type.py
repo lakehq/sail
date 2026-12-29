@@ -2154,6 +2154,73 @@ def test_spark_connect_array_struct_and_null_container_time_literals(spark):
     ).collect()[0]
     assert tuple(s_row) == ("struct<a:time(0),arr:array<time(8)>>", "12:34:56", "12:34:56.12345678")
 
+    # ArrayType(TimeType(8)) mixing default-precision Time(p=6) and Null elements
+    arr_t8_mix = pb2.Expression()
+    arr_t8_mix.literal.data_type.CopyFrom(pyspark_types_to_proto_types(T.ArrayType(T.TimeType(8), True)))
+    arr_t8_mix.literal.array.element_type.CopyFrom(pyspark_types_to_proto_types(T.TimeType(8)))
+    m0 = arr_t8_mix.literal.array.elements.add()
+    m0.time.nano = 45_296_123_456_789  # precision omitted -> proto default 6 (Time64(Microsecond))
+    m1 = arr_t8_mix.literal.array.elements.add()
+    m1.null.null.SetInParent()
+
+    # ArrayType(StructType([StructField("t", TimeType(0))])) mixing Struct(t=Time(6)) and Null
+    st_t0 = T.StructType([T.StructField("t", T.TimeType(0), True)])
+    arr_st_t0_mix = pb2.Expression()
+    arr_st_t0_mix.literal.data_type.CopyFrom(pyspark_types_to_proto_types(T.ArrayType(st_t0, True)))
+    arr_st_t0_mix.literal.array.element_type.CopyFrom(pyspark_types_to_proto_types(st_t0))
+    sm0 = arr_st_t0_mix.literal.array.elements.add()
+    sm0.struct.struct_type.CopyFrom(pyspark_types_to_proto_types(T.StructType([T.StructField("t", T.TimeType(6))])))
+    sm0_f = sm0.struct.elements.add()
+    sm0_f.time.nano = 45_296_987_654_000
+    sm1 = arr_st_t0_mix.literal.array.elements.add()
+    sm1.null.null.SetInParent()
+
+    # MapType(TimeType(2), StructType([StructField("t", TimeType(0))])) mixing Time(6)/Time(8) keys and Struct(t=Time(6))/Null values
+    map_mix = pb2.Expression()
+    map_mix.literal.data_type.CopyFrom(pyspark_types_to_proto_types(T.MapType(T.TimeType(2), st_t0, True)))
+    map_mix.literal.map.key_type.CopyFrom(pyspark_types_to_proto_types(T.TimeType(2)))
+    map_mix.literal.map.value_type.CopyFrom(pyspark_types_to_proto_types(st_t0))
+    mk0 = map_mix.literal.map.keys.add()
+    mk0.time.nano = 45_296_129_000_000  # default p=6 -> truncated to 12:34:56.12
+    mk1 = map_mix.literal.map.keys.add()
+    mk1.time.nano = 45_297_987_654_320
+    mk1.time.precision = 8  # Time64(Nanosecond) -> cast & truncated to 12:34:57.98
+    mv0 = map_mix.literal.map.values.add()
+    mv0.CopyFrom(sm0)
+    mv1 = map_mix.literal.map.values.add()
+    mv1.null.null.SetInParent()
+
+    df_mix = spark.range(1).select(
+        ConnectColumn(RawProtoExpr(arr_t8_mix)).alias("at8"),
+        ConnectColumn(RawProtoExpr(arr_st_t0_mix)).alias("ast0"),
+        ConnectColumn(RawProtoExpr(map_mix)).alias("mp"),
+    )
+    mix_row = df_mix.selectExpr(
+        "typeof(at8) AS tp_at8",
+        "CAST(at8[0] AS STRING) AS at8_0",
+        "at8[1] IS NULL AS at8_1_null",
+        "typeof(ast0) AS tp_ast0",
+        "CAST(ast0[0].t AS STRING) AS ast0_0",
+        "ast0[1] IS NULL AS ast0_1_null",
+        "typeof(mp) AS tp_mp",
+        "CAST(mp[CAST(TIME '12:34:56.12' AS TIME(2))].t AS STRING) AS mp_v0",
+        "mp[CAST(TIME '12:34:57.98' AS TIME(2))] IS NULL AS mp_v1_null",
+    ).collect()[0]
+    assert tuple(mix_row) == (
+        "array<time(8)>",
+        "12:34:56.123456",
+        True,
+        "array<struct<t:time(0)>>",
+        "12:34:56",
+        True,
+        "map<time(2),struct<t:time(0)>>",
+        "12:34:56",
+        True,
+    )
+
+    with pytest.raises(Exception, match=r"(?i)FixedSizeList length"):
+        spark.sql("SELECT variant_get(parse_json('null'), '$', 'FixedSizeList(-1, Int32)')").collect()
+
 
 def test_parameterized_sql_preserves_time_and_interval_metadata(spark):
     from pyspark.sql.connect.column import Column as ConnectColumn

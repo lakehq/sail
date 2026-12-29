@@ -118,6 +118,11 @@ impl PlanResolver<'_> {
             }
             Literal::Binary { value } => Ok(ScalarValue::Binary(value)),
             Literal::FixedSizeBinary { size, value } => {
+                if size < 0 {
+                    return Err(PlanError::invalid(format!(
+                        "FixedSizeBinary size cannot be negative: {size}"
+                    )));
+                }
                 Ok(ScalarValue::FixedSizeBinary(size, value))
             }
             Literal::LargeBinary { value } => Ok(ScalarValue::LargeBinary(value)),
@@ -161,6 +166,11 @@ impl PlanResolver<'_> {
                 nullable,
                 values,
             } => {
+                if length < 0 {
+                    return Err(PlanError::invalid(format!(
+                        "FixedSizeList length cannot be negative: {length}"
+                    )));
+                }
                 let item_field = Arc::new(self.resolve_field(
                     &spec::Field {
                         name: adt::Field::LIST_FIELD_DEFAULT_NAME.to_string(),
@@ -368,22 +378,45 @@ impl PlanResolver<'_> {
         target_field: &adt::Field,
         state: &mut PlanResolverState,
     ) -> PlanResult<ArrayRef> {
+        let target_type = target_field.data_type();
         if literals.is_empty() {
-            return Ok(new_empty_array(target_field.data_type()));
+            return Ok(new_empty_array(target_type));
         }
-        let scalars = literals
-            .into_iter()
-            .map(|literal| {
-                let scalar = self.resolve_literal(literal, state)?;
-                if scalar.data_type().is_null() && !target_field.data_type().is_null() {
-                    Ok(ScalarValue::try_from(target_field.data_type())?)
-                } else {
-                    Ok(scalar)
+        let mut scalars = Vec::with_capacity(literals.len());
+        let mut all_match_target = true;
+        for literal in literals {
+            let scalar = self.resolve_literal(literal, state)?;
+            let scalar = if scalar.data_type().is_null() && !target_type.is_null() {
+                match ScalarValue::try_from(target_type) {
+                    Ok(typed_null) => typed_null,
+                    Err(_) => scalar,
                 }
-            })
-            .collect::<PlanResult<Vec<_>>>()?;
-        let array = ScalarValue::iter_to_array(scalars)?;
-        let array = cast_array_positionally_recursively(&array, target_field.data_type())?;
+            } else {
+                scalar
+            };
+            if scalar.data_type() != *target_type {
+                all_match_target = false;
+            }
+            scalars.push(scalar);
+        }
+        let array = if all_match_target {
+            ScalarValue::iter_to_array(scalars)?
+        } else {
+            let arrays = scalars
+                .into_iter()
+                .map(|scalar| -> PlanResult<ArrayRef> {
+                    if scalar.is_null() {
+                        Ok(new_null_array(target_type, 1))
+                    } else {
+                        let arr = scalar.to_array_of_size(1)?;
+                        Ok(cast_array_positionally_recursively(&arr, target_type)?)
+                    }
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            let refs: Vec<&dyn datafusion::arrow::array::Array> =
+                arrays.iter().map(AsRef::as_ref).collect();
+            datafusion::arrow::compute::concat(&refs)?
+        };
         Ok(truncate_array_time_to_field(&array, target_field)?)
     }
 }

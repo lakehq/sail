@@ -17,7 +17,6 @@ use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, Volatility, cast, lit,
     try_cast,
 };
-use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
@@ -105,14 +104,7 @@ impl Rewriter<'_> {
     fn rewrite(&self, expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) if is_comparison(op) => {
-                if let Some(expr) = self.unwrap_date_cast(&left, op, &right, schema) {
-                    Ok(Transformed::yes(expr))
-                } else if let Some(expr) = op
-                    .swap()
-                    .and_then(|op| self.unwrap_date_cast(&right, op, &left, schema))
-                {
-                    Ok(Transformed::yes(expr))
-                } else if let Some((value, wall)) = self.unwrap_pair(&left, &right, schema) {
+                if let Some((value, wall)) = self.unwrap_pair(&left, &right, schema) {
                     Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(value),
                         op,
@@ -370,85 +362,6 @@ impl Rewriter<'_> {
             cast(value.as_ref().clone(), DataType::Timestamp(*unit, None))
         };
         Some((value, lit(timestamp_scalar(wall, *unit))))
-    }
-
-    /// Spark's comparison of the date of a TIMESTAMP with a DATE constant, which compares the
-    /// TIMESTAMP with the start of the day in the session time zone (`unwrapDateToTimestamp`), so
-    /// that Parquet can prune with it. A zero-offset session time zone whose Arrow label already
-    /// matches casts directly in UTC, and DataFusion's optimizer unwraps that cast directly.
-    fn unwrap_date_cast(
-        &self,
-        cast_expr: &Expr,
-        op: Operator,
-        constant: &Expr,
-        schema: &DFSchema,
-    ) -> Option<Expr> {
-        let Expr::Cast(Cast { expr: value, field }) = cast_expr else {
-            return None;
-        };
-        if *field.data_type() != DataType::Date32 || is_foldable_constant(value) {
-            return None;
-        }
-        let DataType::Timestamp(unit, Some(label)) = value.get_type(schema).ok()? else {
-            return None;
-        };
-        if !self.converts && label.as_ref() == self.timezone {
-            return None;
-        }
-        let Some(ScalarValue::Date32(Some(days))) = self.constant_value(constant, schema) else {
-            return None;
-        };
-        let start = self.day_start(days, unit, &label)?;
-        let end = self.day_start(days.checked_add(1)?, unit, &label)?;
-        let value = value.as_ref().clone();
-        Some(match op {
-            Operator::Eq => value.clone().gt_eq(start).and(value.lt(end)),
-            Operator::NotEq => value.clone().lt(start).or(value.gt_eq(end)),
-            Operator::Lt => value.lt(start),
-            Operator::LtEq => value.lt(end),
-            Operator::Gt => value.gt_eq(end),
-            Operator::GtEq => value.gt_eq(start),
-            _ => return None,
-        })
-    }
-
-    /// The start of the day `days` in the session time zone, labelled with `label`. Returns `None`
-    /// when midnight is in a DST gap.
-    fn day_start(&self, days: i32, unit: TimeUnit, label: &Arc<str>) -> Option<Expr> {
-        let local_midnight_micros = i64::from(days).checked_mul(MICROS_PER_DAY)?;
-        let micros = self
-            .spark_tz
-            .local_to_utc_ticks(local_midnight_micros, TimeUnit::Microsecond)?;
-        if self
-            .spark_tz
-            .utc_to_local_ticks(micros, TimeUnit::Microsecond)
-            != Some(local_midnight_micros)
-        {
-            return None;
-        }
-        let value = match unit {
-            TimeUnit::Second => {
-                if micros % 1_000_000 != 0 {
-                    return None;
-                }
-                micros / 1_000_000
-            }
-            TimeUnit::Millisecond => {
-                if micros % 1_000 != 0 {
-                    return None;
-                }
-                micros / 1_000
-            }
-            TimeUnit::Microsecond => micros,
-            TimeUnit::Nanosecond => micros.checked_mul(1_000)?,
-        };
-        let label = Some(Arc::clone(label));
-        Some(lit(match unit {
-            TimeUnit::Second => ScalarValue::TimestampSecond(Some(value), label),
-            TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(value), label),
-            TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(value), label),
-            TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(value), label),
-        }))
     }
 
     /// The value of a constant expression, rewriting any inner session-timezone casts first before

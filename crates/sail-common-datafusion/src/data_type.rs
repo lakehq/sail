@@ -324,7 +324,14 @@ impl DataTypeResolver {
             },
             DataType::Uuid => Ok(adt::DataType::FixedSizeBinary(16)),
             DataType::Binary => Ok(adt::DataType::Binary),
-            DataType::FixedSizeBinary { size } => Ok(adt::DataType::FixedSizeBinary(*size)),
+            DataType::FixedSizeBinary { size } => {
+                if *size < 0 {
+                    return Err(CommonError::invalid(format!(
+                        "FixedSizeBinary size cannot be negative: {size}"
+                    )));
+                }
+                Ok(adt::DataType::FixedSizeBinary(*size))
+            }
             DataType::LargeBinary => Ok(adt::DataType::LargeBinary),
             DataType::BinaryView => Ok(adt::DataType::BinaryView),
             DataType::Utf8 => Ok(adt::DataType::Utf8),
@@ -347,6 +354,11 @@ impl DataTypeResolver {
                 nullable,
                 length,
             } => {
+                if *length < 0 {
+                    return Err(CommonError::invalid(format!(
+                        "FixedSizeList length cannot be negative: {length}"
+                    )));
+                }
                 let field = spec::Field {
                     name: SAIL_LIST_FIELD_NAME.to_string(),
                     data_type: data_type.as_ref().clone(),
