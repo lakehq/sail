@@ -216,6 +216,13 @@ For configuration options that accept boolean values, you can specify `1`, `true
 The boolean values are case-insensitive.
 :::
 
+## Client Timeouts
+
+See [Cloud Storage Client Timeouts](./index.md#cloud-storage-client-timeouts) to configure Azure request, read, connection, and idle timeouts.
+
+When a catalog supplies a shared access signature (SAS), Sail uses a separate client for individual blob deletions.
+That client does not apply `AZURE_READ_TIMEOUT`.
+
 ## Examples
 
 <!--@include: ../_common/spark-session.md-->

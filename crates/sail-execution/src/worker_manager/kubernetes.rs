@@ -26,6 +26,39 @@ use crate::id::WorkerId;
 use crate::shuffle::ShuffleBackendKind;
 use crate::worker_manager::{WorkerLaunchOptions, WorkerManager};
 
+const CLOUD_STORAGE_TIMEOUT_ENV_VARS: [&str; 12] = [
+    "AWS_TIMEOUT",
+    "AWS_READ_TIMEOUT",
+    "AWS_CONNECT_TIMEOUT",
+    "AWS_POOL_IDLE_TIMEOUT",
+    "GOOGLE_TIMEOUT",
+    "GOOGLE_READ_TIMEOUT",
+    "GOOGLE_CONNECT_TIMEOUT",
+    "GOOGLE_POOL_IDLE_TIMEOUT",
+    "AZURE_TIMEOUT",
+    "AZURE_READ_TIMEOUT",
+    "AZURE_CONNECT_TIMEOUT",
+    "AZURE_POOL_IDLE_TIMEOUT",
+];
+
+fn inherit_cloud_storage_timeouts(spec: &mut PodSpec, lookup: impl Fn(&str) -> Option<String>) {
+    let Some(worker) = spec.containers.iter_mut().find(|c| c.name == "worker") else {
+        return;
+    };
+    let env = worker.env.get_or_insert_default();
+    for name in CLOUD_STORAGE_TIMEOUT_ENV_VARS {
+        if !env.iter().any(|var| var.name == name)
+            && let Some(value) = lookup(name)
+        {
+            env.push(EnvVar {
+                name: name.to_string(),
+                value: Some(value),
+                value_from: None,
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KubernetesWorkerManagerOptions {
     pub image: String,
@@ -444,6 +477,8 @@ impl KubernetesWorkerService {
                 spec.merge_from(s);
             }
         }
+        // Fill gaps after merging so a template's valueFrom never gets a literal value too.
+        inherit_cloud_storage_timeouts(&mut spec, |name| env::var(name).ok());
         labels.extend(self.build_pod_labels(id));
         let p = Pod {
             metadata: ObjectMeta {
@@ -477,6 +512,69 @@ impl KubernetesWorkerService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_inherits_only_configured_cloud_storage_timeouts() {
+        let mut spec = PodSpec {
+            containers: vec![Container {
+                name: "worker".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let expected = BTreeMap::from([
+            ("AWS_TIMEOUT", "2m"),
+            ("AWS_READ_TIMEOUT", "45s"),
+            ("AWS_CONNECT_TIMEOUT", "7s"),
+            ("AWS_POOL_IDLE_TIMEOUT", "25s"),
+            ("GOOGLE_TIMEOUT", "3m"),
+            ("GOOGLE_READ_TIMEOUT", "50s"),
+            ("GOOGLE_CONNECT_TIMEOUT", "6s"),
+            ("GOOGLE_POOL_IDLE_TIMEOUT", "30s"),
+            ("AZURE_TIMEOUT", "4m"),
+            ("AZURE_READ_TIMEOUT", "55s"),
+            ("AZURE_CONNECT_TIMEOUT", "8s"),
+            ("AZURE_POOL_IDLE_TIMEOUT", "35s"),
+        ]);
+        // Any lookup outside the allowlist fails the test.
+        inherit_cloud_storage_timeouts(&mut spec, |name| Some(expected[name].to_string()));
+        let env = spec.containers[0].env.as_deref().unwrap_or_default();
+        assert_eq!(env.len(), expected.len());
+        for (name, value) in expected {
+            let var = env.iter().find(|var| var.name == name);
+            assert_eq!(var.and_then(|v| v.value.as_deref()), Some(value));
+        }
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn worker_template_overrides_cloud_storage_timeouts() {
+        let mut spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "containers": [
+                {"name": "sidecar"},
+                {"name": "worker", "env": [
+                    {"name": "AZURE_TIMEOUT", "value": "3m"},
+                    {"name": "GOOGLE_READ_TIMEOUT", "valueFrom": {
+                        "configMapKeyRef": {"name": "timeouts", "key": "read"}
+                    }}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let mut expected = spec.clone();
+        expected.containers[1].env.as_mut().unwrap().push(EnvVar {
+            name: "AWS_CONNECT_TIMEOUT".to_string(),
+            value: Some("8s".to_string()),
+            value_from: None,
+        });
+        inherit_cloud_storage_timeouts(&mut spec, |name| match name {
+            "AZURE_TIMEOUT" | "GOOGLE_READ_TIMEOUT" | "AWS_CONNECT_TIMEOUT" => {
+                Some("8s".to_string())
+            }
+            _ => None,
+        });
+        assert_eq!(spec, expected);
+    }
 
     #[tokio::test]
     #[expect(clippy::unwrap_used)]

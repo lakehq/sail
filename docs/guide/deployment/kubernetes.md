@@ -119,6 +119,13 @@ The driver and the workers communicate without encryption and do not authenticat
 By default, the worker pod spec is created programmatically. If the `kubernetes.worker_pod_template` configuration option is provided, it is merged into
 the generated spec, allowing you to customize the worker pods.
 
+Each new `worker` container inherits the server's [cloud storage client timeouts](../storage/index.md#cloud-storage-client-timeouts)
+for S3, Google Cloud Storage, and Azure. Sail copies only the listed timeout variables.
+Configure credentials and endpoints separately on the worker.
+
+To override an inherited timeout, set `value` or `valueFrom` in the `worker` container's `env` list.
+Both template entries and inherited timeouts take precedence over values supplied through `envFrom`.
+
 ### Using a Custom Pod Template
 
 You can use Kustomize to declaratively define the Kubernetes resources. This approach makes it easier to manage

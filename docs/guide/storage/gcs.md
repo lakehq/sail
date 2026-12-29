@@ -41,6 +41,10 @@ For configuration options that accept boolean values, you can specify `1`, `true
 The boolean values are case-insensitive.
 :::
 
+## Client Timeouts
+
+See [Cloud Storage Client Timeouts](./index.md#cloud-storage-client-timeouts) to configure GCS request, read, connection, and idle timeouts.
+
 ## Examples
 
 <!--@include: ../_common/spark-session.md-->

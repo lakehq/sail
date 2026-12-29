@@ -54,6 +54,29 @@ The table summarizes supported (:white_check_mark:) and unsupported (:x:) storag
 | HTTP/HTTPS                                | :white_check_mark: | :white_check_mark: |
 | JDBC                                      | :x:                | :x:                |
 
+## Cloud Storage Client Timeouts
+
+Set the environment variables for your storage provider before starting Sail.
+Each setting is independent and accepts a duration with a unit, such as `45s` or `2m`.
+Unset variables keep the client defaults.
+
+| Timeout                                       | Default  | S3                      | Google Cloud Storage       | Azure                     |
+| --------------------------------------------- | -------- | ----------------------- | -------------------------- | ------------------------- |
+| Entire request, including the response body   | `30s`    | `AWS_TIMEOUT`           | `GOOGLE_TIMEOUT`           | `AZURE_TIMEOUT`           |
+| Single read, reset after each successful read | Disabled | `AWS_READ_TIMEOUT`      | `GOOGLE_READ_TIMEOUT`      | `AZURE_READ_TIMEOUT`      |
+| Connection setup                              | `5s`     | `AWS_CONNECT_TIMEOUT`   | `GOOGLE_CONNECT_TIMEOUT`   | `AZURE_CONNECT_TIMEOUT`   |
+| Idle connection in the pool                   | `90s`    | `AWS_POOL_IDLE_TIMEOUT` | `GOOGLE_POOL_IDLE_TIMEOUT` | `AZURE_POOL_IDLE_TIMEOUT` |
+
+For example, to allow up to 10 minutes per S3 request while limiting each read to 60 seconds, set both variables.
+
+```bash
+export AWS_TIMEOUT="600s"
+export AWS_READ_TIMEOUT="60s"
+```
+
+In [Kubernetes cluster mode](../deployment/kubernetes.md#overriding-the-default-pod-spec),
+workers inherit these settings from the server unless you override them in the worker container's `env` list.
+
 ## Special URL Handling
 
 Some HTTPS URLs are automatically recognized as cloud storage:
