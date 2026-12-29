@@ -1905,3 +1905,229 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | id |
         | 1  |
+
+    @spark-4.1
+    Scenario: Correlated non-UTC temporal cast subqueries decorrelate with non-aggregate inner scalar subqueries and volatile predicate joins
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-03-09', TIMESTAMP_SECONDS(1709971200)),
+            (2, DATE '2024-03-10', TIMESTAMP_SECONDS(1710057600))
+          AS t(id, d, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, TIMESTAMP_SECONDS(1710052200), DATE '2024-03-09', 100),
+            (102, 20, TIMESTAMP_SECONDS(1710052200), DATE '2024-03-09', 50)
+          AS t(id, k, ts, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10, 40) AS t(m_id, k, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+              AND m.v >= COALESCE((SELECT i.v FROM inner_t i WHERE i.m_id = m.id), 0)
+          ) AS det_noagg_scalar,
+          (
+            SELECT SUM(sub.val)
+            FROM (
+              SELECT CASE WHEN m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0) THEN m.v ELSE 0 END AS val
+              FROM mid_t m
+              WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            ) sub
+          ) AS proj_in_rand,
+          (
+            SELECT SUM(sub.val)
+            FROM (
+              SELECT CASE WHEN EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id AND rand() >= 0.0) THEN m.v ELSE 0 END AS val
+              FROM mid_t m
+              WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            ) sub
+          ) AS proj_exists_rand,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.ts AS DATE) = o.d
+              AND EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id AND rand() >= 0.0)
+          ) AS ts2d_exists_rand,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.ts AS DATE) = o.d
+              AND m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0)
+          ) AS ts2d_in_rand,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+              AND rand() >= 0.0
+          ) AS direct_rand,
+          lat_noagg.r AS lat_noagg_scalar
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v) AS r
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            AND m.v >= COALESCE((SELECT i.v FROM inner_t i WHERE i.m_id = m.id), 0)
+        ) lat_noagg ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | det_noagg_scalar | proj_in_rand | proj_exists_rand | ts2d_exists_rand | ts2d_in_rand | direct_rand | lat_noagg_scalar |
+        | 1  | 150              | 100          | 100              | 100              | 100          | 150         | 150              |
+        | 2  | NULL             | NULL         | NULL             | NULL             | NULL         | NULL        | NULL             |
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP_SECONDS(1709971200)),
+            (2, TIMESTAMP_SECONDS(1710057600))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, DATE '2024-03-09', 100),
+            (102, 20, DATE '2024-03-09', 50)
+          AS t(id, k, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10, 40) AS t(m_id, k, v)
+        )
+        SELECT o.id
+        FROM outer_t o
+        WHERE EXISTS (
+          SELECT 1
+          FROM (
+            SELECT CASE WHEN m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0) THEN m.v ELSE 0 END AS val
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+          ) sub
+          HAVING SUM(sub.val) = 100
+        )
+          AND 150 IN (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+              AND rand() >= 0.0
+          )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Correlated non-UTC temporal cast subqueries decorrelate with inline volatile IN aggregates and volatile LATERAL joins
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP_SECONDS(1709971200)),
+            (2, TIMESTAMP_SECONDS(1710057600))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, DATE '2024-03-09', 100),
+            (102, 20, DATE '2024-03-09', 50)
+          AS t(id, k, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10, 40) AS t(m_id, k, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0) THEN m.v ELSE 0 END)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+          ) AS inline_in_rand,
+          lat_ex.r AS lat_exists_rand,
+          lat_in.r AS lat_in_rand,
+          lat_dir.r AS lat_direct_rand
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v) AS r
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            AND EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id AND rand() >= 0.0)
+        ) lat_ex ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(CASE WHEN m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0) THEN m.v ELSE 0 END) AS r
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+        ) lat_in ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v) AS r
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+            AND rand() >= 0.0
+        ) lat_dir ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | inline_in_rand | lat_exists_rand | lat_in_rand | lat_direct_rand |
+        | 1  | 100            | 100             | 100         | 150             |
+        | 2  | NULL           | NULL            | NULL        | NULL            |
+
+    @spark-4.1
+    Scenario: Unliftable correlated non-UTC temporal cast subquery with preserved join fails cleanly without stale schema error
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES (1, TIMESTAMP_SECONDS(1709971200)) AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, DATE '2024-03-09', 100),
+            (102, 10, DATE '2024-03-09', 50)
+          AS t(id, k, d, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10) AS t(m_id, k)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = o.ts
+              AND m.k IN (SELECT i.k FROM inner_t i)
+            GROUP BY m.id
+          ) AS r
+        FROM outer_t o
+        """
+      Then query error (?i)(non-correlated columns|MORE_THAN_ONE_ROW|more than one row)

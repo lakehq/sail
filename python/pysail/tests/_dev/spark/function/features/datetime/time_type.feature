@@ -1859,3 +1859,80 @@ Feature: TIME data type support
       Then query result
         | id |
         | 1  |
+
+    @spark-4.1
+    Scenario: Correlated TIME(p) cast subqueries decorrelate with non-aggregate inner scalar subqueries and volatile predicate joins
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.790' AS TIME(3)))
+          AS t(id, t3)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, 10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100),
+            (102, 20, CAST(TIME '12:34:56.789111' AS TIME(6)), 50)
+          AS t(id, k, t6, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10, 40) AS t(m_id, k, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.t6 AS TIME(3)) = o.t3
+              AND m.v >= COALESCE((SELECT i.v FROM inner_t i WHERE i.m_id = m.id), 0)
+          ) AS det_noagg_scalar,
+          (
+            SELECT SUM(sub.val)
+            FROM (
+              SELECT CASE WHEN m.k IN (SELECT i.k FROM inner_t i WHERE rand() >= 0.0) THEN m.v ELSE 0 END AS val
+              FROM mid_t m
+              WHERE CAST(m.t6 AS TIME(3)) = o.t3
+            ) sub
+          ) AS proj_in_rand,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.t6 AS TIME(3)) = o.t3
+              AND rand() >= 0.0
+          ) AS direct_rand
+        FROM outer_t o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | det_noagg_scalar | proj_in_rand | direct_rand |
+        | 1  | 150              | 100          | 150         |
+        | 2  | NULL             | NULL         | NULL        |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Unliftable volatile-outer TIME(p) cast subquery with preserved join fails cleanly without stale schema error
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES (1, CAST(TIME '12:34:56.789' AS TIME(3))) AS t(id, t3)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES (101, 10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100) AS t(id, k, t6, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10) AS t(m_id, k)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.t6 AS TIME(3)) = CASE WHEN rand() >= 0.0 THEN o.t3 ELSE o.t3 END
+              AND EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id)
+          ) AS r
+        FROM outer_t o
+        """
+      Then query error Physical plan does not support logical expression ScalarSubquery

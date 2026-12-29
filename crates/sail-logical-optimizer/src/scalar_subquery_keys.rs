@@ -11,13 +11,13 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion_expr::expr::{Alias, BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::{NamePreserver, strip_outer_reference};
-use datafusion_expr::logical_plan::{Aggregate, Filter, Projection, Subquery};
+use datafusion_expr::logical_plan::{Aggregate, Distinct, Filter, Projection, Subquery};
 use datafusion_expr::utils::{
     collect_subquery_cols, conjunction, enumerate_grouping_sets, grouping_set_to_exprlist,
     split_conjunction,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, Volatility, bitwise_and, lit,
+    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, bitwise_and, lit,
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
@@ -33,7 +33,6 @@ use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
-use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::float_decimal_keys::restore_cast_keys;
 
@@ -299,8 +298,25 @@ pub(crate) fn strict_cast_chain_column(expression: &Expr) -> Option<&Column> {
     cast_chain_column(expression).and_then(|(column, any_try)| (!any_try).then_some(column))
 }
 
+fn expr_contains_correlated_or_predicate_subquery(expression: &Expr) -> bool {
+    expression
+        .exists(|expr| match expr {
+            Expr::ScalarSubquery(query) => Ok(!query.outer_ref_columns.is_empty()),
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => Ok(true),
+            _ => Ok(false),
+        })
+        .unwrap_or(true)
+}
+
+fn is_liftable_outer_expr(expression: &Expr) -> bool {
+    !expression.any_column_refs()
+        && expression.contains_outer()
+        && !expression.is_volatile()
+        && !expr_contains_correlated_or_predicate_subquery(expression)
+}
+
 /// Returns `true` when `expr` is a correlated equality comparing a single-column cast chain
-/// against an outer-reference-only expression.
+/// against a deterministic outer-reference-only expression.
 pub(crate) fn is_cast_chain_equality_key(expr: &Expr) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
@@ -309,9 +325,8 @@ pub(crate) fn is_cast_chain_equality_key(expr: &Expr) -> bool {
         return false;
     }
     let is_cast_chain = |e: &Expr| cast_chain_column(e).is_some();
-    let is_outer = |e: &Expr| e.contains_outer() && !e.any_column_refs();
-    (is_cast_chain(&binary.left) && is_outer(&binary.right))
-        || (is_cast_chain(&binary.right) && is_outer(&binary.left))
+    (is_cast_chain(&binary.left) && is_liftable_outer_expr(&binary.right))
+        || (is_cast_chain(&binary.right) && is_liftable_outer_expr(&binary.left))
 }
 
 fn replace_cast_chain_column(chain: Expr, replacement: Expr) -> Expr {
@@ -338,16 +353,6 @@ fn replace_cast_chain_column(chain: Expr, replacement: Expr) -> Expr {
     }
 }
 
-fn expr_contains_correlated_or_predicate_subquery(expression: &Expr) -> bool {
-    expression
-        .exists(|expr| match expr {
-            Expr::ScalarSubquery(query) => Ok(!query.outer_ref_columns.is_empty()),
-            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => Ok(true),
-            _ => Ok(false),
-        })
-        .unwrap_or(true)
-}
-
 fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a Expr, &'a Expr)> {
     let Expr::BinaryExpr(binary) = expression else {
         return None;
@@ -358,18 +363,13 @@ fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a E
     let inner_key = |expression: &Expr| {
         matches!(expression, Expr::Column(_)) || cast_chain_column(expression).is_some()
     };
-    let outer_side = |expression: &Expr| {
-        !expression.any_column_refs()
-            && expression.contains_outer()
-            && !expr_contains_correlated_or_predicate_subquery(expression)
-    };
     let (left, right) = (
         strip_identity_cast(&binary.left, schema),
         strip_identity_cast(&binary.right, schema),
     );
-    if inner_key(left) && outer_side(&binary.right) {
+    if inner_key(left) && is_liftable_outer_expr(&binary.right) {
         Some((left, &binary.right))
-    } else if inner_key(right) && outer_side(&binary.left) {
+    } else if inner_key(right) && is_liftable_outer_expr(&binary.left) {
         Some((right, &binary.left))
     } else {
         None
@@ -547,8 +547,255 @@ fn normalize_keys(
     reserved: &mut BTreeSet<String>,
     kind: SubqueryKind,
 ) -> Result<Transformed<LogicalPlan>> {
-    normalize_user_window_keys(plan.clone())?
-        .transform_data(|plan| lift_keys(&plan, aliases, reserved, kind))
+    normalize_user_window_keys(plan.clone())?.transform_data(|plan| {
+        let lifted = lift_keys(&plan, aliases, reserved, kind)?;
+        if lifted.transformed {
+            Ok(lifted)
+        } else {
+            expose_join_correlated_columns(&lifted.data, kind)
+        }
+    })
+}
+
+fn holds_scope_outer_reference(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        Ok(match node {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            _ if node.contains_outer_reference() => {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    found
+}
+
+fn join_preserves_correlated_inputs(
+    join_type: JoinType,
+    left_corr: bool,
+    right_corr: bool,
+) -> bool {
+    (!left_corr
+        || matches!(
+            join_type,
+            JoinType::Inner
+                | JoinType::Left
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::LeftMark
+        ))
+        && (!right_corr
+            || matches!(
+                join_type,
+                JoinType::Inner
+                    | JoinType::Right
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+                    | JoinType::RightMark
+            ))
+}
+
+fn has_join_over_outer_reference(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        Ok(match node {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Join(join) => {
+                let l = holds_scope_outer_reference(&join.left);
+                let r = holds_scope_outer_reference(&join.right);
+                if (l || r) && join_preserves_correlated_inputs(join.join_type, l, r) {
+                    found = true;
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Jump
+                }
+            }
+            LogicalPlan::AsOfJoin(join) => {
+                if holds_scope_outer_reference(&join.left)
+                    && !holds_scope_outer_reference(&join.right)
+                {
+                    found = true;
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Jump
+                }
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    found
+}
+
+fn can_append_column_to_schema(
+    schema: &DFSchema,
+    qualifier: Option<&TableReference>,
+    name: &str,
+) -> bool {
+    match qualifier {
+        Some(q) => {
+            !schema.has_column(&Column::new(Some(q.clone()), name))
+                && !schema
+                    .iter()
+                    .any(|(existing_q, f)| existing_q.is_none() && f.name() == name)
+        }
+        None => !schema.has_column_with_unqualified_name(name),
+    }
+}
+
+/// Carries correlated filter columns up to any preserved `Join` / `AsOfJoin` above them and
+/// refreshes `Join`'s cached schema when `lift_keys` declines a subquery, preventing DataFusion's
+/// `PullUpCorrelatedExpr` from hitting stale `Join` schemas after `PushDownFilter` pushes a
+/// correlated filter below a renaming or pruning `Projection`.
+fn expose_join_correlated_columns(
+    plan: &LogicalPlan,
+    kind: SubqueryKind,
+) -> Result<Transformed<LogicalPlan>> {
+    if !has_join_over_outer_reference(plan) {
+        return Ok(Transformed::no(plan.clone()));
+    }
+
+    fn try_expose(
+        plan: LogicalPlan,
+        below_join: bool,
+        kind: SubqueryKind,
+    ) -> Result<(LogicalPlan, BTreeSet<Column>, bool)> {
+        match &plan {
+            LogicalPlan::Subquery(_) => return Ok((plan, BTreeSet::new(), false)),
+            LogicalPlan::Join(join) => {
+                let l = holds_scope_outer_reference(&join.left);
+                let r = holds_scope_outer_reference(&join.right);
+                if (!l && !r)
+                    || !join_preserves_correlated_inputs(join.join_type, l, r)
+                    || plan.contains_outer_reference()
+                {
+                    return Ok((plan, BTreeSet::new(), false));
+                }
+            }
+            LogicalPlan::AsOfJoin(join) => {
+                if !holds_scope_outer_reference(&join.left)
+                    || holds_scope_outer_reference(&join.right)
+                    || plan.contains_outer_reference()
+                {
+                    return Ok((plan, BTreeSet::new(), false));
+                }
+            }
+            LogicalPlan::Union(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Extension(_)
+            | LogicalPlan::Distinct(Distinct::On(_))
+            | LogicalPlan::RecursiveQuery(_) => {
+                return Ok((plan, BTreeSet::new(), false));
+            }
+            LogicalPlan::Limit(_) => {
+                if !matches!(kind, SubqueryKind::Predicate) || !holds_scope_outer_reference(&plan) {
+                    return Ok((plan, BTreeSet::new(), false));
+                }
+            }
+            _ if !matches!(plan, LogicalPlan::Filter(_)) && plan.contains_outer_reference() => {
+                return Ok((plan, BTreeSet::new(), false));
+            }
+            _ => {}
+        }
+
+        let is_join = matches!(plan, LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_));
+        let next_below_join = below_join || is_join;
+        let mut cols = BTreeSet::new();
+        let mut child_schema_changed = false;
+        let mut any_changed = false;
+        let mut plan = plan
+            .map_children(|input| {
+                let old_schema = Arc::clone(input.schema());
+                let (child_plan, child_cols, child_changed) =
+                    try_expose(input, next_below_join, kind)?;
+                child_schema_changed |= &old_schema != child_plan.schema();
+                any_changed |= child_changed;
+                cols.extend(child_cols);
+                Ok(Transformed::new_transformed(child_plan, child_changed))
+            })?
+            .data;
+
+        let mut local_changed = false;
+        plan = match plan {
+            LogicalPlan::Filter(filter) => {
+                if below_join {
+                    let correlations: Vec<Expr> = split_conjunction(&filter.predicate)
+                        .into_iter()
+                        .filter(|e| e.contains_outer())
+                        .filter(|e| {
+                            !matches!(
+                                e,
+                                Expr::BinaryExpr(BinaryExpr {
+                                    left,
+                                    op: Operator::Eq,
+                                    right,
+                                }) if left == right
+                            )
+                        })
+                        .map(|e| strip_outer_reference(e.clone()))
+                        .collect();
+                    if !correlations.is_empty() {
+                        cols.extend(collect_subquery_cols(&correlations, filter.input.schema())?);
+                    }
+                }
+                LogicalPlan::Filter(filter)
+            }
+            LogicalPlan::Projection(mut projection) => {
+                if below_join && !cols.is_empty() {
+                    for col in &cols {
+                        if !projection.schema.has_column(col)
+                            && let Ok((in_q, in_f)) =
+                                projection.input.schema().qualified_field_from_column(col)
+                            && can_append_column_to_schema(&projection.schema, in_q, in_f.name())
+                        {
+                            projection.expr.push(Expr::Column(col.clone()));
+                            local_changed = true;
+                        }
+                    }
+                }
+                LogicalPlan::Projection(projection)
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                if below_join && !cols.is_empty() {
+                    cols = cols
+                        .into_iter()
+                        .map(|c| Column::new(Some(alias.alias.clone()), c.name))
+                        .collect();
+                }
+                LogicalPlan::SubqueryAlias(alias)
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                cols.retain(|c| aggregate.schema.has_column(c));
+                LogicalPlan::Aggregate(aggregate)
+            }
+            other => other,
+        };
+
+        if local_changed || child_schema_changed {
+            plan = plan.recompute_schema()?;
+        }
+        if is_join && !below_join {
+            cols.clear();
+        }
+        Ok((plan, cols, any_changed || local_changed))
+    }
+
+    match try_expose(plan.clone(), false, kind) {
+        Ok((rewritten, _, true)) => {
+            let orig_schema = Arc::clone(plan.schema());
+            let rewritten = if rewritten.schema() == &orig_schema {
+                rewritten
+            } else {
+                LogicalPlan::Projection(Projection::new_from_schema(
+                    Arc::new(rewritten),
+                    orig_schema,
+                ))
+            };
+            Ok(Transformed::yes(rewritten))
+        }
+        _ => Ok(Transformed::no(plan.clone())),
+    }
 }
 
 #[derive(Default)]
@@ -620,7 +867,9 @@ fn is_locally_decorrelatable_subquery(
     host_node: &LogicalPlan,
     is_scalar: bool,
 ) -> bool {
-    let uncorrelated_scalar = is_scalar && subquery.outer_ref_columns.is_empty();
+    let body_outer_refs = subquery.subquery.all_out_ref_exprs();
+    let uncorrelated_scalar =
+        is_scalar && subquery.outer_ref_columns.is_empty() && body_outer_refs.is_empty();
     if !uncorrelated_scalar
         && !matches!(
             host_node,
@@ -629,19 +878,26 @@ fn is_locally_decorrelatable_subquery(
     {
         return false;
     }
-    let outer_refs_local_to_host = subquery.outer_ref_columns.iter().all(|expr| {
-        matches!(
-            expr,
-            Expr::OuterReferenceColumn(_, col)
-                if host_node.inputs().iter().any(|inp| inp.schema().has_column(col))
-        )
-    });
+    let outer_refs_local_to_host = subquery
+        .outer_ref_columns
+        .iter()
+        .chain(body_outer_refs.iter())
+        .all(|expr| {
+            matches!(
+                expr,
+                Expr::OuterReferenceColumn(_, col)
+                    if host_node.inputs().iter().any(|inp| inp.schema().has_column(col))
+            )
+        });
     if !outer_refs_local_to_host {
         return false;
     }
     !subquery
         .subquery
         .exists(|inner_node| {
+            if matches!(inner_node, LogicalPlan::Subquery(_)) {
+                return Ok(true);
+            }
             expressions_exist(inner_node, |sub| match sub {
                 Expr::ScalarSubquery(sq) => {
                     !is_locally_decorrelatable_subquery(sq, inner_node, true)
@@ -704,40 +960,23 @@ impl LiftEligibility {
                     | LogicalPlan::Sort(_)
                     | LogicalPlan::Limit(_)
                     | LogicalPlan::Extension(_)
-            ) && node.inputs().into_iter().any(|input| {
-                input
-                    .exists(|n| Ok(n.contains_outer_reference()))
-                    .unwrap_or(true)
-            }))
+                    | LogicalPlan::Distinct(Distinct::On(_))
+            ) && node.inputs().into_iter().any(holds_scope_outer_reference))
         {
             self.eligible = false;
         }
         if let LogicalPlan::Join(join) = node {
             // Pulling a filter from an outer/semi/anti/mark join's non-preserved side
             // changes unmatched rows; native decorrelation cannot carry that key.
-            self.eligible &= (join.left.all_out_ref_exprs().is_empty()
-                || matches!(
-                    join.join_type,
-                    JoinType::Inner
-                        | JoinType::Left
-                        | JoinType::LeftSemi
-                        | JoinType::LeftAnti
-                        | JoinType::LeftMark
-                ))
-                && (join.right.all_out_ref_exprs().is_empty()
-                    || matches!(
-                        join.join_type,
-                        JoinType::Inner
-                            | JoinType::Right
-                            | JoinType::RightSemi
-                            | JoinType::RightAnti
-                            | JoinType::RightMark
-                    ));
+            self.eligible &= join_preserves_correlated_inputs(
+                join.join_type,
+                holds_scope_outer_reference(&join.left),
+                holds_scope_outer_reference(&join.right),
+            );
         }
-        let seeded = matches!(
-            node,
-            LogicalPlan::Extension(ext) if ext.node.as_any().is::<SeededRandomNode>()
-        );
+        if let LogicalPlan::AsOfJoin(join) = node {
+            self.eligible &= !holds_scope_outer_reference(&join.right);
+        }
         self.eligible &= !expressions_exist(node, |part| match part {
             Expr::ScalarSubquery(query) => {
                 !(below_consumer || query.outer_ref_columns.is_empty())
@@ -753,19 +992,6 @@ impl LiftEligibility {
                     || !is_locally_decorrelatable_subquery(&in_sq.subquery, node, false)
             }
             Expr::SetComparison(_) => true,
-            Expr::ScalarFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-                    && !(seeded && is_reproducible_seeded_random_call(part))
-            }
-            Expr::HigherOrderFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::AggregateFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::WindowFunction(function) => {
-                function.fun.signature().volatility == Volatility::Volatile
-            }
             _ => false,
         })?;
         if below_consumer && let LogicalPlan::Filter(filter) = node {
