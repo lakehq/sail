@@ -67,10 +67,9 @@ runs:
         SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       run: |
         prefix="${CACHE_KEY}-${LABEL}"
-        hash_prefix="${prefix}-${HASH}"
         {
           echo "save=${SAVE_CACHE}"
-          echo "key=${hash_prefix}-${SHA}"
+          echo "key=${prefix}-${HASH}-${SHA}"
           cat <<'EOF'
         path<<TEXT
         ~/.cargo/bin/
@@ -86,9 +85,9 @@ runs:
         EOF
           echo "restore_keys<<TEXT"
           if [[ -n "$BASELINE_SHA" && "$BASELINE_SHA" != "$SHA" && ! "$BASELINE_SHA" =~ ^0+$ ]]; then
-            echo "${hash_prefix}-${BASELINE_SHA}"
+            echo "${prefix}-${HASH}-${BASELINE_SHA}"
           fi
-          echo "${hash_prefix}-"
+          echo "${prefix}-${HASH}-"
           if [[ "$SAVE_CACHE" != "true" ]]; then
             echo "${prefix}-"
           fi
