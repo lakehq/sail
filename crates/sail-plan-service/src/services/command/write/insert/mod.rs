@@ -481,6 +481,7 @@ async fn resolve_table_insert(
     let mut qualified_parts = table_parts.to_vec();
     let mut table_action = CommandResolutionAction::Keep;
     let mut effects = CommandEffects::data_only();
+    let mut existing_in_place_overwrite = false;
 
     // Scheduled snapshot qualification and existence resolution for `saveAsTable`.
     if let WriteExistencePolicy::TableSave { save_mode } = cmd.existence {
@@ -527,7 +528,7 @@ async fn resolve_table_insert(
                 desc.executable_inputs = Some(Vec::new());
                 return Ok(desc);
             }
-            let existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
+            existing_in_place_overwrite = matches!(save_mode, Some(WriteSaveMode::Overwrite))
                 && existing_table.as_ref().is_some_and(|status| {
                     let TableKind::Table {
                         location: Some(_),
@@ -639,7 +640,7 @@ async fn resolve_table_insert(
     .await?;
     let caps =
         crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
-    if matches!(table_action, CommandResolutionAction::Keep) && target_meta.has_existing_target {
+    if target_meta.has_existing_target || is_format_path {
         validate_write_options_before_create(
             &op.context,
             &op.context.state(),
@@ -647,7 +648,7 @@ async fn resolve_table_insert(
             &target_meta.format,
             &target_meta.live_properties,
             &options,
-            false,
+            existing_in_place_overwrite,
         )?;
     }
 

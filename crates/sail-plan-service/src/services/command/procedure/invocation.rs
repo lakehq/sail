@@ -483,7 +483,7 @@ pub(super) async fn plan_lake_procedure(
                 && format.eq_ignore_ascii_case(&lake_source_name)
                 && is_procedure_path(path)
             {
-                let info = procedure_path_source(path.clone());
+                let info = procedure_path_source(path.clone(), config.case_sensitive);
                 (
                     Some(LakeProcedureTableTarget::Path {
                         location: path.clone(),
@@ -996,7 +996,7 @@ fn table_name_for_display(status: &TableStatus) -> String {
         .join(".")
 }
 
-fn procedure_path_source(path: String) -> SourceInfo {
+fn procedure_path_source(path: String, case_sensitive: bool) -> SourceInfo {
     SourceInfo {
         paths: vec![path],
         lakehouse_table: None,
@@ -1006,7 +1006,7 @@ fn procedure_path_source(path: String) -> SourceInfo {
         bucket_by: None,
         sort_order: vec![],
         options: vec![],
-        read_case_sensitive: true,
+        read_case_sensitive: case_sensitive,
         snapshot_pins: None,
     }
 }

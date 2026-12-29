@@ -662,6 +662,7 @@ fn import_resolved_source(
                 if matches!(
                     description.action,
                     CommandResolutionAction::RewriteCreateTableToPathInsert { .. }
+                        | CommandResolutionAction::RewriteInsertToCreateTable { .. }
                 ) {
                     command.schema = Deferred::pending();
                     return Ok(());

@@ -363,19 +363,19 @@ structure analysis.source.ImportResolvedSources where
   resolved : alloc.vec.Vec analysis.source.ResolvedSourceEntry
 
 /-- [sail_plan_analyzer::analysis::source::RemapViewSubqueryExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1298:0-1300:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1299:0-1301:1 -/
 structure analysis.source.RemapViewSubqueryExprRewriter where
   mapped_rels : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
 
 /-- [sail_plan_analyzer::analysis::source::ReplaceViewRelationsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1267:0-1269:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1268:0-1270:1 -/
 structure analysis.source.ReplaceViewRelationsRewriter where
   replacements : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
     sail_plan_core.graph.id.RelationId)
 
 /-- [sail_plan_analyzer::analysis::source::RemapViewCommandExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1368:0-1370:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 1369:0-1371:1 -/
 structure analysis.source.RemapViewCommandExprRewriter where
   mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
 
