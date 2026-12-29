@@ -6998,7 +6998,6 @@ dependencies = [
  "sail-common",
  "sail-common-datafusion",
  "sail-object-store",
- "sail-telemetry",
  "thiserror",
  "url",
 ]

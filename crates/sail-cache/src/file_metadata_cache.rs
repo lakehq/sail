@@ -1,71 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
-use moka::notification::RemovalCause;
 use moka::ops::compute::{CompResult, Op};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::path::Path;
-use sail_telemetry::metrics::MetricRegistry;
-use sail_telemetry::telemetry::global_metrics;
-
-// Moka's weighted_size() may omit a batch of pending writes. Track their weight
-// as well, so a handful of large footers cannot sit above capacity indefinitely.
-struct CacheUsage {
-    bytes: AtomicI64,
-    entries: AtomicI64,
-    metrics: Option<Arc<MetricRegistry>>,
-}
-
-impl CacheUsage {
-    fn update(&self, bytes: i64, entries: i64) {
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.entries.fetch_add(entries, Ordering::Relaxed);
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .parquet_file_metadata_cache_bytes
-                .adder(bytes)
-                .emit();
-            metrics
-                .parquet_file_metadata_cache_entries
-                .adder(entries)
-                .emit();
-        }
-    }
-
-    fn evicted(&self) {
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .parquet_file_metadata_cache_evictions
-                .adder(1)
-                .emit();
-        }
-    }
-}
-
-impl Drop for CacheUsage {
-    fn drop(&mut self) {
-        // Moka does not notify removals on cache destruction. Withdraw this
-        // cache's remaining contribution from the process-wide counters.
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .parquet_file_metadata_cache_bytes
-                .adder(-*self.bytes.get_mut())
-                .emit();
-            metrics
-                .parquet_file_metadata_cache_entries
-                .adder(-*self.entries.get_mut())
-                .emit();
-        }
-    }
-}
 
 #[derive(Clone)]
 struct MetadataEntry {
@@ -78,7 +24,9 @@ pub struct MokaFileMetadataCache {
     size_limit: Option<u64>,
     ttl: Option<Duration>,
     metadata: Cache<Path, MetadataEntry>,
-    usage: Arc<CacheUsage>,
+    // Moka's weighted_size() may omit pending writes. Include them when
+    // deciding whether to drain the cache's pending tasks.
+    size_bytes: Arc<AtomicU64>,
 }
 
 impl MokaFileMetadataCache {
@@ -86,27 +34,7 @@ impl MokaFileMetadataCache {
 
     pub fn new(ttl: Option<u64>, size_limit: Option<u64>) -> Self {
         let mut builder = Cache::builder().eviction_policy(EvictionPolicy::lru());
-        let usage = Arc::new(CacheUsage {
-            bytes: AtomicI64::new(0),
-            entries: AtomicI64::new(0),
-            metrics: global_metrics().map(|manager| manager.registry),
-        });
-        if let Some(metrics) = &usage.metrics {
-            usage.update(0, 0);
-            metrics
-                .parquet_file_metadata_cache_evictions
-                .adder(0)
-                .emit();
-        }
-        if size_limit.is_some() || usage.metrics.is_some() {
-            let usage = Arc::clone(&usage);
-            builder = builder.eviction_listener(move |_, entry: MetadataEntry, cause| {
-                usage.update(-(entry.bytes as i64), -1);
-                if cause == RemovalCause::Size {
-                    usage.evicted();
-                }
-            });
-        }
+        let size_bytes = Arc::new(AtomicU64::new(0));
 
         let ttl = ttl.map(Duration::from_secs);
         if let Some(ttl) = ttl {
@@ -118,7 +46,11 @@ impl MokaFileMetadataCache {
                 "Setting size limit for {} to {size_limit} byte(s)",
                 Self::NAME
             );
+            let size_bytes = Arc::clone(&size_bytes);
             builder = builder
+                .eviction_listener(move |_, entry: MetadataEntry, _| {
+                    size_bytes.fetch_sub(entry.bytes as u64, Ordering::Relaxed);
+                })
                 .weigher(|_: &Path, entry: &MetadataEntry| {
                     u32::try_from(entry.bytes).unwrap_or(u32::MAX)
                 })
@@ -131,7 +63,7 @@ impl MokaFileMetadataCache {
             size_limit,
             ttl,
             metadata: builder.build(),
-            usage,
+            size_bytes,
         }
     }
 }
@@ -145,17 +77,13 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
         if self.size_limit == Some(0) {
             return None;
         }
-        let bytes = if self.size_limit.is_some() || self.usage.metrics.is_some() {
+        let bytes = if let Some(limit) = self.size_limit {
             let bytes = value.file_metadata.memory_size();
             // Moka's weigher is u32. Never truncate a large entry into a small weight.
-            if self
-                .size_limit
-                .is_some_and(|limit| bytes as u64 > limit || bytes > u32::MAX as usize)
-            {
-                self.usage.evicted();
+            if bytes as u64 > limit || bytes > u32::MAX as usize {
                 return self.remove(key);
             }
-            self.usage.update(bytes as i64, 1);
+            self.size_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
             bytes
         } else {
             0
@@ -182,10 +110,10 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
             }
             // With a listener, Moka can time out mid-eviction. Keep draining
             // while making progress, without waiting on concurrent writers.
-            let mut bytes = self.usage.bytes.load(Ordering::Relaxed) as u64;
+            let mut bytes = self.size_bytes.load(Ordering::Relaxed);
             while bytes > limit {
                 self.metadata.run_pending_tasks();
-                let remaining = self.usage.bytes.load(Ordering::Relaxed) as u64;
+                let remaining = self.size_bytes.load(Ordering::Relaxed);
                 if remaining >= bytes {
                     break;
                 }
@@ -324,12 +252,7 @@ mod tests {
         let cache = MokaFileMetadataCache::new(None, Some(5));
         let a = Path::from("a");
         let b = Path::from("b");
-        let usage = || {
-            (
-                cache.usage.bytes.load(Ordering::Relaxed),
-                cache.usage.entries.load(Ordering::Relaxed),
-            )
-        };
+        let usage = || (cache.size_bytes.load(Ordering::Relaxed), cache.len());
         cache.put(&a, entry("a", "123"));
         cache.put(&a, entry("a", "1234"));
         assert_eq!(usage(), (4, 1));
@@ -359,8 +282,8 @@ mod tests {
 
         let key = Path::from("large");
         cache.put(&key, entry("large", &"x".repeat(LIMIT)));
-        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), LIMIT as i64);
-        assert_eq!(cache.usage.entries.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), LIMIT as u64);
+        assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&key));
     }
 
@@ -377,7 +300,7 @@ mod tests {
         cache.put(&a, entry("a", "12"));
         cache.put(&a, entry("a", "oversized"));
         cache.put(&c, entry("c", "123"));
-        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), 3);
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), 3);
         assert!(!cache.contains_key(&b));
         assert!(cache.contains_key(&c));
     }
@@ -397,7 +320,7 @@ mod tests {
         assert!(cache.put(&a, entry("a", "12345")).is_none());
         cache.put(&a, entry("a", "123456"));
         cache.put(&c, entry("c", "1234"));
-        assert_eq!(cache.usage.bytes.load(Ordering::Relaxed), 10);
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), 10);
         assert!(!cache.contains_key(&b));
         assert!(cache.contains_key(&a));
         assert!(cache.contains_key(&c));
