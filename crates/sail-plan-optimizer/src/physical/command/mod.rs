@@ -73,6 +73,7 @@ fn plan_command(graph: &mut PlanGraph, command_id: CommandId) -> PlanResult<()> 
     enforce_command_physical_requirements(
         graph,
         &command.physical_requirements,
+        command.schema_bindings.as_slice(),
         command.skipped,
         command.origin,
         executable_inputs.as_mut_slice(),

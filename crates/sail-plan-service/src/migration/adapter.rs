@@ -320,6 +320,16 @@ pub async fn build_physical_plan(
     )
 }
 
+/// Resolves a standalone `spec::DataType` into an Arrow `DataType` using the unified planner
+/// type translator.
+pub fn resolve_data_type(
+    config: &ServicePlanConfig,
+    data_type: &spec::DataType,
+) -> PlanServiceResult<arrow_schema::DataType> {
+    let plan_context = config.next_plan_context();
+    crate::migration::translate::spec_data_type_to_arrow(data_type, &plan_context)
+}
+
 /// Compiles, builds, and executes a `spec::Plan` through the unified planner.
 pub async fn execute_plan(
     context: &SessionContext,

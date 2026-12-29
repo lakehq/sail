@@ -31,225 +31,12 @@ noncomputable section
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::command::catalog::table::is_skipped_if_exists_check_constraint]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/catalog/table.rs', lines 8:0-17:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/catalog/table.rs', lines 8:0-10:1
     Visibility: public -/
 def analysis.command.catalog.table.is_skipped_if_exists_check_constraint
   (command : sail_plan_core.graph.command.Command) : RustM Bool := do
-  if command.skipped
-  then ok true
-  else
-    let b ←
-      match command.kind with
-      | sail_plan_core.graph.command.CommandKind.Catalog cc =>
-        match cc with
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListCatalogs _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CreateCatalog _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DescribeCatalog _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CommentOnCatalog
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListDatabases _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.GetDatabase _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DatabaseExists _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CreateDatabase _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.AlterDatabase _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DropDatabase _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DescribeDatabase
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CommentOnDatabase
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ShowTables _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ShowTableExtended
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListTables _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.GetTable _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.TableExists _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListColumns _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ShowPartitions _
-          =>
-          ok false
-        |
-          sail_plan_core.graph.command.catalog.CatalogCommand.ShowTableProperties
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ShowCreateTable _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DescribeTable _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DescribeQuery _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CreateTable _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CloneTable _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ConvertTable _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DropTable _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.AlterTable alter
-          =>
-          if alter.if_exists
-          then
-            do
-            let b1 ←
-              match alter.operation with
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterSnapshotReference
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterIdentifierFields
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterPartitionSpec
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.SetWriteOrder
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.SetLocation
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.RenameTable
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.Unknown
-                =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.ReplaceColumns
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterColumns
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.SetTableProperties
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.UnsetTableProperties
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterColumnType
-                _ _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AlterColumnDefault
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.SyncIdentity
-                _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.DropCheckConstraint
-                _ _ =>
-                ok false
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.AddCheckConstraint
-                _ _ _ =>
-                ok true
-              |
-                sail_plan_core.graph.command.catalog.table.alter.AlterTableOperation.ClusterBy
-                _ =>
-                ok false
-            if b1
-            then ok true
-            else ok false
-          else ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CommentOnTable _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CommentOnColumn _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListViews _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.CreateView _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DropView _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.AlterView _ =>
-          ok false
-        |
-          sail_plan_core.graph.command.catalog.CatalogCommand.CreateTemporaryView
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DropTemporaryView
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ShowFunctions _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.ListFunctions _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.GetFunction _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.FunctionExists _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DescribeFunction
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.RegisterFunction
-          _ =>
-          ok false
-        |
-          sail_plan_core.graph.command.catalog.CatalogCommand.RegisterTableFunction
-          _ =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.RefreshFunction _
-          =>
-          ok false
-        | sail_plan_core.graph.command.catalog.CatalogCommand.DropFunction _ =>
-          ok false
-      | sail_plan_core.graph.command.CommandKind.Write _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Maintenance _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Cache _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Session _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Procedure _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Streaming _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Display _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Explain _ => ok false
-      | sail_plan_core.graph.command.CommandKind.Noop => ok false
-    if b
-    then alloc.vec.Vec.is_empty command.schema_bindings
-    else ok false
+  sail_plan_core.graph.command.Command.is_skipped_if_exists_check_constraint
+    command
 
 /-- [sail_plan_analyzer::analysis::command::catalog::view::unwrap_explain_command]: loop body 0:
     Source: 'crates/sail-plan-analyzer/src/analysis/command/catalog/view.rs', lines 11:4-25:1 -/
@@ -1975,7 +1762,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_unshadowed_default_keyword]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 64:4-70:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 75:4-81:5
     Visibility: public -/
 @[rust_loop_body]
 def analysis.command.write.assignment.is_unshadowed_default_keyword_loop.body
@@ -2004,7 +1791,7 @@ def analysis.command.write.assignment.is_unshadowed_default_keyword_loop.body
   else ok (done shadowed)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_unshadowed_default_keyword]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 64:4-70:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 75:4-81:5
     Visibility: public -/
 @[rust_loop]
 def analysis.command.write.assignment.is_unshadowed_default_keyword_loop
@@ -2021,7 +1808,7 @@ def analysis.command.write.assignment.is_unshadowed_default_keyword_loop
     (shadowed, i)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_unshadowed_default_keyword]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 41:0-72:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 52:0-83:1
     Visibility: public -/
 def analysis.command.write.assignment.is_unshadowed_default_keyword
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2148,7 +1935,7 @@ def analysis.command.write.assignment.is_unshadowed_default_keyword
       sail_plan_core.graph.origin.Origin residual
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::find_field_in_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 82:4-87:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 93:4-98:5 -/
 @[rust_loop_body]
 def analysis.command.write.assignment.find_field_in_slice_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2177,7 +1964,7 @@ def analysis.command.write.assignment.find_field_in_slice_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::find_field_in_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 82:4-87:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 93:4-98:5 -/
 @[rust_loop]
 def analysis.command.write.assignment.find_field_in_slice_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2193,7 +1980,7 @@ def analysis.command.write.assignment.find_field_in_slice_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::find_field_in_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 74:0-89:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 85:0-100:1 -/
 @[reducible]
 def analysis.command.write.assignment.find_field_in_slice
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2205,7 +1992,7 @@ def analysis.command.write.assignment.find_field_in_slice
     «name» case_sensitive core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_same_column_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 102:4-107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 113:4-118:5 -/
 @[rust_loop_body]
 def analysis.command.write.assignment.is_same_column_path_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2233,7 +2020,7 @@ def analysis.command.write.assignment.is_same_column_path_loop.body
   else ok (done same)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_same_column_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 102:4-107:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 113:4-118:5 -/
 @[rust_loop]
 def analysis.command.write.assignment.is_same_column_path_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2249,7 +2036,7 @@ def analysis.command.write.assignment.is_same_column_path_loop
     (same, i)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_same_column_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 91:0-109:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 102:0-120:1 -/
 def analysis.command.write.assignment.is_same_column_path
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (left : Slice sail_plan_core.graph.id.SymbolId)
@@ -2265,7 +2052,7 @@ def analysis.command.write.assignment.is_same_column_path
       right case_sensitive true 0#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::has_prior_assignment_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 119:4-126:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 130:4-142:1 -/
 @[rust_loop_body]
 def analysis.command.write.assignment.has_prior_assignment_path_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2289,7 +2076,7 @@ def analysis.command.write.assignment.has_prior_assignment_path_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::has_prior_assignment_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 119:4-126:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 130:4-142:1 -/
 @[rust_loop]
 def analysis.command.write.assignment.has_prior_assignment_path_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2306,7 +2093,7 @@ def analysis.command.write.assignment.has_prior_assignment_path_loop
     prev
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::has_prior_assignment_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 111:0-126:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 122:0-142:1 -/
 @[reducible]
 def analysis.command.write.assignment.has_prior_assignment_path
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2319,7 +2106,7 @@ def analysis.command.write.assignment.has_prior_assignment_path
     assignments limit parts case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::step_nested_destination_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 128:0-152:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 144:0-168:1 -/
 def analysis.command.write.assignment.step_nested_destination_type
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (data_types : Slice sail_plan_core.graph.data_type.DataType)
@@ -2499,7 +2286,7 @@ def analysis.command.write.assignment.step_nested_destination_type
         assignment_index parent_name))
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_nested_destination_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 163:4-176:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 179:4-192:1 -/
 @[rust_loop_body]
 def analysis.command.write.assignment.resolve_nested_destination_type_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2535,7 +2322,7 @@ def analysis.command.write.assignment.resolve_nested_destination_type_loop.body
   else ok (done (core.result.Result.Ok current_type))
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_nested_destination_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 163:4-176:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 179:4-192:1 -/
 @[rust_loop]
 def analysis.command.write.assignment.resolve_nested_destination_type_loop
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2555,7 +2342,7 @@ def analysis.command.write.assignment.resolve_nested_destination_type_loop
     (current_type, pi)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_nested_destination_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 154:0-176:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 170:0-192:1 -/
 @[reducible]
 def analysis.command.write.assignment.resolve_nested_destination_type
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2571,7 +2358,7 @@ def analysis.command.write.assignment.resolve_nested_destination_type
     1#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_assignment_destinations]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 190:4-229:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 206:4-245:5
     Visibility: public -/
 @[rust_loop_body]
 def analysis.command.write.assignment.resolve_assignment_destinations_loop.body
@@ -2657,7 +2444,7 @@ def analysis.command.write.assignment.resolve_assignment_destinations_loop.body
   else ok (done (resolved, error))
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_assignment_destinations]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 190:4-229:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 206:4-245:5
     Visibility: public -/
 @[rust_loop]
 def analysis.command.write.assignment.resolve_assignment_destinations_loop
@@ -2685,7 +2472,7 @@ def analysis.command.write.assignment.resolve_assignment_destinations_loop
     (resolved, error, ai)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::resolve_assignment_destinations]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 180:0-234:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 196:0-250:1
     Visibility: public -/
 def analysis.command.write.assignment.resolve_assignment_destinations
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -2711,7 +2498,7 @@ def analysis.command.write.assignment.resolve_assignment_destinations
   | core.option.Option.Some err => ok (core.result.Result.Err err)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_numeric_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 236:0-252:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 252:0-268:1 -/
 def analysis.command.write.assignment.is_numeric_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2753,7 +2540,7 @@ def analysis.command.write.assignment.is_numeric_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_utf8_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 254:0-256:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 270:0-272:1 -/
 def analysis.command.write.assignment.is_utf8_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2795,7 +2582,7 @@ def analysis.command.write.assignment.is_utf8_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_binary_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 258:0-260:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 274:0-276:1 -/
 def analysis.command.write.assignment.is_binary_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2837,7 +2624,7 @@ def analysis.command.write.assignment.is_binary_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_timestamp_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 262:0-264:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 278:0-280:1 -/
 def analysis.command.write.assignment.is_timestamp_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2879,7 +2666,7 @@ def analysis.command.write.assignment.is_timestamp_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_compound_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 266:0-271:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 282:0-287:1 -/
 def analysis.command.write.assignment.is_compound_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2921,7 +2708,7 @@ def analysis.command.write.assignment.is_compound_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_decimal_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 273:0-275:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 289:0-294:1 -/
 def analysis.command.write.assignment.is_decimal_type
   (ty : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match ty with
@@ -2963,7 +2750,7 @@ def analysis.command.write.assignment.is_decimal_type
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_strict_numeric_widening]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 277:0-312:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 296:0-331:1 -/
 def analysis.command.write.assignment.is_strict_numeric_widening
   (source : sail_plan_core.graph.data_type.DataType)
   (target : sail_plan_core.graph.data_type.DataType) :
@@ -3219,7 +3006,7 @@ def analysis.command.write.assignment.is_strict_numeric_widening
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_scalar_store_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 314:0-337:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 333:0-356:1 -/
 def analysis.command.write.assignment.is_scalar_store_compatible
   (source : sail_plan_core.graph.data_type.DataType)
   (target : sail_plan_core.graph.data_type.DataType)
@@ -7335,7 +7122,7 @@ def analysis.command.write.assignment.is_scalar_store_compatible
               else ok false
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::push_compound_store_pairs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 370:16-373:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 389:16-392:17 -/
 @[rust_loop_body]
 def analysis.command.write.assignment.push_compound_store_pairs_loop.body
   (sfields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7364,7 +7151,7 @@ def analysis.command.write.assignment.push_compound_store_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::push_compound_store_pairs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 370:16-373:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 389:16-392:17 -/
 @[rust_loop]
 def analysis.command.write.assignment.push_compound_store_pairs_loop
   (sfields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7381,7 +7168,7 @@ def analysis.command.write.assignment.push_compound_store_pairs_loop
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::push_compound_store_pairs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 339:0-380:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 358:0-399:1 -/
 def analysis.command.write.assignment.push_compound_store_pairs
   (source : sail_plan_core.graph.data_type.DataType)
   (target : sail_plan_core.graph.data_type.DataType)
@@ -7693,7 +7480,7 @@ def analysis.command.write.assignment.push_compound_store_pairs
     ok (core.option.Option.None, stack)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_store_assignment_compatible]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 392:4-420:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 411:4-439:1
     Visibility: public -/
 @[rust_loop_body]
 def analysis.command.write.assignment.is_store_assignment_compatible_loop.body
@@ -7810,7 +7597,7 @@ def analysis.command.write.assignment.is_store_assignment_compatible_loop.body
                   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_store_assignment_compatible]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 392:4-420:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 411:4-439:1
     Visibility: public -/
 @[rust_loop]
 def analysis.command.write.assignment.is_store_assignment_compatible_loop
@@ -7828,7 +7615,7 @@ def analysis.command.write.assignment.is_store_assignment_compatible_loop
     (stack, remaining)
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::is_store_assignment_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 384:0-420:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 403:0-439:1
     Visibility: public -/
 def analysis.command.write.assignment.is_store_assignment_compatible
   (data_types : Slice sail_plan_core.graph.data_type.DataType)
@@ -7951,7 +7738,7 @@ def analysis.command.write.evolution.find_field_index_by_name
     «name» case_sensitive core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::evolution::widen_primitive_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 45:0-82:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 45:0-83:1 -/
 def analysis.command.write.evolution.widen_primitive_type
   (target : sail_plan_core.graph.data_type.DataType)
   (proposed : sail_plan_core.graph.data_type.DataType) :
@@ -10658,7 +10445,7 @@ def analysis.command.write.evolution.widen_primitive_type
 mutual
 
 /-- [sail_plan_analyzer::analysis::command::write::evolution::evolve_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 84:0-179:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 85:0-178:1 -/
 def analysis.command.write.evolution.evolve_data_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (field_name : sail_plan_core.graph.id.SymbolId)
@@ -14821,7 +14608,7 @@ def analysis.command.write.evolution.evolve_data_type
 partial_fixpoint
 
 /-- [sail_plan_analyzer::analysis::command::write::evolution::evolve_field_list_at]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 181:0-244:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 180:0-247:1 -/
 def analysis.command.write.evolution.evolve_field_list_at
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -14900,7 +14687,7 @@ def analysis.command.write.evolution.evolve_field_list_at
 partial_fixpoint
 
 /-- [sail_plan_analyzer::analysis::command::write::evolution::evolve_field_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 246:0-264:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 249:0-267:1 -/
 def analysis.command.write.evolution.evolve_field_list
   (graph1 : sail_plan_core.graph.PlanGraph)
   (target_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -14923,7 +14710,7 @@ partial_fixpoint
 end
 
 /-- [sail_plan_analyzer::analysis::command::write::evolution::evolve_target_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 268:0-283:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/evolution.rs', lines 271:0-286:1
     Visibility: public -/
 def analysis.command.write.evolution.evolve_target_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16514,7 +16301,7 @@ def analysis.command.write.insert.is_option_eq_ci
       core.str.Str.eq_ignore_ascii_case text expected
 
 /-- [sail_plan_analyzer::analysis::command::write::insert::normalize_insert_option_policy]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/insert.rs', lines 440:0-550:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/insert.rs', lines 440:0-552:1
     Visibility: public -/
 def analysis.command.write.insert.normalize_insert_option_policy
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18740,7 +18527,7 @@ def analysis.command.write.mapping.find_usize_index
     core.option.Option.None 0#usize
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 124:4-132:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 124:4-138:5 -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_mapping_by_name_loop0.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18777,7 +18564,7 @@ def analysis.command.write.mapping.resolve_mapping_by_name_loop0.body
   else ok (done error)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 124:4-132:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 124:4-138:5 -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_mapping_by_name_loop0
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18795,7 +18582,7 @@ def analysis.command.write.mapping.resolve_mapping_by_name_loop0
     (error, ii)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_name]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 138:4-151:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 144:4-157:5 -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_mapping_by_name_loop1.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18857,7 +18644,7 @@ def analysis.command.write.mapping.resolve_mapping_by_name_loop1.body
   else ok (done (error, columns))
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_name]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 138:4-151:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 144:4-157:5 -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_mapping_by_name_loop1
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18880,7 +18667,7 @@ def analysis.command.write.mapping.resolve_mapping_by_name_loop1
     (error, columns, wi)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 111:0-156:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 111:0-162:1 -/
 def analysis.command.write.mapping.resolve_mapping_by_name
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (target_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -18921,7 +18708,7 @@ def analysis.command.write.mapping.resolve_mapping_by_name
       dup))
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 176:4-190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 182:4-196:5 -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_mapping_by_columns_loop0.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18971,7 +18758,7 @@ def analysis.command.write.mapping.resolve_mapping_by_columns_loop0.body
   else ok (done (seen_targets, error))
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 176:4-190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 182:4-196:5 -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_mapping_by_columns_loop0
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -18990,7 +18777,7 @@ def analysis.command.write.mapping.resolve_mapping_by_columns_loop0
     (seen_targets, error, ri)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_columns]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 196:4-212:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 202:4-218:5 -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_mapping_by_columns_loop1.body
   (target_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -19054,7 +18841,7 @@ def analysis.command.write.mapping.resolve_mapping_by_columns_loop1.body
   else ok (done (error, columns))
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_columns]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 196:4-212:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 202:4-218:5 -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_mapping_by_columns_loop1
   (target_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -19075,7 +18862,7 @@ def analysis.command.write.mapping.resolve_mapping_by_columns_loop1
     (error, columns, wi)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_mapping_by_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 158:0-217:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 164:0-223:1 -/
 def analysis.command.write.mapping.resolve_mapping_by_columns
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (requested : Slice sail_plan_core.graph.id.SymbolId)
@@ -19117,7 +18904,7 @@ def analysis.command.write.mapping.resolve_mapping_by_columns
     | core.option.Option.Some err => ok (core.result.Result.Err err)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_column_mapping]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 232:4-242:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 238:4-248:5
     Visibility: public -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_column_mapping_loop0.body
@@ -19145,7 +18932,7 @@ def analysis.command.write.mapping.resolve_column_mapping_loop0.body
   else ok (done writable_targets)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_column_mapping]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 232:4-242:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 238:4-248:5
     Visibility: public -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_column_mapping_loop0
@@ -19164,7 +18951,7 @@ def analysis.command.write.mapping.resolve_column_mapping_loop0
     (writable_targets, ti)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_column_mapping]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 254:12-260:13
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 260:12-266:13
     Visibility: public -/
 @[rust_loop_body]
 def analysis.command.write.mapping.resolve_column_mapping_loop1.body
@@ -19191,7 +18978,7 @@ def analysis.command.write.mapping.resolve_column_mapping_loop1.body
   else ok (done columns)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_column_mapping]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 254:12-260:13
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 260:12-266:13
     Visibility: public -/
 @[rust_loop]
 def analysis.command.write.mapping.resolve_column_mapping_loop1
@@ -19207,7 +18994,7 @@ def analysis.command.write.mapping.resolve_column_mapping_loop1
     (columns, i)
 
 /-- [sail_plan_analyzer::analysis::command::write::mapping::resolve_column_mapping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 221:0-281:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/mapping.rs', lines 227:0-287:1
     Visibility: public -/
 def analysis.command.write.mapping.resolve_column_mapping
   (symbols : sail_plan_core.graph.symbol.SymbolTable)

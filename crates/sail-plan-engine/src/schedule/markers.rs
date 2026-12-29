@@ -183,6 +183,31 @@ impl<M> Plan<M> {
         })
     }
 
+    /// Applies host-reported driver-handle requirements from `PrepareCommand` responses to the
+    /// prepared commands before `PlanEffects` selects execution placement.
+    pub(crate) fn apply_command_preparations(
+        mut self,
+        updates: &[(
+            sail_plan_core::graph::CommandId,
+            crate::runtime::CommandPrepareResponse,
+        )],
+    ) -> PlanResult<Self> {
+        let mut i = 0usize;
+        while i < updates.len() {
+            let (command_id, response) = updates[i];
+            let Some(command) = self.graph.command_mut(command_id) else {
+                return Err(sail_plan_core::error::PlanError::InvalidIndex {
+                    origin: sail_plan_core::graph::Origin::none(),
+                });
+            };
+            if let Some(requires_driver_handle) = response.requires_driver_handle {
+                command.requires_driver_handle = requires_driver_handle;
+            }
+            i += 1;
+        }
+        Ok(self)
+    }
+
     pub(crate) fn summarize<S>(self) -> Plan<S> {
         Plan {
             graph: self.graph,

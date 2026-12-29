@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, Result};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -95,6 +99,45 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     files.sort();
     files.dedup();
 
+    Ok(files)
+}
+
+/// Deduplicated, percent-encoded URIs of the listing files referenced by a built `ExecutionPlan`.
+pub fn input_files_from_physical_plan(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    let mut stack = vec![Arc::clone(plan)];
+    while let Some(node) = stack.pop() {
+        if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+            && let Some(config) = ds.data_source().downcast_ref::<FileScanConfig>()
+        {
+            let base = Url::parse(config.object_store_url.as_str())
+                .map_err(|e| DataFusionError::Internal(format!("invalid object store URL: {e}")))?;
+            for group in &config.file_groups {
+                for file in group.files() {
+                    let mut uri = base.clone();
+                    uri.path_segments_mut()
+                        .map_err(|()| {
+                            DataFusionError::Internal(
+                                "object store URL cannot be a base".to_string(),
+                            )
+                        })?
+                        .clear()
+                        .extend(
+                            file.object_meta
+                                .location
+                                .parts()
+                                .map(|part| part.as_ref().to_string()),
+                        );
+                    files.push(uri.to_string());
+                }
+            }
+        }
+        for child in node.children() {
+            stack.push(Arc::clone(child));
+        }
+    }
+    files.sort();
+    files.dedup();
     Ok(files)
 }
 

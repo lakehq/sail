@@ -245,10 +245,14 @@ pub struct ScanReadLookupResponse {
     pub partition_count: u32,
 }
 
-/// Host preparation acknowledgement for a `PrepareCommand` request.
-/// Host preparation pins execution builders externally without mutating `PhysicalPlan`.
-#[cfg_attr(not(lean), derive(Debug, Clone, Copy, PartialEq, Eq, Default))]
-pub struct CommandPrepareResponse;
+/// Host preparation response for a `PrepareCommand` request.
+/// Host preparation pins execution builders externally and reports whether the prepared builder
+/// requires a driver handle before `PlanEffects` selects `TaskPlacement`.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub struct CommandPrepareResponse {
+    pub requires_driver_handle: Option<bool>,
+}
 
 /// Typed payload returned by the service for one request.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]

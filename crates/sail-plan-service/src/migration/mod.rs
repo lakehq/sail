@@ -13,6 +13,7 @@ pub use crate::migration::adapter::{
     compile_spec, compile_spec_observed_with_operation, compile_spec_with_metrics,
     compile_spec_with_operation, execute_plan, explain_plan, explain_plan_with_metrics,
     explain_plan_with_operation, explain_plan_with_operation_and_metrics, new_spec_operation,
+    resolve_data_type,
 };
 pub use crate::migration::translate::{
     translate_plan, translate_plan_for_operation, translate_query,

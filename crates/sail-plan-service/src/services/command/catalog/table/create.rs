@@ -715,6 +715,33 @@ pub(crate) async fn analyze(
     _round: u8,
     cmd: &CreateTable,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if matches!(cmd.contents, TableContents::Query(_)) {
+        let planned_def = convert_table_definition(
+            graph,
+            &cmd.definition,
+            cmd.mode,
+            &op.config.default_table_file_format,
+        )?;
+        let format = planned_def
+            .file_format
+            .as_deref()
+            .unwrap_or(&op.config.default_table_file_format)
+            .to_ascii_lowercase();
+        let mut pub_options = planned_def.options.clone();
+        if planned_def.location.is_some() {
+            pub_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+        }
+        validate_write_options_before_create(
+            &op.context,
+            &op.context.state(),
+            &op.config,
+            &format,
+            &planned_def.properties,
+            &pub_options,
+            planned_def.mode.is_replace(),
+        )?;
+        return Ok(ExternalCommandAnalysis::done());
+    }
     if !matches!(cmd.contents, TableContents::Empty) {
         return Ok(ExternalCommandAnalysis::done());
     }

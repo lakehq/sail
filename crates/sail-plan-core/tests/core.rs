@@ -886,37 +886,28 @@ fn test_command_effects_merge_predicate_scope_and_physical_requirements() -> Res
         schema_evolution: true,
         target_schema_binding: Some(0),
     };
+    // Under schema evolution (`target_schema_binding = Some(0)`), Merge ON/WHEN predicates and
+    // assignments all resolve against the evolved target read schema binding.
     let mut scoped = Vec::new();
     merge.push_scoped_expressions(&mut scoped);
     assert_eq!(scoped.len(), 4);
+    let evolved_target = ScopeInput::Schema {
+        index: 0,
+        alias: None,
+    };
     assert_eq!(
         scoped[0].scope.inputs,
-        vec![
-            ScopeInput::Relation(target_rel),
-            ScopeInput::Relation(source_rel)
-        ]
+        vec![evolved_target, ScopeInput::Relation(source_rel)]
     );
     assert_eq!(
         scoped[1].scope.inputs,
-        vec![
-            ScopeInput::Relation(target_rel),
-            ScopeInput::Relation(source_rel)
-        ]
+        vec![evolved_target, ScopeInput::Relation(source_rel)]
     );
     assert_eq!(
         scoped[2].scope.inputs,
-        vec![
-            ScopeInput::Schema {
-                index: 0,
-                alias: None
-            },
-            ScopeInput::Relation(source_rel)
-        ]
+        vec![evolved_target, ScopeInput::Relation(source_rel)]
     );
-    assert_eq!(
-        scoped[3].scope.inputs,
-        vec![ScopeInput::Relation(target_rel)]
-    );
+    assert_eq!(scoped[3].scope.inputs, vec![evolved_target]);
 
     // CommandPhysicalRequirements validation and extract_command_subgraph compaction.
     let mut cmd = Command::new(

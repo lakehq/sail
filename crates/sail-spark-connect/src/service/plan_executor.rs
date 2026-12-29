@@ -348,9 +348,33 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let mut info = vec![];
-    let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
-    let stream = service.runner().execute(ctx, plan).await?;
+    let (stream, info) = match Planner::from_context(ctx).as_ref() {
+        Planner::Legacy => {
+            let mut info = vec![];
+            let plan =
+                resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
+            let stream = service.runner().execute(ctx, plan).await?;
+            (stream, info)
+        }
+        Planner::Unified(unified) => {
+            let service_config = spark.service_plan_config(ctx)?;
+            let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                ctx,
+                &service_config,
+                unified.kernels_for_config(&service_config),
+                &plan,
+            )
+            .await?;
+            let info = vec![datafusion::logical_expr::StringifiedPlan::new(
+                datafusion::logical_expr::PlanType::FinalPhysicalPlan,
+                datafusion::physical_plan::displayable(built.plan.as_ref())
+                    .indent(true)
+                    .to_string(),
+            )];
+            let stream = unified.execute_built_plan(ctx, built).await?;
+            (stream, info)
+        }
+    };
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
     let result = WriteStreamOperationStartResult {

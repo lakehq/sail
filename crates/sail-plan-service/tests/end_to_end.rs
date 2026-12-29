@@ -1351,7 +1351,7 @@ async fn native_graph_write_procedure_maintenance_and_row_commands_without_spec(
         )))?;
         pe(graph.set_command_root(cmd))?;
         let compiled = compile(op, graph).await?;
-        assert_eq!(compiled.graph().root_placement(), TaskPlacement::Driver);
+        assert_eq!(compiled.graph().root_placement(), TaskPlacement::Worker);
     }
 
     // Procedure command constructed natively
@@ -7713,6 +7713,10 @@ async fn test_registry_scope_isolation_and_portable_write_rules() -> TestResult 
     let cmd_id = pe(g.add_command(cmd))?;
     pe(g.set_command_root(cmd_id))?;
     let planned = pe(PlanEffects.apply(g))?;
+    assert_eq!(
+        planned.root(),
+        sail_plan_core::graph::PlanRoot::Command(cmd_id)
+    );
     let planned_cmd = planned.command(cmd_id).ok_or("missing planned command")?;
     assert_eq!(
         planned_cmd.effects,

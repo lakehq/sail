@@ -633,6 +633,7 @@ impl LakeSource for DeltaLakeSource {
             allows_nullable_column_omission: false,
             allows_positional_omittable_columns: true,
             requires_absolute_location_url: false,
+            rejects_small_int_schema_evolution: false,
         }
     }
 

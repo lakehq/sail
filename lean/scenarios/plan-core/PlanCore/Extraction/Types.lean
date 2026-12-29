@@ -1182,7 +1182,7 @@ structure graph.resources.PlanResources where
 def graph.id.CommandId := Std.U32
 
 /-- [sail_plan_core::graph::PlanRoot]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 115:0-118:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 114:0-117:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.PlanRoot where
@@ -3383,7 +3383,7 @@ structure graph.command.Command where
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::PlanGraph]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 123:0-135:1
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 122:0-134:1
     Visibility: public -/
 structure graph.PlanGraph where
   root : graph.PlanRoot

@@ -126,15 +126,15 @@ pub(crate) async fn prepare(
     let site = request.site.0;
     let for_explain = request.for_explain;
 
-    match &command.kind {
+    let mut response = match &command.kind {
         CommandKind::Catalog(cmd) => {
-            catalog::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await
+            catalog::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await?
         }
         CommandKind::Write(cmd) => {
-            write::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await
+            write::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await?
         }
         CommandKind::Procedure(cmd) => {
-            procedure::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await
+            procedure::prepare(op, graph, command_id, site, scope_id, for_explain, cmd).await?
         }
         CommandKind::Session(_)
         | CommandKind::Streaming(_)
@@ -142,12 +142,21 @@ pub(crate) async fn prepare(
         | CommandKind::Cache(_)
         | CommandKind::Display(_)
         | CommandKind::Explain(_)
-        | CommandKind::Noop => Ok(noop_prepare_response()),
+        | CommandKind::Noop => noop_prepare_response(),
+    };
+    if response.requires_driver_handle.is_none() {
+        response.requires_driver_handle = op
+            .registry
+            .site_builder(site)
+            .map(|builder| builder.requires_driver_handle());
     }
+    Ok(response)
 }
 
 pub(crate) fn noop_prepare_response() -> CommandPrepareResponse {
-    CommandPrepareResponse
+    CommandPrepareResponse {
+        requires_driver_handle: None,
+    }
 }
 
 pub(crate) fn symbol_string(graph: &PlanGraph, sym: SymbolId) -> PlanServiceResult<String> {

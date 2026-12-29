@@ -604,6 +604,7 @@ pub struct LakeWriteCapabilities {
     pub allows_nullable_column_omission: bool,
     pub allows_positional_omittable_columns: bool,
     pub requires_absolute_location_url: bool,
+    pub rejects_small_int_schema_evolution: bool,
 }
 
 /// Request sent to a storage provider to retrieve portable write planning requirements

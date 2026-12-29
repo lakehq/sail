@@ -196,6 +196,16 @@ pub(crate) async fn execute_path_write(
         input
     };
 
+    let input = if plan.format.eq_ignore_ascii_case("console")
+        && !sail_common_datafusion::streaming::event::schema::is_flow_event_schema(
+            input.schema().as_ref(),
+        ) {
+        Arc::new(sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec::new(input))
+            as Arc<dyn ExecutionPlan>
+    } else {
+        input
+    };
+
     let write_cluster_by = parse_cluster_by_identifiers(&plan.clustering_columns)?;
     build_streaming_writer_with_cluster(
         context,
@@ -209,7 +219,7 @@ pub(crate) async fn execute_path_write(
         plan.options,
         plan.partition_by,
         None,
-        false,
+        true,
         write_cluster_by,
     )
     .await

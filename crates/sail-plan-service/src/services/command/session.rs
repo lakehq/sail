@@ -11,7 +11,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
+use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_expr::{LogicalPlan, ResetVariable, SetVariable, Statement};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog::command;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -73,6 +75,7 @@ pub(crate) fn resolve(
         SessionCommand::SetVariable(c) => {
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
+                context: context.clone(),
                 variable: symbol_string(graph, c.variable)?,
                 value: Some(symbol_string(graph, c.value)?),
             });
@@ -81,6 +84,7 @@ pub(crate) fn resolve(
         SessionCommand::ResetVariable(c) => {
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
+                context: context.clone(),
                 variable: optional_symbol_string(graph, c.variable)?.unwrap_or_default(),
                 value: None,
             });
@@ -148,7 +152,16 @@ impl PinnedPlanBuilder for RemoteCheckpointBuilder {
     }
 }
 
+fn normalize_session_variable_name(variable: String) -> String {
+    if variable.eq_ignore_ascii_case("timezone") || variable.eq_ignore_ascii_case("time.zone") {
+        "datafusion.execution.time_zone".to_string()
+    } else {
+        variable
+    }
+}
+
 struct SetVariableBuilder {
+    context: SessionContext,
     variable: String,
     value: Option<String>,
 }
@@ -165,21 +178,31 @@ impl PinnedPlanBuilder for SetVariableBuilder {
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(SetVariableExec::new(
+            self.context.clone(),
             self.variable.clone(),
             self.value.clone(),
         )))
     }
 }
 
-#[derive(Debug)]
 struct SetVariableExec {
+    context: SessionContext,
     variable: String,
     value: Option<String>,
     properties: Arc<PlanProperties>,
 }
 
+impl std::fmt::Debug for SetVariableExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetVariableExec")
+            .field("variable", &self.variable)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
 impl SetVariableExec {
-    fn new(variable: String, value: Option<String>) -> Self {
+    fn new(context: SessionContext, variable: String, value: Option<String>) -> Self {
         let schema = Arc::new(arrow_schema::Schema::empty());
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
@@ -188,6 +211,7 @@ impl SetVariableExec {
             Boundedness::Bounded,
         ));
         Self {
+            context,
             variable,
             value,
             properties,
@@ -236,8 +260,48 @@ impl ExecutionPlan for SetVariableExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_ctx = self.context.clone();
+        let variable = self.variable.clone();
+        let value = self.value.clone();
         let empty = Arc::new(arrow_schema::Schema::empty());
-        let stream = futures::stream::once(async move { Ok(RecordBatch::new_empty(empty)) });
+        let stream = futures::stream::once(async move {
+            let logical = match value {
+                Some(val) => {
+                    let normalized = normalize_session_variable_name(variable);
+                    if normalized.starts_with("datafusion.") {
+                        let parsed = sail_sql_analyzer::parser::parse_native_config_value(&val)
+                            .unwrap_or(val);
+                        Some(LogicalPlan::Statement(Statement::SetVariable(
+                            SetVariable {
+                                variable: normalized,
+                                value: parsed,
+                            },
+                        )))
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    let target = if variable.is_empty() {
+                        "ALL".to_string()
+                    } else {
+                        normalize_session_variable_name(variable)
+                    };
+                    if target.eq_ignore_ascii_case("ALL") || target.starts_with("datafusion.") {
+                        Some(LogicalPlan::Statement(Statement::ResetVariable(
+                            ResetVariable { variable: target },
+                        )))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(logical) = logical {
+                let df = session_ctx.execute_logical_plan(logical).await?;
+                let _ = df.collect().await?;
+            }
+            Ok(RecordBatch::new_empty(empty))
+        });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::new(arrow_schema::Schema::empty()),
             stream,

@@ -3,11 +3,11 @@
 use alloc::vec::Vec;
 
 use crate::graph::{
-    AlterTableOperation, Attribute, BinaryOperator, BinaryOperatorKind, CatalogCommand,
-    ColumnReference, Command, CommandKind, DataType, Deferred, ExchangeDistribution, Expression,
-    ExpressionId, ExpressionKind, ExpressionScope, Field, JoinKeyPair, PlanGraph, PushedFilter,
-    Relation, RelationKind, RelationSchema, RepartitionKind, Schema, ScopeInput, ScopedExpression,
-    SelectItem, SortOrderExpr, TypedValue, UnaryOperator, WindowItem,
+    Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, Command, DataType, Deferred,
+    ExchangeDistribution, Expression, ExpressionId, ExpressionKind, ExpressionScope, Field,
+    JoinKeyPair, PlanGraph, PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind,
+    Schema, ScopeInput, ScopedExpression, SelectItem, SortOrderExpr, TypedValue, UnaryOperator,
+    WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -44,20 +44,7 @@ pub fn are_columns_resolved(graph: &PlanGraph) -> bool {
 }
 
 pub(crate) fn is_command_expressions_skipped(command: &Command) -> bool {
-    if command.skipped {
-        return true;
-    }
-    match &command.kind {
-        CommandKind::Catalog(CatalogCommand::AlterTable(alter)) => {
-            alter.if_exists
-                && matches!(
-                    alter.operation,
-                    AlterTableOperation::AddCheckConstraint { .. }
-                )
-                && command.schema_bindings.is_empty()
-        }
-        _ => false,
-    }
+    command.is_skipped_if_exists_check_constraint()
 }
 
 fn append_relation_schema_attributes(dst: &mut Vec<Attribute>, src: &RelationSchema) {

@@ -453,6 +453,12 @@ impl ResourceRegistry {
             .and_then(|entries| entries.last().map(|(_, value)| value))
     }
 
+    pub fn site_builder(&self, site: u32) -> Option<&Arc<dyn PinnedPlanBuilder>> {
+        self.site_builders
+            .get(&site)
+            .and_then(|entries| entries.last().map(|(_, value)| value))
+    }
+
     pub fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
         self.bound_functions.get(&id)
     }

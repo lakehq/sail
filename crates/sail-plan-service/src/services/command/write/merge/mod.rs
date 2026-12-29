@@ -366,22 +366,17 @@ fn prepare_merge_builder(
         .ok_or_else(|| {
             PlanServiceError::InvalidInput(format!("missing pinned write target for site {site}"))
         })?;
-    let orig_target_rel_schema = graph.relation_schema(target).ok_or_else(|| {
-        PlanServiceError::InvalidInput("missing target relation schema for MERGE".to_string())
-    })?;
     let target_rel_schema = cmd
         .target_schema_binding
         .and_then(|idx| graph.command_schema_binding(command_id, idx))
         .map(|b| &b.schema)
-        .unwrap_or(orig_target_rel_schema);
+        .or_else(|| graph.relation_schema(target))
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput("missing target relation schema for MERGE".to_string())
+        })?;
     let source_rel_schema = graph.relation_schema(source).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing source relation schema for MERGE".to_string())
     })?;
-    let orig_target_arrow_schema = Arc::new(relation_schema_to_arrow(
-        graph.symbols(),
-        graph.data_types(),
-        orig_target_rel_schema,
-    )?);
     let target_arrow_schema = Arc::new(relation_schema_to_arrow(
         graph.symbols(),
         graph.data_types(),
@@ -392,14 +387,6 @@ fn prepare_merge_builder(
         graph.data_types(),
         source_rel_schema,
     )?);
-    let orig_combined_rel_schema = {
-        let mut attrs = Vec::with_capacity(
-            orig_target_rel_schema.attributes.len() + source_rel_schema.attributes.len(),
-        );
-        attrs.extend(orig_target_rel_schema.attributes.iter().cloned());
-        attrs.extend(source_rel_schema.attributes.iter().cloned());
-        RelationSchema::new(attrs)
-    };
     let combined_rel_schema = {
         let mut attrs = Vec::with_capacity(
             target_rel_schema.attributes.len() + source_rel_schema.attributes.len(),
@@ -443,11 +430,6 @@ fn prepare_merge_builder(
     let aliased_source_df_schema =
         DFSchema::try_from(aliased_source_arrow_schema.as_ref().clone())?;
     let original_target_df_schema = DFSchema::try_from(resolved.schema.as_ref().clone())?;
-    let mut orig_combined_graph_fields: Vec<Arc<Field>> =
-        orig_target_arrow_schema.fields().iter().cloned().collect();
-    orig_combined_graph_fields.extend(aliased_source_fields.iter().cloned());
-    let orig_combined_arrow_schema =
-        Arc::new(arrow_schema::Schema::new(orig_combined_graph_fields));
     let mut combined_graph_fields: Vec<Arc<Field>> =
         target_arrow_schema.fields().iter().cloned().collect();
     combined_graph_fields.extend(aliased_source_fields.iter().cloned());
@@ -531,8 +513,8 @@ fn prepare_merge_builder(
         op,
         graph,
         match_condition,
-        &orig_combined_arrow_schema,
-        &orig_combined_rel_schema,
+        &combined_arrow_schema,
+        &combined_rel_schema,
         None,
     )?;
     let on_expr = bind_merge_expression(on_expr, &target_bindings)?;
@@ -595,8 +577,8 @@ fn prepare_merge_builder(
                             op,
                             graph,
                             cond_id,
-                            &orig_combined_arrow_schema,
-                            &orig_combined_rel_schema,
+                            &combined_arrow_schema,
+                            &combined_rel_schema,
                             None,
                         )?;
                         let bound = bind_merge_expression(translated, &target_bindings)?;
@@ -661,8 +643,8 @@ fn prepare_merge_builder(
                             op,
                             graph,
                             cond_id,
-                            &orig_target_arrow_schema,
-                            orig_target_rel_schema,
+                            &target_arrow_schema,
+                            target_rel_schema,
                             target_alias.as_deref().or(target_leaf.as_deref()),
                         )?;
                         let bound = bind_merge_expression(translated, &target_bindings)?;

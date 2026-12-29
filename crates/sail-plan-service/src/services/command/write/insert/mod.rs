@@ -1183,6 +1183,35 @@ pub(crate) async fn analyze(
     }
 
     if matches!(cmd.target, WriteTarget::Table(_)) {
+        if let Some(binding) = command.schema_bindings.first()
+            && !pre.merge_schema
+            && !pre.overwrite_schema
+            && cmd.is_sql_insert
+            && cmd.partition.items.is_empty()
+            && pre.generated_exprs.is_empty()
+            && pre.default_exprs.is_empty()
+        {
+            let target_fields: Vec<sail_plan_core::graph::Field> = binding
+                .schema
+                .attributes
+                .iter()
+                .map(|a| a.field.clone())
+                .collect();
+            let input_fields: Vec<sail_plan_core::graph::Field> = input_rel_schema
+                .attributes
+                .iter()
+                .map(|a| a.field.clone())
+                .collect();
+            let _portable_mapping = sail_plan_analyzer::analysis::resolve_column_mapping(
+                graph.symbols(),
+                &cmd.input.mapping,
+                target_fields.as_slice(),
+                input_fields.as_slice(),
+                &[],
+                op.config.case_sensitive,
+                true,
+            );
+        }
         validate_insert_table_semantics(op, graph, cmd, &raw_input_schema, &pre)?;
     }
 

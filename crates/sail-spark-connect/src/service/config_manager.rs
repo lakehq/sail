@@ -9,12 +9,14 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::{ConfigField, ConfigOptions, Visit};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use sail_common::spec;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::{InitialConfigOptions, builtin_config_entries};
 use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
+use sail_session::unified_planner::Planner;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
 use crate::config::ConfigKeyValue;
@@ -140,10 +142,26 @@ async fn execute_native_config(
     command: spec::CommandNode,
 ) -> SparkResult<()> {
     let spark = ctx.extension::<SparkSession>()?;
-    let resolver = PlanResolver::new(ctx, spark.plan_config()?);
     let plan = spec::Plan::Command(spec::CommandPlan::new(command));
-    let plan = resolver.resolve_named_plan(plan).await?.plan;
-    ctx.execute_logical_plan(plan).await?;
+    match Planner::from_context(ctx).as_ref() {
+        Planner::Legacy => {
+            let resolver = PlanResolver::new(ctx, spark.plan_config()?);
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            ctx.execute_logical_plan(plan).await?;
+        }
+        Planner::Unified(unified) => {
+            let service_config = spark.service_plan_config(ctx)?;
+            let built = sail_plan_service::migration::build_physical_plan_with_placement(
+                ctx,
+                &service_config,
+                unified.kernels_for_config(&service_config),
+                &plan,
+            )
+            .await?;
+            let mut stream = unified.execute_built_plan(ctx, built).await?;
+            while stream.try_next().await?.is_some() {}
+        }
+    }
     Ok(())
 }
 

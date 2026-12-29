@@ -4,7 +4,7 @@ use alloc::vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Command, CommandEffects, CommandKind, Deferred, PlanGraph, RelationKind,
+    Command, CommandEffects, CommandKind, Deferred, PlanGraph, RelationKind, WritePublication,
 };
 
 /// Collects the union of execution effects declared on reachable `RelationKind::Extension` nodes
@@ -58,8 +58,15 @@ pub(crate) fn resolve_command_effects(
             }
         },
     };
+    let publication_effects = match command.physical_requirements.publication {
+        WritePublication::Direct | WritePublication::Atomic => CommandEffects::read_only(),
+        WritePublication::Staged | WritePublication::InPlaceReplace => {
+            CommandEffects::catalog_and_data()
+        }
+    };
     let input_effects = collect_input_extension_effects(graph, executable_inputs);
     Ok(base
+        .union(publication_effects)
         .union(command.physical_requirements.extra_effects)
         .union(input_effects))
 }

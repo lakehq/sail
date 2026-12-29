@@ -6,8 +6,8 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     ColumnReference, Command, CommandKind, CommandPhysicalRequirements, CommandResultContract,
     Deferred, Expression, ExpressionKind, ExpressionProperties, Origin, PlanGraph, Relation,
-    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sort, SortOrderExpr,
-    SymbolId, WriteCommand, WriteDistribution,
+    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, SchemaBinding, Sort,
+    SortOrderExpr, SymbolId, WriteCommand, WriteDistribution,
 };
 
 /// Resolves the ordered executable relational input slots selected for `command`.
@@ -23,15 +23,16 @@ pub(crate) fn resolve_command_executable_inputs(command: &Command) -> Vec<Relati
 
 fn find_input_column_expression(
     graph: &mut PlanGraph,
-    schema: &RelationSchema,
+    input_schema: &RelationSchema,
+    schema_bindings: &[SchemaBinding],
     column_name: SymbolId,
     origin: Origin,
-) -> PlanResult<Option<sail_plan_core::graph::ExpressionId>> {
+) -> PlanResult<sail_plan_core::graph::ExpressionId> {
     let case_sensitive = graph.context().semantic.case_sensitive;
     let mut matched = None;
     let mut i = 0usize;
-    while i < schema.attributes.len() && matched.is_none() {
-        let attr = &schema.attributes[i];
+    while i < input_schema.attributes.len() && matched.is_none() {
+        let attr = &input_schema.attributes[i];
         if graph
             .symbols()
             .matches(attr.field.name, column_name, case_sensitive)
@@ -40,10 +41,27 @@ fn find_input_column_expression(
         }
         i += 1;
     }
+    if matched.is_none()
+        && let Some(target_binding) = schema_bindings.first()
+        && target_binding.schema.attributes.len() == input_schema.attributes.len()
+    {
+        let mut ti = 0usize;
+        while ti < target_binding.schema.attributes.len() && matched.is_none() {
+            if graph.symbols().matches(
+                target_binding.schema.attributes[ti].field.name,
+                column_name,
+                case_sensitive,
+            ) {
+                let attr = &input_schema.attributes[ti];
+                matched = Some((attr.id, attr.field.clone()));
+            }
+            ti += 1;
+        }
+    }
     let Some((attr_id, field)) = matched else {
-        return Ok(None);
+        return Err(PlanError::InvalidGraph { origin });
     };
-    let expr_id = graph.add_expression(Expression {
+    graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
         field: Deferred::Ready(field),
         properties: Deferred::Ready(ExpressionProperties {
@@ -52,68 +70,67 @@ fn find_input_column_expression(
             constant: false,
         }),
         origin,
-    })?;
-    Ok(Some(expr_id))
+    })
 }
 
 fn build_hash_expressions(
     graph: &mut PlanGraph,
     input_schema: &RelationSchema,
+    schema_bindings: &[SchemaBinding],
     cols: &[SymbolId],
     origin: Origin,
-) -> PlanResult<Option<Vec<sail_plan_core::graph::ExpressionId>>> {
+) -> PlanResult<Vec<sail_plan_core::graph::ExpressionId>> {
+    if cols.is_empty() {
+        return Err(PlanError::InvalidGraph { origin });
+    }
     let mut hash_exprs = Vec::with_capacity(cols.len());
     let mut ci = 0usize;
-    let mut all_found = true;
-    while ci < cols.len() && all_found {
-        match find_input_column_expression(graph, input_schema, cols[ci], origin)? {
-            Some(expr_id) => hash_exprs.push(expr_id),
-            None => all_found = false,
-        }
+    while ci < cols.len() {
+        let expr_id =
+            find_input_column_expression(graph, input_schema, schema_bindings, cols[ci], origin)?;
+        hash_exprs.push(expr_id);
         ci += 1;
     }
-    if all_found && !hash_exprs.is_empty() {
-        Ok(Some(hash_exprs))
-    } else {
-        Ok(None)
-    }
+    Ok(hash_exprs)
 }
 
 fn build_sort_orders(
     graph: &mut PlanGraph,
     input_schema: &RelationSchema,
+    schema_bindings: &[SchemaBinding],
     ordering: &[sail_plan_core::graph::WriteSortRequirement],
     origin: Origin,
-) -> PlanResult<Option<Vec<SortOrderExpr>>> {
+) -> PlanResult<Vec<SortOrderExpr>> {
     let mut order = Vec::with_capacity(ordering.len());
     let mut oi = 0usize;
-    let mut all_found = true;
-    while oi < ordering.len() && all_found {
+    while oi < ordering.len() {
         let item = ordering[oi];
-        match find_input_column_expression(graph, input_schema, item.column, origin)? {
-            Some(expr_id) => order.push(SortOrderExpr {
-                expression: expr_id,
-                ascending: !item.descending,
-                nulls_first: item.nulls_first,
-                explicit_direction: true,
-                explicit_nulls: true,
-            }),
-            None => all_found = false,
-        }
+        let expr_id = find_input_column_expression(
+            graph,
+            input_schema,
+            schema_bindings,
+            item.column,
+            origin,
+        )?;
+        order.push(SortOrderExpr {
+            expression: expr_id,
+            ascending: !item.descending,
+            nulls_first: item.nulls_first,
+            explicit_direction: true,
+            explicit_nulls: true,
+        });
         oi += 1;
     }
-    if all_found && !order.is_empty() {
-        Ok(Some(order))
-    } else {
-        Ok(None)
-    }
+    Ok(order)
 }
 
 /// Applies provider-supplied physical distribution and ordering requirements to the primary
-/// executable input slot of a command by inserting portable `Repartition` and `Sort` operators.
+/// executable input slot of a command by inserting detached portable `Repartition` and `Sort`
+/// operators without modifying `PlanGraph::root`.
 pub(crate) fn enforce_command_physical_requirements(
     graph: &mut PlanGraph,
     requirements: &CommandPhysicalRequirements,
+    schema_bindings: &[SchemaBinding],
     skipped: bool,
     origin: Origin,
     executable_inputs: &mut [RelationId],
@@ -146,34 +163,37 @@ pub(crate) fn enforce_command_physical_requirements(
                 origin,
             );
             rel.schema = Deferred::Ready(input_schema.clone());
-            current = graph.add_relation(rel)?;
+            current = graph.add_relation_detached(rel)?;
         }
         WriteDistribution::HashPartitioned(cols) => {
-            if let Some(hash_exprs) =
-                build_hash_expressions(graph, &input_schema, cols.as_slice(), origin)?
-            {
-                let mut rel = Relation::new(
-                    RelationKind::Repartition(Repartition {
-                        input: current,
-                        kind: RepartitionKind::Hash(hash_exprs),
-                        num_partitions: None,
-                    }),
-                    origin,
-                );
-                rel.schema = Deferred::Ready(input_schema.clone());
-                current = graph.add_relation(rel)?;
-            }
+            let hash_exprs = build_hash_expressions(
+                graph,
+                &input_schema,
+                schema_bindings,
+                cols.as_slice(),
+                origin,
+            )?;
+            let mut rel = Relation::new(
+                RelationKind::Repartition(Repartition {
+                    input: current,
+                    kind: RepartitionKind::Hash(hash_exprs),
+                    num_partitions: None,
+                }),
+                origin,
+            );
+            rel.schema = Deferred::Ready(input_schema.clone());
+            current = graph.add_relation_detached(rel)?;
         }
     }
 
-    if has_ordering
-        && let Some(order) = build_sort_orders(
+    if has_ordering {
+        let order = build_sort_orders(
             graph,
             &input_schema,
+            schema_bindings,
             requirements.required_ordering.as_slice(),
             origin,
-        )?
-    {
+        )?;
         let mut rel = Relation::new(
             RelationKind::Sort(Sort {
                 input: current,
@@ -184,7 +204,7 @@ pub(crate) fn enforce_command_physical_requirements(
             origin,
         );
         rel.schema = Deferred::Ready(input_schema);
-        current = graph.add_relation(rel)?;
+        current = graph.add_relation_detached(rel)?;
     }
 
     executable_inputs[0] = current;

@@ -34,19 +34,19 @@ namespace sail_plan_optimizer
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 480:0-483:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 469:0-472:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 701:0-703:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 690:0-692:1 -/
 structure physical.bind_columns.VerifySourceBoundVisitor where
   source_schema : sail_plan_core.graph.data_type.Schema
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 198:0-198:35 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 187:0-187:35 -/
 @[reducible]
 def physical.bind_columns.BindColumnsRelationRewriter := Unit
 

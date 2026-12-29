@@ -111,6 +111,10 @@ pub(crate) fn finalize_evolved_merge_target_schema(
         &source_names,
         &op.config,
     )?;
+    let reject_small_int = resolved
+        .lake_source
+        .write_capabilities()
+        .rejects_small_int_schema_evolution;
     for index in [MergePathIndex::Canonical, MergePathIndex::Short] {
         let mut paths = HashSet::new();
         for field in &write_fields {
@@ -120,9 +124,16 @@ pub(crate) fn finalize_evolved_merge_target_schema(
                 &mut paths,
                 index,
                 op.config.case_sensitive,
+                reject_small_int,
             )?;
         }
     }
+    validate_portable_schema_evolution(
+        &resolved.schema,
+        &write_fields,
+        op.plan_context(),
+        op.config.case_sensitive,
+    )?;
     let resolved_tz = resolve_spark_timezone(&op.config.session_timezone);
     let tz_label = arrow_timezone_label(&resolved_tz);
     let (evolved_target_schema, _) = build_merge_read_target(
@@ -313,14 +324,142 @@ fn validate_merge_added_names(
     Ok(())
 }
 
+fn remap_portable_field_types(
+    field: &sail_plan_core::graph::Field,
+    dt_map: &[sail_plan_core::graph::DataTypeId],
+) -> sail_plan_core::graph::Field {
+    let mut mapped = field.clone();
+    if let Some(&new_dt) = dt_map.get(field.data_type.0 as usize) {
+        mapped.data_type = new_dt;
+    }
+    mapped
+}
+
+fn remap_portable_data_type(
+    dt: sail_plan_core::graph::DataType,
+    dt_map: &[sail_plan_core::graph::DataTypeId],
+) -> sail_plan_core::graph::DataType {
+    use sail_plan_core::graph::DataType as PortableType;
+    match dt {
+        PortableType::List { item } => PortableType::List {
+            item: remap_portable_field_types(&item, dt_map),
+        },
+        PortableType::LargeList { item } => PortableType::LargeList {
+            item: remap_portable_field_types(&item, dt_map),
+        },
+        PortableType::FixedSizeList { item, length } => PortableType::FixedSizeList {
+            item: remap_portable_field_types(&item, dt_map),
+            length,
+        },
+        PortableType::Struct { fields } => PortableType::Struct {
+            fields: fields
+                .iter()
+                .map(|f| remap_portable_field_types(f, dt_map))
+                .collect(),
+        },
+        PortableType::Map {
+            entry_name,
+            key,
+            value,
+            keys_sorted,
+        } => PortableType::Map {
+            entry_name,
+            key: remap_portable_field_types(&key, dt_map),
+            value: remap_portable_field_types(&value, dt_map),
+            keys_sorted,
+        },
+        PortableType::Dictionary { key, value } => PortableType::Dictionary {
+            key: dt_map.get(key.0 as usize).copied().unwrap_or(key),
+            value: dt_map.get(value.0 as usize).copied().unwrap_or(value),
+        },
+        PortableType::Union { fields, mode } => PortableType::Union {
+            fields: fields
+                .into_iter()
+                .map(|uf| sail_plan_core::graph::UnionField {
+                    tag: uf.tag,
+                    field: remap_portable_field_types(&uf.field, dt_map),
+                })
+                .collect(),
+            mode,
+        },
+        other => other,
+    }
+}
+
+fn validate_portable_schema_evolution(
+    target_schema: &arrow_schema::Schema,
+    proposed_fields: &[Field],
+    plan_context: sail_plan_core::graph::PlanContext,
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    let mut graph = sail_plan_core::graph::PlanGraph::from_empty(
+        plan_context,
+        true,
+        sail_plan_core::graph::Origin::none(),
+    );
+    let proposed_schema = arrow_schema::Schema::new(
+        proposed_fields
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>(),
+    );
+    let mut symbols = sail_plan_core::graph::SymbolTable::new();
+    let mut data_types = Vec::new();
+    let target_portable =
+        sail_plan_backend::arrow::schema_from_arrow(&mut symbols, &mut data_types, target_schema)?;
+    let proposed_portable = sail_plan_backend::arrow::schema_from_arrow(
+        &mut symbols,
+        &mut data_types,
+        &proposed_schema,
+    )?;
+    for i in 0..symbols.len() {
+        let sym = sail_plan_core::graph::SymbolId(i as u32);
+        if let Some(text) = symbols.get(sym) {
+            graph
+                .intern_symbol(text)
+                .map_err(|e| PlanServiceError::Backend(e.into()))?;
+        }
+    }
+    let mut dt_map = Vec::with_capacity(data_types.len());
+    for dt in data_types {
+        let remapped = remap_portable_data_type(dt, &dt_map);
+        let new_id = graph
+            .add_data_type(remapped)
+            .map_err(|e| PlanServiceError::Backend(e.into()))?;
+        dt_map.push(new_id);
+    }
+    let target_fields: Vec<sail_plan_core::graph::Field> = target_portable
+        .fields
+        .iter()
+        .map(|f| remap_portable_field_types(f, &dt_map))
+        .collect();
+    let proposed_portable_fields: Vec<sail_plan_core::graph::Field> = proposed_portable
+        .fields
+        .iter()
+        .map(|f| remap_portable_field_types(f, &dt_map))
+        .collect();
+    let _ = sail_plan_analyzer::analysis::evolve_target_schema(
+        &mut graph,
+        &target_fields,
+        &proposed_portable_fields,
+        case_sensitive,
+        true,
+    )
+    .map_err(|e| PlanServiceError::Backend(e.into()))?;
+    Ok(())
+}
+
 pub(crate) fn validate_merge_field_paths(
     data_type: &DataType,
     path: &str,
     seen: &mut HashSet<String>,
     index: MergePathIndex,
     case_sensitive: bool,
+    reject_small_int: bool,
 ) -> PlanServiceResult<()> {
-    if matches!(index, MergePathIndex::Canonical)
+    if reject_small_int
+        && matches!(index, MergePathIndex::Canonical)
         && matches!(data_type, DataType::Int8 | DataType::Int16)
     {
         return Err(PlanServiceError::InvalidInput(format!(
@@ -349,6 +488,7 @@ pub(crate) fn validate_merge_field_paths(
                 seen,
                 index,
                 case_sensitive,
+                reject_small_int,
             )?;
         }
     } else if let Some(element) = list_element_field(data_type) {
@@ -358,6 +498,7 @@ pub(crate) fn validate_merge_field_paths(
             seen,
             index,
             case_sensitive,
+            reject_small_int,
         )?;
     } else if let Some((key, value)) = map_fields(data_type) {
         validate_merge_field_paths(
@@ -366,6 +507,7 @@ pub(crate) fn validate_merge_field_paths(
             seen,
             index,
             case_sensitive,
+            reject_small_int,
         )?;
         validate_merge_field_paths(
             value.data_type(),
@@ -373,6 +515,7 @@ pub(crate) fn validate_merge_field_paths(
             seen,
             index,
             case_sensitive,
+            reject_small_int,
         )?;
     }
     Ok(())
@@ -397,6 +540,7 @@ pub(crate) fn resolve_merge_star_fields(
                 &mut seen,
                 MergePathIndex::Source,
                 config.case_sensitive,
+                false,
             )?;
         }
     }
@@ -755,6 +899,7 @@ pub(crate) fn evolve_merge_assignment(
         &mut HashSet::new(),
         MergePathIndex::Source,
         case_sensitive,
+        false,
     )?;
     let source_leaf = path
         .iter()

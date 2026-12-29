@@ -135,7 +135,7 @@ pub(crate) struct DeferredWriteBuilder {
 #[async_trait]
 impl PinnedPlanBuilder for DeferredWriteBuilder {
     fn requires_driver_handle(&self) -> bool {
-        true
+        !self.plan.is_direct_serializable()
     }
 
     async fn build(

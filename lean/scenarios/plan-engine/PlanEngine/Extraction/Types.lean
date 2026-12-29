@@ -263,13 +263,13 @@ structure runtime.ScanReadLookupResponse where
   partition_count : Std.U32
 
 /-- [sail_plan_engine::runtime::CommandPrepareResponse]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 251:0-251:34
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 253:0-255:1
     Visibility: public -/
-@[reducible]
-def runtime.CommandPrepareResponse := Unit
+structure runtime.CommandPrepareResponse where
+  requires_driver_handle : core.option.Option Bool
 
 /-- [sail_plan_engine::runtime::ResponsePayload]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 255:0-263:1
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 259:0-267:1
     Visibility: public -/
 @[discriminant isize]
 inductive runtime.ResponsePayload where
@@ -292,7 +292,7 @@ inductive runtime.ResponsePayload where
 | CommandPrepared : runtime.CommandPrepareResponse → runtime.ResponsePayload
 
 /-- [sail_plan_engine::runtime::Response]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 267:0-273:1
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 271:0-277:1
     Visibility: public -/
 structure runtime.Response where
   id : runtime.RequestId
@@ -302,19 +302,19 @@ structure runtime.Response where
   payload : runtime.ResponsePayload
 
 /-- [sail_plan_engine::runtime::RequestSlot]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 277:0-281:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 281:0-285:1 -/
 structure runtime.RequestSlot where
   index : Std.Usize
   id : runtime.RequestId
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_engine::runtime::ResponseBatch]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 284:0-284:47 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 288:0-288:47 -/
 @[reducible]
 def runtime.ResponseBatch := alloc.vec.Vec runtime.Response
 
 /-- [sail_plan_engine::runtime::RequestExpectation]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 306:0-311:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 310:0-315:1 -/
 structure runtime.RequestExpectation where
   id : runtime.RequestId
   scope : runtime.ScopeId
@@ -322,7 +322,7 @@ structure runtime.RequestExpectation where
   origin : sail_plan_core.graph.origin.Origin
 
 /-- [sail_plan_engine::runtime::PlanningRuntime]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 314:0-323:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 318:0-327:1 -/
 structure runtime.PlanningRuntime where
   operation_id : Std.U64
   current_scope : runtime.ScopeId
@@ -346,7 +346,7 @@ structure schedule.markers.Plan (M : Type _) where
   marker : core.marker.PhantomData M
 
 /-- [sail_plan_engine::schedule::markers::AnalyzedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 259:0-259:33 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 284:0-284:33 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker := Unit
 
@@ -357,57 +357,57 @@ structure schedule.markers.PhysicalPlan where
   graph : sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_engine::schedule::markers::InputValidatedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 244:0-244:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 269:0-269:39 -/
 @[reducible]
 def schedule.markers.InputValidatedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DesugaredMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 247:0-247:34 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 272:0-272:34 -/
 @[reducible]
 def schedule.markers.DesugaredMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ColumnsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 250:0-250:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 275:0-275:40 -/
 @[reducible]
 def schedule.markers.ColumnsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::FunctionsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 254:0-254:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 279:0-279:42 -/
 @[reducible]
 def schedule.markers.FunctionsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::LogicalInvariant]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 265:0-265:35 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 290:0-290:35 -/
 @[reducible]
 def schedule.markers.LogicalInvariant := Unit
 
 /-- [sail_plan_engine::schedule::markers::SourcesPreparedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 272:0-272:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 297:0-297:40 -/
 @[reducible]
 def schedule.markers.SourcesPreparedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::EffectsPlannedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 280:0-280:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 305:0-305:39 -/
 @[reducible]
 def schedule.markers.EffectsPlannedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DomainsConsistentMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 289:0-289:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 314:0-314:42 -/
 @[reducible]
 def schedule.markers.DomainsConsistentMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::StrategiesSelectedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 299:0-299:43 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 324:0-324:43 -/
 @[reducible]
 def schedule.markers.StrategiesSelectedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::RequirementsMetMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 310:0-310:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 335:0-335:40 -/
 @[reducible]
 def schedule.markers.RequirementsMetMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ExchangesValidMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 322:0-322:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 347:0-347:39 -/
 @[reducible]
 def schedule.markers.ExchangesValidMarker := Unit
 
@@ -606,6 +606,13 @@ inductive schedule.pipeline.EngineStage where
   schedule.markers.Plan schedule.markers.LogicalInvariant →
   alloc.vec.Vec schedule.pipeline.PendingScanReadWait →
   schedule.pipeline.EngineStage
+| CollectCommandPreparations :
+  schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
+  schedule.pipeline.EngineStage
+| WaitCommandPreparations :
+  schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
+  alloc.vec.Vec schedule.pipeline.PendingCommandPrepareWait →
+  schedule.pipeline.EngineStage
 | PlanEffects :
   schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
   schedule.pipeline.EngineStage
@@ -623,13 +630,6 @@ inductive schedule.pipeline.EngineStage where
   schedule.pipeline.EngineStage
 | BindColumns :
   schedule.markers.Plan schedule.markers.ExchangesValidMarker →
-  schedule.pipeline.EngineStage
-| CollectCommandPreparations :
-  schedule.markers.PhysicalPlan →
-  schedule.pipeline.EngineStage
-| WaitCommandPreparations :
-  schedule.markers.PhysicalPlan →
-  alloc.vec.Vec schedule.pipeline.PendingCommandPrepareWait →
   schedule.pipeline.EngineStage
 | FinalizePhysical :
   schedule.markers.PhysicalPlan →
@@ -691,7 +691,7 @@ inductive schedule.pipeline.StepOutcome where
 | Complete : schedule.pipeline.PlanningOutput → schedule.pipeline.StepOutcome
 
 /-- [sail_plan_engine::schedule::pipeline::ViewSiteRange]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1537:0-1541:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1545:0-1549:1 -/
 structure schedule.pipeline.ViewSiteRange where
   start_site : Std.U32
   end_site : Std.U32

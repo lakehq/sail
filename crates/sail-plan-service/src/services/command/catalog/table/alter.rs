@@ -24,7 +24,7 @@ use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
 use sail_plan_backend::error::PlanBackendResult;
-use sail_plan_backend::kernel::build_datafusion_expression;
+use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
     AlterTable, AlterTableOperation, ColumnChange as GraphColumnChange,
@@ -378,10 +378,11 @@ fn build_and_validate_add_check_expr(
         graph.data_types(),
         relation_schema,
     )?);
-    let resolved_expr = build_datafusion_expression(
+    let resolved_expr = build_datafusion_expression_for_schema(
         graph,
         expression,
         &live_schema,
+        Some(relation_schema),
         op.kernels.as_ref(),
         &op.registry,
     )?

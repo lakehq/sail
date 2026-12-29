@@ -233,17 +233,17 @@ enum EngineStage {
         plan: Plan<LogicalInvariant>,
         waits: Vec<PendingScanReadWait>,
     },
+    CollectCommandPreparations(Plan<SourcesPreparedMarker>),
+    WaitCommandPreparations {
+        plan: Plan<SourcesPreparedMarker>,
+        waits: Vec<PendingCommandPrepareWait>,
+    },
     PlanEffects(Plan<SourcesPreparedMarker>),
     CheckDomains(Plan<EffectsPlannedMarker>),
     SelectPhysicalStrategies(Plan<DomainsConsistentMarker>),
     EnforcePhysicalRequirements(Plan<StrategiesSelectedMarker>),
     ValidateExchanges(Plan<RequirementsMetMarker>),
     BindColumns(Plan<ExchangesValidMarker>),
-    CollectCommandPreparations(PhysicalPlan),
-    WaitCommandPreparations {
-        physical: PhysicalPlan,
-        waits: Vec<PendingCommandPrepareWait>,
-    },
     FinalizePhysical(PhysicalPlan),
 }
 
@@ -276,15 +276,15 @@ impl EngineStage {
             | Self::LogicalOptimizeProjections { plan: p, .. }
             | Self::CollectScanReads(p)
             | Self::WaitScanReads { plan: p, .. } => p.graph(),
-            Self::PlanEffects(p) => p.graph(),
+            Self::CollectCommandPreparations(p)
+            | Self::WaitCommandPreparations { plan: p, .. }
+            | Self::PlanEffects(p) => p.graph(),
             Self::CheckDomains(p) => p.graph(),
             Self::SelectPhysicalStrategies(p) => p.graph(),
             Self::EnforcePhysicalRequirements(p) => p.graph(),
             Self::ValidateExchanges(p) => p.graph(),
             Self::BindColumns(p) => p.graph(),
-            Self::CollectCommandPreparations(p)
-            | Self::WaitCommandPreparations { physical: p, .. }
-            | Self::FinalizePhysical(p) => p.graph(),
+            Self::FinalizePhysical(p) => p.graph(),
         }
     }
 }
@@ -736,7 +736,7 @@ fn step_collect_scan_reads(
             decisions: Vec::new(),
         })?);
         Ok(StepOutcome::Advanced {
-            state: head.into_state(EngineStage::PlanEffects(plan)),
+            state: head.into_state(EngineStage::CollectCommandPreparations(plan)),
             rule: String::from("ImportScanReads"),
         })
     } else {
@@ -757,7 +757,7 @@ fn step_bind_columns(head: StateHead, plan: Plan<ExchangesValidMarker>) -> PlanR
     }
     let physical = PhysicalPlan::from_plan(plan);
     Ok(StepOutcome::Advanced {
-        state: head.into_state(EngineStage::CollectCommandPreparations(physical)),
+        state: head.into_state(EngineStage::FinalizePhysical(physical)),
         rule: String::from("BindColumns"),
     })
 }
@@ -899,18 +899,18 @@ fn has_command_analysis_round_overflow(
 
 fn step_collect_command_preparations(
     mut head: StateHead,
-    physical: PhysicalPlan,
+    plan: Plan<SourcesPreparedMarker>,
 ) -> PlanResult<StepOutcome> {
-    let items = collect_pending_command_preparations(physical.graph());
+    let items = collect_pending_command_preparations(plan.graph());
     if items.is_empty() {
         Ok(StepOutcome::Continue(
-            head.into_state(EngineStage::FinalizePhysical(physical)),
+            head.into_state(EngineStage::PlanEffects(plan)),
         ))
     } else {
-        let pairs = build_command_prepare_requests(physical.graph(), items)?;
+        let pairs = build_command_prepare_requests(plan.graph(), items)?;
         let waits = enqueue_command_prepare_requests(&mut head.runtime, pairs)?;
         Ok(StepOutcome::Suspended(head.into_state(
-            EngineStage::WaitCommandPreparations { physical, waits },
+            EngineStage::WaitCommandPreparations { plan, waits },
         )))
     }
 }
@@ -1012,6 +1012,9 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
             rounds_remaining,
         } => step_logical_optimize_projections(head, plan, round_changed, rounds_remaining),
         EngineStage::CollectScanReads(plan) => step_collect_scan_reads(head, plan),
+        EngineStage::CollectCommandPreparations(plan) => {
+            step_collect_command_preparations(head, plan)
+        }
         EngineStage::PlanEffects(plan) => {
             let plan = summarize_effects_planned(plan.apply(&PlanEffects)?);
             Ok(StepOutcome::Advanced {
@@ -1048,9 +1051,6 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
             })
         }
         EngineStage::BindColumns(plan) => step_bind_columns(head, plan),
-        EngineStage::CollectCommandPreparations(physical) => {
-            step_collect_command_preparations(head, physical)
-        }
         EngineStage::FinalizePhysical(physical) => {
             Ok(StepOutcome::Complete(PlanningOutput::Physical(physical)))
         }
@@ -1157,7 +1157,7 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
                     if !pending_sources.is_empty() {
                         state.stage = EngineStage::CollectSources(next_plan);
                     } else {
-                        state.stage = EngineStage::Desugar(next_plan);
+                        state.stage = EngineStage::CollectDiscoveries(next_plan);
                     }
                 }
             } else {
@@ -1184,15 +1184,16 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
         EngineStage::WaitScanReads { plan, waits } => {
             let decisions = decode_scan_read_responses(waits, batch)?;
             let plan = summarize_sources_prepared(plan.apply(&ImportScanReads { decisions })?);
-            state.stage = EngineStage::PlanEffects(plan);
+            state.stage = EngineStage::CollectCommandPreparations(plan);
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportScanReads"),
             })
         }
-        EngineStage::WaitCommandPreparations { physical, waits } => {
-            verify_command_prepare_responses(&physical, waits, batch)?;
-            state.stage = EngineStage::FinalizePhysical(physical);
+        EngineStage::WaitCommandPreparations { plan, waits } => {
+            let updates = decode_command_prepare_responses(plan.graph(), waits, batch)?;
+            let plan = plan.apply_command_preparations(updates.as_slice())?;
+            state.stage = EngineStage::PlanEffects(plan);
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("PrepareCommand"),
@@ -1507,20 +1508,27 @@ fn enqueue_command_prepare_requests(
     Ok(waits)
 }
 
-fn verify_command_prepare_responses(
-    physical: &PhysicalPlan,
+fn decode_command_prepare_responses(
+    graph: &PlanGraph,
     waits: Vec<PendingCommandPrepareWait>,
     batch: &ResponseBatch,
-) -> PlanResult<()> {
+) -> PlanResult<
+    Vec<(
+        sail_plan_core::graph::CommandId,
+        crate::runtime::CommandPrepareResponse,
+    )>,
+> {
+    let mut updates = Vec::with_capacity(waits.len());
     for wait in waits {
         let response = batch.get(wait.slot)?;
         match &response.payload {
-            ResponsePayload::CommandPrepared(_) => {
-                if physical.graph().command(wait.item.command).is_none() {
+            ResponsePayload::CommandPrepared(prepared) => {
+                if graph.command(wait.item.command).is_none() {
                     return Err(PlanError::InvalidIndex {
                         origin: wait.origin,
                     });
                 }
+                updates.push((wait.item.command, *prepared));
             }
             _ => {
                 return Err(PlanError::InvalidResponse {
@@ -1529,7 +1537,7 @@ fn verify_command_prepare_responses(
             }
         }
     }
-    Ok(())
+    Ok(updates)
 }
 
 // --- Per-Expansion-Path View Ancestry & Cycle Detection ---

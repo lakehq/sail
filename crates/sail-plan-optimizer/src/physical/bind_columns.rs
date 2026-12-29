@@ -5,14 +5,13 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, AggregateOutputSlot, AggregateSlotMapping, AlterTableOperation, CatalogCommand,
-    ColumnReference, Command, CommandId, CommandKind, Deferred, Distinct, ExchangeDistribution,
-    ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, ExpressionScope, Filter,
-    FunctionKind, Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition,
-    JoinKeyPair, Origin, PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind,
-    RelationSchema, Repartition, RepartitionKind, Scan, ScanRead, Schema, ScopeInput,
-    ScopedExpression, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
-    expr_is_deterministic_for_grouping, exprs_equal_bound,
+    Aggregate, AggregateOutputSlot, AggregateSlotMapping, ColumnReference, Command, CommandId,
+    Deferred, Distinct, ExchangeDistribution, ExchangeRead, ExchangeWrite, Expression,
+    ExpressionId, ExpressionKind, ExpressionScope, Filter, FunctionKind, Generate, GroupingSetExpr,
+    InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair, Origin, PlanGraph, Project,
+    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
+    Scan, ScanRead, Schema, ScopeInput, ScopedExpression, SelectItem, Sort, SortOrderExpr, Values,
+    WindowItem, WindowRelation, expr_is_deterministic_for_grouping, exprs_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
@@ -80,17 +79,6 @@ fn bind_commands_columns(graph: &mut PlanGraph, cmd_ids: &[CommandId]) -> PlanRe
     Ok(())
 }
 
-fn is_skipped_if_exists_check_constraint(command: &sail_plan_core::graph::Command) -> bool {
-    if command.skipped {
-        return true;
-    }
-    matches!(
-        &command.kind,
-        CommandKind::Catalog(CatalogCommand::AlterTable(alter))
-            if alter.if_exists && matches!(alter.operation, AlterTableOperation::AddCheckConstraint { .. })
-    ) && command.schema_bindings.is_empty()
-}
-
 fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> {
     let reachable = graph.reachable_commands();
     let mut out = Vec::new();
@@ -98,7 +86,7 @@ fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> {
     while i < graph.commands().len() {
         if i < reachable.len() && reachable[i] {
             let cmd = &graph.commands()[i];
-            if !is_skipped_if_exists_check_constraint(cmd) {
+            if !cmd.is_skipped_if_exists_check_constraint() {
                 let mut exprs = Vec::new();
                 cmd.push_scoped_expressions(&mut exprs);
                 if !exprs.is_empty() {

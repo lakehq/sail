@@ -466,6 +466,7 @@ impl LakeSource for IcebergLakeSource {
             allows_nullable_column_omission: true,
             allows_positional_omittable_columns: false,
             requires_absolute_location_url: true,
+            rejects_small_int_schema_evolution: true,
         }
     }
 

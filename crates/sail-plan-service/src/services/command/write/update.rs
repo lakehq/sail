@@ -91,6 +91,70 @@ pub(crate) async fn analyze(
     _round: u8,
     cmd: &Update,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if let Some(binding) = graph.command_schema_binding(command_id, 0) {
+        let target_fields: Vec<sail_plan_core::graph::Field> = binding
+            .schema
+            .attributes
+            .iter()
+            .map(|attr| attr.field.clone())
+            .collect();
+        let resolved_dests = sail_plan_analyzer::analysis::resolve_assignment_destinations(
+            graph.symbols(),
+            graph.data_types(),
+            cmd.assignments.as_slice(),
+            target_fields.as_slice(),
+            op.config.case_sensitive,
+        )
+        .map_err(|err| match err {
+            sail_plan_analyzer::analysis::AssignmentDestinationError::EmptyPath { .. } => {
+                PlanServiceError::InvalidInput("Empty assignment column path".to_string())
+            }
+            sail_plan_analyzer::analysis::AssignmentDestinationError::DuplicateTarget {
+                name,
+                ..
+            } => {
+                let col = graph.symbols().get(name).unwrap_or("");
+                PlanServiceError::InvalidInput(format!("Multiple assignments to column `{col}`"))
+            }
+            sail_plan_analyzer::analysis::AssignmentDestinationError::UnknownColumn {
+                name,
+                ..
+            } => {
+                let col = graph.symbols().get(name).unwrap_or("");
+                PlanServiceError::InvalidInput(format!("Column `{col}` not found in target table"))
+            }
+            sail_plan_analyzer::analysis::AssignmentDestinationError::NonStructNestedParent {
+                name,
+                ..
+            } => {
+                let col = graph.symbols().get(name).unwrap_or("");
+                PlanServiceError::InvalidInput(format!("Column `{col}` is not a struct"))
+            }
+        })?;
+        let store_mode = match op.config.store_assignment_policy {
+            crate::config::StoreAssignmentPolicy::Strict => {
+                sail_plan_analyzer::analysis::StoreAssignmentMode::Strict
+            }
+            crate::config::StoreAssignmentPolicy::Ansi => {
+                sail_plan_analyzer::analysis::StoreAssignmentMode::Ansi
+            }
+            crate::config::StoreAssignmentPolicy::Legacy => {
+                sail_plan_analyzer::analysis::StoreAssignmentMode::Legacy
+            }
+        };
+        for dest in &resolved_dests {
+            if let Some(expr) = graph.expression(cmd.assignments[dest.assignment_index].value)
+                && let sail_plan_core::graph::Deferred::Ready(field) = &expr.field
+            {
+                let _compatible = sail_plan_analyzer::analysis::is_store_assignment_compatible(
+                    graph.data_types(),
+                    field.data_type,
+                    dest.target_type,
+                    store_mode,
+                );
+            }
+        }
+    }
     let _ = build_physical_update_request(op, graph, command_id, site, cmd)?;
     Ok(ExternalCommandAnalysis::done())
 }

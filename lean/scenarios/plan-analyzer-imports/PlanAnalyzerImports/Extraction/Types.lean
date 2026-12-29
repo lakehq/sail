@@ -50,7 +50,7 @@ structure analysis.command.write.assignment.ResolvedAssignmentDestination where
   is_nested : Bool
 
 /-- [sail_plan_analyzer::analysis::command::write::assignment::AssignmentDestinationError]
-    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 32:0-37:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/command/write/assignment.rs', lines 32:0-48:1
     Visibility: public -/
 @[discriminant isize]
 inductive analysis.command.write.assignment.AssignmentDestinationError where

@@ -328,8 +328,8 @@ impl Command {
             },
             CommandKind::Catalog(cat) => match cat {
                 CatalogCommand::CreateTable(cmd) => {
-                    matches!(cmd.contents, TableContents::Empty)
-                        && !self.dynamic_expressions.is_empty()
+                    matches!(cmd.contents, TableContents::Query(_))
+                        || !self.dynamic_expressions.is_empty()
                 }
                 CatalogCommand::ShowPartitions(_) => true,
                 CatalogCommand::AlterTable(cmd) => {
@@ -614,6 +614,24 @@ impl Command {
         Ok((kind, dynamic_expressions))
     }
 
+    /// Returns true when this command is an `ALTER TABLE IF EXISTS ... ADD CONSTRAINT` whose
+    /// target table does not exist (no-op command), so its CHECK expression must not be analyzed
+    /// against an empty schema.
+    pub fn is_skipped_if_exists_check_constraint(&self) -> bool {
+        if self.skipped {
+            return true;
+        }
+        matches!(
+            &self.kind,
+            CommandKind::Catalog(CatalogCommand::AlterTable(alter))
+                if alter.if_exists
+                    && matches!(
+                        alter.operation,
+                        AlterTableOperation::AddCheckConstraint { .. }
+                    )
+        ) && self.schema_bindings.is_empty()
+    }
+
     /// Validates every symbol, data type, metadata, relation, expression, schema binding,
     /// and nested command reference inside this command against `graph`.
     pub fn is_valid(&self, graph: &PlanGraph, max_command_rank: usize) -> bool {
@@ -638,12 +656,33 @@ impl Command {
             },
             _ => true,
         };
+        let insert_binding_ok = if !self.skipped
+            && !self.defer_command_expressions
+            && matches!(self.schema, Deferred::Ready(_))
+        {
+            match &self.kind {
+                CommandKind::Write(WriteCommand::Insert(insert)) => {
+                    if matches!(
+                        insert.mode,
+                        InsertMode::ReplaceWhere(_) | InsertMode::ReplaceOn(_)
+                    ) {
+                        !self.schema_bindings.is_empty()
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            }
+        } else {
+            true
+        };
         let req_ok = are_physical_requirements_valid(graph, &self.physical_requirements);
         schema_ok
             && exec_ok
             && bindings_ok
             && dynamic_ok
             && merge_binding_ok
+            && insert_binding_ok
             && req_ok
             && self.kind.is_valid(graph, max_command_rank)
     }
