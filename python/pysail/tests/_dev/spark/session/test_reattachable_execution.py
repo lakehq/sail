@@ -205,3 +205,28 @@ def test_sql_query_without_reattachment_has_no_completion_response(raw_execution
     responses = list(stub.ExecutePlan(request, metadata=metadata))
     assert any(response.HasField("sql_command_result") for response in responses)
     assert not any(response.HasField("result_complete") for response in responses)
+
+
+def test_non_reattachable_execution_is_removed_after_completion(spark, raw_execution):
+    stub, request, metadata = raw_execution
+    request.request_options.clear()
+    request.plan.root.range.CopyFrom(pb.Range(start=0, end=3, step=1, num_partitions=1))
+    responses = list(stub.ExecutePlan(request, metadata=metadata))
+    assert any(response.HasField("arrow_batch") for response in responses)
+    assert spark.interruptOperation(request.operation_id) == []
+
+
+def test_detached_timeout_is_static(remote):
+    key = "spark.connect.execute.manager.detachedTimeout"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        default = spark.conf.get(key)
+        assert not spark.conf.isModifiable(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.set(key, "5s")
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.unset(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.sql(f"RESET {key}").collect()
+        spark.sql("RESET").collect()
+        assert spark.conf.get(key) == default
