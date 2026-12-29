@@ -673,7 +673,7 @@ fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &Schema
     schema_bytes
 }
 
-fn estimate_join_byte_size(
+pub(crate) fn estimate_join_byte_size(
     join: &HashJoinExec,
     input_bases: &[Arc<Statistics>; 2],
     output_rows: usize,
@@ -782,10 +782,13 @@ fn estimate_join_byte_size(
 }
 
 fn schema_is_fixed_width(schema: &SchemaRef) -> bool {
-    schema
-        .fields()
-        .iter()
-        .all(|f| fixed_data_type_width(f.data_type()).is_some())
+    fixed_row_width(schema).is_some()
+}
+
+pub(crate) fn fixed_row_width(schema: &SchemaRef) -> Option<usize> {
+    schema.fields().iter().try_fold(0usize, |width, field| {
+        width.checked_add(fixed_data_type_width(field.data_type())?)
+    })
 }
 
 fn estimated_row_width(schema: &SchemaRef) -> usize {
@@ -797,7 +800,7 @@ fn estimated_row_width(schema: &SchemaRef) -> usize {
         .max(1)
 }
 
-fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
+pub(crate) fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
     match dt {
         DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
         DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),

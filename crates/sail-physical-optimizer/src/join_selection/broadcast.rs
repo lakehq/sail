@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use datafusion::common::config::OptimizerOptions;
+use datafusion::common::stats::Precision;
+use datafusion::common::{JoinType, Result, Statistics};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec};
+use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::statistics::StatisticsArgs;
+use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
+use sail_physical_plan::shared_cte::SharedCteScanExec;
+
+use crate::statistics::{estimate_join_byte_size, fixed_data_type_width, fixed_row_width};
+
+/// A row count alone cannot bound the size of strings or nested values. Use the
+/// row threshold only as an additional cap when byte statistics are missing.
+pub(crate) fn can_collect(
+    plan: &Arc<dyn ExecutionPlan>,
+    stats: &Statistics,
+    fallback_rows: Option<usize>,
+    options: &OptimizerOptions,
+    get_stats: impl Fn(&Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>>,
+) -> bool {
+    let max_bytes = options.hash_join_single_partition_threshold;
+    if max_bytes == 0 {
+        return false;
+    }
+    let width = fixed_row_width(&plan.schema());
+    match stats.total_byte_size {
+        Precision::Exact(bytes) => return bytes <= max_bytes,
+        Precision::Inexact(bytes) if bytes > max_bytes => return false,
+        Precision::Inexact(_) => {}
+        Precision::Absent => {
+            let Some(rows) = stats.num_rows.get_value().copied().or(fallback_rows) else {
+                return false;
+            };
+            if rows >= options.hash_join_single_partition_threshold_rows
+                || !fits(rows, width, max_bytes)
+            {
+                return false;
+            }
+        }
+    }
+    if let Precision::Exact(rows) = stats.num_rows
+        && width.is_some()
+    {
+        return fits(rows, width, max_bytes);
+    }
+
+    reduction_bytes(plan, width, max_bytes, &get_stats, &mut HashMap::new()).is_some()
+}
+
+#[derive(Clone, Default)]
+struct Reduction {
+    bytes: usize,
+    // Replay only the affected paths up to a join. Summing or comparing the
+    // input sizes alone misses the multiplicity of duplicate keys.
+    unfiltered: Option<Arc<Statistics>>,
+}
+
+/// Check the inputs before each selectivity reduction using the projected
+/// build width, or their byte statistics for variable-width output. Union
+/// branches contribute together, even when they read the same shared CTE.
+fn reduction_bytes(
+    node: &Arc<dyn ExecutionPlan>,
+    width: Option<usize>,
+    max_bytes: usize,
+    get_stats: &impl Fn(&Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>>,
+    ctes: &mut HashMap<usize, Reduction>,
+) -> Option<Reduction> {
+    if let Some(scan) = node.downcast_ref::<SharedCteScanExec>() {
+        let id = scan.cte().id();
+        let mut result = match ctes.get(&id) {
+            Some(result) => result.clone(),
+            None => {
+                let result =
+                    reduction_bytes(scan.cte().plan()?, width, max_bytes, get_stats, ctes)?;
+                ctes.insert(id, result.clone());
+                result
+            }
+        };
+        if let (Some(stats), Some(indices)) = (&result.unfiltered, scan.projection()) {
+            if indices.iter().any(|&i| i >= stats.column_statistics.len()) {
+                return None;
+            }
+            result.unfiltered = Some(Arc::new(stats.as_ref().clone().project(Some(&indices))));
+        }
+        return Some(result);
+    }
+    // ORDER BY ... LIMIT can be a global sort, or a merge of local TopKs
+    // in an already optimized CTE. A local sort's fetch applies per partition.
+    let global_fetch = node.is::<GlobalLimitExec>()
+        || node.is::<SortPreservingMergeExec>()
+        || node
+            .downcast_ref::<SortExec>()
+            .is_some_and(|sort| !sort.preserve_partitioning());
+    if global_fetch
+        && let (Some(rows), Some(width)) = (node.fetch(), width)
+        && let Some(bytes) = rows.checked_mul(width)
+        && bytes <= max_bytes
+    {
+        return Some(Reduction {
+            bytes,
+            unfiltered: None,
+        });
+    }
+    let union = node.is::<UnionExec>() || node.is::<InterleaveExec>();
+    // A fetch scales bytes by the fraction of rows retained. With variable
+    // widths the retained rows can carry the entire input payload.
+    let reduces = (width.is_none() && (node.fetch().is_some() || node.is::<GlobalLimitExec>()))
+        || node.is::<FilterExec>()
+        || node.is::<HashJoinExec>()
+        || node.is::<SortMergeJoinExec>()
+        || node.is::<NestedLoopJoinExec>();
+    let mut result = Reduction::default();
+    let mut inputs = Vec::new();
+    for input in node.children() {
+        let mut size = 0;
+        if reduces || union {
+            let before = get_stats(input).ok()?;
+            size = match (before.num_rows.get_value(), width) {
+                (Some(&rows), Some(width)) => rows.checked_mul(width)?,
+                _ => *before.total_byte_size.get_value()?,
+            };
+            if size > max_bytes {
+                return None;
+            }
+        }
+        let child = reduction_bytes(input, width, max_bytes, get_stats, ctes)?;
+        size = size.max(child.bytes);
+        result.bytes = if union {
+            result.bytes.checked_add(size)?
+        } else {
+            result.bytes.max(size)
+        };
+        if result.bytes > max_bytes {
+            return None;
+        }
+        inputs.push(child.unfiltered);
+    }
+
+    if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        let stats = inputs.pop()?.or_else(|| get_stats(filter.input()).ok())?;
+        result.unfiltered = Some(match filter.projection() {
+            Some(indices) => Arc::new(stats.as_ref().clone().project(Some(indices))),
+            None => stats,
+        });
+    } else if inputs.iter().any(Option::is_some)
+        || node
+            .downcast_ref::<HashJoinExec>()
+            .is_some_and(|join| join.filter().is_some())
+    {
+        let inputs = inputs
+            .into_iter()
+            .zip(node.children())
+            .map(|(stats, input)| stats.or_else(|| get_stats(input).ok()))
+            .collect::<Option<Vec<_>>>()?;
+        let before = node
+            .statistics_from_inputs(&inputs, &StatisticsArgs::new())
+            .ok()?;
+        // Use DataFusion's key-domain estimate before filter selectivity on
+        // either input or Sail's residual predicate adjustment on the join.
+        if let Some(join) = node.downcast_ref::<HashJoinExec>()
+            && matches!(
+                join.join_type(),
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+            )
+        {
+            let inputs = inputs.as_slice().try_into().ok()?;
+            let rows = *before.num_rows.get_value()?;
+            let bytes = match width {
+                Some(width) => rows.checked_mul(width)?,
+                None => before
+                    .total_byte_size
+                    .get_value()
+                    .copied()
+                    .unwrap_or_else(|| estimate_join_byte_size(join, inputs, rows, &join.schema())),
+            };
+            result.bytes = result.bytes.max(bytes);
+        }
+        result.unfiltered = Some(before);
+    }
+
+    if width.is_none()
+        && let Some(projection) = node.downcast_ref::<ProjectionExec>()
+        && fixed_row_width(&node.schema()).is_none()
+    {
+        let input = projection.input();
+        let (copies, added_width) = projection_growth(projection)?;
+        if copies == 1 && added_width == 0 {
+            return Some(result);
+        }
+        let stats = get_stats(input).ok()?;
+        let bytes = result
+            .bytes
+            .max(*stats.total_byte_size.get_value()?)
+            .checked_mul(copies)?;
+        let added = if added_width == 0 {
+            0
+        } else {
+            let rows = *stats.num_rows.get_value()?;
+            let size = rows.checked_mul(added_width)?;
+            // Apply the same pre-filter check to newly computed fixed-width fields.
+            size.max(
+                reduction_bytes(
+                    input,
+                    Some(added_width),
+                    max_bytes,
+                    get_stats,
+                    &mut HashMap::new(),
+                )?
+                .bytes,
+            )
+        };
+        result.bytes = bytes.checked_add(added)?;
+    }
+    (result.bytes <= max_bytes).then_some(result)
+}
+
+/// DataFusion carries input bytes through a mixed-width projection as Inexact.
+/// A variable-width column may hold all of that payload. Count repeated aliases
+/// and new fixed-width fields separately. Computed strings or lists have no bound.
+fn projection_growth(projection: &ProjectionExec) -> Option<(usize, usize)> {
+    let mut uses = vec![0usize; projection.input().schema().fields().len()];
+    let mut copies = 1;
+    let mut added_width = 0usize;
+    for (expr, field) in projection.expr().iter().zip(projection.schema().fields()) {
+        let width = fixed_data_type_width(field.data_type());
+        if let Some(column) = expr.expr.downcast_ref::<Column>() {
+            let count = uses.get_mut(column.index())?;
+            *count += 1;
+            if width.is_none() {
+                copies = copies.max(*count);
+            }
+            if *count == 1 || width.is_none() {
+                continue;
+            }
+        }
+        added_width = added_width.checked_add(width?)?;
+    }
+    Some((copies, added_width))
+}
+
+fn fits(rows: usize, width: Option<usize>, max_bytes: usize) -> bool {
+    width
+        .and_then(|w| rows.checked_mul(w))
+        .is_some_and(|size| size <= max_bytes)
+}

@@ -30,6 +30,7 @@ pub(crate) struct SparkSessionOptions {
     /// `spark.sql.parquet.binaryAsString` is unset in a session without `InitialConfigOptions`
     /// attached.
     pub parquet_binary_as_string: bool,
+    pub auto_broadcast_join_threshold: i64,
 }
 
 /// A Spark session extension to the DataFusion [`SessionContext`].
@@ -98,8 +99,10 @@ impl SparkSession {
             server_session_id,
             session_id,
             user_id,
+            state: Mutex::new(SparkSessionState::try_new(
+                options.auto_broadcast_join_threshold,
+            )?),
             options,
-            state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
             key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
@@ -404,9 +407,9 @@ struct SparkSessionState {
 }
 
 impl SparkSessionState {
-    fn try_new() -> SparkResult<Self> {
+    fn try_new(broadcast_default: i64) -> SparkResult<Self> {
         Ok(Self {
-            config: SparkRuntimeConfig::try_new()?,
+            config: SparkRuntimeConfig::try_new(broadcast_default)?,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
             streaming_queries: StreamingQueryManager::new(),

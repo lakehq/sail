@@ -1171,6 +1171,16 @@
     so setting the Spark configuration `spark.sql.globalTempDatabase` has no effect.
   experimental: true
 
+- key: optimizer.auto_broadcast_join_threshold
+  type: number
+  default: "10485760"
+  description: |
+    Maximum estimated size in bytes for automatically broadcasting a hash join input.
+    Set this to -1 to disable automatic broadcast. A positive threshold still requires
+    sufficient size statistics. The Spark session setting `spark.sql.autoBroadcastJoinThreshold`
+    overrides this default until reset.
+  experimental: true
+
 - key: optimizer.enable_join_reorder
   type: boolean
   default: "true"

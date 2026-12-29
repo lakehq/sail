@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import re
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
+pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail hash join partition modes")
+
+KEY = "spark.sql.autoBroadcastJoinThreshold"
+QUERY = "SELECT count(*) FROM range(0, 1000, 1, 4) a JOIN range(0, 10, 1, 4) b ON a.id = b.id"
+
+
+def join_modes(spark, query):
+    plan = spark.sql(f"EXPLAIN {query}").first()[0]
+    return re.findall(r"HashJoinExec: mode=(\w+)", plan)
+
+
+def stage_input_modes(spark):
+    plan = spark.sql(f"EXPLAIN CODEGEN {QUERY}").first()[0]
+    distributed = plan.split("== Distributed Plan ==")[1]
+    return re.findall(r"StageInput\(stage=\d+, mode=(\w+)", distributed)
+
+
+def test_threshold_session_override_and_reset():
+    with (
+        spark_connect_server(
+            envs={
+                "SAIL_MODE": "local-cluster",
+                "SAIL_OPTIMIZER__AUTO_BROADCAST_JOIN_THRESHOLD": "-1",
+                "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4",
+            }
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        first, second = sessions.create(), sessions.create()
+        assert first.conf.get(KEY) == "-1b"
+        assert set(stage_input_modes(first)) == {"Shuffle"}
+        first.conf.set(KEY, "1KiB")
+        assert set(stage_input_modes(first)) == {"Broadcast", "Shuffle"}
+        assert join_modes(second, QUERY) == ["Partitioned"]
+        first.conf.unset(KEY)
+        assert join_modes(first, QUERY) == ["Partitioned"]
+        first.sql(f"SET {KEY}=80")
+        assert join_modes(first, QUERY) == ["CollectLeft"]
+        first.sql(f"RESET {KEY}")
+        assert first.conf.get(KEY) == "-1b"
+        assert join_modes(first, QUERY) == ["Partitioned"]
+        first.sql(f"SET {KEY}=10MB")
+        first.sql("RESET")
+        assert join_modes(first, QUERY) == ["Partitioned"]
+
+
+def test_single_target_with_multi_partition_probe():
+    # DataFusion picks CollectLeft directly for a one-partition target.
+    # An explicit four-partition range can still introduce a broadcast.
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "1"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        for value, mode in [("80", "Broadcast"), ("79", "Rescale"), ("-1", "Rescale")]:
+            spark.conf.set(KEY, value)
+            assert set(stage_input_modes(spark)) == {"Shuffle", mode}
+            assert spark.sql(QUERY).first()[0] == 10
+
+
+def test_threshold_bytes_and_validation(remote):
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        assert spark.conf.get(KEY) == "10485760b"
+        cases = [("80", "CollectLeft"), ("79", "Partitioned"), ("0", "Partitioned"), ("-1", "Partitioned")]
+        for value, expected in cases:
+            spark.conf.set(KEY, value)
+            assert join_modes(spark, QUERY) == [expected]
+            assert spark.sql(QUERY).first()[0] == 10
+        for invalid in ["1.5m", "3xb", "9223372036854775808", "8192pb"]:
+            with pytest.raises(Exception, match=r"INVALID_CONF_VALUE\.TYPE_MISMATCH"):
+                spark.conf.set(KEY, invalid)
+            assert spark.conf.get(KEY) == "-1"
+        assert join_modes(spark, QUERY) == ["Partitioned"]
+        spark.conf.unset(KEY)
+        assert join_modes(spark, QUERY) == ["CollectLeft"]
+
+
+@pytest.mark.parametrize("reorder", ["true", "false"])
+def test_filtered_build_size(tmp_path, reorder):
+    # All rows survive a predicate whose selectivity is estimated. Projecting
+    # only the key fits in 8 KiB but the string payload is much larger.
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"k": range(1024), "v": ["x" * 128] * 1024}), path)
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": reorder, "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("items")
+        query = """
+            WITH filtered AS (SELECT k, v FROM items WHERE length(v) > 1)
+            SELECT {aggregate} FROM range(10000) a JOIN filtered f ON a.id = f.k
+        """
+        keys = query.format(aggregate="count(*)")
+        wide = query.format(aggregate="sum(length(v))")
+        spark.conf.set(KEY, "8k")
+        assert join_modes(spark, keys) == ["CollectLeft"]
+        assert join_modes(spark, wide) == ["Partitioned"]
+        assert spark.sql(wide).first()[0] == 1024 * 128
+        # A shared filtered input contributes its full size on each UNION ALL branch.
+        union = """
+            WITH filtered AS (SELECT k FROM items WHERE length(v) > 1)
+            SELECT count(*) FROM range(10000) a
+            JOIN (SELECT * FROM filtered UNION ALL SELECT * FROM filtered) f ON a.id = f.k
+        """
+        assert join_modes(spark, union) == ["Partitioned"]
+        assert spark.sql(union).first()[0] == 2048
+        spark.conf.set(KEY, "16k")
+        assert join_modes(spark, union) == ["CollectLeft"]
+        # The estimated key bytes fit in 2 KiB only after applying selectivity.
+        spark.conf.set(KEY, "2k")
+        assert join_modes(spark, keys) == ["Partitioned"]
+        assert spark.sql(keys).first()[0] == 1024
+        # A global TopK bounds the filtered build even if the estimate is smaller.
+        top_k = """
+            WITH filtered AS (SELECT k FROM items WHERE length(v) > 1 ORDER BY k LIMIT {limit})
+            SELECT count(*) FROM range(10000) a JOIN filtered f ON a.id = f.k
+        """
+        for limit, mode in [(256, "CollectLeft"), (257, "Partitioned")]:
+            limited = top_k.format(limit=limit)
+            assert join_modes(spark, limited) == [mode]
+            assert spark.sql(limited).first()[0] == limit
+        spark.conf.set(KEY, "-1")
+        triple = keys + " JOIN range(12) c ON c.id = a.id"
+        assert join_modes(spark, triple) == ["Partitioned", "Partitioned"]
+        assert spark.sql(triple).first()[0] == 12
+
+
+def test_computed_build_payload(tmp_path, remote):
+    path = tmp_path / "keys.parquet"
+    pq.write_table(pa.table({"k": range(1024)}), path)
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("keys")
+        # DataFusion carries the 8 KiB of input keys through this projection.
+        # The output string column has no byte estimate.
+        query = """
+            WITH expanded AS (SELECT k, repeat(cast(k AS STRING), 512) AS v FROM keys)
+            SELECT {aggregate} FROM range(10000) a JOIN expanded f ON a.id = f.k
+        """
+        spark.conf.set(KEY, "8k")
+        assert join_modes(spark, query.format(aggregate="count(*)")) == ["CollectLeft"]
+        wide = query.format(aggregate="sum(length(v))")
+        assert join_modes(spark, wide) == ["Partitioned"]
+        assert spark.sql(wide).first()[0] == sum(len(str(k)) for k in range(1024)) * 512
+
+
+def test_mixed_projection_build_size(remote):
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.createDataFrame([(i, "x") for i in range(1024)], "k long, v string").createOrReplaceTempView("items")
+        spark.conf.set(KEY, "64k")
+        # The input byte estimate survives a projection containing a string.
+        # The nine BIGINT columns alone require 72 KiB before selectivity.
+        query = """
+            WITH expanded AS (
+                SELECT k, v AS label, {expressions} FROM items {predicate}
+            )
+            SELECT sum(length(label)), {sums} FROM range(0, 200000, 1, 4) a JOIN expanded e ON a.id = e.k
+        """
+        expressions = ", ".join(f"k + {i} AS c{i}" for i in range(1, 9))
+        sums = ", ".join(f"sum(c{i})" for i in range(1, 9))
+        for predicate in ["", "WHERE length(v) > 0"]:
+            narrow = query.format(expressions=expressions, sums="sum(k)", predicate=predicate)
+            assert join_modes(spark, narrow) == ["CollectLeft"]
+            wide = query.format(expressions=expressions, sums=sums, predicate=predicate)
+            assert join_modes(spark, wide) == ["Partitioned"]
+            assert tuple(spark.sql(wide).first()) == (1024, *(sum(range(i, 1024 + i)) for i in range(1, 9)))
+
+        # One alias reuses the input estimate. Five retained copies of the
+        # 256 KiB string payload exceed 1 MiB.
+        items = spark.createDataFrame([(i, "x" * 256) for i in range(1024)], "k long, v string")
+        items.createOrReplaceTempView("items")
+        spark.conf.set(KEY, "1m")
+        aliases = ", ".join(f"v AS copy{i}" for i in range(4))
+        assert join_modes(spark, query.format(expressions=aliases, sums="sum(k)", predicate="")) == ["CollectLeft"]
+        repeated = query.format(
+            expressions=aliases, sums=", ".join(f"sum(length(copy{i}))" for i in range(4)), predicate=""
+        )
+        assert join_modes(spark, repeated) == ["Partitioned"]
+        assert tuple(spark.sql(repeated).first()) == (1024 * 256,) * 5
+
+
+def test_limited_build_with_skewed_strings(tmp_path, remote):
+    # LIMIT scales the scan bytes by the fraction of rows retained. The first
+    # 16 rows alone contain 64 KiB, even though the estimate is under 2 KiB.
+    path = tmp_path / "items.parquet"
+    data = pa.table({"k": range(1024), "v": ["x" * 4096] * 16 + ["y"] * 1008})
+    pq.write_table(data, path, compression=None, use_dictionary=False)
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("items")
+        spark.conf.set(KEY, "8k")
+        query = """
+            WITH limited AS (SELECT k, v FROM items {ordering} LIMIT 16)
+            SELECT sum(length(v)) FROM range(100000) a
+            JOIN (SELECT * FROM limited UNION ALL SELECT * FROM limited) d ON a.id = d.k
+        """
+        assert join_modes(spark, query.format(ordering="")) == ["Partitioned"]
+        top_k = query.format(ordering="ORDER BY k")
+        assert join_modes(spark, top_k) == ["Partitioned"]
+        assert spark.sql(top_k).first()[0] == 2 * 16 * 4096
+
+
+def test_join_filter_build_size(tmp_path):
+    # Both inputs fit easily, but all 128 x 128 matches survive the filters,
+    # whether applied to an input or to the join. The IDs occupy 128 KiB.
+    path = tmp_path / "duplicates.parquet"
+    pq.write_table(pa.table({"k": [1] * 128, "id": range(128), "v": ["xyz"] * 128}), path)
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("duplicates")
+        query = """
+            WITH matches AS (
+                SELECT a.id FROM duplicates a JOIN duplicates b
+                ON a.{key} = b.{key} AND {predicate}
+            )
+            SELECT count(*) FROM range(100000) r JOIN matches m ON r.id = m.id
+        """
+        for threshold, mode in [("64k", "Partitioned"), ("128k", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            for predicate in ["a.id + b.id >= 0", "length(a.v) > 1", "length(a.v) > 1 AND length(b.v) > 1"]:
+                duplicates = query.format(key="k", predicate=predicate)
+                assert join_modes(spark, duplicates) == [mode, "CollectLeft"]
+                assert spark.sql(duplicates).first()[0] == 128 * 128
+
+        # The same filter with distinct join keys leaves just 128 matches.
+        spark.conf.set(KEY, "64k")
+        unique = query.format(key="id", predicate="length(a.v) > 1")
+        assert join_modes(spark, unique) == ["CollectLeft", "CollectLeft"]
+        assert spark.sql(unique).first()[0] == 128

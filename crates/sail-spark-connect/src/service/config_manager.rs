@@ -17,12 +17,18 @@ use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
-use crate::config::ConfigKeyValue;
+use crate::config::{ConfigKeyValue, parse_broadcast_threshold};
 use crate::error::{SparkError, SparkResult};
 use crate::service::time_zone::is_valid_time_zone;
 use crate::session::SparkSession;
 use crate::spark::config::SparkConfigKey;
 use crate::spark::connect::{ConfigResponse, KeyValue};
+
+const BROADCAST_KEY: &str = SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD;
+const DATAFUSION_BROADCAST_BYTES: &str =
+    "datafusion.optimizer.hash_join_single_partition_threshold";
+const DATAFUSION_BROADCAST_ROWS: &str =
+    "datafusion.optimizer.hash_join_single_partition_threshold_rows";
 
 const DATAFUSION_TIME_ZONE_KEY: &str = "datafusion.execution.time_zone";
 const DATAFUSION_PARQUET_BINARY_AS_STRING_KEY: &str =
@@ -188,6 +194,8 @@ async fn reset_native_config(
 ) -> SparkResult<()> {
     if key == DATAFUSION_PARQUET_BINARY_AS_STRING_KEY {
         sync_parquet_binary_as_string(ctx, spark)?;
+    } else if matches!(key, DATAFUSION_BROADCAST_BYTES | DATAFUSION_BROADCAST_ROWS) {
+        sync_broadcast_threshold(ctx, spark, Some(key))?;
     } else if !restore_initial_native_option(ctx, key)? {
         execute_native_config(
             ctx,
@@ -309,6 +317,49 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
     update_config_dependent_functions(&mut state)
 }
 
+/// Read the Spark override under the DataFusion write lock, as for Parquet. A native
+/// RESET affects just the named option, a Spark SET or RESET updates both thresholds.
+fn sync_broadcast_threshold(
+    ctx: &SessionContext,
+    spark: &SparkSession,
+    native_key: Option<&str>,
+) -> SparkResult<()> {
+    let state_ref = ctx.state_ref();
+    let mut state = state_ref.write();
+    let initial = state.config().get_extension::<InitialConfigOptions>();
+    let initial = initial.as_ref().map(|i| &i.options().optimizer);
+    let setting = spark
+        .get_config_if_set(BROADCAST_KEY)?
+        .as_deref()
+        .map(parse_broadcast_threshold)
+        .transpose()?;
+    let default_bytes = spark.options().auto_broadcast_join_threshold;
+    let bytes = match (setting, initial) {
+        (None, Some(initial)) => initial.hash_join_single_partition_threshold,
+        _ => usize::try_from(setting.unwrap_or(default_bytes).max(0))
+            .map_err(|_| SparkError::invalid("broadcast threshold exceeds usize"))?,
+    };
+    let rows = match (setting, initial) {
+        (None, Some(initial)) => initial.hash_join_single_partition_threshold_rows,
+        _ if bytes == 0 => 0,
+        (_, Some(initial)) if initial.hash_join_single_partition_threshold != 0 => {
+            initial.hash_join_single_partition_threshold_rows
+        }
+        _ => {
+            datafusion::common::config::OptimizerOptions::default()
+                .hash_join_single_partition_threshold_rows
+        }
+    };
+    let optimizer = &mut state.config_mut().options_mut().optimizer;
+    if native_key != Some(DATAFUSION_BROADCAST_ROWS) {
+        optimizer.hash_join_single_partition_threshold = bytes;
+    }
+    if native_key != Some(DATAFUSION_BROADCAST_BYTES) {
+        optimizer.hash_join_single_partition_threshold_rows = rows;
+    }
+    update_config_dependent_functions(&mut state)
+}
+
 pub(crate) fn handle_config_get(
     ctx: &SessionContext,
     keys: Vec<String>,
@@ -342,8 +393,10 @@ pub(crate) fn handle_config_set(
     let parquet_binary_as_string_key = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING;
     let mut sets_parquet_binary_as_string = false;
     let mut sets_session_timezone = false;
+    let mut sets_broadcast = false;
     let result = kv.into_iter().try_for_each(|pair| {
         let is_parquet_binary_as_string = pair.key == parquet_binary_as_string_key;
+        let is_broadcast = pair.key == BROADCAST_KEY;
         let is_session_timezone = pair.key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE;
         if is_session_timezone
             && let Some(value) = &pair.value
@@ -357,6 +410,7 @@ pub(crate) fn handle_config_set(
         spark.set_config(vec![pair])?;
         sets_parquet_binary_as_string |= is_parquet_binary_as_string;
         sets_session_timezone |= is_session_timezone;
+        sets_broadcast |= is_broadcast;
         Ok(())
     });
     let mirrored = if sets_parquet_binary_as_string {
@@ -369,7 +423,15 @@ pub(crate) fn handle_config_set(
     } else {
         Ok(())
     };
-    result.and(mirrored).and(timezone_mirrored)?;
+    let broadcast_mirrored = if sets_broadcast {
+        sync_broadcast_threshold(ctx, &spark, None)
+    } else {
+        Ok(())
+    };
+    result
+        .and(mirrored)
+        .and(timezone_mirrored)
+        .and(broadcast_mirrored)?;
     Ok(ConfigResponse {
         session_id: spark.session_id().to_string(),
         server_side_session_id: spark.server_session_id().to_string(),
@@ -441,7 +503,11 @@ pub(crate) fn handle_config_unset(
         let key = SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING.to_string();
         keys.iter().any(|k| k == &key)
     };
+    let unsets_broadcast = keys.iter().any(|k| k == BROADCAST_KEY);
     spark.unset_config(keys)?;
+    if unsets_broadcast {
+        sync_broadcast_threshold(ctx, &spark, None)?;
+    }
     // Mirror before anything else can return an error, for the same reason as in
     // `handle_config_set`. Unsetting either removes every key or none of them, so there is no
     // partially applied request to mirror here.
@@ -566,6 +632,7 @@ mod tests {
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
                 parquet_binary_as_string,
+                auto_broadcast_join_threshold: 10 * 1024 * 1024,
             },
         )?);
         let mut config = config.with_extension(spark);
@@ -582,6 +649,43 @@ mod tests {
         config: SessionConfig,
     ) -> SparkResult<SessionContext> {
         build_test_context(parquet_binary_as_string, config, true)
+    }
+
+    #[tokio::test]
+    async fn broadcast_threshold_mirrors_successful_changes_and_restores_native_defaults()
+    -> SparkResult<()> {
+        let ctx = test_context_with_options(
+            false,
+            &[
+                (DATAFUSION_BROADCAST_BYTES, "500"),
+                (DATAFUSION_BROADCAST_ROWS, "7"),
+            ],
+        )?;
+        let thresholds = || {
+            let state = ctx.state();
+            let optimizer = &state.config_options().optimizer;
+            (
+                optimizer.hash_join_single_partition_threshold,
+                optimizer.hash_join_single_partition_threshold_rows,
+            )
+        };
+        let pair = |value: &str| KeyValue {
+            key: BROADCAST_KEY.to_string(),
+            value: Some(value.to_string()),
+        };
+        assert!(handle_config_set(&ctx, vec![pair("-1"), pair("invalid")]).is_err());
+        assert_eq!(thresholds(), (0, 0));
+        handle_config_set(&ctx, vec![pair("2MiB")])?;
+        assert_eq!(thresholds(), (2 << 20, 7));
+        handle_sql_config(&ctx, &set_native_plan(DATAFUSION_BROADCAST_BYTES, "3")).await?;
+        handle_sql_config(&ctx, &set_native_plan(DATAFUSION_BROADCAST_ROWS, "4")).await?;
+        assert!(handle_config_set(&ctx, vec![pair("1.2g")]).is_err());
+        assert_eq!(thresholds(), (3, 4));
+        handle_sql_config(&ctx, &reset_plan(DATAFUSION_BROADCAST_BYTES)).await?;
+        assert_eq!(thresholds(), (2 << 20, 4));
+        handle_sql_config(&ctx, &reset_all_plan()).await?;
+        assert_eq!(thresholds(), (500, 7));
+        Ok(())
     }
 
     fn set(ctx: &SessionContext, value: &str) -> SparkResult<ConfigResponse> {

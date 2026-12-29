@@ -62,6 +62,10 @@ impl ServerSessionMutator for SparkSessionMutator {
                         self.config.spark.execution_heartbeat_interval_secs,
                     ),
                     parquet_binary_as_string: self.config.parquet.binary_as_string,
+                    auto_broadcast_join_threshold: self
+                        .config
+                        .optimizer
+                        .auto_broadcast_join_threshold,
                 },
             )
             .map_err(|e| internal_datafusion_err!("{e}"))?,

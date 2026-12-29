@@ -39,14 +39,45 @@ impl From<ConfigKeyValue> for connect::KeyValue {
     }
 }
 
+/// Spark SQL byte settings use binary units, including for suffixes such as MB.
+pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<i64> {
+    let (sign, input) = value.strip_prefix('-').map_or((1, value), |v| (-1, v));
+    let input = input.trim();
+    let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = input.split_at(digits);
+    let invalid = || {
+        SparkError::invalid(format!(
+            "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"spark.sql.autoBroadcastJoinThreshold\" is invalid. It should be a/an 'bytes in BYTE' value. SQLSTATE: 22022"
+        ))
+    };
+    let unit = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "ki" | "kb" | "kib" => 1 << 10,
+        "m" | "mi" | "mb" | "mib" => 1 << 20,
+        "g" | "gi" | "gb" | "gib" => 1 << 30,
+        "t" | "ti" | "tb" | "tib" => 1 << 40,
+        "p" | "pi" | "pb" | "pib" => 1 << 50,
+        _ => return Err(invalid()),
+    };
+    let bytes = number
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(invalid)?;
+    let value = sign * bytes;
+    usize::try_from(value.max(0)).map_err(|_| invalid())?;
+    Ok(value)
+}
+
 pub(crate) struct SparkRuntimeConfig {
+    broadcast_default: String,
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
     config: HashMap<String, String>,
 }
 
 impl SparkRuntimeConfig {
-    pub(crate) fn try_new() -> SparkResult<Self> {
+    pub(crate) fn try_new(broadcast_default: i64) -> SparkResult<Self> {
         let entries = match get_pyspark_version() {
             Ok(version) => {
                 let mut parts = version.split('.');
@@ -73,6 +104,7 @@ impl SparkRuntimeConfig {
         };
         Ok(Self {
             entries,
+            broadcast_default: format!("{broadcast_default}b"),
             config: HashMap::new(),
         })
     }
@@ -108,6 +140,9 @@ impl SparkRuntimeConfig {
         if let Some(value) = self.get_by_key(key) {
             return Ok(Some(value));
         }
+        if key == SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD {
+            return Ok(Some(&self.broadcast_default));
+        }
         let entry = self.entries.get(key);
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get(fallback);
@@ -121,14 +156,7 @@ impl SparkRuntimeConfig {
     }
 
     pub(crate) fn get_option(&self, key: &str) -> Option<&str> {
-        if let Some(value) = self.get_by_key(key) {
-            return Some(value);
-        }
-        let entry = self.entries.get(key);
-        if let Some(fallback) = entry.and_then(|x| x.fallback) {
-            return self.get_option(fallback);
-        }
-        entry.and_then(|x| x.default_value)
+        self.get(key).ok().flatten()
     }
 
     pub(crate) fn get_with_default<'a>(
@@ -148,6 +176,9 @@ impl SparkRuntimeConfig {
 
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
         self.validate_removed_key(key.as_str(), value.as_str())?;
+        if key == SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD {
+            parse_broadcast_threshold(&value)?;
+        }
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
         if key == SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS {
