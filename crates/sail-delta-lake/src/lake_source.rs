@@ -701,6 +701,10 @@ impl LakeSource for DeltaLakeSource {
         true
     }
 
+    fn inherits_table_like_property(&self, key: &str) -> bool {
+        !sail_common_datafusion::catalog::delta::is_delta_coordinated_property(key)
+    }
+
     fn write_output_schema(
         &self,
         kind: sail_common_datafusion::lakesource::WriteOutputKind,

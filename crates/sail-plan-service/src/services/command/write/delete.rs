@@ -7,7 +7,7 @@ use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use sail_common_datafusion::lakesource::{LakeSource, PhysicalDeleteRequest, WriteOutputKind};
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
@@ -45,13 +45,12 @@ pub(crate) async fn resolve(
     Ok(desc)
 }
 
-pub(crate) async fn prepare(
-    op: &mut PlanningOperation,
+fn build_physical_delete_request(
+    op: &PlanningOperation,
     graph: &PlanGraph,
     site: u32,
-    scope_id: u32,
     cmd: &Delete,
-) -> PlanServiceResult<CommandPrepareResponse> {
+) -> PlanServiceResult<(Arc<dyn LakeSource>, PhysicalDeleteRequest)> {
     let resolved = op
         .catalog_state
         .write_target(WriteTargetHandle(site))
@@ -99,15 +98,38 @@ pub(crate) async fn prepare(
         }
         None => None,
     };
-    let request = PhysicalDeleteRequest {
-        source_info: resolved.source_info.clone(),
-        target: resolved.target.clone(),
-        table_alias: table_alias_str,
-        condition: df_condition,
-        case_sensitive: op.config.case_sensitive,
-    };
+    Ok((
+        Arc::clone(&resolved.lake_source),
+        PhysicalDeleteRequest {
+            source_info: resolved.source_info.clone(),
+            target: resolved.target.clone(),
+            table_alias: table_alias_str,
+            condition: df_condition,
+            case_sensitive: op.config.case_sensitive,
+        },
+    ))
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    cmd: &Delete,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let _ = build_physical_delete_request(op, graph, site, cmd)?;
+    Ok(ExternalCommandAnalysis::done())
+}
+
+pub(crate) async fn prepare(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    scope_id: u32,
+    cmd: &Delete,
+) -> PlanServiceResult<CommandPrepareResponse> {
+    let (lake_source, request) = build_physical_delete_request(op, graph, site, cmd)?;
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
-        lake_source: Arc::clone(&resolved.lake_source),
+        lake_source,
         request,
         empty_output: false,
     });

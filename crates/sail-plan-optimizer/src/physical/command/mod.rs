@@ -96,7 +96,14 @@ fn build_default_command_schema(graph: &mut PlanGraph, kind: &CommandKind) -> Pl
             build_single_utf8_schema(graph, "html_string")
         }
         CommandKind::Explain(_) => build_single_utf8_schema(graph, "plan"),
-        _ => Ok(Schema::new(Vec::new())),
+        CommandKind::Catalog(_)
+        | CommandKind::Write(_)
+        | CommandKind::Maintenance(_)
+        | CommandKind::Cache(_)
+        | CommandKind::Session(_)
+        | CommandKind::Procedure(_)
+        | CommandKind::Streaming(_)
+        | CommandKind::Noop => Ok(Schema::new(Vec::new())),
     }
 }
 

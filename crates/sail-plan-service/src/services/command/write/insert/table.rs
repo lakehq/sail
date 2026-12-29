@@ -21,7 +21,7 @@ use crate::services::command::write::input::{
     align_delta_save_as_table_input, align_input_to_table_columns,
 };
 use crate::services::command::write::insert::normalize::{
-    find_option_ci, resolve_dataframe_sink_mode, resolve_insert_overwrite_mode_from_analyzed,
+    resolve_dataframe_sink_mode, resolve_insert_overwrite_mode_from_analyzed,
 };
 use crate::services::command::write::insert::path::align_delta_path_input_case_insensitive;
 use crate::services::command::write::insert::sink::{
@@ -704,8 +704,7 @@ async fn execute_positional_insert_table(
         false,
         config.case_sensitive,
     );
-    let merge_schema = find_option_ci(&insert_overwrite_options, &["mergeSchema", "merge_schema"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let merge_schema = pre_analyzed.merge_schema;
     let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
     let (input, target_columns) = if format_caps.replace_using
         && let SinkMode::OverwriteUsing { columns, .. } = &sink_mode
@@ -905,9 +904,7 @@ async fn execute_name_aligned_table_write(
         static_values: Vec::new(),
     };
     let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
-    let in_place_merge_schema = format_caps.in_place_table_replace
-        && find_option_ci(&effective_options, &["mergeSchema", "merge_schema"])
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let in_place_merge_schema = format_caps.in_place_table_replace && pre_analyzed.merge_schema;
     let (aligned, identity_to_track) = if in_place_merge_schema {
         align_delta_save_as_table_input(
             context,
@@ -1228,8 +1225,7 @@ async fn execute_existing_table_save(
         &plan.options,
         false,
     )?;
-    let iceberg_merge_schema = find_option_ci(&plan.options, &["mergeSchema", "merge_schema"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let iceberg_merge_schema = pre_analyzed.merge_schema;
     let input = if matches!(save_mode, Some(SaveMode::Append))
         && existing_caps.staged_table_replace
         && !iceberg_merge_schema

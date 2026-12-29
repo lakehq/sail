@@ -5435,7 +5435,7 @@ def physical.command.placement.resolve_command_placement
   | sail_plan_core.graph.deferred.Deferred.Ready existing => ok existing
 
 /-- [sail_plan_optimizer::physical::command::build_single_utf8_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/command/mod.rs', lines 103:0-107:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/command/mod.rs', lines 110:0-114:1 -/
 def physical.command.build_single_utf8_schema
   (graph1 : sail_plan_core.graph.PlanGraph) (col_name : Str) :
   RustM ((core.result.Result sail_plan_core.graph.data_type.Schema
@@ -5473,7 +5473,7 @@ def physical.command.build_single_utf8_schema
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::physical::command::build_default_command_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/command/mod.rs', lines 90:0-101:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/command/mod.rs', lines 90:0-108:1 -/
 def physical.command.build_default_command_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.command.CommandKind) :

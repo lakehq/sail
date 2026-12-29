@@ -196,7 +196,10 @@ fn is_final_command_analysis_metadata_only(
     if analysis.target_relation_schema_override.is_some() {
         return false;
     }
-    if matches!(analysis.defer_command_expressions, Some(true)) {
+    if analysis.schema_bindings.is_some() {
+        return false;
+    }
+    if analysis.defer_command_expressions.is_some() {
         return false;
     }
     true

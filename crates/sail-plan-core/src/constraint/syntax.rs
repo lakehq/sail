@@ -104,17 +104,34 @@ fn are_relations_decorrelated(graph: &PlanGraph) -> bool {
 }
 
 fn delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
-    match graph.root() {
-        PlanRoot::Command(command_id) => match graph.command(command_id) {
-            Some(command) => match &command.kind {
-                CommandKind::Write(WriteCommand::Delete(cmd)) => Some(cmd.target.relation),
-                CommandKind::Write(WriteCommand::Update(cmd)) => Some(cmd.target.relation),
-                _ => None,
+    let mut current = graph.root();
+    let limit = graph.commands().len();
+    let mut steps = 0usize;
+    let mut result = None;
+    while steps <= limit {
+        match current {
+            PlanRoot::Relation(_) => break,
+            PlanRoot::Command(command_id) => match graph.command(command_id) {
+                Some(command) => match &command.kind {
+                    CommandKind::Explain(explain) => {
+                        current = explain.target;
+                        steps += 1;
+                    }
+                    CommandKind::Write(WriteCommand::Delete(cmd)) => {
+                        result = Some(cmd.target.relation);
+                        break;
+                    }
+                    CommandKind::Write(WriteCommand::Update(cmd)) => {
+                        result = Some(cmd.target.relation);
+                        break;
+                    }
+                    _ => break,
+                },
+                None => break,
             },
-            None => None,
-        },
-        PlanRoot::Relation(_) => None,
+        }
     }
+    result
 }
 
 fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {

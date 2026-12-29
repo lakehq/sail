@@ -82,7 +82,9 @@ impl CacheCommand {
                 storage_level: cmd.storage_level,
                 query: map_opt_rel(relation_map, cmd.query, origin)?,
             })),
-            other => Ok(other.clone()),
+            CacheCommand::IsCached(_) | CacheCommand::Uncache(_) | CacheCommand::Clear => {
+                Ok(self.clone())
+            }
         }
     }
 

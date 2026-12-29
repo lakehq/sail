@@ -693,6 +693,12 @@ pub trait LakeSource: DataSource {
         false
     }
 
+    /// Returns whether `CREATE TABLE ... LIKE` inherits a specific user table property key into
+    /// this provider format.
+    fn inherits_table_like_property(&self, _key: &str) -> bool {
+        self.inherits_table_like_properties()
+    }
+
     /// Returns the user-facing Arrow output schema for the given write operation kind.
     fn write_output_schema(
         &self,

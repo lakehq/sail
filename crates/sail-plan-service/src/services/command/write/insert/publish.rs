@@ -63,12 +63,16 @@ pub(crate) async fn execute_table_publication(
             CreateTableMode::CreateIfNotExists => SinkMode::IgnoreIfExists,
             CreateTableMode::Replace | CreateTableMode::CreateOrReplace => SinkMode::Overwrite,
         };
+        let path_format = table_parts
+            .first()
+            .map(|part| part.to_ascii_lowercase())
+            .unwrap_or(format);
         return build_streaming_writer(
             context,
             state,
             config,
             input,
-            "delta".to_string(),
+            path_format,
             delta_path.to_string(),
             sink_mode,
             definition.properties,

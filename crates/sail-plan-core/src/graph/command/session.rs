@@ -93,7 +93,13 @@ impl SessionCommand {
                 relation_id: cmd.relation_id,
                 input: map_rel(relation_map, cmd.input, origin)?,
             })),
-            other => Ok(other.clone()),
+            SessionCommand::CurrentCatalog
+            | SessionCommand::CurrentDatabase
+            | SessionCommand::SetCurrentCatalog(_)
+            | SessionCommand::SetCurrentDatabase(_)
+            | SessionCommand::SetCurrentNamespace(_)
+            | SessionCommand::SetVariable(_)
+            | SessionCommand::ResetVariable(_) => Ok(self.clone()),
         }
     }
 

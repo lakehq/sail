@@ -165,7 +165,10 @@ impl Insert {
                 condition_source: r.condition_source,
                 target_alias: r.target_alias,
             }),
-            other => other.clone(),
+            InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {
+                self.mode.clone()
+            }
+            InsertMode::ReplaceUsing(_) => self.mode.clone(),
         };
         Ok(Self {
             target: self.target.clone(),

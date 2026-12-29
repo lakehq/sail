@@ -1404,7 +1404,7 @@ def graph.command.write.input.WriteInput.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 181:4-198:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 184:4-201:5
     Visibility: public -/
 def graph.command.write.insert.Insert.is_valid
   (self : graph.command.write.insert.Insert) (graph1 : graph.PlanGraph) :
@@ -1532,7 +1532,7 @@ def graph.command.streaming.StreamingCommand.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::session::{sail_plan_core::graph::command::session::SessionCommand}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 100:4-114:5
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 106:4-120:5
     Visibility: public -/
 def graph.command.session.SessionCommand.is_valid
   (self : graph.command.session.SessionCommand) (graph1 : graph.PlanGraph) :
@@ -1664,7 +1664,7 @@ def graph.command.opt_name_ok
   | core.option.Option.Some n => graph.command.name_ok graph1 n
 
 /-- [sail_plan_core::graph::command::maintenance::{sail_plan_core::graph::command::maintenance::MaintenanceCommand}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/maintenance.rs', lines 123:4-135:5
+    Source: 'crates/sail-plan-core/src/graph/command/maintenance.rs', lines 126:4-138:5
     Visibility: public -/
 def graph.command.maintenance.MaintenanceCommand.is_valid
   (self : graph.command.maintenance.MaintenanceCommand)
@@ -2469,7 +2469,7 @@ def graph.command.all_command_sort_orders_ok
   graph.command.all_command_sort_orders_ok_loop graph1 order true 0#usize
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::alter_partition_spec_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 296:0-310:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 311:0-325:1 -/
 def graph.command.catalog.table.alter.alter_partition_spec_ok
   (graph1 : graph.PlanGraph)
   (add : core.option.Option
@@ -2500,7 +2500,7 @@ def graph.command.catalog.table.alter.alter_partition_spec_ok
   else ok false
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::column_position_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 231:0-236:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 246:0-251:1 -/
 def graph.command.catalog.table.alter.column_position_ok
   (graph1 : graph.PlanGraph)
   (pos : graph.command.catalog.table.alter.ColumnPosition) :
@@ -2512,7 +2512,7 @@ def graph.command.catalog.table.alter.column_position_ok
     graph.command.sym_ok graph1 sym
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::column_change_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 238:0-284:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 253:0-299:1 -/
 def graph.command.catalog.table.alter.column_change_ok
   (graph1 : graph.PlanGraph)
   (change : graph.command.catalog.table.alter.ColumnChange) :
@@ -2584,7 +2584,7 @@ def graph.command.catalog.table.alter.column_change_ok
     graph.command.column_path_ok graph1 path
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::all_column_changes_ok]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 289:4-292:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 304:4-307:5 -/
 @[rust_loop_body]
 def graph.command.catalog.table.alter.all_column_changes_ok_loop.body
   (graph1 : graph.PlanGraph)
@@ -2606,7 +2606,7 @@ def graph.command.catalog.table.alter.all_column_changes_ok_loop.body
   else ok (done valid)
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::all_column_changes_ok]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 289:4-292:5 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 304:4-307:5 -/
 @[rust_loop]
 def graph.command.catalog.table.alter.all_column_changes_ok_loop
   (graph1 : graph.PlanGraph)
@@ -2621,7 +2621,7 @@ def graph.command.catalog.table.alter.all_column_changes_ok_loop
     (valid, i)
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::all_column_changes_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 286:0-294:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 301:0-309:1 -/
 @[reducible]
 def graph.command.catalog.table.alter.all_column_changes_ok
   (graph1 : graph.PlanGraph)
@@ -2632,7 +2632,7 @@ def graph.command.catalog.table.alter.all_column_changes_ok
     true 0#usize
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::alter_table_op_ok]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 312:0-359:1 -/
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 327:0-374:1 -/
 def graph.command.catalog.table.alter.alter_table_op_ok
   (graph1 : graph.PlanGraph)
   (op : graph.command.catalog.table.alter.AlterTableOp) :
@@ -2718,7 +2718,7 @@ def graph.command.catalog.table.alter.alter_table_op_ok
     graph.command.all_column_paths_ok graph1 s
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::{sail_plan_core::graph::command::catalog::table::alter::AlterTable}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 226:4-228:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 241:4-243:5
     Visibility: public -/
 def graph.command.catalog.table.alter.AlterTable.is_valid
   (self : graph.command.catalog.table.alter.AlterTable)
@@ -3084,7 +3084,7 @@ def graph.command.opt_rel_ok
   | core.option.Option.Some r => graph.command.rel_ok graph1 r
 
 /-- [sail_plan_core::graph::command::cache::{sail_plan_core::graph::command::cache::CacheCommand}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/cache.rs', lines 89:4-96:5
+    Source: 'crates/sail-plan-core/src/graph/command/cache.rs', lines 91:4-98:5
     Visibility: public -/
 def graph.command.cache.CacheCommand.is_valid
   (self : graph.command.cache.CacheCommand) (graph1 : graph.PlanGraph) :
@@ -12796,7 +12796,7 @@ def graph.compact.PlanGraph.reachable_expressions
   graph.compact.PlanGraph.reachable_expressions_from self s s1
 
 /-- [sail_plan_core::constraint::syntax::is_bound_column_expression]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 219:0-224:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 236:0-241:1 -/
 def constraint.syntax.is_bound_column_expression
   (expression : graph.expression.Expression) : RustM Bool := do
   match expression.kind with
@@ -12839,7 +12839,7 @@ def constraint.syntax.is_bound_column_expression
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 211:4-217:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 228:4-234:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_input_syntax_valid_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -12872,7 +12872,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 211:4-217:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 228:4-234:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_input_syntax_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -12886,7 +12886,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 209:0-217:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:0-234:1 -/
 def constraint.syntax.are_expressions_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_expressions graph1
@@ -12910,7 +12910,7 @@ def graph.deferred.Deferred.is_ready
   | graph.deferred.Deferred.Ready _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::is_relation_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 200:0-207:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 217:0-224:1 -/
 def constraint.syntax.is_relation_input_syntax_valid
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -12954,7 +12954,7 @@ def constraint.syntax.is_relation_input_syntax_valid
   | graph.relation.RelationKind.SurfaceOp _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 192:4-198:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 209:4-215:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_input_syntax_valid_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -12987,7 +12987,7 @@ def constraint.syntax.are_relations_input_syntax_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 192:4-198:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 209:4-215:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_input_syntax_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -13000,7 +13000,7 @@ def constraint.syntax.are_relations_input_syntax_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 190:0-198:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 207:0-215:1 -/
 def constraint.syntax.are_relations_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -16961,7 +16961,7 @@ def graph.access.PlanGraph.commands
   alloc.vec.Vec.as_slice self.commands
 
 /-- [sail_plan_core::constraint::syntax::are_effects_planned]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 175:4-188:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 192:4-205:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.syntax.are_effects_planned_loop.body
@@ -17012,7 +17012,7 @@ def constraint.syntax.are_effects_planned_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_effects_planned]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 175:4-188:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 192:4-205:1
     Visibility: public -/
 @[rust_loop]
 def constraint.syntax.are_effects_planned_loop
@@ -17026,7 +17026,7 @@ def constraint.syntax.are_effects_planned_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_effects_planned]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 170:0-188:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 187:0-205:1
     Visibility: public -/
 def constraint.syntax.are_effects_planned
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -17091,7 +17091,7 @@ def graph.expression.ExpressionKind.is_correlated_or_subquery
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::are_relation_subtree_expressions_decorrelated]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 141:4-151:5 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 158:4-168:5 -/
 @[rust_loop_body]
 def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop0.body
   (graph1 : graph.PlanGraph) (rel_stack : alloc.vec.Vec graph.id.RelationId)
@@ -17136,7 +17136,7 @@ def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop0.body
           ok (cont (rel_stack2, visited_rels1, expr_stack1))
 
 /-- [sail_plan_core::constraint::syntax::are_relation_subtree_expressions_decorrelated]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 141:4-151:5 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 158:4-168:5 -/
 @[rust_loop]
 def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop0
   (rel_stack : alloc.vec.Vec graph.id.RelationId) (graph1 : graph.PlanGraph)
@@ -17151,7 +17151,7 @@ def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop0
     (rel_stack, visited_rels, expr_stack)
 
 /-- [sail_plan_core::constraint::syntax::are_relation_subtree_expressions_decorrelated]: loop body 1:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 152:4-166:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 169:4-183:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop1.body
   (graph1 : graph.PlanGraph) (expr_stack : alloc.vec.Vec graph.id.ExpressionId)
@@ -17196,7 +17196,7 @@ def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop1.body
             ok (cont (expr_stack2, visited_exprs1))
 
 /-- [sail_plan_core::constraint::syntax::are_relation_subtree_expressions_decorrelated]: loop 1:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 152:4-166:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 169:4-183:1 -/
 @[rust_loop]
 def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop1
   (expr_stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
@@ -17210,7 +17210,7 @@ def constraint.syntax.are_relation_subtree_expressions_decorrelated_loop1
     (expr_stack, visited_exprs)
 
 /-- [sail_plan_core::constraint::syntax::are_relation_subtree_expressions_decorrelated]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 136:0-166:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 153:0-183:1 -/
 def constraint.syntax.are_relation_subtree_expressions_decorrelated
   (graph1 : graph.PlanGraph) (root : graph.id.RelationId) : RustM Bool := do
   let s ← graph.access.PlanGraph.relations graph1
@@ -17239,46 +17239,86 @@ def graph.access.PlanGraph.root
   (self : graph.PlanGraph) : RustM graph.PlanRoot := do
   ok self.root
 
+/-- [sail_plan_core::constraint::syntax::delete_or_update_target]: loop body 0:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 111:4-133:5 -/
+@[rust_loop_body]
+def constraint.syntax.delete_or_update_target_loop.body
+  (graph1 : graph.PlanGraph) (limit : Std.Usize) (current : graph.PlanRoot)
+  (steps : Std.Usize) :
+  RustM (ControlFlow (graph.PlanRoot × Std.Usize) (core.option.Option
+    graph.id.RelationId))
+  := do
+  if steps <= limit
+  then
+    match current with
+    | graph.PlanRoot.Relation _ => ok (done core.option.Option.None)
+    | graph.PlanRoot.Command command_id =>
+      let o ← graph.access.PlanGraph.command graph1 command_id
+      match o with
+      | core.option.Option.None => ok (done core.option.Option.None)
+      | core.option.Option.Some command =>
+        match command.kind with
+        | graph.command.CommandKind.Catalog _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Write wc =>
+          match wc with
+          | graph.command.write.WriteCommand.Insert _ =>
+            ok (done core.option.Option.None)
+          | graph.command.write.WriteCommand.Delete cmd =>
+            ok (done (core.option.Option.Some cmd.target.relation))
+          | graph.command.write.WriteCommand.Update cmd =>
+            ok (done (core.option.Option.Some cmd.target.relation))
+          | graph.command.write.WriteCommand.Merge _ =>
+            ok (done core.option.Option.None)
+          | graph.command.write.WriteCommand.Truncate _ =>
+            ok (done core.option.Option.None)
+          | graph.command.write.WriteCommand.Load _ =>
+            ok (done core.option.Option.None)
+        | graph.command.CommandKind.Maintenance _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Cache _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Session _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Procedure _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Streaming _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Display _ =>
+          ok (done core.option.Option.None)
+        | graph.command.CommandKind.Explain explain =>
+          let steps1 ← steps + 1#usize
+          ok (cont (explain.target, steps1))
+        | graph.command.CommandKind.Noop => ok (done core.option.Option.None)
+  else ok (done core.option.Option.None)
+
+/-- [sail_plan_core::constraint::syntax::delete_or_update_target]: loop 0:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 111:4-133:5 -/
+@[rust_loop]
+def constraint.syntax.delete_or_update_target_loop
+  (graph1 : graph.PlanGraph) (current : graph.PlanRoot) (limit : Std.Usize)
+  (steps : Std.Usize) :
+  RustM (core.option.Option graph.id.RelationId)
+  := do
+  loop
+    (fun (current1, steps1) =>
+      constraint.syntax.delete_or_update_target_loop.body graph1 limit current1
+      steps1)
+    (current, steps)
+
 /-- [sail_plan_core::constraint::syntax::delete_or_update_target]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 106:0-118:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 106:0-135:1 -/
 def constraint.syntax.delete_or_update_target
   (graph1 : graph.PlanGraph) :
   RustM (core.option.Option graph.id.RelationId)
   := do
-  let pr ← graph.access.PlanGraph.root graph1
-  match pr with
-  | graph.PlanRoot.Relation _ => ok core.option.Option.None
-  | graph.PlanRoot.Command command_id =>
-    let o ← graph.access.PlanGraph.command graph1 command_id
-    match o with
-    | core.option.Option.None => ok core.option.Option.None
-    | core.option.Option.Some command =>
-      match command.kind with
-      | graph.command.CommandKind.Catalog _ => ok core.option.Option.None
-      | graph.command.CommandKind.Write wc =>
-        match wc with
-        | graph.command.write.WriteCommand.Insert _ =>
-          ok core.option.Option.None
-        | graph.command.write.WriteCommand.Delete cmd =>
-          ok (core.option.Option.Some cmd.target.relation)
-        | graph.command.write.WriteCommand.Update cmd =>
-          ok (core.option.Option.Some cmd.target.relation)
-        | graph.command.write.WriteCommand.Merge _ =>
-          ok core.option.Option.None
-        | graph.command.write.WriteCommand.Truncate _ =>
-          ok core.option.Option.None
-        | graph.command.write.WriteCommand.Load _ => ok core.option.Option.None
-      | graph.command.CommandKind.Maintenance _ => ok core.option.Option.None
-      | graph.command.CommandKind.Cache _ => ok core.option.Option.None
-      | graph.command.CommandKind.Session _ => ok core.option.Option.None
-      | graph.command.CommandKind.Procedure _ => ok core.option.Option.None
-      | graph.command.CommandKind.Streaming _ => ok core.option.Option.None
-      | graph.command.CommandKind.Display _ => ok core.option.Option.None
-      | graph.command.CommandKind.Explain _ => ok core.option.Option.None
-      | graph.command.CommandKind.Noop => ok core.option.Option.None
+  let current ← graph.access.PlanGraph.root graph1
+  let s ← graph.access.PlanGraph.commands graph1
+  let limit ← core.slice.Slice.len s
+  constraint.syntax.delete_or_update_target_loop graph1 current limit 0#usize
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_decorrelated]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 125:4-134:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 142:4-151:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_decorrelated_loop.body
   (reachable_expressions : alloc.vec.Vec Bool)
@@ -17314,7 +17354,7 @@ def constraint.syntax.are_expressions_decorrelated_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_decorrelated]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 125:4-134:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 142:4-151:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_decorrelated_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -17327,7 +17367,7 @@ def constraint.syntax.are_expressions_decorrelated_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_decorrelated]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 120:0-134:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 137:0-151:1 -/
 def constraint.syntax.are_expressions_decorrelated
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let o ← constraint.syntax.delete_or_update_target graph1
@@ -17472,7 +17512,7 @@ def constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
   constraint.syntax.is_decorrelated graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_function_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 306:0-314:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 323:0-331:1 -/
 def constraint.syntax.is_expression_function_resolved
   (graph1 : graph.PlanGraph) (expression : graph.expression.Expression) :
   RustM Bool
@@ -17596,7 +17636,7 @@ def
   constraint.syntax.are_functions_resolved graph1
 
 /-- [sail_plan_core::constraint::syntax::is_expression_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 294:0-304:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 311:0-321:1 -/
 def constraint.syntax.is_expression_desugared
   (expression : graph.expression.Expression) : RustM Bool := do
   let b ← graph.expression.Expression.is_surface_syntax expression
@@ -17646,7 +17686,7 @@ def constraint.syntax.is_expression_desugared
     | graph.expression.ExpressionKind.SortOrder _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 286:4-292:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 303:4-309:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -17679,7 +17719,7 @@ def constraint.syntax.are_expressions_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 286:4-292:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 303:4-309:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -17692,7 +17732,7 @@ def constraint.syntax.are_expressions_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 284:0-292:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 301:0-309:1 -/
 def constraint.syntax.are_expressions_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -17706,7 +17746,7 @@ def constraint.syntax.are_expressions_desugared
   constraint.syntax.are_expressions_desugared_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 276:4-282:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 293:4-299:1 -/
 @[rust_loop_body]
 def constraint.syntax.has_no_wildcard_items_loop.body
   (iter : core.slice.iter.Iter graph.expression.SelectItem) :
@@ -17727,7 +17767,7 @@ def constraint.syntax.has_no_wildcard_items_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 276:4-282:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 293:4-299:1 -/
 @[rust_loop]
 def constraint.syntax.has_no_wildcard_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem) : RustM Bool := do
@@ -17736,7 +17776,7 @@ def constraint.syntax.has_no_wildcard_items_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 275:0-282:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 292:0-299:1 -/
 def constraint.syntax.has_no_wildcard_items
   (items : Slice graph.expression.SelectItem) : RustM Bool := do
   let iter ←
@@ -17745,7 +17785,7 @@ def constraint.syntax.has_no_wildcard_items
   constraint.syntax.has_no_wildcard_items_loop iter
 
 /-- [sail_plan_core::constraint::syntax::is_deferred_wrapper_relation]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 239:0-245:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 256:0-262:1 -/
 def constraint.syntax.is_deferred_wrapper_relation
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -17787,7 +17827,7 @@ def constraint.syntax.is_deferred_wrapper_relation
   | graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::is_relation_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 261:0-273:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 278:0-290:1 -/
 def constraint.syntax.is_relation_desugared
   (relation : graph.relation.Relation) (allow_deferred_wrappers : Bool) :
   RustM Bool
@@ -17887,7 +17927,7 @@ def constraint.syntax.is_relation_desugared
       | graph.relation.RelationKind.SurfaceOp _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 230:4-235:5 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 247:4-252:5 -/
 @[rust_loop_body]
 def constraint.syntax.has_deferred_command_expressions_loop.body
   (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool) (i : Std.Usize)
@@ -17919,7 +17959,7 @@ def constraint.syntax.has_deferred_command_expressions_loop.body
   else ok (done found)
 
 /-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 230:4-235:5 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 247:4-252:5 -/
 @[rust_loop]
 def constraint.syntax.has_deferred_command_expressions_loop
   (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool) (i : Std.Usize)
@@ -17933,7 +17973,7 @@ def constraint.syntax.has_deferred_command_expressions_loop
     (i, found)
 
 /-- [sail_plan_core::constraint::syntax::has_deferred_command_expressions]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 226:0-237:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 243:0-254:1 -/
 def constraint.syntax.has_deferred_command_expressions
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_commands graph1
@@ -17941,7 +17981,7 @@ def constraint.syntax.has_deferred_command_expressions
     0#usize false
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 250:4-259:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 267:4-276:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_desugared_loop.body
   (reachable : alloc.vec.Vec Bool) (allow_deferred_wrappers : Bool)
@@ -17976,7 +18016,7 @@ def constraint.syntax.are_relations_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 250:4-259:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 267:4-276:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -17990,7 +18030,7 @@ def constraint.syntax.are_relations_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 247:0-259:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 264:0-276:1 -/
 def constraint.syntax.are_relations_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -24915,7 +24955,7 @@ def graph.command.write.input.WriteInput.remap_relations
       error.PlanError) residual
 
 /-- [sail_plan_core::graph::command::write::insert::{sail_plan_core::graph::command::write::insert::Insert}::remap_ids]:
-    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 152:4-179:5
+    Source: 'crates/sail-plan-core/src/graph/command/write/insert.rs', lines 152:4-182:5
     Visibility: public -/
 def graph.command.write.insert.Insert.remap_ids
   (self : graph.command.write.insert.Insert)
@@ -24929,7 +24969,7 @@ def graph.command.write.insert.Insert.remap_ids
   | graph.command.write.insert.InsertMode.Append =>
     let mode ←
       graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone
-        graph.command.write.insert.InsertMode.Append
+        self.mode
     let wt ←
       graph.command.write.target.WriteTarget.Insts.CoreCloneClone.clone
         self.target
@@ -24958,7 +24998,7 @@ def graph.command.write.insert.Insert.remap_ids
   | graph.command.write.insert.InsertMode.Overwrite =>
     let mode ←
       graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone
-        graph.command.write.insert.InsertMode.Overwrite
+        self.mode
     let wt ←
       graph.command.write.target.WriteTarget.Insts.CoreCloneClone.clone
         self.target
@@ -24987,7 +25027,7 @@ def graph.command.write.insert.Insert.remap_ids
   | graph.command.write.insert.InsertMode.OverwritePartitions =>
     let mode ←
       graph.command.write.insert.InsertMode.Insts.CoreCloneClone.clone
-        graph.command.write.insert.InsertMode.OverwritePartitions
+        self.mode
     let wt ←
       graph.command.write.target.WriteTarget.Insts.CoreCloneClone.clone
         self.target
@@ -25400,7 +25440,7 @@ def graph.command.session.SessionCommand.Insts.CoreCloneClone.clone
     ok (graph.command.session.SessionCommand.Checkpoint c)
 
 /-- [sail_plan_core::graph::command::session::{sail_plan_core::graph::command::session::SessionCommand}::remap_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 86:4-98:5
+    Source: 'crates/sail-plan-core/src/graph/command/session.rs', lines 86:4-104:5
     Visibility: public -/
 def graph.command.session.SessionCommand.remap_relations
   (self : graph.command.session.SessionCommand)
@@ -25711,7 +25751,7 @@ def graph.command.maintenance.MaintenanceCommand.Insts.CoreCloneClone.clone
     ok (graph.command.maintenance.MaintenanceCommand.AnalyzeTables «at»)
 
 /-- [sail_plan_core::graph::command::maintenance::{sail_plan_core::graph::command::maintenance::MaintenanceCommand}::remap_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/maintenance.rs', lines 101:4-121:5
+    Source: 'crates/sail-plan-core/src/graph/command/maintenance.rs', lines 101:4-124:5
     Visibility: public -/
 def graph.command.maintenance.MaintenanceCommand.remap_expressions
   (self : graph.command.maintenance.MaintenanceCommand)
@@ -26820,7 +26860,7 @@ def graph.command.catalog.table.alter.AlterTableOp.Insts.CoreCloneClone.clone
     ok (graph.command.catalog.table.alter.AlterTableOp.ClusterBy v)
 
 /-- [sail_plan_core::graph::command::catalog::table::alter::{sail_plan_core::graph::command::catalog::table::alter::AlterTable}::remap_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 202:4-224:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/alter.rs', lines 202:4-239:5
     Visibility: public -/
 def graph.command.catalog.table.alter.AlterTable.remap_expressions
   (self : graph.command.catalog.table.alter.AlterTable)
@@ -26869,7 +26909,7 @@ def graph.command.catalog.table.alter.AlterTable.remap_expressions
   | graph.command.catalog.table.alter.AlterTableOp.Unknown =>
     let operation ←
       graph.command.catalog.table.alter.AlterTableOp.Insts.CoreCloneClone.clone
-        graph.command.catalog.table.alter.AlterTableOp.Unknown
+        self.operation
     let on ← graph.command.ObjectName.Insts.CoreCloneClone.clone self.table
     ok (core.result.Result.Ok { self with table := on, operation })
   | graph.command.catalog.table.alter.AlterTableOp.ReplaceColumns _ =>
@@ -27602,7 +27642,7 @@ def graph.command.cache.CacheCommand.Insts.CoreCloneClone.clone
     ok graph.command.cache.CacheCommand.Clear
 
 /-- [sail_plan_core::graph::command::cache::{sail_plan_core::graph::command::cache::CacheCommand}::remap_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/cache.rs', lines 73:4-87:5
+    Source: 'crates/sail-plan-core/src/graph/command/cache.rs', lines 73:4-89:5
     Visibility: public -/
 def graph.command.cache.CacheCommand.remap_relations
   (self : graph.command.cache.CacheCommand)

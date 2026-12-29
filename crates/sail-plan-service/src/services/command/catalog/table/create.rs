@@ -721,8 +721,9 @@ pub(crate) async fn prepare(
             let builder: Arc<dyn PinnedPlanBuilder> = if let Some(delta_path) =
                 manager.delta_table_path(&table_parts).await?
             {
-                Arc::new(CreateDeltaPathTableBuilder {
+                Arc::new(CreatePathTableBuilder {
                     context: context.clone(),
+                    format,
                     path: delta_path.to_string(),
                     columns,
                     comment: planned_def.comment,
@@ -1135,7 +1136,6 @@ impl ExecutionPlan for CreateTableLikeExec {
         let output_schema = Arc::clone(&self.output_schema);
         let stream_schema = Arc::clone(&output_schema);
         let stream = futures::stream::once(async move {
-            use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
             use sail_common_datafusion::catalog::display::is_user_table_property;
 
             if !definition.columns.is_empty() {
@@ -1240,7 +1240,9 @@ impl ExecutionPlan for CreateTableLikeExec {
                                 && !key.starts_with("__sail.")
                                 && !key.eq_ignore_ascii_case("path")
                                 && is_user_table_property(key)
-                                && !is_delta_coordinated_property(key)
+                                && target_lake
+                                    .as_ref()
+                                    .is_some_and(|src| src.inherits_table_like_property(key))
                                 && !definition
                                     .properties
                                     .iter()
@@ -1315,8 +1317,9 @@ impl ExecutionPlan for CreateTableLikeExec {
                 if let Some(c) = comment {
                     properties.push(("comment".to_string(), c));
                 }
-                let builder = CreateDeltaPathTableBuilder {
+                let builder = CreatePathTableBuilder {
                     context: session_ctx.clone(),
+                    format,
                     path: delta_path.to_string(),
                     columns,
                     comment: None,
@@ -1410,8 +1413,9 @@ impl ExecutionPlan for CreateTableLikeExec {
 // ---------------------------------------------------------------------------
 // Streaming, Lazy Physical Writes (zero MemTable, zero LogicalPlan, pure EXPLAIN)
 
-struct CreateDeltaPathTableBuilder {
+struct CreatePathTableBuilder {
     context: SessionContext,
+    format: String,
     path: String,
     columns: Vec<CreateTableColumnOptions>,
     comment: Option<String>,
@@ -1422,7 +1426,7 @@ struct CreateDeltaPathTableBuilder {
 }
 
 #[async_trait]
-impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
+impl PinnedPlanBuilder for CreatePathTableBuilder {
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -1437,21 +1441,20 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let mut features =
+                    sail_common_datafusion::column_features::ColumnFeaturesBuilder::new();
                 if let Some(default) = &col.default {
-                    metadata.insert("CURRENT_DEFAULT".to_string(), default.clone());
+                    features = features.with_current_default(default);
                 }
                 if let Some(gen_expr) = &col.generated_always_as {
-                    metadata.insert("delta.generationExpression".to_string(), gen_expr.clone());
-                }
-                if let Some(comment) = &col.comment {
-                    metadata.insert("comment".to_string(), comment.clone());
+                    features = features.with_generation_expression(gen_expr);
                 }
                 if let Some(identity) = &col.identity {
-                    let identity_meta =
-                        sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
-                            .with_identity(identity)
-                            .build();
-                    metadata.extend(identity_meta);
+                    features = features.with_identity(identity);
+                }
+                metadata.extend(features.build());
+                if let Some(comment) = &col.comment {
+                    metadata.insert("comment".to_string(), comment.clone());
                 }
                 arrow_schema::Field::new(col.name.clone(), col.data_type.clone(), col.nullable)
                     .with_metadata(metadata)
@@ -1488,7 +1491,7 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
             state,
             &ServicePlanConfig::default(),
             empty_input,
-            "delta".to_string(),
+            self.format.clone(),
             self.path.clone(),
             sink_mode,
             properties,

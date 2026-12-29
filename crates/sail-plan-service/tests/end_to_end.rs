@@ -7331,5 +7331,93 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
         "EXPLAIN CREATE TEMPORARY VIEW must allow schema-only temp-view stub lookup"
     );
 
+    // 3. `Decorrelated` unwraps `Explain` around `Delete` and `Update` predicates containing
+    //    subqueries, matching the underlying command behavior.
+    for is_update in [false, true] {
+        use sail_plan_core::constraint::Decorrelated;
+        use sail_plan_core::graph::{
+            DataType as CoreDataType, Empty, ExpressionProperties, Field as CoreField,
+            RelationSchema,
+        };
+        use sail_plan_core::rule::Constraint;
+
+        let mut g_corr = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+        let id_sym = pe(g_corr.intern_symbol("id"))?;
+        let t_sym = pe(g_corr.intern_symbol("t"))?;
+        let int_dt = pe(g_corr.add_data_type(CoreDataType::Int32))?;
+        let bool_dt = pe(g_corr.add_data_type(CoreDataType::Boolean))?;
+        let target_rel = pe(g_corr.add_relation(Relation {
+            kind: RelationKind::Empty(Empty {
+                produce_one_row: false,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(Vec::new())),
+            origin: Origin::none(),
+        }))?;
+        let sub_rel = pe(g_corr.add_relation(Relation {
+            kind: RelationKind::Empty(Empty {
+                produce_one_row: true,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(Vec::new())),
+            origin: Origin::none(),
+        }))?;
+        let exists_expr = pe(g_corr.add_expression(Expression {
+            kind: ExpressionKind::Exists {
+                subquery: sub_rel,
+                negated: false,
+            },
+            field: Deferred::Ready(CoreField::new(id_sym, bool_dt, false)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin: Origin::none(),
+        }))?;
+        let one_val = pe(g_corr.add_value(Value::Int32(1)))?;
+        let lit_one = pe(g_corr.add_expression(Expression {
+            kind: ExpressionKind::Literal(TypedValue {
+                data_type: int_dt,
+                value: Some(one_val),
+            }),
+            field: Deferred::Ready(CoreField::new(id_sym, int_dt, false)),
+            properties: Deferred::Ready(ExpressionProperties::constant_total()),
+            origin: Origin::none(),
+        }))?;
+        let write_kind = if is_update {
+            CommandKind::Write(WriteCommand::Update(Update {
+                target: TargetRelation {
+                    name: ObjectName::new(vec![t_sym]),
+                    relation: target_rel,
+                    alias: None,
+                },
+                condition: Some(exists_expr),
+                condition_source: None,
+                assignments: vec![Assignment {
+                    column: ColumnPath::new(vec![id_sym]),
+                    value: lit_one,
+                }],
+            }))
+        } else {
+            CommandKind::Write(WriteCommand::Delete(Delete {
+                target: TargetRelation {
+                    name: ObjectName::new(vec![t_sym]),
+                    relation: target_rel,
+                    alias: None,
+                },
+                condition: Some(exists_expr),
+                condition_source: None,
+            }))
+        };
+        let write_cmd = pe(g_corr.add_command(Command::new(write_kind, Origin::none())))?;
+        let explain_cmd = pe(g_corr.add_command(Command::new(
+            CommandKind::Explain(Explain {
+                target: PlanRoot::Command(write_cmd),
+                mode: ExplainMode::Simple,
+            }),
+            Origin::none(),
+        )))?;
+        pe(g_corr.set_command_root(explain_cmd))?;
+        assert!(
+            Decorrelated::holds(&g_corr),
+            "EXPLAIN wrapping DELETE/UPDATE with subquery predicate must satisfy Decorrelated"
+        );
+    }
+
     Ok(())
 }

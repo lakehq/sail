@@ -116,7 +116,10 @@ impl MaintenanceCommand {
                     no_scan: cmd.no_scan,
                 }))
             }
-            other => Ok(other.clone()),
+            MaintenanceCommand::RecoverPartitions(_)
+            | MaintenanceCommand::RefreshTable(_)
+            | MaintenanceCommand::RefreshByPath(_)
+            | MaintenanceCommand::AnalyzeTables(_) => Ok(self.clone()),
         }
     }
 

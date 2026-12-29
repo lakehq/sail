@@ -214,7 +214,22 @@ impl AlterTable {
                 expression: map_expr(expression_map, *expression, origin)?,
                 source: *source,
             },
-            other => other.clone(),
+            AlterTableOp::AlterSnapshotReference { .. }
+            | AlterTableOp::AlterIdentifierFields { .. }
+            | AlterTableOp::AlterPartitionSpec { .. }
+            | AlterTableOp::SetWriteOrder { .. }
+            | AlterTableOp::SetLocation { .. }
+            | AlterTableOp::RenameTable { .. }
+            | AlterTableOp::Unknown
+            | AlterTableOp::ReplaceColumns { .. }
+            | AlterTableOp::AlterColumns { .. }
+            | AlterTableOp::SetTableProperties { .. }
+            | AlterTableOp::UnsetTableProperties { .. }
+            | AlterTableOp::AlterColumnType { .. }
+            | AlterTableOp::AlterColumnDefault { .. }
+            | AlterTableOp::SyncIdentity { .. }
+            | AlterTableOp::DropCheckConstraint { .. }
+            | AlterTableOp::ClusterBy { .. } => self.operation.clone(),
         };
         Ok(Self {
             table: self.table.clone(),

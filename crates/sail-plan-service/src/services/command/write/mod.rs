@@ -124,11 +124,10 @@ pub(crate) async fn analyze(
         WriteCommand::Insert(c) => {
             insert::analyze(op, graph, command_id, site, scope_id, round, c).await
         }
+        WriteCommand::Delete(c) => delete::analyze(op, graph, site, c).await,
         WriteCommand::Update(c) => update::analyze(op, graph, command_id, site, round, c).await,
         WriteCommand::Merge(c) => merge::analyze(op, graph, command_id, site, round, c).await,
-        WriteCommand::Delete(_) | WriteCommand::Truncate(_) | WriteCommand::Load(_) => {
-            Ok(ExternalCommandAnalysis::done())
-        }
+        WriteCommand::Truncate(_) | WriteCommand::Load(_) => Ok(ExternalCommandAnalysis::done()),
     }
 }
 
