@@ -12,7 +12,7 @@ from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect import proto as pb
 from pyspark.sql.types import Row
 
-from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
 
 @pytest.fixture(scope="module")
@@ -214,3 +214,21 @@ def test_non_reattachable_execution_is_removed_after_completion(spark, raw_execu
     responses = list(stub.ExecutePlan(request, metadata=metadata))
     assert any(response.HasField("arrow_batch") for response in responses)
     assert spark.interruptOperation(request.operation_id) == []
+
+
+@pytest.mark.parametrize("timeout", ["250ms", "250"])
+def test_detached_timeout_is_a_server_setting(timeout):
+    key = "spark.connect.execute.manager.detachedTimeout"
+    envs = {"SAIL_SPARK__EXECUTION_DETACHED_TIMEOUT": timeout}
+    with spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        assert spark.conf.get(key) == timeout
+        assert not spark.conf.isModifiable(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.set(key, "5s")
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.unset(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.sql(f"RESET {key}").collect()
+        spark.sql("RESET").collect()
+        assert spark.conf.get(key) == timeout

@@ -28,6 +28,7 @@ use crate::streaming::{
 #[derive(Debug, Clone)]
 pub(crate) struct SparkSessionOptions {
     pub execution_heartbeat_interval: Duration,
+    pub execution_detached_timeout: Option<String>,
     /// The Sail `parquet.binary_as_string` option, which applies while
     /// `spark.sql.parquet.binaryAsString` is unset in a session without `InitialConfigOptions`
     /// attached.
@@ -100,8 +101,8 @@ impl SparkSession {
             server_session_id,
             session_id,
             user_id,
+            state: Mutex::new(SparkSessionState::try_new(&options)?),
             options,
-            state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
             key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
@@ -197,11 +198,7 @@ impl SparkSession {
     }
 
     pub(crate) fn unset_config(&self, keys: Vec<String>) -> SparkResult<()> {
-        let mut state = self.state.lock()?;
-        for key in keys {
-            state.config.unset(&key)?
-        }
-        Ok(())
+        self.state.lock()?.config.unset(&keys)
     }
 
     pub(crate) fn get_all_config(&self, prefix: Option<&str>) -> SparkResult<Vec<ConfigKeyValue>> {
@@ -299,6 +296,7 @@ impl SparkSession {
         primary: &Handle,
     ) -> SparkResult<()> {
         let mut state = self.state.lock()?;
+        let timeout = state.detached_executor_timeout;
         let id = executor.metadata.operation_id.as_str();
         let Some(entry) = state
             .executors
@@ -316,7 +314,7 @@ impl SparkSession {
             return Ok(());
         }
         let _enter = primary.enter();
-        let deadline = Instant::now() + DETACHED_EXECUTOR_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         entry.expires_at = Some(deadline);
         if !state.cleanup_scheduled {
             state.cleanup_scheduled = true;
@@ -484,9 +482,6 @@ impl SparkSession {
     }
 }
 
-// Match Spark Connect's default spark.connect.execute.manager.detachedTimeout.
-const DETACHED_EXECUTOR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
 struct SessionExecutor {
     executor: Arc<Executor>,
     attachments: usize,
@@ -521,6 +516,7 @@ impl Drop for ExecutorAttachment {
 
 struct SparkSessionState {
     config: SparkRuntimeConfig,
+    detached_executor_timeout: Duration,
     native_config_keys: BTreeSet<String>,
     executors: HashMap<String, SessionExecutor>,
     cleanup_scheduled: bool,
@@ -528,9 +524,11 @@ struct SparkSessionState {
 }
 
 impl SparkSessionState {
-    fn try_new() -> SparkResult<Self> {
+    fn try_new(options: &SparkSessionOptions) -> SparkResult<Self> {
+        let config = SparkRuntimeConfig::try_new(options.execution_detached_timeout.as_deref())?;
         Ok(Self {
-            config: SparkRuntimeConfig::try_new()?,
+            detached_executor_timeout: config.detached_executor_timeout()?,
+            config,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
             cleanup_scheduled: false,
@@ -544,7 +542,9 @@ mod tests {
     use super::*;
     use crate::executor::{ExecutorMetadata, ExecutorOutput};
 
-    fn session() -> SparkResult<Arc<SparkSession>> {
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+    fn session(timeout: Option<&str>) -> SparkResult<Arc<SparkSession>> {
         pyo3::Python::initialize();
         Ok(Arc::new(SparkSession::try_new(
             "server".into(),
@@ -552,6 +552,7 @@ mod tests {
             "user".into(),
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(15),
+                execution_detached_timeout: timeout.map(str::to_owned),
                 parquet_binary_as_string: false,
             },
         )?))
@@ -571,21 +572,33 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_detached_executors_expire() -> SparkResult<()> {
         let runtime = RuntimeHandle::current();
-        let session = session()?;
+        let session = session(None)?;
         let first = session.add_executor(completed("a", true), &runtime)?;
         let second = session.reattach_executor("a", &runtime)?;
         drop(first);
         drop(session.add_executor(completed("b", true), &runtime)?);
-        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
         assert!(session.get_executor("a")?.is_some());
         assert!(session.get_executor("b")?.is_none());
 
         drop(second);
-        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
+        tokio::time::sleep(DEFAULT_TIMEOUT / 2).await;
         drop(session.reattach_executor("a", &runtime)?);
-        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        tokio::time::sleep(DEFAULT_TIMEOUT / 2 + Duration::from_secs(1)).await;
         assert!(session.get_executor("a")?.is_some());
-        tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT / 2).await;
+        tokio::time::sleep(DEFAULT_TIMEOUT / 2).await;
+        assert!(session.get_executor("a")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detached_executor_uses_server_timeout() -> SparkResult<()> {
+        let session = session(Some("250ms"))?;
+        let runtime = RuntimeHandle::current();
+        drop(session.add_executor(completed("a", true), &runtime)?);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(session.get_executor("a")?.is_some());
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(session.get_executor("a")?.is_none());
         Ok(())
     }
@@ -593,7 +606,7 @@ mod tests {
     #[tokio::test]
     async fn detach_only_removes_the_matching_non_reattachable_executor() -> SparkResult<()> {
         let runtime = RuntimeHandle::current();
-        let session = session()?;
+        let session = session(None)?;
         let original = completed("a", false);
         let previous = session.add_executor(Arc::clone(&original), &runtime)?;
         let current = session.add_executor(completed("a", false), &runtime)?;
@@ -615,7 +628,7 @@ mod tests {
             .worker_threads(1)
             .build()?;
         let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
-        let session = session()?;
+        let session = session(None)?;
 
         let attachment = {
             let session = Arc::clone(&session);
@@ -633,7 +646,7 @@ mod tests {
 
         let expired = primary.block_on(async {
             drop(attachment);
-            tokio::time::sleep(DETACHED_EXECUTOR_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::sleep(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
             session.get_executor("a").map(|executor| executor.is_none())
         })?;
         release.send(())?;

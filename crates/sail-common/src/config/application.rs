@@ -1164,6 +1164,28 @@ pub enum CatalogType {
 pub struct SparkConfig {
     pub session_timeout_secs: u64,
     pub execution_heartbeat_interval_secs: u64,
+    #[serde(
+        serialize_with = "serialize_non_empty_string",
+        deserialize_with = "deserialize_spark_timeout"
+    )]
+    pub execution_detached_timeout: Option<String>,
+}
+
+// Figment reads a Spark time without a unit as an integer.
+fn deserialize_spark_timeout<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Timeout {
+        Millis(i64),
+        Text(String),
+    }
+
+    Ok(match Timeout::deserialize(deserializer)? {
+        Timeout::Millis(ms) => Some(ms.to_string()),
+        Timeout::Text(s) => (!s.is_empty()).then_some(s),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -95,6 +95,10 @@ pub(crate) async fn handle_sql_config(
                 None => spark
                     .get_all_config(None)?
                     .into_iter()
+                    // RESET without a key preserves the server's static timeout.
+                    .filter(|kv| {
+                        kv.key != SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT
+                    })
                     .map(|kv| kv.key)
                     .collect(),
             };
@@ -565,6 +569,7 @@ mod tests {
             "user".to_string(),
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
+                execution_detached_timeout: None,
                 parquet_binary_as_string,
             },
         )?);

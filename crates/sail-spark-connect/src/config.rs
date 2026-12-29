@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sail_plan::config::{
     DefaultTimestampType, MapKeyDedupPolicy, PlanConfig, StoreAssignmentPolicy,
@@ -39,6 +40,8 @@ impl From<ConfigKeyValue> for connect::KeyValue {
     }
 }
 
+const DETACHED_TIMEOUT: &str = SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT;
+
 pub(crate) struct SparkRuntimeConfig {
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
@@ -46,7 +49,7 @@ pub(crate) struct SparkRuntimeConfig {
 }
 
 impl SparkRuntimeConfig {
-    pub(crate) fn try_new() -> SparkResult<Self> {
+    pub(crate) fn try_new(detached_timeout: Option<&str>) -> SparkResult<Self> {
         let entries = match get_pyspark_version() {
             Ok(version) => {
                 let mut parts = version.split('.');
@@ -71,10 +74,22 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
-        Ok(Self {
-            entries,
-            config: HashMap::new(),
-        })
+        let mut config = HashMap::new();
+        if let Some(value) = detached_timeout {
+            config.insert(DETACHED_TIMEOUT.to_string(), value.to_string());
+        }
+        Ok(Self { entries, config })
+    }
+
+    pub(crate) fn detached_executor_timeout(&self) -> SparkResult<Duration> {
+        let value = self
+            .get_option(DETACHED_TIMEOUT)
+            .ok_or_else(|| SparkError::missing(DETACHED_TIMEOUT))?;
+        let millis = parse_time_millis(value).ok_or_else(|| {
+            SparkError::invalid(format!("invalid duration for {DETACHED_TIMEOUT}: {value}"))
+        })?;
+        // A non-positive timeout makes the execution eligible for immediate cleanup.
+        Ok(Duration::from_millis(millis.max(0) as u64))
     }
 
     fn validate_removed_key(&self, key: &str, value: &str) -> SparkResult<()> {
@@ -146,7 +161,17 @@ impl SparkRuntimeConfig {
         default
     }
 
+    fn check_static_config(key: &str) -> SparkResult<()> {
+        if key == DETACHED_TIMEOUT {
+            return Err(SparkError::AnalysisError(format!(
+                "[CANNOT_MODIFY_STATIC_CONFIG] Cannot modify the value of the static Spark config: \"{key}\". SQLSTATE: 46110"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
+        Self::check_static_config(&key)?;
         self.validate_removed_key(key.as_str(), value.as_str())?;
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
@@ -187,8 +212,13 @@ impl SparkRuntimeConfig {
         Ok(())
     }
 
-    pub(crate) fn unset(&mut self, key: &str) -> SparkResult<()> {
-        self.config.remove(key);
+    pub(crate) fn unset(&mut self, keys: &[String]) -> SparkResult<()> {
+        for key in keys {
+            Self::check_static_config(key)?;
+        }
+        for key in keys {
+            self.config.remove(key);
+        }
         Ok(())
     }
 
@@ -236,6 +266,26 @@ impl SparkRuntimeConfig {
             .map(|x| x.to_string())
             .collect()
     }
+}
+
+// Spark timeConf with MILLISECONDS as its default unit.
+fn parse_time_millis(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if number.starts_with('+') {
+        return None;
+    }
+    let n = number.parse::<i64>().ok()?;
+    let multiplier = match value[number.len()..].to_ascii_lowercase().as_str() {
+        "us" => return Some(n / 1_000),
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "m" | "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(n.saturating_mul(multiplier))
 }
 
 pub(crate) fn get_pyspark_version() -> SparkResult<String> {
@@ -608,5 +658,32 @@ impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
         }
 
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spark_time_config_in_milliseconds() {
+        for (value, expected) in [
+            ("0", 0),
+            ("-1", -1),
+            ("123", 123),
+            ("1250us", 1),
+            ("5ms", 5),
+            ("30s", 30_000),
+            ("5m", 300_000),
+            ("2min", 120_000),
+            (" 1H ", 3_600_000),
+            ("2d", 172_800_000),
+            ("1000000000000000d", i64::MAX),
+        ] {
+            assert_eq!(parse_time_millis(value), Some(expected), "{value}");
+        }
+        for value in ["", "+1s", "1.5s", "30sec", "1 s", "9223372036854775808"] {
+            assert_eq!(parse_time_millis(value), None, "{value}");
+        }
     }
 }
