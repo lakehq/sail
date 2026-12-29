@@ -6,12 +6,7 @@ use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateS
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use datafusion::optimizer::{
-    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
-};
-use datafusion_common::Result;
-use datafusion_common::tree_node::Transformed;
-use datafusion_expr::LogicalPlan;
+use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 mod correlated_limit;
 mod deduplicate;
@@ -106,11 +101,17 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // are converted to joins.
             custom.push(Arc::new(correlated_limit::RemoveExistsLimit));
             custom.push(Arc::new(correlated_limit::DecorrelateLimit));
-            custom.push(Arc::new(DecorrelatePredicateSubqueryWithKeys::new()));
+            custom.push(Arc::new(NormalizePredicateSubqueryKeys));
+            custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
+            custom.push(rule);
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
-            custom.push(Arc::new(ScalarSubqueryToJoinWithKeys::new()));
+            custom.push(Arc::new(
+                scalar_subquery_domain::NormalizeScalarSubqueryDomain,
+            ));
+            custom.push(Arc::new(NormalizeScalarSubqueryKeys));
+            custom.push(rule);
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {
@@ -136,72 +137,6 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // arguments, and the lambda variable fields must be refreshed to match.
     custom.push(Arc::new(ResolveLambdaVariables));
     custom
-}
-
-/// Normalizes correlation keys and decorrelates `IN`/`EXISTS` subqueries in a single
-/// bottom-up traversal so inner predicate subqueries are converted to joins before
-/// enclosing correlated subqueries inspect their bodies in Pass 1.
-#[derive(Debug)]
-struct DecorrelatePredicateSubqueryWithKeys(DecorrelatePredicateSubquery);
-
-impl DecorrelatePredicateSubqueryWithKeys {
-    fn new() -> Self {
-        Self(DecorrelatePredicateSubquery::new())
-    }
-}
-
-impl OptimizerRule for DecorrelatePredicateSubqueryWithKeys {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
-        NormalizePredicateSubqueryKeys
-            .rewrite(plan, config)?
-            .transform_data(|plan| RestorePredicateSubqueryCastKeys.rewrite(plan, config))?
-            .transform_data(|plan| self.0.rewrite(plan, config))
-    }
-}
-
-/// Normalizes correlation domains/keys and converts correlated scalar subqueries to joins
-/// in a single bottom-up traversal so inner correlated scalar subqueries are converted to
-/// joins before enclosing correlated scalar or lateral subqueries inspect their bodies.
-#[derive(Debug)]
-struct ScalarSubqueryToJoinWithKeys(ScalarSubqueryToJoin);
-
-impl ScalarSubqueryToJoinWithKeys {
-    fn new() -> Self {
-        Self(ScalarSubqueryToJoin::new())
-    }
-}
-
-impl OptimizerRule for ScalarSubqueryToJoinWithKeys {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
-        scalar_subquery_domain::NormalizeScalarSubqueryDomain
-            .rewrite(plan, config)?
-            .transform_data(|plan| NormalizeScalarSubqueryKeys.rewrite(plan, config))?
-            .transform_data(|plan| self.0.rewrite(plan, config))
-    }
 }
 
 #[cfg(test)]

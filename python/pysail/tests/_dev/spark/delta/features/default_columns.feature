@@ -150,9 +150,14 @@ Feature: Delta Lake Default Columns
 
     Background:
       Given variable location for temporary directory default_col_errors
+      Given variable real_default_loc for temporary directory real_default_col
       Given final statement
         """
         DROP TABLE IF EXISTS delta_default_col_errors
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_real_default_col
         """
 
     Scenario: DEFAULT cannot be used inside an expression
@@ -194,7 +199,7 @@ Feature: Delta Lake Default Columns
       When query
         """
         INSERT INTO delta_default_col_errors
-        VALUES (1, IF(DEFAULT IS NULL, 0, 1), 'a')
+        VALUES (1, IF(DEFAULT = 10, 0, 1), 'a')
         """
       Then query error DEFAULT must be a standalone INSERT value
       When query
@@ -217,3 +222,33 @@ Feature: Delta Lake Default Columns
         UPDATE delta_default_col_errors SET label = CAST(CAST(DEFAULT AS INT) AS STRING) WHERE id = 1
         """
       Then query error DEFAULT must be a standalone UPDATE assignment value
+
+    Scenario: UPDATE resolves a real column named default in predicates
+      Given statement template
+        """
+        CREATE TABLE delta_real_default_col (
+          id INT,
+          `default` INT DEFAULT 5,
+          label STRING DEFAULT 'ok'
+        )
+        USING DELTA
+        TBLPROPERTIES('delta.feature.allowColumnDefaults' = 'supported')
+        LOCATION {{ real_default_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_real_default_col
+        VALUES (1, 100, 'a'), (2, NULL, 'b')
+        """
+      Given statement
+        """
+        UPDATE delta_real_default_col SET label = 'not_null' WHERE `default` IS NOT NULL
+        """
+      When query
+        """
+        SELECT id, `default`, label FROM delta_real_default_col ORDER BY id
+        """
+      Then query result ordered
+        | id | default | label    |
+        | 1  | 100     | not_null |
+        | 2  | NULL    | b        |

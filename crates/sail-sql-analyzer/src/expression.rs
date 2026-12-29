@@ -595,27 +595,8 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             window,
         } => spec::Expr::Window {
             window_function: Box::map(window_function, expr_with_default_column_values),
-            window: window_with_default_column_values(window),
+            window,
         },
-        spec::Expr::UnresolvedStar {
-            target,
-            plan_id,
-            mut wildcard_options,
-        } => {
-            wildcard_options.replace_columns = wildcard_options.replace_columns.map(|cols| {
-                cols.into_iter()
-                    .map(|mut col| {
-                        col.expression = Box::map(col.expression, expr_with_default_column_values);
-                        col
-                    })
-                    .collect()
-            });
-            spec::Expr::UnresolvedStar {
-                target,
-                plan_id,
-                wildcard_options,
-            }
-        }
         spec::Expr::UnresolvedExtractValue { child, extraction } => {
             spec::Expr::UnresolvedExtractValue {
                 child: Box::map(child, expr_with_default_column_values),
@@ -632,14 +613,6 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             value_expression: value_expression
                 .map(|expr| Box::map(expr, expr_with_default_column_values)),
         },
-        spec::Expr::CommonInlineUserDefinedFunction(mut udf) => {
-            udf.arguments = udf
-                .arguments
-                .into_iter()
-                .map(expr_with_default_column_values)
-                .collect();
-            spec::Expr::CommonInlineUserDefinedFunction(udf)
-        }
         spec::Expr::CallFunction {
             function_name,
             arguments,
@@ -684,159 +657,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             subquery,
             negated,
         },
-        spec::Expr::Subquery {
-            plan_id,
-            subquery_type,
-            in_subquery_values,
-            negated,
-        } => spec::Expr::Subquery {
-            plan_id,
-            subquery_type,
-            in_subquery_values: in_subquery_values
-                .into_iter()
-                .map(expr_with_default_column_values)
-                .collect(),
-            negated,
-        },
-        spec::Expr::InList {
-            expr,
-            list,
-            negated,
-        } => spec::Expr::InList {
-            expr: Box::map(expr, expr_with_default_column_values),
-            list: list
-                .into_iter()
-                .map(expr_with_default_column_values)
-                .collect(),
-            negated,
-        },
-        spec::Expr::IsFalse(expr) => {
-            spec::Expr::IsFalse(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsNotFalse(expr) => {
-            spec::Expr::IsNotFalse(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsTrue(expr) => {
-            spec::Expr::IsTrue(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsNotTrue(expr) => {
-            spec::Expr::IsNotTrue(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsNull(expr) => {
-            spec::Expr::IsNull(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsNotNull(expr) => {
-            spec::Expr::IsNotNull(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsUnknown(expr) => {
-            spec::Expr::IsUnknown(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::IsNotUnknown(expr) => {
-            spec::Expr::IsNotUnknown(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => spec::Expr::Between {
-            expr: Box::map(expr, expr_with_default_column_values),
-            negated,
-            low: Box::map(low, expr_with_default_column_values),
-            high: Box::map(high, expr_with_default_column_values),
-        },
-        spec::Expr::IsDistinctFrom { left, right } => spec::Expr::IsDistinctFrom {
-            left: Box::map(left, expr_with_default_column_values),
-            right: Box::map(right, expr_with_default_column_values),
-        },
-        spec::Expr::IsNotDistinctFrom { left, right } => spec::Expr::IsNotDistinctFrom {
-            left: Box::map(left, expr_with_default_column_values),
-            right: Box::map(right, expr_with_default_column_values),
-        },
-        spec::Expr::SimilarTo {
-            expr,
-            pattern,
-            negated,
-            escape_char,
-            case_insensitive,
-        } => spec::Expr::SimilarTo {
-            expr: Box::map(expr, expr_with_default_column_values),
-            pattern: Box::map(pattern, expr_with_default_column_values),
-            negated,
-            escape_char,
-            case_insensitive,
-        },
-        spec::Expr::Table { expr } => spec::Expr::Table {
-            expr: Box::map(expr, expr_with_default_column_values),
-        },
-        spec::Expr::IdentifierClause { expr } => spec::Expr::IdentifierClause {
-            expr: Box::map(expr, expr_with_default_column_values),
-        },
-        other @ (spec::Expr::Literal(_)
-        | spec::Expr::UnresolvedRegex { .. }
-        | spec::Expr::UnresolvedNamedLambdaVariable(_)
-        | spec::Expr::DefaultColumnValue
-        | spec::Expr::Placeholder(_)
-        | spec::Expr::ScalarSubquery { .. }
-        | spec::Expr::Exists { .. }
-        | spec::Expr::UnresolvedDate { .. }
-        | spec::Expr::UnresolvedTime { .. }
-        | spec::Expr::UnresolvedTimestamp { .. }) => other,
-    }
-}
-
-fn window_with_default_column_values(window: spec::Window) -> spec::Window {
-    match window {
-        spec::Window::Named(name) => spec::Window::Named(name),
-        spec::Window::Unnamed {
-            cluster_by,
-            partition_by,
-            order_by,
-            frame,
-        } => spec::Window::Unnamed {
-            cluster_by: cluster_by
-                .into_iter()
-                .map(expr_with_default_column_values)
-                .collect(),
-            partition_by: partition_by
-                .into_iter()
-                .map(expr_with_default_column_values)
-                .collect(),
-            order_by: order_by
-                .into_iter()
-                .map(sort_order_with_default_column_values)
-                .collect(),
-            frame: frame.map(
-                |spec::WindowFrame {
-                     frame_type,
-                     lower,
-                     upper,
-                 }| spec::WindowFrame {
-                    frame_type,
-                    lower: window_frame_boundary_with_default_column_values(lower),
-                    upper: window_frame_boundary_with_default_column_values(upper),
-                },
-            ),
-        },
-    }
-}
-
-fn window_frame_boundary_with_default_column_values(
-    boundary: spec::WindowFrameBoundary,
-) -> spec::WindowFrameBoundary {
-    match boundary {
-        spec::WindowFrameBoundary::CurrentRow
-        | spec::WindowFrameBoundary::UnboundedPreceding
-        | spec::WindowFrameBoundary::UnboundedFollowing => boundary,
-        spec::WindowFrameBoundary::Preceding(expr) => {
-            spec::WindowFrameBoundary::Preceding(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::WindowFrameBoundary::Following(expr) => {
-            spec::WindowFrameBoundary::Following(Box::map(expr, expr_with_default_column_values))
-        }
-        spec::WindowFrameBoundary::Value(expr) => {
-            spec::WindowFrameBoundary::Value(Box::map(expr, expr_with_default_column_values))
-        }
+        other => other,
     }
 }
 

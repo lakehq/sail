@@ -611,9 +611,60 @@ impl LiftPreScan {
     }
 }
 
+/// Returns `true` when an embedded `Subquery` (and any deeper subqueries nested inside its
+/// body) has no unreproducible volatile expressions and no `OuterReferenceColumn`s escaping
+/// its immediate host `LogicalPlan` node, so Pass-1 decorrelation (`DecorrelatePredicateSubquery`,
+/// `ScalarSubqueryToJoin`, or physical `ScalarSubqueryExec`) can handle it in place after
+/// `lift_keys` lifts the enclosing subquery's correlation keys.
+fn is_locally_decorrelatable_subquery(
+    subquery: &Subquery,
+    host_node: &LogicalPlan,
+    is_scalar: bool,
+) -> bool {
+    let uncorrelated_scalar = is_scalar && subquery.outer_ref_columns.is_empty();
+    if !uncorrelated_scalar
+        && !matches!(
+            host_node,
+            LogicalPlan::Filter(_) | LogicalPlan::Projection(_)
+        )
+    {
+        return false;
+    }
+    let outer_refs_local_to_host = subquery.outer_ref_columns.iter().all(|expr| {
+        matches!(
+            expr,
+            Expr::OuterReferenceColumn(_, col)
+                if host_node.inputs().iter().any(|inp| inp.schema().has_column(col))
+        )
+    });
+    if !outer_refs_local_to_host
+        || has_unreproducible_volatile_expression(&subquery.subquery, false).unwrap_or(true)
+    {
+        return false;
+    }
+    !subquery
+        .subquery
+        .exists(|inner_node| {
+            expressions_exist(inner_node, |sub| match sub {
+                Expr::ScalarSubquery(sq) => {
+                    !is_locally_decorrelatable_subquery(sq, inner_node, true)
+                }
+                Expr::Exists(exists) => {
+                    !is_locally_decorrelatable_subquery(&exists.subquery, inner_node, false)
+                }
+                Expr::InSubquery(in_sq) => {
+                    in_sq.expr.contains_outer()
+                        || !is_locally_decorrelatable_subquery(&in_sq.subquery, inner_node, false)
+                }
+                Expr::SetComparison(_) => true,
+                _ => false,
+            })
+        })
+        .unwrap_or(true)
+}
+
 struct LiftEligibility {
     window_only: bool,
-    kind: SubqueryKind,
     eligible: bool,
     reads_grouping_id: bool,
     /// An inner column compared to an outer value already selects one group per
@@ -624,10 +675,9 @@ struct LiftEligibility {
 }
 
 impl LiftEligibility {
-    fn new(window_only: bool, kind: SubqueryKind) -> Self {
+    fn new(window_only: bool) -> Self {
         Self {
             window_only,
-            kind,
             eligible: true,
             reads_grouping_id: false,
             pinned: HashSet::new(),
@@ -686,30 +736,21 @@ impl LiftEligibility {
             node,
             LogicalPlan::Extension(ext) if ext.node.as_any().is::<SeededRandomNode>()
         );
-        let kind = self.kind;
         self.eligible &= !expressions_exist(node, |part| match part {
             Expr::ScalarSubquery(query) => {
-                let outer_refs_local_to_node = match kind {
-                    // `DecorrelatePredicateSubquery` runs before `ScalarSubqueryToJoin`, so an
-                    // inner `ScalarSubquery` correlated only with `node`'s own inputs (not the
-                    // enclosing outer query) is safe to retain in place for `ScalarSubqueryToJoin`
-                    // to decorrelate immediately afterward in Pass 1.
-                    SubqueryKind::Predicate => query.outer_ref_columns.iter().all(|expr| {
-                        matches!(
-                            expr,
-                            Expr::OuterReferenceColumn(_, col)
-                                if node.inputs().iter().any(|inp| inp.schema().has_column(col))
-                        )
-                    }),
-                    SubqueryKind::Scalar | SubqueryKind::Lateral => {
-                        query.outer_ref_columns.is_empty()
-                    }
-                };
-                !outer_refs_local_to_node
-                    || has_unreproducible_volatile_expression(&query.subquery, false)
-                        .unwrap_or(true)
+                !(below_consumer || query.outer_ref_columns.is_empty())
+                    || !is_locally_decorrelatable_subquery(query, node, true)
             }
-            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
+            Expr::Exists(exists) => {
+                !below_consumer
+                    || !is_locally_decorrelatable_subquery(&exists.subquery, node, false)
+            }
+            Expr::InSubquery(in_sq) => {
+                !below_consumer
+                    || in_sq.expr.contains_outer()
+                    || !is_locally_decorrelatable_subquery(&in_sq.subquery, node, false)
+            }
+            Expr::SetComparison(_) => true,
             Expr::ScalarFunction(function) => {
                 function.func.signature().volatility == Volatility::Volatile
                     && !(seeded && is_reproducible_seeded_random_call(part))
@@ -794,7 +835,7 @@ fn lift_keys(
         pre.has_cast_below_agg
     };
     let has_grouping_sets = pre.has_grouping_sets;
-    let mut scan = LiftEligibility::new(window_only, kind);
+    let mut scan = LiftEligibility::new(window_only);
     scan.visit(plan, false)?;
     let LiftEligibility {
         eligible,
