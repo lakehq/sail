@@ -9088,12 +9088,11 @@ fn collect_struct_call_field_names(
     Ok(names)
 }
 
-#[expect(clippy::manual_is_multiple_of)]
 fn collect_named_struct_field_names(
     graph: &PlanGraph,
     args: &[CallArgument],
 ) -> Option<Vec<SymbolId>> {
-    if args.is_empty() || args.len() % 2 != 0 {
+    if args.is_empty() || (args.len() / 2) * 2 != args.len() {
         return None;
     }
     let mut names = Vec::with_capacity(args.len() / 2);
