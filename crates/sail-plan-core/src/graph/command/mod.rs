@@ -306,8 +306,9 @@ impl Command {
                 WriteCommand::Insert(_)
                 | WriteCommand::Delete(_)
                 | WriteCommand::Update(_)
-                | WriteCommand::Merge(_) => true,
-                WriteCommand::Truncate(_) | WriteCommand::Load(_) => false,
+                | WriteCommand::Merge(_)
+                | WriteCommand::Truncate(_) => true,
+                WriteCommand::Load(_) => false,
             },
             CommandKind::Catalog(cat) => match cat {
                 CatalogCommand::CreateTable(cmd) => {
@@ -315,6 +316,11 @@ impl Command {
                         && !self.dynamic_expressions.is_empty()
                 }
                 CatalogCommand::ShowPartitions(_) => true,
+                CatalogCommand::AlterTable(cmd) => {
+                    matches!(cmd.operation, AlterTableOp::AddCheckConstraint { .. })
+                }
+                CatalogCommand::CloneTable(cmd) => cmd.temporal.is_some(),
+                CatalogCommand::CreateView(cmd) => cmd.columns.is_some(),
                 CatalogCommand::ListCatalogs(_)
                 | CatalogCommand::CreateCatalog(_)
                 | CatalogCommand::DescribeCatalog(_)
@@ -336,14 +342,11 @@ impl Command {
                 | CatalogCommand::ShowCreateTable(_)
                 | CatalogCommand::DescribeTable(_)
                 | CatalogCommand::DescribeQuery(_)
-                | CatalogCommand::CloneTable(_)
                 | CatalogCommand::ConvertTable(_)
                 | CatalogCommand::DropTable(_)
-                | CatalogCommand::AlterTable(_)
                 | CatalogCommand::CommentOnTable(_)
                 | CatalogCommand::CommentOnColumn(_)
                 | CatalogCommand::ListViews(_)
-                | CatalogCommand::CreateView(_)
                 | CatalogCommand::DropView(_)
                 | CatalogCommand::AlterView(_)
                 | CatalogCommand::CreateTemporaryView(_)

@@ -79,16 +79,6 @@ pub(super) async fn analyze_lake_procedure(
         return Ok(ExternalCommandAnalysis::done());
     }
 
-    let needs_relation_or_predicate = resolved.procedure.parameters.iter().any(|p| {
-        matches!(
-            p.data_type,
-            LakeProcedureDataType::RelationName | LakeProcedureDataType::SqlPredicate
-        )
-    });
-    if !needs_relation_or_predicate {
-        return Ok(ExternalCommandAnalysis::done());
-    }
-
     let ResolvedLakeProcedure {
         catalog: procedure_catalog,
         namespace: _,
@@ -103,6 +93,8 @@ pub(super) async fn analyze_lake_procedure(
     procedure.validate()?;
 
     let bound = bind_procedure_arguments(&procedure, arguments, named_arguments)?;
+    let lake_caps =
+        crate::services::command::write::lake_write_capabilities(&context, &lake_source_name);
     let mut values = Vec::with_capacity(bound.len());
     for (parameter, argument) in procedure.parameters.iter().zip(bound) {
         values.push(match argument {
@@ -111,10 +103,37 @@ pub(super) async fn analyze_lake_procedure(
             }
             Some(BoundProcedureArg::Expr(expr_id)) => {
                 let source = expr_arrow_data_type(graph, expr_id)?;
+                if lake_caps.in_place_table_replace
+                    && procedure.name == "restore"
+                    && parameter.data_type == LakeProcedureDataType::TimestampMicros
+                    && !matches!(
+                        source,
+                        DataType::Utf8
+                            | DataType::LargeUtf8
+                            | DataType::Utf8View
+                            | DataType::Timestamp(..)
+                            | DataType::Date32
+                            | DataType::Date64
+                    )
+                {
+                    return Err(PlanServiceError::InvalidInput(
+                        "RESTORE TIMESTAMP AS OF requires a string or timestamp expression"
+                            .to_string(),
+                    ));
+                }
                 evaluate_procedure_argument(op, graph, expr_id, &source, parameter.data_type)?
             }
             None => LakeProcedureValue::Null,
         });
+    }
+    let needs_relation_or_predicate = procedure.parameters.iter().any(|p| {
+        matches!(
+            p.data_type,
+            LakeProcedureDataType::RelationName | LakeProcedureDataType::SqlPredicate
+        )
+    });
+    if !needs_relation_or_predicate {
+        return Ok(ExternalCommandAnalysis::done());
     }
     let invocation = LakeProcedureInvocation {
         arguments: values,

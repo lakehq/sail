@@ -236,6 +236,7 @@ pub(crate) async fn execute_table_publication(
         && let Some((out_path, lakehouse_table, replacement)) = try_prepare_delta_in_place_replace(
             manager.as_ref(),
             &table_parts,
+            &format,
             &create_options,
             &properties,
         )
@@ -325,6 +326,7 @@ pub(crate) async fn execute_table_publication(
 async fn try_prepare_delta_in_place_replace(
     manager: &CatalogManager,
     table_parts: &[String],
+    format: &str,
     create_options: &CreateTableOptions,
     replace_properties: &[(String, String)],
 ) -> datafusion_common::Result<Option<(String, LakehouseExecutionContext, TableDefinitionReplace)>>
@@ -341,7 +343,7 @@ async fn try_prepare_delta_in_place_replace(
             ResolveLakehouseTableRequest {
                 catalog_table: fqn.clone(),
                 operation: LakehouseOperation::Write,
-                requested_format: Some(LakehouseFormat::Delta),
+                requested_format: Some(LakehouseFormat::from_format_name(format)),
                 options: Vec::new(),
             },
         )

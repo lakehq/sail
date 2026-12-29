@@ -11,8 +11,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::{
-    build_execution_plan_for_optimization, build_explain_target_execution_plan,
-    finalize_execution_plan_output,
+    build_explain_target_execution_plan, finalize_execution_plan_output,
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_core::graph::{
@@ -143,22 +142,52 @@ fn render_explain_text(
 pub async fn explain_graph_with_operation_and_metrics(
     op: PlanningOperation,
     origins: OriginMap,
-    graph: PlanGraph,
+    mut graph: PlanGraph,
     mode: ExplainMode,
 ) -> PlanServiceResult<(String, PlanningMetrics)> {
+    let already_explain = match graph.root() {
+        PlanRoot::Command(command_id) => matches!(
+            graph.command(command_id).map(|c| &c.kind),
+            Some(CommandKind::Explain(_))
+        ),
+        PlanRoot::Relation(_) => false,
+    };
+    if !already_explain {
+        let target = graph.root();
+        let explain_cmd = graph
+            .add_command(sail_plan_core::graph::Command::new(
+                CommandKind::Explain(sail_plan_core::graph::Explain { target, mode }),
+                sail_plan_core::graph::Origin::none(),
+            ))
+            .map_err(PlanBackendError::from)?;
+        graph
+            .set_command_root(explain_cmd)
+            .map_err(PlanBackendError::from)?;
+    }
     let context = op.context.clone();
     let options = ExplainObservationOptions::for_mode(mode);
     let observed =
-        compile_observed_with_operation(op, origins, graph, options, format_graph_tree).await?;
+        compile_observed_with_operation(op, origins, graph, options, format_explain_target_tree)
+            .await?;
     let compiled = observed.compiled;
+    let target_root = match compiled.graph().root() {
+        PlanRoot::Command(command_id) => {
+            match compiled.graph().command(command_id).map(|c| &c.kind) {
+                Some(CommandKind::Explain(explain)) => explain.target,
+                _ => compiled.graph().root(),
+            }
+        }
+        other => other,
+    };
     let state = context.state();
-    let (raw_execution_plan, exit_schema) = build_execution_plan_for_optimization(
-        &compiled.plan,
-        compiled.lease(),
-        compiled.kernels(),
-        &state,
-    )
-    .await?;
+    let (raw_execution_plan, exit_schema, target_output_schema) =
+        build_explain_target_execution_plan(
+            &compiled.plan,
+            compiled.lease(),
+            compiled.kernels(),
+            &state,
+        )
+        .await?;
     let obs = ExplainObservations {
         input_graph: observed.input_graph,
         analyzed_graph: observed.analyzed_graph,
@@ -167,10 +196,10 @@ pub async fn explain_graph_with_operation_and_metrics(
     let output = render_explain_text(
         &context,
         &compiled,
-        compiled.graph().root(),
+        target_root,
         raw_execution_plan,
         exit_schema,
-        compiled.output_schema().as_ref(),
+        target_output_schema.as_ref(),
         mode,
         Some(&obs),
     )?;
@@ -235,6 +264,17 @@ pub(crate) async fn build_compiled_explain_execution_plan(
 
 pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
     format_root_tree(graph, graph.root())
+}
+
+fn format_explain_target_tree(graph: &PlanGraph) -> String {
+    let target = match graph.root() {
+        PlanRoot::Command(command_id) => match graph.command(command_id).map(|c| &c.kind) {
+            Some(CommandKind::Explain(explain)) => explain.target,
+            _ => graph.root(),
+        },
+        other => other,
+    };
+    format_root_tree(graph, target)
 }
 
 pub(crate) fn format_root_tree(graph: &PlanGraph, root: PlanRoot) -> String {

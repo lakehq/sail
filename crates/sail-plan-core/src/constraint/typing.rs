@@ -3,10 +3,11 @@
 use alloc::vec::Vec;
 
 use crate::graph::{
-    Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, DataType, Deferred,
-    ExchangeDistribution, Expression, ExpressionId, ExpressionKind, Field, JoinKeyPair, PlanGraph,
-    PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind, Schema, SelectItem,
-    SortOrderExpr, TypedValue, UnaryOperator, WindowItem,
+    AlterTableOp, Attribute, BinaryOperator, BinaryOperatorKind, CatalogCommand, ColumnReference,
+    Command, CommandKind, DataType, Deferred, ExchangeDistribution, Expression, ExpressionId,
+    ExpressionKind, ExpressionScope, Field, JoinKeyPair, PlanGraph, PushedFilter, Relation,
+    RelationKind, RelationSchema, RepartitionKind, Schema, ScopeInput, ScopedExpression,
+    SelectItem, SortOrderExpr, TypedValue, UnaryOperator, WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -39,7 +40,114 @@ pub fn are_columns_resolved(graph: &PlanGraph) -> bool {
             return false;
         }
     }
-    true
+    are_command_columns_resolved(graph)
+}
+
+pub(crate) fn is_command_expressions_skipped(command: &Command) -> bool {
+    if command.skipped {
+        return true;
+    }
+    match &command.kind {
+        CommandKind::Catalog(CatalogCommand::AlterTable(alter)) => {
+            alter.if_exists
+                && matches!(alter.operation, AlterTableOp::AddCheckConstraint { .. })
+                && command.schema_bindings.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn append_relation_schema_attributes(dst: &mut Vec<Attribute>, src: &RelationSchema) {
+    let mut i = 0usize;
+    while i < src.attributes.len() {
+        dst.push(src.attributes[i].clone());
+        i += 1;
+    }
+}
+
+fn resolve_command_scope_input(
+    graph: &PlanGraph,
+    command: &Command,
+    input: ScopeInput,
+) -> Option<RelationSchema> {
+    match input {
+        ScopeInput::Relation(rel_id) => graph.relation_schema(rel_id).cloned(),
+        ScopeInput::Schema { index, .. } => {
+            let idx = index as usize;
+            if idx < command.schema_bindings.len() {
+                return Some(command.schema_bindings[idx].schema.clone());
+            }
+            let mut inputs = Vec::new();
+            command.push_input_relations(&mut inputs);
+            let first = if !inputs.is_empty() {
+                graph.relation_schema(inputs[0])
+            } else {
+                None
+            };
+            if let Some(schema) = first {
+                return Some(schema.clone());
+            }
+            Some(RelationSchema::new(Vec::new()))
+        }
+    }
+}
+
+pub(crate) fn resolve_command_scope_schema(
+    graph: &PlanGraph,
+    command: &Command,
+    scope: &ExpressionScope,
+) -> Option<RelationSchema> {
+    if scope.inputs.is_empty() {
+        return Some(RelationSchema::new(Vec::new()));
+    }
+    let mut combined = Vec::new();
+    let mut i = 0usize;
+    while i < scope.inputs.len() {
+        let part = resolve_command_scope_input(graph, command, scope.inputs[i])?;
+        append_relation_schema_attributes(&mut combined, &part);
+        i += 1;
+    }
+    Some(RelationSchema::new(combined))
+}
+
+fn are_single_command_columns_resolved(graph: &PlanGraph, command: &Command) -> bool {
+    if is_command_expressions_skipped(command) {
+        return true;
+    }
+    let mut items: Vec<ScopedExpression> = Vec::new();
+    command.push_scoped_expressions(&mut items);
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < items.len() {
+        let item_ok = match resolve_command_scope_schema(graph, command, &items[i].scope) {
+            Some(active_schema) => {
+                are_expression_columns_visible(graph, items[i].expression, &active_schema)
+            }
+            None => false,
+        };
+        if !item_ok {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+fn are_command_columns_resolved(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_commands();
+    let commands = graph.commands();
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < commands.len() {
+        if i < reachable.len()
+            && reachable[i]
+            && !are_single_command_columns_resolved(graph, &commands[i])
+        {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
 }
 
 /// Checks that all reachable expressions and relations have consistent fields, schemas, types,

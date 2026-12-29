@@ -15,7 +15,7 @@ use sail_common_datafusion::lakesource::{
     LakeSource, PhysicalDeleteRequest, PhysicalTruncateRequest,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{CommandEffects, ExpressionId, PlanGraph, Truncate};
@@ -84,13 +84,11 @@ pub(crate) async fn resolve(
     Ok(desc)
 }
 
-pub(crate) async fn prepare(
-    op: &mut PlanningOperation,
+async fn build_truncate_builder(
+    op: &PlanningOperation,
     graph: &PlanGraph,
-    site: u32,
-    scope_id: u32,
     cmd: &Truncate,
-) -> PlanServiceResult<CommandPrepareResponse> {
+) -> PlanServiceResult<Arc<dyn PinnedPlanBuilder>> {
     let context = &op.context;
     let config = &op.config;
     let table_parts = name_parts(graph, &cmd.table)?;
@@ -176,6 +174,26 @@ pub(crate) async fn prepare(
             )?
         }
     };
+    Ok(builder)
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    cmd: &Truncate,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let _ = build_truncate_builder(op, graph, cmd).await?;
+    Ok(ExternalCommandAnalysis::done())
+}
+
+pub(crate) async fn prepare(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    site: u32,
+    scope_id: u32,
+    cmd: &Truncate,
+) -> PlanServiceResult<CommandPrepareResponse> {
+    let builder = build_truncate_builder(op, graph, cmd).await?;
     op.registry.register_site_builder(scope_id, site, builder);
     Ok(noop_prepare_response())
 }

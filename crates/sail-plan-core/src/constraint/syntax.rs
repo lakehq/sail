@@ -196,7 +196,9 @@ pub fn are_effects_planned(graph: &PlanGraph) -> bool {
                 && command.result.is_ready()
                 && command.effects.is_ready()
                 && command.placement.is_ready()
-                && command.executable_inputs.is_ready())
+                && command.executable_inputs.is_ready()
+                && !command.defer_command_expressions
+                && !command.needs_command_analysis())
         {
             return false;
         }

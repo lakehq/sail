@@ -156,7 +156,7 @@ impl<M> Plan<M> {
         self,
         rule: &sail_plan_analyzer::analysis::ImportCommandAnalysis,
     ) -> PlanResult<Self> {
-        if !all_final_command_analyses_metadata_only(rule.entries.as_slice()) {
+        if !all_final_command_analyses_metadata_only(&self.graph, rule.entries.as_slice()) {
             return Err(sail_plan_core::error::PlanError::InvalidResponse {
                 origin: sail_plan_core::graph::Origin::none(),
             });
@@ -178,8 +178,15 @@ impl<M> Plan<M> {
 }
 
 fn is_final_command_analysis_metadata_only(
+    graph: &PlanGraph,
     entry: &sail_plan_analyzer::analysis::CommandAnalysisEntry,
 ) -> bool {
+    let Some(command) = graph.command(entry.command) else {
+        return false;
+    };
+    if command.defer_command_expressions {
+        return false;
+    }
     let analysis = &entry.analysis;
     if analysis.needs_reanalysis {
         return false;
@@ -206,12 +213,13 @@ fn is_final_command_analysis_metadata_only(
 }
 
 fn all_final_command_analyses_metadata_only(
+    graph: &PlanGraph,
     entries: &[sail_plan_analyzer::analysis::CommandAnalysisEntry],
 ) -> bool {
     let mut i = 0usize;
     let mut ok = true;
     while i < entries.len() {
-        if !is_final_command_analysis_metadata_only(&entries[i]) {
+        if !is_final_command_analysis_metadata_only(graph, &entries[i]) {
             ok = false;
         }
         i += 1;

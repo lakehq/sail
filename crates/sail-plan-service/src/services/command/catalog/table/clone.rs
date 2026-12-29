@@ -7,7 +7,7 @@ use sail_catalog::command::{CatalogCommand as HostCatalogCommand, CloneTarget};
 use sail_catalog::manager::CatalogManager;
 use sail_common::table::CreateTableMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_core::graph::{CloneTable, CommandEffects, PlanGraph, TableTemporal};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
@@ -63,6 +63,15 @@ pub(crate) fn resolve(
     }
     .schema(&op.context)?;
     make_schema_desc(&schema, None, CommandEffects::catalog_and_data(), true)
+}
+
+pub(crate) fn analyze(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    cmd: &CloneTable,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let _ = resolve_clone_temporal_target(op, graph, cmd.temporal.as_ref())?;
+    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) async fn prepare(

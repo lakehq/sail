@@ -495,7 +495,11 @@ async fn resolve_table_insert(
             {
                 qualified_parts = fqn;
             }
-            let existing_table = manager.get_table(&qualified_parts).await.ok();
+            let existing_table = match manager.get_table(&qualified_parts).await {
+                Ok(status) => Some(status),
+                Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+                Err(err) => return Err(err.into()),
+            };
             if matches!(save_mode, Some(WriteSaveMode::IgnoreIfExists)) && existing_table.is_some()
             {
                 let mut desc = make_schema_desc_with_contract(

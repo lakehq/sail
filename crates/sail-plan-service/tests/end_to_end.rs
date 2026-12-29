@@ -4919,7 +4919,14 @@ async fn guard_plan_time_evaluation_procedure_lazy_branches_and_partition_comman
 
         let mut op = new_native_op(&context, &config, Arc::clone(&kernels));
         let graph = build_proc_call_graph(op.plan_context(), &make_udf_arg)?;
-        let _ = analyze(&mut op, graph).await?;
+        let analyze_err = analyze(&mut op, graph)
+            .await
+            .err()
+            .ok_or("expected user UDF procedure argument to fail analysis")?;
+        assert_eq!(
+            analyze_err.to_string(),
+            "invalid plan input: Procedure arguments must be foldable constants"
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
 
         let op_compile = new_native_op(&context, &config, Arc::clone(&kernels));

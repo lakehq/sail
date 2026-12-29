@@ -26,7 +26,7 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
@@ -162,6 +162,26 @@ pub(crate) async fn resolve(
             "unexpected catalog command in view service".to_string(),
         )),
     }
+}
+
+pub(crate) fn analyze_create_view(
+    graph: &PlanGraph,
+    c: &CreateView,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if let Some(cols) = c.columns.as_ref() {
+        let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+            PlanServiceError::InvalidInput("CREATE VIEW query schema not ready".to_string())
+        })?;
+        let field_count = rel_schema.attributes.len();
+        if cols.len() != field_count {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "CREATE VIEW column list has {} columns, but the query produces {} columns",
+                cols.len(),
+                field_count
+            )));
+        }
+    }
+    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) fn prepare_create_view(

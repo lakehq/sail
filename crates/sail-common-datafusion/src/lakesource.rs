@@ -669,6 +669,17 @@ pub trait LakeSource: DataSource {
         false
     }
 
+    /// Returns whether this storage provider supports a user-supplied read schema on load.
+    fn supports_user_read_schema(&self) -> bool {
+        true
+    }
+
+    /// Returns whether a single bare load path without path separators resolves as a catalog table
+    /// identifier for this storage provider.
+    fn resolves_single_path_as_table(&self) -> bool {
+        false
+    }
+
     /// Returns whether this storage provider can convert an existing table in `source_format`
     /// into this provider format (`CONVERT TO <format>`).
     fn supports_convert_from(&self, _source_format: &str) -> bool {

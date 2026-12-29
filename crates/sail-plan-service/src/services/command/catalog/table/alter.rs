@@ -17,7 +17,7 @@ use sail_common_datafusion::catalog::TableKind;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
-use sail_plan_analyzer::analysis::ExternalSchemaDescription;
+use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::kernel::build_datafusion_expression;
@@ -40,7 +40,7 @@ use crate::services::command::catalog::catalog_builder;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
 use crate::services::command::write::constraint::{
     build_raise_error_expr, delta_constraint_names_equal, validate_check_graph_expr,
-    validate_resolved_delta_check_df_expr,
+    validate_resolved_delta_check_df_expr, validate_resolved_delta_check_graph_expr,
 };
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
@@ -110,7 +110,7 @@ pub(crate) async fn resolve(
                 } else {
                     CommandEffects::read_only()
                 },
-                false,
+                target_schema.is_some(),
             )?;
             if target_schema.is_none() {
                 desc.skipped = true;
@@ -134,6 +134,36 @@ pub(crate) async fn resolve(
             make_schema_desc(&schema, None, effects, req)
         }
     }
+}
+
+pub(crate) async fn analyze(
+    op: &mut PlanningOperation,
+    graph: &PlanGraph,
+    command_id: CommandId,
+    cmd: &AlterTable,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    let AlterTableOp::AddCheckConstraint {
+        name,
+        expression,
+        source,
+    } = &cmd.operation
+    else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    let Some(command) = graph.command(command_id) else {
+        return Ok(ExternalCommandAnalysis::done());
+    };
+    if command.skipped {
+        return Ok(ExternalCommandAnalysis::done());
+    }
+    let name_str = sym_str(graph, *name)?;
+    let source_str = sym_opt(graph, *source)?.ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "ALTER TABLE ADD CONSTRAINT `{name_str}` requires SQL source text for the CHECK expression"
+        ))
+    })?;
+    validate_resolved_delta_check_graph_expr(op, graph, &name_str, &source_str, *expression)?;
+    Ok(ExternalCommandAnalysis::done())
 }
 
 pub(crate) async fn prepare(
@@ -310,6 +340,54 @@ async fn validate_delta_add_check_constraint(
     Ok(Some(live_schema))
 }
 
+fn build_and_validate_add_check_expr(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    command: &Command,
+    name: &str,
+    expression: ExpressionId,
+    source: Option<&str>,
+) -> PlanServiceResult<(String, datafusion_expr::Expr)> {
+    let expression_source = source.map(ToString::to_string).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "ALTER TABLE ADD CONSTRAINT `{name}` requires SQL source text for the CHECK expression"
+        ))
+    })?;
+    if crate::services::command::write::expr_is_volatile(graph, expression) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use non-deterministic expressions"
+        )));
+    }
+    let rel_schema = command
+        .schema_bindings
+        .first()
+        .map(|b| &b.schema)
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(
+                "missing target schema for ALTER TABLE ADD CONSTRAINT".to_string(),
+            )
+        })?;
+    let live_schema = Arc::new(relation_schema_to_arrow(
+        graph.symbols(),
+        graph.data_types(),
+        rel_schema,
+    )?);
+    let resolved_expr = build_datafusion_expression(
+        graph,
+        expression,
+        &live_schema,
+        op.kernels.as_ref(),
+        &op.registry,
+    )?
+    .ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] Unable to build CHECK constraint `{name}`"
+        ))
+    })?;
+    validate_resolved_delta_check_df_expr(name, &expression_source, &resolved_expr, &live_schema)?;
+    Ok((expression_source, resolved_expr))
+}
+
 async fn build_delta_add_check_constraint(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
@@ -341,38 +419,14 @@ async fn build_delta_add_check_constraint(
             table_parts.join(".")
         )));
     };
-    let expression_source = source.ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "ALTER TABLE ADD CONSTRAINT `{name}` requires SQL source text for the CHECK expression"
-        ))
-    })?;
-    let rel_schema = command
-        .schema_bindings
-        .first()
-        .map(|b| &b.schema)
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(
-                "missing target schema for ALTER TABLE ADD CONSTRAINT".to_string(),
-            )
-        })?;
-    let live_schema = Arc::new(relation_schema_to_arrow(
-        graph.symbols(),
-        graph.data_types(),
-        rel_schema,
-    )?);
-    let resolved_expr = build_datafusion_expression(
+    let (expression_source, resolved_expr) = build_and_validate_add_check_expr(
+        op,
         graph,
+        command,
+        &name,
         expression,
-        &live_schema,
-        op.kernels.as_ref(),
-        &op.registry,
-    )?
-    .ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] Unable to build CHECK constraint `{name}`"
-        ))
-    })?;
-    validate_resolved_delta_check_df_expr(&name, &expression_source, &resolved_expr, &live_schema)?;
+        source.as_deref(),
+    )?;
     let lakehouse_table =
         resolve_write_lakehouse_table(&context, manager.as_ref(), table_parts).await;
     let registry = context.extension::<DataSourceRegistry>()?;
@@ -436,6 +490,10 @@ struct DeltaAddCheckConstraintBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,

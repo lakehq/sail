@@ -2,10 +2,11 @@
 
 use alloc::vec::Vec;
 
+use crate::constraint::typing::{is_command_expressions_skipped, resolve_command_scope_schema};
 use crate::graph::{
-    ColumnReference, Deferred, ExchangeDistribution, ExpressionId, ExpressionKind, JoinKeyPair,
-    PlanGraph, PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind, Schema,
-    SelectItem, SortOrderExpr, WindowItem,
+    ColumnReference, Command, Deferred, ExchangeDistribution, ExpressionId, ExpressionKind,
+    JoinKeyPair, PlanGraph, PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind,
+    Schema, ScopedExpression, SelectItem, SortOrderExpr, WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -30,7 +31,47 @@ pub fn are_column_slots_bound(graph: &PlanGraph) -> bool {
             return false;
         }
     }
-    true
+    are_command_slots_bound(graph)
+}
+
+fn are_single_command_slots_bound(graph: &PlanGraph, command: &Command) -> bool {
+    if is_command_expressions_skipped(command) {
+        return true;
+    }
+    let mut items: Vec<ScopedExpression> = Vec::new();
+    command.push_scoped_expressions(&mut items);
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < items.len() {
+        let item_ok = match resolve_command_scope_schema(graph, command, &items[i].scope) {
+            Some(active_schema) => {
+                is_expression_bound_to_relation(graph, items[i].expression, &active_schema)
+            }
+            None => false,
+        };
+        if !item_ok {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+fn are_command_slots_bound(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_commands();
+    let commands = graph.commands();
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < commands.len() {
+        if i < reachable.len()
+            && reachable[i]
+            && !are_single_command_slots_bound(graph, &commands[i])
+        {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
 }
 
 fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {

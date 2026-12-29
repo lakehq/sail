@@ -472,6 +472,14 @@ impl LakeSource for IcebergLakeSource {
         "snapshotId"
     }
 
+    fn supports_user_read_schema(&self) -> bool {
+        false
+    }
+
+    fn resolves_single_path_as_table(&self) -> bool {
+        true
+    }
+
     fn pre_evolves_merge_target_schema(&self, options: &[OptionLayer]) -> bool {
         let mut value: Option<&str> = None;
         for layer in options {

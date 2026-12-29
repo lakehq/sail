@@ -153,14 +153,23 @@ pub async fn resolve_source_request(
                 .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>();
-            if crate::services::command::write::lake_write_capabilities(resolution.context, &format)
-                .requires_absolute_location_url
+            let lake_source_opt = crate::services::command::write::lake_source_for_format(
+                resolution.context,
+                &format,
+            );
+            if lake_source_opt
+                .as_ref()
+                .is_some_and(|src| !src.supports_user_read_schema())
+                && schema.is_some()
             {
-                if schema.is_some() {
-                    return Err(PlanServiceError::Unsupported(
-                        "iceberg does not support user specified schema".to_string(),
-                    ));
-                }
+                return Err(PlanServiceError::Unsupported(format!(
+                    "{format} does not support user specified schema"
+                )));
+            }
+            if lake_source_opt
+                .as_ref()
+                .is_some_and(|src| src.resolves_single_path_as_table())
+            {
                 if let Some(first) = path_option.first() {
                     if path_option.iter().skip(1).any(|v| v != first) {
                         return Err(PlanServiceError::InvalidInput(

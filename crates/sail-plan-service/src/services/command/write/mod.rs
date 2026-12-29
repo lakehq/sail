@@ -127,7 +127,8 @@ pub(crate) async fn analyze(
         WriteCommand::Delete(c) => delete::analyze(op, graph, site, c).await,
         WriteCommand::Update(c) => update::analyze(op, graph, command_id, site, round, c).await,
         WriteCommand::Merge(c) => merge::analyze(op, graph, command_id, site, round, c).await,
-        WriteCommand::Truncate(_) | WriteCommand::Load(_) => Ok(ExternalCommandAnalysis::done()),
+        WriteCommand::Truncate(c) => truncate::analyze(op, graph, c).await,
+        WriteCommand::Load(_) => Ok(ExternalCommandAnalysis::done()),
     }
 }
 

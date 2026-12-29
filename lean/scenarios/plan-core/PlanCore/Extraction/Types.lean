@@ -3464,7 +3464,7 @@ structure graph.fragment.PlanFragment where
   graph : graph.PlanGraph
 
 /-- [sail_plan_core::constraint::binding::ColumnSlotsBound]
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 13:0-13:28
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 14:0-14:28
     Visibility: public -/
 @[reducible]
 def constraint.binding.ColumnSlotsBound := Unit
@@ -3536,13 +3536,13 @@ def constraint.syntax.Decorrelated := Unit
 def constraint.syntax.EffectsPlanned := Unit
 
 /-- [sail_plan_core::constraint::typing::ColumnsResolved]
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 14:0-14:27
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 15:0-15:27
     Visibility: public -/
 @[reducible]
 def constraint.typing.ColumnsResolved := Unit
 
 /-- [sail_plan_core::constraint::typing::WellTyped]
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 23:0-23:21
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 24:0-24:21
     Visibility: public -/
 @[reducible]
 def constraint.typing.WellTyped := Unit

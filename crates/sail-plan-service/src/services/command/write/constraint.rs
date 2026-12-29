@@ -19,12 +19,14 @@ use sail_common_datafusion::lakesource::{
     LakeCheckConstraint, LakeSource, LakeWriteRequirementsRequest, WriteOutputKind,
 };
 use sail_plan_analyzer::analysis::ExternalDynamicExpression;
-use sail_plan_backend::arrow::relation_schema_to_arrow;
+use sail_plan_backend::arrow::{data_type_to_arrow, relation_schema_to_arrow};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
+use sail_plan_backend::registry::{BoundFunctionImplementation, parse_leased_udf_id};
 use sail_plan_core::graph::{
     ColumnReference, CommandId, Deferred, DynamicExpressionRole, DynamicExpressionStatus,
-    ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, PlanGraph, SymbolTable,
+    ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, FunctionKind, PlanGraph,
+    SymbolTable,
 };
 
 use crate::config::ServicePlanConfig;
@@ -303,6 +305,110 @@ pub(crate) fn validate_check_graph_expr(
             Ok(())
         }
     }
+}
+
+pub(crate) fn validate_resolved_delta_check_graph_expr(
+    op: &PlanningOperation,
+    graph: &PlanGraph,
+    name: &str,
+    source: &str,
+    expr_id: ExpressionId,
+) -> PlanServiceResult<()> {
+    use sail_python_udf::udf::pyspark_udf::PySparkUDF;
+
+    let Some(root) = graph.expression(expr_id) else {
+        return Ok(());
+    };
+    if let Deferred::Ready(field) = &root.field {
+        let data_type = data_type_to_arrow(graph.symbols(), graph.data_types(), field.data_type)?;
+        if data_type != DataType::Boolean {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_NON_BOOLEAN_CHECK_CONSTRAINT] Delta CHECK constraint `{name}` expression `{source}` must evaluate to BOOLEAN, got {data_type}"
+            )));
+        }
+    }
+    if crate::services::command::write::expr_is_volatile(graph, expr_id) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+        )));
+    }
+    let mut stack = vec![expr_id];
+    while let Some(id) = stack.pop() {
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::FunctionCall(call) => {
+                if let Deferred::Ready(func_id) = &call.function
+                    && let Some(def) = graph.resources().function(*func_id)
+                {
+                    match def.kind {
+                        FunctionKind::Aggregate => {
+                            return Err(PlanServiceError::InvalidInput(format!(
+                                "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use an aggregate"
+                            )));
+                        }
+                        FunctionKind::Window => {
+                            return Err(PlanServiceError::InvalidInput(format!(
+                                "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
+                            )));
+                        }
+                        FunctionKind::InlineUdf => {
+                            return Err(PlanServiceError::InvalidInput(format!(
+                                "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a user-defined function"
+                            )));
+                        }
+                        FunctionKind::Scalar | FunctionKind::Generator => {}
+                    }
+                    if let Some(prim_name) = graph.symbols().get(def.primitive.name)
+                        && let Some(leased_id) = parse_leased_udf_id(prim_name)
+                        && let Some(BoundFunctionImplementation::Scalar(udf)) =
+                            op.registry.bound_function(leased_id)
+                        && udf.inner().is::<PySparkUDF>()
+                    {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a user-defined function"
+                        )));
+                    }
+                    if !def.options.deterministic {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+                        )));
+                    }
+                }
+            }
+            ExpressionKind::Window(_)
+            | ExpressionKind::Exists { .. }
+            | ExpressionKind::InSubquery { .. }
+            | ExpressionKind::ScalarSubquery { .. } => {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
+                )));
+            }
+            ExpressionKind::ExtractValue { child, .. } => {
+                if let Some(child_expr) = graph.expression(*child)
+                    && let Deferred::Ready(field) = &child_expr.field
+                {
+                    let dt =
+                        data_type_to_arrow(graph.symbols(), graph.data_types(), field.data_type)?;
+                    if matches!(
+                        dt,
+                        DataType::List(ref item)
+                            | DataType::LargeList(ref item)
+                            | DataType::FixedSizeList(ref item, _)
+                            if matches!(item.data_type(), DataType::Struct(_))
+                    ) {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+        expr.push_children(&mut stack);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_resolved_delta_check_df_expr(

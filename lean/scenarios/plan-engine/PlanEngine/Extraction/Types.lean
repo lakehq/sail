@@ -346,7 +346,7 @@ structure schedule.markers.Plan (M : Type _) where
   marker : core.marker.PhantomData M
 
 /-- [sail_plan_engine::schedule::markers::AnalyzedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 237:0-237:33 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 245:0-245:33 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker := Unit
 
@@ -357,57 +357,57 @@ structure schedule.markers.PhysicalPlan where
   graph : sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_engine::schedule::markers::InputValidatedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 222:0-222:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 230:0-230:39 -/
 @[reducible]
 def schedule.markers.InputValidatedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DesugaredMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 225:0-225:34 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 233:0-233:34 -/
 @[reducible]
 def schedule.markers.DesugaredMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ColumnsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 228:0-228:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 236:0-236:40 -/
 @[reducible]
 def schedule.markers.ColumnsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::FunctionsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 232:0-232:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 240:0-240:42 -/
 @[reducible]
 def schedule.markers.FunctionsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::LogicalInvariant]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 243:0-243:35 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 251:0-251:35 -/
 @[reducible]
 def schedule.markers.LogicalInvariant := Unit
 
 /-- [sail_plan_engine::schedule::markers::SourcesPreparedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 250:0-250:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 258:0-258:40 -/
 @[reducible]
 def schedule.markers.SourcesPreparedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::EffectsPlannedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 258:0-258:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 266:0-266:39 -/
 @[reducible]
 def schedule.markers.EffectsPlannedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DomainsConsistentMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 267:0-267:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 275:0-275:42 -/
 @[reducible]
 def schedule.markers.DomainsConsistentMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::StrategiesSelectedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 277:0-277:43 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 285:0-285:43 -/
 @[reducible]
 def schedule.markers.StrategiesSelectedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::RequirementsMetMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 288:0-288:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 296:0-296:40 -/
 @[reducible]
 def schedule.markers.RequirementsMetMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ExchangesValidMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 300:0-300:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 308:0-308:39 -/
 @[reducible]
 def schedule.markers.ExchangesValidMarker := Unit
 

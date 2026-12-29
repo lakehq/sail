@@ -234,7 +234,10 @@ pub(crate) async fn resolve(
                         } => CommandEffects::catalog_and_data(),
                         _ => CommandEffects::catalog_only(),
                     },
-                    Err(_) => CommandEffects::catalog_only(),
+                    Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {
+                        CommandEffects::catalog_only()
+                    }
+                    Err(err) => return Err(err.into()),
                 },
                 None => CommandEffects::catalog_only(),
             };
