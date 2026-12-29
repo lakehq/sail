@@ -64,6 +64,7 @@ the [PySpark JDBC documentation](https://spark.apache.org/docs/latest/sql-data-s
 | `query`             | Yes      |         | An arbitrary SQL `SELECT` statement. This is mutually exclusive with `dbtable`.                                  |
 | `user`              | No       |         | The database username.                                                                                           |
 | `password`          | No       |         | The database password.                                                                                           |
+| `accessToken`       | No       |         | A Microsoft Entra ID access token for SQL Server. This cannot be combined with `user` or `password`.             |
 | `partitionColumn`   | No       |         | The numeric column for range-stride partitioning. This requires `lowerBound`, `upperBound`, and `numPartitions`. |
 | `lowerBound`        | No       |         | The lower bound used to calculate the partition stride.                                                          |
 | `upperBound`        | No       |         | The upper bound used to calculate the partition stride.                                                          |
@@ -160,3 +161,26 @@ df = (
 ```
 
 Columns not listed in `customSchema` retain their inferred types.
+
+### Microsoft Entra ID Authentication
+
+Use `accessToken` to authenticate against SQL Server or Azure SQL with a Microsoft Entra ID access token instead of a username and password.
+This requires `connectorx>=0.4.7`.
+
+```python
+from azure.identity import DefaultAzureCredential
+
+token = DefaultAzureCredential().get_token("https://database.windows.net/.default").token
+
+df = (
+    spark.read.format("jdbc")
+    .option("url", "jdbc:mssql://myserver.database.windows.net:1433/mydb?encrypt=true")
+    .option("dbtable", "dbo.users")
+    .option("accessToken", token)
+    .load()
+)
+```
+
+The URL must not contain a username or password, and must not set `trusted_connection=true`.
+Sail does not obtain or refresh the token, so the application must pass a valid token for each read.
+See the [ConnectorX documentation](https://sfu-db.github.io/connector-x/databases/mssql.html#microsoft-entra-id-access-token) for more details.
