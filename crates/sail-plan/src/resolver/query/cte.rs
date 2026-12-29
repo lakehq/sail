@@ -96,6 +96,10 @@ impl CteInfo {
         })
     }
 
+    pub(super) fn is_parameter_view(&self) -> bool {
+        self.kind == CteKind::ParameterView
+    }
+
     /// Lets the repeated references to the CTE definition share one evaluation of it.
     fn with_sharing(
         mut self,

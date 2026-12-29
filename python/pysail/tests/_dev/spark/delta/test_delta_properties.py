@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import re
@@ -32,7 +34,9 @@ def lifecycle_table(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L105-L223
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L105-L223
 @pytest.mark.parametrize("mixed_case", [False, True], ids=["canonical", "mixed-case"])
 def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, lifecycle_table, mixed_case):
     name, path = lifecycle_table
@@ -73,7 +77,12 @@ def test_property_canonicalization_and_unset_restores_checkpoint_default(spark, 
     assert spark.table(name).orderBy("id").collect() == [Row(id=value) for value in range(1, 8)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L135-L223
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L135-L223
 @pytest.mark.parametrize(
     ("key", "value", "error"),
     [
@@ -100,6 +109,9 @@ def test_property_validation_is_atomic(spark, lifecycle_table, key, value, error
     _assert_unchanged(spark, name, path, before, rows, schema)
 
 
+# SPDX-SnippetEnd
+
+
 @pytest.mark.parametrize("sql_view", [False, True], ids=["dataframe-view", "sql-view"])
 def test_property_update_rejects_temporary_view_without_mutation(spark, lifecycle_table, sql_view):
     name, path = lifecycle_table
@@ -117,7 +129,9 @@ def test_property_update_rejects_temporary_view_without_mutation(spark, lifecycl
         spark.catalog.dropTempView(view)
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1182-L1239
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1182-L1239
 def test_protocol_upgrade_and_downgrade_preserve_rows(spark, lifecycle_table):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
@@ -136,7 +150,12 @@ def test_protocol_upgrade_and_downgrade_preserve_rows(spark, lifecycle_table):
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1212-L1239
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/python/delta/tests/test_deltatable.py#L1212-L1239
 def test_feature_support_upgrades_reader_writer_dependencies(spark, lifecycle_table):
     name, path = lifecycle_table
     spark.sql(f"INSERT INTO {name} VALUES (1)").collect()  # noqa: S608
@@ -155,6 +174,9 @@ def test_feature_support_upgrades_reader_writer_dependencies(spark, lifecycle_ta
     assert spark.table(name).collect() == [Row(id=1)]
     spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("feature", ["abc", "unknownFeature"])
@@ -181,7 +203,9 @@ def property_table(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L186-L243
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L186-L243
 def test_reserved_property_configuration_is_live_and_restored(spark, property_table):
     name, path = property_table
     setting = "spark.databricks.delta.allowArbitraryProperties.enabled"
@@ -215,7 +239,12 @@ def test_reserved_property_configuration_is_live_and_restored(spark, property_ta
     assert "checkpoint_interval" not in _effective(path, "metaData")["configuration"]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaConfigSuite.scala#L36-L77
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaConfigSuite.scala#L36-L77
 @pytest.mark.parametrize(
     "interval",
     ["5 MINUTES", "inTERval 5 minutes", "-1 day 86400001 milliseconds", "1 day -1 microseconds"],
@@ -228,6 +257,9 @@ def test_retention_calendar_interval_forms(spark, property_table, interval):
     assert _effective(path, "metaData")["configuration"]["delta.logRetentionDuration"] == interval
     spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize(
@@ -359,7 +391,9 @@ def test_create_property_aliases_preserve_storage_behavior(spark, tmp_path, ctas
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L252-L256
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/actions/actions.scala#L252-L256
 @pytest.mark.parametrize("deletion_vectors", [False, True], ids=["explicit-invalid-pair", "invalid-writer-only"])
 def test_invalid_protocol_request_rejected_before_merge(spark, property_table, deletion_vectors):
     name, path = property_table
@@ -384,7 +418,12 @@ def test_invalid_protocol_request_rejected_before_merge(spark, property_table, d
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L351-L384
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala#L351-L384
 @pytest.mark.parametrize("entry", ["create", "ctas", "write", "alter"])
 @pytest.mark.parametrize(
     ("log", "deleted", "enabled", "valid"),
@@ -446,6 +485,9 @@ def test_retention_compatibility(spark, tmp_path, entry, log, deleted, enabled, 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
+# SPDX-SnippetEnd
+
+
 def test_retention_partial_alter_uses_defaults_and_restores_check(spark, property_table):
     name, path = property_table
     setting = "spark.databricks.delta.vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility"
@@ -468,7 +510,9 @@ def test_retention_partial_alter_uses_defaults_and_restores_check(spark, propert
         assert _effective(path, "metaData")["configuration"]["delta.logRetentionDuration"] == "2 days"
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingUpdateSuite.scala#L90-L110
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/rowid/RowTrackingUpdateSuite.scala#L90-L110
 @pytest.mark.xfail(strict=True, reason="Delta row tracking is not supported")
 def test_row_tracking_preserves_row_ids_across_append_and_update(spark, tmp_path):
     name = "row_tracking_properties"
@@ -495,7 +539,12 @@ def test_row_tracking_preserves_row_ids_across_append_and_update(spark, tmp_path
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L225-L418
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaAlterTableTests.scala#L225-L418
 @pytest.mark.parametrize("partitioned", [False, True])
 def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partitioned):
     name = "random_prefix_properties"
@@ -535,6 +584,9 @@ def test_random_file_prefixes_follow_property_changes(spark, tmp_path, partition
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# SPDX-SnippetEnd
 
 
 def test_oversized_random_prefix_rejected_only_when_used(spark, lifecycle_table):
@@ -603,6 +655,7 @@ def test_random_prefixes_for_data_and_deletion_vectors(spark, tmp_path, mapping)
 
 
 @pytest.mark.integration
+@pytest.mark.spark(version=">=4.1", reason="Delta Spark 4.1 added delta.randomizeFilePrefixes support")
 @pytest.mark.parametrize("spark_first", [True, False], ids=["spark-creates", "sail-creates"])
 def test_random_file_prefixes_alternating_writes(spark, delta_jvm_spark, tmp_path, spark_first):
     path = tmp_path / "random_prefix_interop"

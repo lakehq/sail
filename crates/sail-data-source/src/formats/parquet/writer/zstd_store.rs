@@ -1905,6 +1905,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "slow test"]
     async fn test_byte_identical_zstd_levels_and_ultra_context_eviction() -> Result<()> {
         let single_schema = Arc::new(Schema::new(vec![Field::new(
             "payload",

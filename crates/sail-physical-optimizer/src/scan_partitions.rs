@@ -9,6 +9,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -21,9 +22,11 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile};
+use sail_common_datafusion::input_file::InputFileMetadataSource;
 use sail_common_datafusion::scan::ParquetScanMetadata;
+use sail_data_source::formats::csv::CsvSource;
 
-/// Correct automatic parallelism using Parquet's actual units of scan work.
+/// Adjust automatic parallelism for Parquet row groups and limited CSV scans.
 /// Runs after EnsureRequirements, which otherwise splits files by byte size and
 /// treats filtered (inexact) row counts as a reason to add round-robin exchanges.
 #[derive(Debug)]
@@ -35,7 +38,7 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        rewrite(plan, config)
+        rewrite(plan, config, false)
     }
 
     fn name(&self) -> &str {
@@ -47,7 +50,14 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
     }
 }
 
-fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+fn rewrite(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+    limited: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    // Blocking operators must consume their input even when their output is limited.
+    let limited = (limited || plan.fetch().is_some())
+        && plan.properties().emission_type != EmissionType::Final;
     let children = plan.children();
     // Unknown scan partition counts may shrink through unary operators and
     // union/collect-left joins. Keep partition alignment for other multi-input
@@ -60,7 +70,7 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
     let children = children
         .into_iter()
         .map(|child| {
-            let rewritten = rewrite(Arc::clone(child), config)?;
+            let rewritten = rewrite(Arc::clone(child), config, limited)?;
             if !allow_count_change
                 && rewritten.output_partitioning().partition_count()
                     != child.output_partitioning().partition_count()
@@ -87,7 +97,7 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
     if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
         && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
         && !exchange.preserve_order()
-        && scan_partition_count(exchange.input())
+        && scan_partition_count(exchange.input(), limited)
             .is_some_and(|count| count <= exchange.partitioning().partition_count())
     {
         // ExplicitRepartitionExec is intentionally not matched. Preserve the
@@ -98,16 +108,30 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
     Ok(plan)
 }
 
-fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>, limited: bool) -> Option<usize> {
     if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<CooperativeExec>() {
         let children = plan.children();
         let [child] = children.as_slice() else {
             return None;
         };
-        return scan_partition_count(child);
+        return scan_partition_count(child, limited);
     }
     let source = plan.downcast_ref::<DataSourceExec>()?;
     let scan = source.data_source().downcast_ref::<FileScanConfig>()?;
+    if limited {
+        // Round-robin exchanges coalesce sparse batches before the residual
+        // filter can satisfy LIMIT, potentially reading the entire CSV file.
+        let source = scan
+            .file_source
+            .downcast_ref::<InputFileMetadataSource>()
+            .map_or(&scan.file_source, InputFileMetadataSource::file_source);
+        if source
+            .downcast_ref::<CsvSource>()
+            .is_some_and(|csv| !csv.eq_filters().is_empty())
+        {
+            return Some(plan.output_partitioning().partition_count());
+        }
+    }
     if !scan.file_source.is::<ParquetSource>() {
         return None;
     }

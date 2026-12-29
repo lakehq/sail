@@ -376,6 +376,85 @@ def test_ctas_records_rest_catalog_metadata_location(
     assert [(row["id"], row["name"]) for row in rows] == [(1, "a")]
 
 
+def test_ctas_from_commented_iceberg_column(spark: SparkSession, iceberg_rest_endpoint: str) -> None:
+    source = f"{NAMESPACE}.ctas_source"
+    target = f"{NAMESPACE}.ctas_copy"
+    spark.sql(f"CREATE TABLE {source} (id INT COMMENT 'source id', name STRING) USING iceberg")
+    spark.sql(f"INSERT INTO {source} VALUES (1, 'a')")  # noqa: S608
+    spark.sql(f"CREATE TABLE {target} USING iceberg AS SELECT name, id AS copied_id FROM {source}")  # noqa: S608
+
+    metadata = _load_table(iceberg_rest_endpoint, "ctas_copy")["metadata"]
+    assert metadata["current-schema-id"] == metadata["snapshots"][-1]["schema-id"]
+    assert len(metadata["schemas"]) == 1
+    assert [(row.name, row.copied_id) for row in spark.table(target).collect()] == [("a", 1)]
+
+
+def test_save_as_table_append_creates_new_rest_table(
+    spark: SparkSession,
+    iceberg_rest_endpoint: str,
+) -> None:
+    table_name = "save_as_table_append_new"
+    target = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {target}")
+
+    spark.sql("SELECT 1 AS id, 'a' AS name").write.format("iceberg").mode("append").saveAsTable(target)
+
+    table = _load_table(iceberg_rest_endpoint, table_name)
+    metadata_location = table["metadata-location"]
+    assert metadata_location
+    _assert_uuid_metadata_location(metadata_location)
+    metadata = table["metadata"]
+    assert metadata["current-snapshot-id"] is not None
+    assert len(metadata["schemas"]) == 1
+    assert metadata["current-schema-id"] == metadata["snapshots"][-1]["schema-id"]
+    assert [(row.id, row.name) for row in spark.table(target).collect()] == [(1, "a")]
+
+    # Subsequent append against the existing REST table still advances metadata cleanly.
+    spark.sql("SELECT 2 AS id, 'b' AS name").write.format("iceberg").mode("append").saveAsTable(target)
+    after = _load_table(iceberg_rest_endpoint, table_name)
+    assert after["metadata-location"] != metadata_location
+    assert [(row.id, row.name) for row in spark.table(target).orderBy("id").collect()] == [
+        (1, "a"),
+        (2, "b"),
+    ]
+
+
+def test_save_as_table_append_from_commented_source_and_wap_branch(
+    spark: SparkSession,
+    iceberg_rest_endpoint: str,
+) -> None:
+    source = f"{NAMESPACE}.append_new_source"
+    commented_target_name = "append_new_from_commented"
+    commented_target = f"{NAMESPACE}.{commented_target_name}"
+    wap_target_name = "append_new_wap_branch"
+    wap_target = f"{NAMESPACE}.{wap_target_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {source}")
+    spark.sql(f"DROP TABLE IF EXISTS {commented_target}")
+    spark.sql(f"DROP TABLE IF EXISTS {wap_target}")
+
+    spark.sql(f"CREATE TABLE {source} (id INT NOT NULL COMMENT 'source id', name STRING) USING iceberg")
+    spark.sql(f"INSERT INTO {source} VALUES (1, 'a')")  # noqa: S608
+
+    spark.sql(f"SELECT name, id AS copied_id FROM {source}").write.format("iceberg").mode("append").saveAsTable(  # noqa: S608
+        commented_target
+    )
+    commented_meta = _load_table(iceberg_rest_endpoint, commented_target_name)["metadata"]
+    assert commented_meta["current-schema-id"] == commented_meta["snapshots"][-1]["schema-id"]
+    assert len(commented_meta["schemas"]) == 1
+    assert [(row.name, row.copied_id) for row in spark.table(commented_target).collect()] == [("a", 1)]
+
+    spark.conf.set("spark.wap.branch", "audit_branch")
+    try:
+        spark.sql("SELECT 10 AS id, 'wap' AS name").write.format("iceberg").mode("append").saveAsTable(wap_target)
+    finally:
+        spark.conf.unset("spark.wap.branch")
+
+    wap_meta = _load_table(iceberg_rest_endpoint, wap_target_name)["metadata"]
+    assert wap_meta["current-snapshot-id"] is not None
+    assert len(wap_meta["schemas"]) == 1
+    assert [(row.id, row.name) for row in spark.table(wap_target).collect()] == [(10, "wap")]
+
+
 def test_insert_advances_rest_catalog_metadata_location(
     spark: SparkSession,
     iceberg_rest_endpoint: str,

@@ -11,17 +11,41 @@ The Build workflow uses these suites to control which tests run in CI, and you c
 Every test belongs to one suite, based on its test area or markers.
 For example, `udf`, `dataframe`, `sql`, and `benchmark` cover their respective areas.
 Integration tests belong to <code><SyntaxText raw="'integration-'<group>" /></code> suites, and grouped function tests belong to <code><SyntaxText raw="'function-'<group>" /></code> suites.
+Slow tests outside integration suites can be assigned to the `slow` suite with `@pytest.mark.suite(name="slow")` in Python tests or the `@slow` tag in BDD feature files.
 The `default` suite contains the remaining tests.
 
 ## Selecting Suites in CI
 
 The Build workflow enables all suites except `slow`, `tpch`, `tpcds`, and `integration-*` by default for pull requests and pushes to the `main` branch.
 Scheduled builds enable every suite.
-For a pull request, maintainers can change the selection to include integration tests or focus on particular suites.
+For a pull request, you can specify test selection rules in the pull request description, or maintainers can edit the **Python Test Selection** comment to include integration tests or focus on particular suites.
 
 Python test discovery and selection run only when the workflow builds a Python package.
 Documentation-only pull requests that reuse a baseline package skip Python tests and do not publish a Python test selection checklist.
 Re-running these builds does not enable Python tests.
+
+### Pull Request Description
+
+To apply a custom selection starting on the first build when opening a pull request, add a **Python Test Selection** heading (at any Markdown `#` heading level) to the pull request description followed by a checklist of suite names or wildcard patterns (`*` and `?`).
+Rules are evaluated in order, so later matching rules override earlier ones.
+For example, the following section runs only `udf` and `integration-*` suites except `integration-hms`.
+
+```markdown
+### Python Test Selection
+
+- [ ] `*`
+- [x] `udf`
+- [x] `integration-*`
+- [ ] `integration-hms`
+```
+
+Backticks around suite patterns are optional.
+Rules from the pull request description override the choices in the **Python Test Selection** comment, and overridden suites are marked with a lock emoji (`:lock:`) in the comment.
+Removing a rule from the pull request description unlocks the affected suites without resetting their checkboxes in the comment.
+To change a locked suite, update the rule in the pull request description, or remove the rule and edit the comment, then **re-run all jobs** or push another commit.
+The comment shows the number of rules discovered in the pull request description, warns if any pattern matches no discovered test suites, or reports any parsing error and ignores the pull request description rules for that build.
+
+### Sticky Comment
 
 After the Build workflow completes, open the **Python Test Selection** comment and expand **Test Suites** to see the available suites and test counts.
 Check or uncheck the suites you want to run, then **re-run all jobs** or push another commit to apply the selection.

@@ -15,7 +15,8 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::scope::{
-    try_listing_table_ref_for_prefix, try_listing_table_ref_for_prefix_with_version,
+    try_head_table_ref_for_path_with_version, try_listing_table_ref_for_prefix,
+    try_listing_table_ref_for_prefix_with_version,
 };
 
 // SPDX-SnippetBegin
@@ -52,7 +53,7 @@ pub(super) async fn list_prefixed_files<'a>(
         )
         .await?
     } else {
-        match store.head(&full_prefix).await {
+        match head_with_cache(ctx, store, &table_path.object_store(), &full_prefix).await {
             Ok(meta) => futures::stream::once(async { Ok(meta) })
                 .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
                 .boxed(),
@@ -201,3 +202,126 @@ pub(super) async fn list_with_cache<'b>(
     }
 }
 // SPDX-SnippetEnd
+
+/// Fetches a single object's metadata via `HEAD`, reusing the session's file listing cache
+/// when the path is cache-eligible under the active storage credential policy.
+pub(crate) async fn head_with_cache(
+    ctx: &dyn Session,
+    store: &dyn ObjectStore,
+    object_store_url: &ObjectStoreUrl,
+    path: &Path,
+) -> object_store::Result<ObjectMeta> {
+    let Some(cache) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
+        return store.head(path).await;
+    };
+    let (pre_policy_version, pre_is_route_scoped, head_table_ref) =
+        try_head_table_ref_for_path_with_version(object_store_url, path, ctx);
+    if let Some(ref table_ref) = head_table_ref {
+        let key = TableScopedPath {
+            table: Some(table_ref.clone()),
+            path: path.clone(),
+        };
+        if let Some(cached) = cache.get(&key)
+            && cached.files.len() == 1
+            && cached.files[0].location == *path
+        {
+            debug!("Hit list files cache for single file");
+            return Ok(cached.files[0].clone());
+        }
+    }
+    let moka_fill = head_table_ref
+        .as_ref()
+        .and_then(|_| ctx.config().get_extension::<MokaFileListingCache>())
+        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&cache)))
+        .map(|moka| {
+            let generation = moka.generation();
+            (moka, generation)
+        });
+    let meta = store.head(path).await?;
+    if let Some(table_ref) = head_table_ref {
+        let (post_policy_version, _, post_table_ref) =
+            try_head_table_ref_for_path_with_version(object_store_url, path, ctx);
+        if (pre_policy_version | post_policy_version) & 1 == 0
+            && post_table_ref.as_ref() == Some(&table_ref)
+            && (pre_is_route_scoped || post_policy_version == pre_policy_version)
+        {
+            let key = TableScopedPath {
+                table: Some(table_ref),
+                path: path.clone(),
+            };
+            let cached: CachedFileList = vec![meta.clone()].into();
+            if let Some((moka, generation)) = moka_fill {
+                moka.put_if_generation(generation, &key, cached);
+            } else {
+                cache.put(&key, cached);
+            }
+        }
+    }
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::execution::cache::cache_manager::CacheManagerConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStoreExt, PutPayload};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn head_with_cache_does_not_poison_directory_listing_and_invalidates() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&Path::from("foo"), PutPayload::from_static(b"file"))
+            .await?;
+        store
+            .put(&Path::from("foo/a.csv"), PutPayload::from_static(b"a"))
+            .await?;
+        store
+            .put(&Path::from("foo/sub/b.csv"), PutPayload::from_static(b"b"))
+            .await?;
+
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default().with_list_files_cache(Some(Arc::clone(&cache) as _)),
+            )
+            .build_arc()?;
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        let url = ObjectStoreUrl::parse("memory://bucket/")?;
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let state = ctx.state();
+
+        // Populate single-file HEAD cache for `foo`.
+        let head_meta = head_with_cache(&state, store.as_ref(), &url, &Path::from("foo")).await?;
+        assert_eq!(head_meta.location, Path::from("foo"));
+        assert_eq!(head_meta.size, 4);
+
+        // Directory listing for `foo/` must NOT hit the HEAD-only entry.
+        let listed: Vec<ObjectMeta> =
+            list_with_cache(&state, store.as_ref(), &url, &Path::from("foo"), None)
+                .await?
+                .try_collect()
+                .await?;
+        let mut paths: Vec<&str> = listed.iter().map(|m| m.location.as_ref()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["foo/a.csv", "foo/sub/b.csv"]);
+
+        // Overwrite `foo` and invalidate prefix `foo`; HEAD cache must be evicted.
+        store
+            .put(
+                &Path::from("foo"),
+                PutPayload::from_static(b"updated-content"),
+            )
+            .await?;
+        cache.invalidate_prefixes(&[(url.clone(), Path::from("foo"))], state.session_id());
+        let refreshed = head_with_cache(&state, store.as_ref(), &url, &Path::from("foo")).await?;
+        assert_eq!(refreshed.size, 15);
+        Ok(())
+    }
+}

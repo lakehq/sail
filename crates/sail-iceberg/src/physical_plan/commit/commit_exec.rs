@@ -20,6 +20,7 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
+use object_store::ObjectStoreExt;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -51,6 +52,7 @@ use crate::operations::metadata_commit::{
 use crate::operations::{SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
+use crate::procedure::RewriteStatisticsMode;
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -164,6 +166,13 @@ fn empty_rewrite_is_noop(
         || (snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RewriteStatisticsCommitConfig {
+    pub(crate) mode: RewriteStatisticsMode,
+    pub(crate) digested_deletes: bool,
+    pub(crate) allow_inline_recompute: bool,
+}
+
 #[derive(Debug)]
 pub struct IcebergCommitExec {
     input: Arc<dyn ExecutionPlan>,
@@ -178,6 +187,7 @@ pub struct IcebergCommitExec {
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<OverwriteFilter>,
     row_level_conflict: Option<RowLevelConflictValidation>,
+    rewrite_statistics: Option<RewriteStatisticsCommitConfig>,
     output: CommitOutput,
     cache: Arc<PlanProperties>,
 }
@@ -213,6 +223,7 @@ impl IcebergCommitExec {
             dynamic_partition_overwrite: false,
             overwrite_filter: None,
             row_level_conflict: None,
+            rewrite_statistics: None,
             output: CommitOutput::Command(CommandOutput::Count),
             cache,
         }
@@ -289,6 +300,14 @@ impl IcebergCommitExec {
         self
     }
 
+    pub(crate) fn with_rewrite_statistics(
+        mut self,
+        rewrite_statistics: Option<RewriteStatisticsCommitConfig>,
+    ) -> Self {
+        self.rewrite_statistics = rewrite_statistics;
+        self
+    }
+
     pub fn with_rewrite_data_files_output(
         mut self,
         schema: SchemaRef,
@@ -350,27 +369,38 @@ impl IcebergCommitExec {
         self.expected_snapshot_id
     }
 
-    fn apply_schema_update(table_meta: &mut TableMetadata, new_schema: IcebergSchema) {
+    fn apply_schema_update(
+        table_meta: &mut TableMetadata,
+        new_schema: &IcebergSchema,
+    ) -> Result<bool> {
         let schema_id = new_schema.schema_id();
         let highest_field_id = new_schema.highest_field_id();
 
-        let mut replaced = false;
-        for schema in table_meta.schemas.iter_mut() {
-            if schema.schema_id() == schema_id {
-                *schema = new_schema.clone();
-                replaced = true;
-                break;
+        let added = if let Some(previous) = table_meta
+            .schemas
+            .iter()
+            .find(|schema| schema.schema_id() == schema_id)
+        {
+            if previous.fields() != new_schema.fields()
+                || previous.identifier_field_ids().collect::<HashSet<_>>()
+                    != new_schema.identifier_field_ids().collect::<HashSet<_>>()
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Cannot replace Iceberg schema {schema_id} with a different definition"
+                )));
             }
-        }
-        if !replaced {
+            false
+        } else {
             table_meta.schemas.push(new_schema.clone());
-        }
+            true
+        };
 
         table_meta.current_schema_id = schema_id;
         table_meta.last_column_id = table_meta.last_column_id.max(highest_field_id);
         table_meta.format_version = table_meta
             .format_version
-            .max(format_version_for_schema(&new_schema));
+            .max(format_version_for_schema(new_schema));
+        Ok(added)
     }
 
     fn apply_partition_spec_update(
@@ -969,7 +999,8 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_referenced_data_file_paths(self.referenced_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
         .with_overwrite_filter(self.overwrite_filter.clone())
-        .with_row_level_conflict(self.row_level_conflict.clone());
+        .with_row_level_conflict(self.row_level_conflict.clone())
+        .with_rewrite_statistics(self.rewrite_statistics);
         if let CommitOutput::Command(output) = &self.output {
             commit = commit.with_output(*output);
         }
@@ -1047,6 +1078,7 @@ impl IcebergCommitExec {
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let overwrite_filter = self.overwrite_filter.clone();
         let row_level_conflict = self.row_level_conflict.clone();
+        let rewrite_statistics = self.rewrite_statistics;
         let output = self.output.clone();
         async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
@@ -1087,6 +1119,7 @@ impl IcebergCommitExec {
             })?;
 
             let skip_empty_commit = commit_meta.skip_empty_commit;
+            let writer_schema = commit_meta.writer_schema;
             let mut removed_data_file_paths = planned_removed_data_file_paths;
             removed_data_file_paths.extend(commit_meta.removed_data_file_paths);
             removed_data_file_paths.sort();
@@ -1335,6 +1368,24 @@ impl IcebergCommitExec {
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
+                if let Some(writer_schema) = writer_schema.as_ref() {
+                    if commit_info.requirements.iter().any(|requirement| {
+                        matches!(requirement, TableRequirement::UuidMatch { .. })
+                    }) {
+                        crate::schema_evolution::validate_writer_schema_compatibility(
+                            writer_schema,
+                            &table_meta,
+                        )?;
+                    } else if table_meta.table_uuid.is_some()
+                        || table_meta.current_schema() != Some(writer_schema)
+                    {
+                        // A recreated v1 table can reuse both schema and field IDs.
+                        return Err(DataFusionError::Plan(
+                            "Iceberg commit failed: table UUID or schema changed for a table without a UUID"
+                                .to_string(),
+                        ));
+                    }
+                }
                 let mut attempt_removed_data_file_paths = removed_data_file_paths.clone();
                 let mut attempt_removed_delete_files = removed_delete_files.clone();
                 if dynamic_partition_overwrite {
@@ -1427,13 +1478,8 @@ impl IcebergCommitExec {
                 let mut metadata_updates = Vec::new();
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
-                    let should_add_schema = !table_meta
-                        .schemas
-                        .iter()
-                        .any(|schema| schema.schema_id() == schema_id);
                     let should_set_current_schema = table_meta.current_schema_id != schema_id;
-                    Self::apply_schema_update(&mut table_meta, new_schema.clone());
-                    if should_add_schema {
+                    if Self::apply_schema_update(&mut table_meta, &new_schema)? {
                         metadata_updates.push(TableUpdate::AddSchema {
                             schema: Box::new(new_schema),
                         });
@@ -1570,7 +1616,7 @@ impl IcebergCommitExec {
                         .await?
                 };
 
-                // Apply updates (only handle the ones we emit: AddSnapshot, SetSnapshotRef)
+                // Apply updates (AddSnapshot, SetSnapshotRef, and optional SetStatistics)
                 let action_requirements = prepared_snapshot.action_commit().requirements().to_vec();
                 if let Err(error) =
                     Self::validate_requirements(Some(&table_meta), &action_requirements)
@@ -1579,10 +1625,66 @@ impl IcebergCommitExec {
                     return Err(error);
                 }
                 let mut action_updates = prepared_snapshot.action_commit().updates().to_vec();
-                let snapshot_id = action_updates.iter().find_map(|update| match update {
-                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+                let added_snapshot = action_updates.iter().find_map(|update| match update {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
                     _ => None,
                 });
+                let snapshot_id = added_snapshot
+                    .as_ref()
+                    .map(crate::spec::Snapshot::snapshot_id);
+                if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles
+                    && let Some(stats_config) = rewrite_statistics
+                    && let Some(new_snapshot) = added_snapshot.as_ref()
+                {
+                    match crate::procedure::stats::table::prepare_rewrite_statistics(
+                        &context,
+                        &store_ctx,
+                        &table_url,
+                        &table_meta,
+                        new_snapshot,
+                        stats_config.mode,
+                        stats_config.digested_deletes,
+                        stats_config.allow_inline_recompute,
+                    )
+                    .await
+                    {
+                        Ok(Some((stats_file, stats_bytes))) => {
+                            match store_ctx.statistics_object(&context, &stats_file.statistics_path)
+                            {
+                                Ok((stats_store, stats_path)) => {
+                                    match stats_store.put(&stats_path, stats_bytes.into()).await {
+                                        Ok(_) => {
+                                            prepared_snapshot
+                                                .register_created_path(stats_store, stats_path);
+                                            action_updates.push(TableUpdate::SetStatistics {
+                                                statistics: stats_file,
+                                            });
+                                        }
+                                        Err(error) => {
+                                            log::warn!(
+                                                "Skipping Iceberg Puffin statistics attachment during rewrite_data_files because staging '{}' failed: {error}",
+                                                stats_file.statistics_path
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "Skipping Iceberg Puffin statistics attachment during rewrite_data_files because resolving '{}' failed: {error}",
+                                        stats_file.statistics_path
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!(
+                                "Skipping Iceberg Puffin statistics attachment during rewrite_data_files for snapshot {}: {error}",
+                                new_snapshot.snapshot_id()
+                            );
+                        }
+                    }
+                }
                 let removed_delete_files_count = action_updates
                     .iter()
                     .find_map(|update| {
@@ -1620,11 +1722,20 @@ impl IcebergCommitExec {
                 }
                 let mut catalog_fallback_table = catalog_metadata_update_table;
                 if let Some(catalog_table) = catalog_commit_table {
-                    let requirements = catalog_requirements(
+                    let mut requirements = catalog_requirements(
                         &table_meta,
                         &commit_info.requirements,
                         &action_requirements,
                     );
+                    if writer_schema.is_some()
+                        && !requirements.iter().any(|requirement| {
+                            matches!(requirement, TableRequirement::CurrentSchemaIdMatch { .. })
+                        })
+                    {
+                        requirements.push(TableRequirement::CurrentSchemaIdMatch {
+                            current_schema_id: table_meta.current_schema_id,
+                        });
+                    }
                     let mut updates = metadata_updates.clone();
                     updates.extend(action_updates.clone());
                     let lakehouse_table = match commit_info.lakehouse_table.as_ref() {
@@ -1942,6 +2053,7 @@ mod tests {
                 snapshot_properties: Default::default(),
                 lakehouse_table: None,
                 schema: Some(evolved_schema),
+                writer_schema: None,
                 partition_spec: None,
             })
             .expect("commit metadata action");
@@ -2617,6 +2729,7 @@ mod tests {
                     snapshot_properties: Default::default(),
                     lakehouse_table: None,
                     schema: None,
+                    writer_schema: None,
                     partition_spec: None,
                 })
                 .expect("commit metadata action");
@@ -3084,6 +3197,7 @@ mod tests {
                         ]),
                         lakehouse_table: None,
                         schema: None,
+                        writer_schema: None,
                         partition_spec: None,
                     })
                     .expect("commit metadata action"),
@@ -3564,5 +3678,156 @@ mod tests {
                 DeleteFileIdentity::from_data_file(&part_eq_id_1),
             ])
         );
+    }
+
+    #[test]
+    fn commit_rejects_incompatible_writer_schema_and_allows_compatible_promotion() {
+        futures::executor::block_on(async {
+            let table_url =
+                Url::parse("file:///tmp/writer-schema-compat-commit/").expect("table URL");
+            let memory = Arc::new(object_store::memory::InMemory::new());
+            let store: Arc<dyn ObjectStore> = memory.clone();
+            let store_ctx = StoreContext::new(store, &table_url).expect("store context");
+
+            let writer_schema = IcebergSchema::builder()
+                .with_schema_id(0)
+                .with_fields([Arc::new(NestedField::optional(
+                    1,
+                    "x",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .expect("writer schema");
+            let string_schema = IcebergSchema::builder()
+                .with_schema_id(1)
+                .with_fields([Arc::new(NestedField::optional(
+                    1,
+                    "x",
+                    Type::Primitive(PrimitiveType::String),
+                ))])
+                .build()
+                .expect("string schema");
+            let long_schema = IcebergSchema::builder()
+                .with_schema_id(2)
+                .with_fields([
+                    Arc::new(NestedField::optional(
+                        1,
+                        "x_renamed",
+                        Type::Primitive(PrimitiveType::Long),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "extra",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                ])
+                .build()
+                .expect("long schema");
+
+            let base = crate::operations::bootstrap::bootstrap_empty_table_metadata(
+                &table_url,
+                &store_ctx,
+                string_schema,
+                PartitionSpec::unpartitioned_spec(),
+                &[("format-version".to_string(), "2".to_string())],
+                NewTableMetadataStyle::Hadoop,
+            )
+            .await
+            .expect("bootstrap string schema");
+
+            let make_commit = |schema: IcebergSchema| {
+                let action_schema = iceberg_action_schema().expect("action schema");
+                let mut file = partitioned_data_file("data/part-0.parquet", 0, 0);
+                file.partition.clear();
+                let batch = datafusion::arrow::compute::concat_batches(
+                    &action_schema,
+                    &[
+                        encode_add_data_files(vec![file]).expect("add action"),
+                        encode_commit_meta(CommitMeta {
+                            table_uri: table_url.to_string(),
+                            row_count: 1,
+                            requirements: vec![TableRequirement::UuidMatch {
+                                uuid: base.table_metadata.table_uuid.expect("table UUID"),
+                            }],
+                            writer_schema: Some(schema),
+                            ..Default::default()
+                        })
+                        .expect("commit meta"),
+                    ],
+                )
+                .expect("action batch");
+                let input = MemorySourceConfig::try_new_exec(&[vec![batch]], action_schema, None)
+                    .expect("memory input");
+                IcebergCommitExec::new(
+                    input,
+                    table_url.clone(),
+                    None,
+                    SnapshotUpdateKind::FastAppend,
+                )
+            };
+
+            let context = SessionContext::new();
+            context.runtime_env().register_object_store(
+                &Url::parse("file:///").expect("file store URL"),
+                memory.clone(),
+            );
+
+            // INT writer against STRING current schema on reused field id=1 must fail.
+            let err = make_commit(writer_schema.clone())
+                .execute(0, context.task_ctx())
+                .expect("commit stream")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect_err("incompatible writer schema must be rejected");
+            assert!(
+                err.to_string().contains("incompatible schema change"),
+                "unexpected error: {err}"
+            );
+
+            // Replace table with compatible promoted+renamed schema (INT -> LONG + optional column).
+            let table_url_ok =
+                Url::parse("file:///tmp/writer-schema-compat-ok/").expect("table URL ok");
+            let store_ok: Arc<dyn ObjectStore> = memory;
+            let store_ctx_ok = StoreContext::new(store_ok, &table_url_ok).expect("store context");
+            let base = crate::operations::bootstrap::bootstrap_empty_table_metadata(
+                &table_url_ok,
+                &store_ctx_ok,
+                long_schema,
+                PartitionSpec::unpartitioned_spec(),
+                &[("format-version".to_string(), "2".to_string())],
+                NewTableMetadataStyle::Hadoop,
+            )
+            .await
+            .expect("bootstrap promoted schema");
+
+            let action_schema = iceberg_action_schema().expect("action schema");
+            let mut file = partitioned_data_file("data/part-0.parquet", 0, 0);
+            file.partition.clear();
+            let batch = datafusion::arrow::compute::concat_batches(
+                &action_schema,
+                &[
+                    encode_add_data_files(vec![file]).expect("add action"),
+                    encode_commit_meta(CommitMeta {
+                        table_uri: table_url_ok.to_string(),
+                        row_count: 1,
+                        requirements: vec![TableRequirement::UuidMatch {
+                            uuid: base.table_metadata.table_uuid.expect("table UUID"),
+                        }],
+                        writer_schema: Some(writer_schema),
+                        ..Default::default()
+                    })
+                    .expect("commit meta"),
+                ],
+            )
+            .expect("action batch");
+            let input = MemorySourceConfig::try_new_exec(&[vec![batch]], action_schema, None)
+                .expect("memory input");
+            IcebergCommitExec::new(input, table_url_ok, None, SnapshotUpdateKind::FastAppend)
+                .execute(0, context.task_ctx())
+                .expect("commit stream")
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("compatible promotion and rename must succeed");
+        });
     }
 }

@@ -136,6 +136,7 @@ impl From<TableStatus> for PyTableStatus {
                 columns,
                 comment,
                 properties,
+                ..
             } => (
                 "view".to_string(),
                 None,

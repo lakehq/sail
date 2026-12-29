@@ -218,7 +218,7 @@ pub(crate) async fn clone_table(
         )
         .await?;
     let publish = Box::pin(async move {
-        prepared.publish.await.map_err(|error| {
+        prepared.publish.await.map(|()| None).map_err(|error| {
             let mut cause: &(dyn std::error::Error + 'static) = &error;
             loop {
                 if cause.is::<CommitStateUnknownError>() {
@@ -232,7 +232,7 @@ pub(crate) async fn clone_table(
         })
     });
     let Some(mut replacement) = replacement else {
-        publish.await?;
+        let _ = publish.await?;
         prepared.post_commit.await;
         return Ok(prepared.metrics);
     };

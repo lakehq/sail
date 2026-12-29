@@ -860,7 +860,7 @@ Feature: XML functions follow Spark lexical names and XPath semantics
         """
       Then query error (?s).*(entity|Entity).*
 
-    @sail-only
+    @sail-only @slow
     Scenario: XML compatibility: Parameter entity replacement bytes are bounded
       # Use a row value to avoid repeatedly expanding entities during constant folding.
       When query

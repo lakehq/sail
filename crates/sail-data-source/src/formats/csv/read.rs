@@ -14,6 +14,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::delimited::newline_delimited_stream;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
@@ -58,6 +59,10 @@ impl ReadFormat for CsvReadFormat {
             return Ok(options.compression);
         }
         Ok(infer_listing_compression(files)?.unwrap_or(CompressionTypeVariant::UNCOMPRESSED))
+    }
+
+    fn needs_physical_schema_reconciliation(&self) -> bool {
+        self.options.header
     }
 
     // SPDX-SnippetBegin
@@ -176,7 +181,16 @@ impl ReadFormat for CsvReadFormat {
         options.has_header = Some(has_header);
         options.newlines_in_values = Some(newlines_in_values);
 
-        let source = CsvSource::new(input.schema).with_csv_options(options.clone());
+        let filter_pushdown = ctx
+            .config()
+            .get_extension::<SessionConfigService>()
+            .map(|service| service.get_option("spark.sql.csv.filterPushdown.enabled"))
+            .transpose()?
+            .flatten()
+            .is_none_or(|value| value.eq_ignore_ascii_case("true"));
+        let source = CsvSource::new(input.schema)
+            .with_csv_options(options.clone())
+            .with_filter_pushdown(filter_pushdown);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)

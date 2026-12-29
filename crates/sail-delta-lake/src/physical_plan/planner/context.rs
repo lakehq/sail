@@ -7,7 +7,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use object_store::ObjectStore;
-use sail_common_datafusion::catalog::{CatalogTableColumnIdentity, LakehouseExecutionContext};
+use sail_common_datafusion::catalog::{
+    CatalogTableColumnIdentity, LakehouseExecutionContext, TableReplacement,
+};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, TableDefinitionReplace};
 use url::Url;
@@ -63,6 +65,8 @@ pub struct DeltaPlannerConfig {
     pub create_actions: Option<(Protocol, Metadata)>,
     /// Staged catalog registration performed by `DeltaCommitExec` after writing version 0.
     pub staged_create: Option<DeltaStagedCreate>,
+    /// Staged catalog table replacement finalized by `DeltaCommitExec` via `publish_table_replacement`.
+    pub table_replacement: Option<TableReplacement>,
     /// Whether the statement read its own target table at the current snapshot.
     pub reads_target_table: bool,
     /// Whether this write is schema-only DDL that commits metadata without writing Parquet files.
@@ -98,6 +102,7 @@ impl DeltaPlannerConfig {
             table_definition_replace: None,
             create_actions: None,
             staged_create: None,
+            table_replacement: None,
             reads_target_table: false,
             metadata_only: false,
         }
@@ -146,6 +151,11 @@ impl DeltaPlannerConfig {
 
     pub fn with_staged_create(mut self, staged_create: Option<DeltaStagedCreate>) -> Self {
         self.staged_create = staged_create;
+        self
+    }
+
+    pub fn with_table_replacement(mut self, table_replacement: Option<TableReplacement>) -> Self {
+        self.table_replacement = table_replacement;
         self
     }
 

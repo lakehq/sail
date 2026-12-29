@@ -732,7 +732,7 @@ def test_cancellation_releases_reservations(spark, jev):
             lambda: spark.sql("SELECT jev_noul(CAST(id AS STRING), 'yes?') FROM range(0, 80, 1, 4)").collect()
         )
         assert jev.started.wait(timeout=10)
-        spark.interruptAll()
+        assert spark.interruptAll()
         assert future.exception(timeout=10) is not None
     # A subsequent query needs all reservations again; leaked permits would hang.
     jev.delay = 0
@@ -786,7 +786,7 @@ def test_cancellation_during_backoff_releases_reservations(spark, jev):
         assert jev.started.wait(timeout=10)
         # The completed response puts this invocation into its owned retry sleep.
         time.sleep(0.1)
-        spark.interruptAll()
+        assert spark.interruptAll()
         assert future.exception(timeout=10) is not None
     assert spark.sql("SELECT jev_noul('text', 'yes?') AS j").first().j.noul == EXPECTED_NOUL
 

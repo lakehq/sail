@@ -48,8 +48,6 @@ use crate::table::{
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::writer::stats::{StatsSelection, create_add};
 
-const FOOTER_READ_CONCURRENCY: usize = 16;
-
 fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
     DataFusionError::External(Box::new(error))
 }
@@ -716,6 +714,12 @@ pub(crate) async fn prepare(
     }
 
     // Read Parquet footers concurrently to extract Arrow schemas and file statistics.
+    let footer_read_concurrency: usize = ctx
+        .session_config()
+        .options()
+        .execution
+        .meta_fetch_concurrency
+        .into();
     let session_tz: Arc<str> =
         Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
     let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
@@ -750,7 +754,7 @@ pub(crate) async fn prepare(
                 })
             }
         })
-        .buffered(FOOTER_READ_CONCURRENCY)
+        .buffered(footer_read_concurrency)
         .try_collect()
         .await?;
 

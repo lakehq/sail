@@ -226,8 +226,8 @@ fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) 
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L435-L448
+// SPDX-SnippetAttributionText: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
+// SPDX-SnippetAttributionText: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L435-L448
 /// Infers the merged schema of Parquet checkpoint files and optionally inspects `add.stats_parsed`
 /// fallback requirements in a single footer pass through the file metadata cache scoped to
 /// `object_store_url` and `state`.

@@ -663,7 +663,9 @@ def test_rollback_timestamp_keeps_nearest_ancestor_on_tie(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAncestorsOfProcedure.java#L85-L130
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAncestorsOfProcedure.java#L85-L130
 def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
     table = "diverged_history"
     spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
@@ -706,9 +708,14 @@ def test_snapshot_procedures_on_diverged_history(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRegisterTableProcedure.java#L54-L84
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
 def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated):
-    # [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRegisterTableProcedure.java#L54-L84
     schema = Schema(
         NestedField(1, "id", LongType(), required=False), NestedField(2, "data", StringType(), required=False)
     )
@@ -745,6 +752,9 @@ def test_register_table_at_metadata_file(spark, sql_catalog, tmp_path, populated
     finally:
         spark.sql("DROP TABLE IF EXISTS default.`registered.table`")
     assert source.scan().to_arrow().num_rows == len(rows) + 1
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize(

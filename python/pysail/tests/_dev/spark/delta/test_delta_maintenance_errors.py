@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -21,7 +23,9 @@ _NATIVE_REJECTION = (
 )
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L722-L789
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeCompactionSuite.scala#L722-L789
 @pytest.mark.parametrize(
     ("suffix", "error"),
     [
@@ -48,7 +52,12 @@ def test_rewrite_invalid_predicate_preserves_table(spark, semantic_table, comman
     assert spark.table(name).orderBy("id").collect() == rows
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1022-L1038
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L1022-L1038
 @pytest.mark.parametrize("kind", ["missing", "empty", "parquet", "partition"])
 @pytest.mark.parametrize("dry_run", [False, True], ids=["execute", "dry-run"])
 def test_vacuum_invalid_target_preserves_files(spark, semantic_table, tmp_path, kind, dry_run):
@@ -78,7 +87,12 @@ def test_vacuum_invalid_target_preserves_files(spark, semantic_table, tmp_path, 
         assert spark.read.parquet(str(target)).orderBy("id").collect() == [Row(id=i) for i in range(3)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L939-L1018
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaVacuumSuite.scala#L939-L1018
 @pytest.mark.parametrize(
     ("clause", "error"),
     [
@@ -111,8 +125,16 @@ def test_vacuum_invalid_clauses_preserve_table(spark, semantic_table, clause, er
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L195-L213
-@pytest.mark.parametrize("command", ["DESCRIBE DETAIL", "DESCRIBE HISTORY", "VACUUM", "OPTIMIZE"])
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L195-L213
+@pytest.mark.parametrize(
+    "command",
+    ["DESCRIBE DETAIL", "DESCRIBE HISTORY", "VACUUM", "OPTIMIZE", "GENERATE symlink_format_manifest FOR TABLE"],
+)
 @pytest.mark.parametrize("temporary", [False, True], ids=["permanent", "temporary"])
 def test_maintenance_rejects_views(spark, semantic_table, command, temporary):
     name, path = semantic_table
@@ -127,6 +149,9 @@ def test_maintenance_rejects_views(spark, semantic_table, command, temporary):
         assert spark.table(view).collect() == [Row(id=1, part="a")]
     finally:
         spark.sql(f"DROP VIEW IF EXISTS {view}").collect()
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize(
@@ -151,13 +176,14 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
     assert _tree(path) == before
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L23-L79
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala#L54-L139
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaProtocolVersionSuite.scala#L3134-L3190
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/RestoreTableSQLSuite.scala#L23-L79
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaGenerateSymlinkManifestSuite.scala#L54-L139
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaProtocolVersionSuite.scala#L3134-L3190
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("GENERATE invalid_mode FOR TABLE {target}", id="generate-invalid-mode"),
         pytest.param("OPTIMIZE {target} FULL", id="optimize-full"),
         pytest.param("VACUUM {target} USING INVENTORY {target}", id="vacuum-inventory"),
@@ -178,6 +204,9 @@ def test_unsupported_native_maintenance_preserves_state(spark, semantic_table, c
     assert spark.table(name).schema == schema
     assert spark.table(name).orderBy("id").collect() == rows
     assert spark.read.format("delta").option("versionAsOf", 1).load(str(path)).orderBy("id").collect() == rows[:2]
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.integration
@@ -210,7 +239,9 @@ def test_unsupported_maintenance_preserves_external_dvs(spark, delta_jvm_spark, 
             assert result.orderBy("id").collect() == [Row(id=2, part="a"), Row(id=3, part="a")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSQLSuite.scala#L43-L132
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSQLSuite.scala#L43-L132
 @pytest.mark.parametrize(
     ("destination_kind", "mode", "outcome"),
     [
@@ -257,6 +288,9 @@ def test_clone_destination_modes(spark, semantic_table, tmp_path, destination_ki
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
+# SPDX-SnippetEnd
+
+
 @pytest.mark.parametrize("destination_kind", ["missing", "delta", "parquet", "self"])
 @pytest.mark.parametrize(
     "clause",
@@ -301,25 +335,9 @@ def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_p
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
-    ],
-)
-def test_unsupported_native_missing_target_does_not_create_state(spark, semantic_table, tmp_path, command):
-    name, _path = semantic_table
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
-    missing = tmp_path / "missing"
-    before = _tree(tmp_path)
-    with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(command.format(target=f"delta.`{missing}`")).collect()
-    assert _tree(tmp_path) == before
-    assert not missing.exists()
-    assert spark.table(name).collect() == [Row(id=1, part="a")]
-
-
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L98-L140
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L98-L140
 @pytest.mark.parametrize(
     "command",
     [
@@ -328,6 +346,7 @@ def test_unsupported_native_missing_target_does_not_create_state(spark, semantic
         "REORG TABLE {target} APPLY (PURGE)",
         "ALTER TABLE {target} DROP FEATURE deletionVectors",
         "ALTER TABLE {target} ALTER COLUMN id SYNC IDENTITY",
+        "GENERATE symlink_format_manifest FOR TABLE {target}",
     ],
 )
 @pytest.mark.parametrize("kind", ["missing", "parquet"])
@@ -345,7 +364,12 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
         assert spark.read.parquet(str(path)).orderBy("id").collect() == [Row(id=i) for i in range(3)]
 
 
-# [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/Analyzer.scala#L1180-L1190
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/Analyzer.scala#L1180-L1190
 @pytest.mark.parametrize(
     "command",
     [
@@ -354,6 +378,7 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
         pytest.param("OPTIMIZE {target}", id="optimize"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("VACUUM {target}", id="vacuum"),
+        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param(
             "ALTER TABLE {target} SET TBLPROPERTIES ('shadowing.marker' = 'changed')",
             id="set-properties",
@@ -384,3 +409,6 @@ def test_maintenance_rejects_temporary_view_shadowing_table(spark, semantic_tabl
     assert spark.table(name).schema == schema
     assert spark.sql(f"SHOW TBLPROPERTIES {name}").orderBy("key").collect() == properties
     assert _tree(path) == before
+
+
+# SPDX-SnippetEnd

@@ -41,7 +41,17 @@ impl Table {
         table_url: Url,
         metadata_location: Option<String>,
     ) -> Result<Self> {
-        let cache_ctx = IcebergCacheContext::from_session(ctx, &table_url);
+        Self::load_with_session_for_table(ctx, table_url, metadata_location, None).await
+    }
+
+    pub(crate) async fn load_with_session_for_table(
+        ctx: &dyn Session,
+        table_url: Url,
+        metadata_location: Option<String>,
+        catalog_table: Option<(&str, &[String])>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_session(ctx, &table_url)
+            .map(|cache_ctx| cache_ctx.with_catalog_table(catalog_table));
         Self::load_internal(
             ctx.runtime_env().as_ref(),
             table_url,
@@ -57,7 +67,17 @@ impl Table {
         table_url: Url,
         metadata_location: Option<String>,
     ) -> Result<Self> {
-        let cache_ctx = IcebergCacheContext::from_task_context(ctx, &table_url);
+        Self::load_with_task_context_for_table(ctx, table_url, metadata_location, None).await
+    }
+
+    pub(crate) async fn load_with_task_context_for_table(
+        ctx: &TaskContext,
+        table_url: Url,
+        metadata_location: Option<String>,
+        catalog_table: Option<(&str, &[String])>,
+    ) -> Result<Self> {
+        let cache_ctx = IcebergCacheContext::from_task_context(ctx, &table_url)
+            .map(|cache_ctx| cache_ctx.with_catalog_table(catalog_table));
         Self::load_internal(
             ctx.runtime_env().as_ref(),
             table_url,

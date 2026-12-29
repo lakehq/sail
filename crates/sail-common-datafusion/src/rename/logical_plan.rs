@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::Schema;
-use datafusion_common::{Column, DFSchema, DFSchemaRef, HashSet, exec_err};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, HashSet, TableReference, exec_err};
 use datafusion_expr::expr::Alias;
 use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
 
@@ -13,7 +13,16 @@ pub fn rename_logical_plan(
     plan: LogicalPlan,
     names: &[String],
 ) -> datafusion_common::Result<LogicalPlan> {
-    rename_logical_plan_impl(plan, names, false)
+    rename_logical_plan_impl(plan, names, None, false)
+}
+
+/// Aliases each output column to a new name and relation qualifier through an identity projection.
+pub fn rename_logical_plan_with_qualifier(
+    plan: LogicalPlan,
+    names: &[String],
+    qualifier: TableReference,
+) -> datafusion_common::Result<LogicalPlan> {
+    rename_logical_plan_impl(plan, names, Some(&qualifier), false)
 }
 
 /// Renames a fresh relation instance without stacking another projection.
@@ -21,12 +30,13 @@ pub fn rename_logical_plan_reusing_projection(
     plan: LogicalPlan,
     names: &[String],
 ) -> datafusion_common::Result<LogicalPlan> {
-    rename_logical_plan_impl(plan, names, true)
+    rename_logical_plan_impl(plan, names, None, true)
 }
 
 fn rename_logical_plan_impl(
     plan: LogicalPlan,
     names: &[String],
+    output_qualifier: Option<&TableReference>,
     reuse_projection: bool,
 ) -> datafusion_common::Result<LogicalPlan> {
     if plan.schema().fields().len() != names.len() {
@@ -43,6 +53,7 @@ fn rename_logical_plan_impl(
             Arc::new(plan),
             std::iter::empty(),
             names,
+            output_qualifier,
             unique_names,
         );
     }
@@ -61,6 +72,7 @@ fn rename_logical_plan_impl(
             projection.input,
             projection.expr.into_iter().map(Cow::Owned),
             names,
+            output_qualifier,
             unique_names,
         ),
         plan => rename_projection(
@@ -68,6 +80,7 @@ fn rename_logical_plan_impl(
             Arc::new(plan),
             std::iter::empty(),
             names,
+            output_qualifier,
             unique_names,
         ),
     }
@@ -88,6 +101,7 @@ fn rename_subquery_alias(
             Arc::clone(&projection.input),
             projection.expr.iter().map(Cow::Borrowed),
             names,
+            None,
             unique_names,
         )?,
         LogicalPlan::SubqueryAlias(inner) => {
@@ -99,6 +113,7 @@ fn rename_subquery_alias(
                 Arc::new(LogicalPlan::SubqueryAlias(alias)),
                 std::iter::empty(),
                 names,
+                None,
                 unique_names,
             );
         }
@@ -128,12 +143,14 @@ fn rename_projection<'a>(
     input: Arc<LogicalPlan>,
     mut expressions: impl Iterator<Item = Cow<'a, Expr>>,
     names: &[String],
+    output_qualifier: Option<&TableReference>,
     unique_names: bool,
 ) -> datafusion_common::Result<LogicalPlan> {
     let (expr, fields): (Vec<_>, Vec<_>) = original_schema
         .iter()
         .zip(names)
         .map(|((qualifier, field), name)| {
+            let target_qualifier = output_qualifier.or(qualifier).cloned();
             // Each original output is used exactly once. An existing projection
             // can supply its expression directly, including alias metadata.
             let expr = expressions
@@ -142,21 +159,23 @@ fn rename_projection<'a>(
             let expr = match expr {
                 Cow::Owned(Expr::Alias(mut alias)) => {
                     alias.name = name.clone();
-                    alias.relation = qualifier.cloned();
+                    alias.relation = target_qualifier.clone();
                     Expr::Alias(alias)
                 }
                 Cow::Borrowed(Expr::Alias(alias)) => {
                     let mut renamed =
-                        Alias::new(alias.expr.as_ref().clone(), qualifier.cloned(), name);
+                        Alias::new(alias.expr.as_ref().clone(), target_qualifier.clone(), name);
                     renamed.metadata = alias.metadata.clone();
                     Expr::Alias(renamed)
                 }
-                expr => expr.into_owned().alias_qualified(qualifier.cloned(), name),
+                expr => expr
+                    .into_owned()
+                    .alias_qualified(target_qualifier.clone(), name),
             };
             (
                 expr,
                 (
-                    qualifier.cloned(),
+                    target_qualifier,
                     Arc::new(field.as_ref().clone().with_name(name)),
                 ),
             )
@@ -180,4 +199,41 @@ fn rename_projection<'a>(
     Ok(LogicalPlan::Projection(Projection::try_new_with_schema(
         expr, input, schema,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::arrow::datatypes::{DataType, Field};
+    use datafusion_expr::{EmptyRelation, SubqueryAlias};
+
+    use super::*;
+
+    #[test]
+    fn test_rename_logical_plan_with_qualifier_rebinds_output_qualifier()
+    -> datafusion_common::Result<()> {
+        let base = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(
+                "value",
+                DataType::Int32,
+                false,
+            )]))?),
+        });
+        let aliased = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(base),
+            TableReference::bare("old"),
+        )?);
+        let renamed = rename_logical_plan_with_qualifier(
+            aliased,
+            &["#0".to_string()],
+            TableReference::partial("global_temp", "renamed"),
+        )?;
+        let (qualifier, field) = renamed.schema().qualified_field(0);
+        assert_eq!(
+            qualifier,
+            Some(&TableReference::partial("global_temp", "renamed"))
+        );
+        assert_eq!(field.name(), "#0");
+        Ok(())
+    }
 }

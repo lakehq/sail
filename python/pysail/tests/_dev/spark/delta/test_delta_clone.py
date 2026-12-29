@@ -832,7 +832,9 @@ def test_clone_retention_uses_historical_in_commit_timestamp(spark, tmp_path, ch
     assert [r.id for r in spark.table(dest).collect()] == [1]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L529-L567
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L529-L567
 @pytest.mark.parametrize(
     ("versions", "feature", "reader", "writer", "enabled"),
     [
@@ -866,6 +868,9 @@ def test_clone_protocol_from_version_and_feature_overrides(spark, tmp_path, vers
         assert config[feature] == "true"
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2]
     assert _effective(tmp_path / "source", "protocol") == {"minReaderVersion": 1, "minWriterVersion": 2}
+
+
+# SPDX-SnippetEnd
 
 
 def test_clone_refresh_protocol_retains_features_and_validates_versions(spark, tmp_path):
@@ -1138,7 +1143,9 @@ def test_clone_canonicalizes_inherited_isolation_without_changing_source(spark, 
     assert _tree(tmp_path / "source") == before
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/stats/StatsCollectionSuite.scala#L505-L635
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/test/scala/org/apache/spark/sql/delta/stats/StatsCollectionSuite.scala#L505-L635
 def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     source = _identifier(tmp_path / "src")
     dest = _identifier(tmp_path / "dest")
@@ -1171,6 +1178,9 @@ def test_clone_stats_columns_use_logical_schema(spark, tmp_path):
     assert [tuple(r) for r in spark.sql(f"SELECT id, s.x, s.b, b, p FROM {dest}").collect()] == [(1, 2, True, False, 4)]
 
 
+# SPDX-SnippetEnd
+
+
 def test_clone_stats_columns_with_mixed_case(spark, tmp_path):
     source, dest = [_identifier(tmp_path / name) for name in ("source", "dest")]
     key = "delta.dataSkippingStatsColumns"
@@ -1201,7 +1211,9 @@ def test_clone_stats_columns_with_mixed_case(spark, tmp_path):
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 2]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L910
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/schema/SchemaUtils.scala#L840-L910
 @pytest.mark.parametrize(
     ("override", "select_id"),
     [
@@ -1236,6 +1248,9 @@ def test_clone_stats_columns_in_collections(spark, tmp_path, override, select_id
     for metric, value in [("minValues", 5), ("maxValues", 5), ("nullCount", 0)]:
         assert stats.get(metric, {}) == ({"id": value} if select_id else {})
     assert [r.id for r in spark.table(dest).orderBy("id").collect()] == [1, 5]
+
+
+# SPDX-SnippetEnd
 
 
 def test_clone_rejects_invalid_stats_columns_in_collections(spark, tmp_path):

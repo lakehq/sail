@@ -522,6 +522,7 @@ struct WriteCommit {
     local_fs_root: bool,
     /// Listing cache invalidation scope when a listing cache is configured on the runtime.
     cache_invalidation: Option<ListingCacheInvalidation>,
+    meta_fetch_concurrency: usize,
     runtime: RuntimeHandle,
 }
 
@@ -599,15 +600,28 @@ impl WriteCommit {
                         partition_dirs.insert(parent);
                     }
                 }
-                for dir in partition_dirs {
-                    // List recursively so stale nested files under a touched partition
-                    // directory are removed during dynamic overwrite, matching Spark.
-                    let mut objects = self.publisher.store().list(Some(&dir));
-                    while let Some(object) = objects.try_next().await? {
-                        if !is_staged_object(&object.location) && !own.contains(&object.location) {
-                            locations.push(object.location);
+                let store = self.publisher.store();
+                let own_ref = &own;
+                let per_dir: Vec<Vec<Path>> = futures::stream::iter(partition_dirs)
+                    .map(|dir| async move {
+                        // List recursively so stale nested files under a touched partition
+                        // directory are removed during dynamic overwrite, matching Spark.
+                        let mut found = Vec::new();
+                        let mut objects = store.list(Some(&dir));
+                        while let Some(object) = objects.try_next().await? {
+                            if !is_staged_object(&object.location)
+                                && !own_ref.contains(&object.location)
+                            {
+                                found.push(object.location);
+                            }
                         }
-                    }
+                        Ok::<_, DataFusionError>(found)
+                    })
+                    .buffer_unordered(self.meta_fetch_concurrency)
+                    .try_collect()
+                    .await?;
+                for found in per_dir {
+                    locations.extend(found);
                 }
             }
         }
@@ -1134,13 +1148,13 @@ impl WriteCommit {
             let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 probe_error,
                 error,
                 "the files of the write could not be published",
@@ -1149,22 +1163,22 @@ impl WriteCommit {
             .await);
         }
 
-        if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
+        if let Err(error) = execute_catalog_table_replace(&context, &mut prepared).await {
             if is_commit_state_unknown(&error) {
                 return Err(error);
             }
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 None,
                 error,
-                "the table replacement failed",
+                "the table registration failed",
                 "the newly published files could not be removed",
             )
             .await);
@@ -1416,23 +1430,31 @@ enum CatalogPublishOutcome {
 #[expect(clippy::too_many_arguments)]
 async fn rollback_catalog_publish(
     table_store: &Arc<dyn ObjectStore>,
-    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    prepared: &PreparedCatalogCommit,
     context: &TaskContext,
-    destinations: &[(ObjectStoreUrl, Path)],
     published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
     moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
     success_file: &Path,
-    had_success_file: bool,
     probe_error: Option<DataFusionError>,
     error: DataFusionError,
     failure_context: &str,
     rollback_context: &str,
 ) -> DataFusionError {
-    let deleted = delete_objects_by_store(stores, context, published).await;
-    let restored_aside =
-        restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
+    let deleted = delete_objects_by_store(&prepared.stores, context, published).await;
+    prepared
+        .cleanup_rolled_back_partitions(table_store_url, table_path)
+        .await;
+    let restored_aside = restore_moved_aside_by_store(
+        &prepared.stores,
+        context,
+        &prepared.destinations,
+        moved_aside,
+    )
+    .await;
     let combined = combine_rollback_errors(deleted, restored_aside, probe_error);
-    let restored = match (combined, had_success_file) {
+    let restored = match (combined, prepared.has_success_file) {
         (Ok(()), true) => table_store
             .put(success_file, PutPayload::default())
             .await
@@ -2239,6 +2261,12 @@ impl FileWriteCommitExec {
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
             cache_invalidation,
+            meta_fetch_concurrency: context
+                .session_config()
+                .options()
+                .execution
+                .meta_fetch_concurrency
+                .into(),
             runtime: context.runtime_handle(),
         })
     }
@@ -2555,6 +2583,7 @@ mod tests {
                 write_success_file: self.success_file,
                 local_fs_root: false,
                 cache_invalidation: None,
+                meta_fetch_concurrency: 32,
                 runtime: RuntimeHandle::current(),
             }
         }
@@ -3377,15 +3406,8 @@ mod tests {
         // 4. Real `LocalFileSystem` inaccessible partition directory (`chmod 0000` / `0444`).
         #[cfg(unix)]
         {
+            use std::mem::DropGuard;
             use std::os::unix::fs::PermissionsExt;
-
-            struct RestoreMode(std::path::PathBuf);
-            impl Drop for RestoreMode {
-                fn drop(&mut self) {
-                    let _ =
-                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-                }
-            }
 
             let dir = tempfile::tempdir()?;
             let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
@@ -3406,7 +3428,9 @@ mod tests {
 
             let p2_fs = dir.path().join("p=2");
             std::fs::create_dir_all(&p2_fs)?;
-            let _guard = RestoreMode(p2_fs.clone());
+            let _guard = DropGuard::new(p2_fs.clone(), |path| {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            });
             std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o000))?;
 
             let perm_enforced = std::fs::metadata(p2_fs.join("probe"))
@@ -3442,6 +3466,7 @@ mod tests {
                     write_success_file: true,
                     local_fs_root: true,
                     cache_invalidation: None,
+                    meta_fetch_concurrency: 32,
                     runtime: RuntimeHandle::current(),
                 };
                 let assert_intact = || {
@@ -3569,6 +3594,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: true,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
 
@@ -4902,6 +4928,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: false,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -4981,6 +5008,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: false,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -5145,6 +5173,7 @@ mod tests {
                 memory_url,
                 Path::from("table"),
             ),
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         assert!(commit.commit_files(vec![], true).await.is_err());

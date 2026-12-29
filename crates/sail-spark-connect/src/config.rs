@@ -375,6 +375,21 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.merge_nested_type_coercion = value;
         }
 
+        for (key, option) in [
+            (
+                SparkConfigKey::SPARK_SQL_LEGACY_CHAR_VARCHAR_AS_STRING,
+                &mut output.legacy_char_varchar_as_string,
+            ),
+            (
+                SparkConfigKey::SPARK_SQL_LEGACY_SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION,
+                &mut output.legacy_skip_type_validation_on_alter_partition,
+            ),
+        ] {
+            if let Some(value) = config.get_option(key) {
+                *option = value.trim().to_ascii_lowercase().parse()?;
+            }
+        }
+
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_STORE_ASSIGNMENT_POLICY) {
             output.store_assignment_policy = match value.trim().to_ascii_uppercase().as_str() {
                 "ANSI" => StoreAssignmentPolicy::Ansi,

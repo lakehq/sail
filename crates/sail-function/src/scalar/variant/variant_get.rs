@@ -92,7 +92,9 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
     Ok(Arc::new(field))
 }
 
-// [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
 pub(super) fn write_variant_json(
     value: Variant,
     timezone: &SparkZone,
@@ -149,6 +151,7 @@ pub(super) fn write_variant_json(
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn write_json_float(out: &mut Vec<u8>, value: String, finite: bool) -> Result<()> {
     if finite {

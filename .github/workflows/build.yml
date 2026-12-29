@@ -156,8 +156,10 @@ jobs:
 
   rust-tests:
     name: Rust Tests
-    if: ${{ github.event_name != 'schedule' && needs.setup.outputs.build_package == 'true' }}
+    if: ${{ needs.setup.outputs.build_package == 'true' }}
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      run_ignored_tests: ${{ github.event_name == 'schedule' }}
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     needs:

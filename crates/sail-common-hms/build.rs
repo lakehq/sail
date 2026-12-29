@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "lock",
             "check_lock",
             "unlock",
+            "heartbeat",
         ],
     )?;
     Ok(())

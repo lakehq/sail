@@ -58,7 +58,7 @@ fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<Stor
                 url.path().to_string()
             };
             let normalized = raw_path.replace('\\', "/");
-            let path_no_leading = normalized.strip_prefix('/').unwrap_or(&normalized);
+            let path_no_leading = normalized.trim_prefix('/');
             let prefix = Path::parse(path_no_leading).ok()?;
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
@@ -699,10 +699,10 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
 
 /// Pre-captured `'static` handle that evicts vended storage credentials for a table
 /// or database namespace without borrowing session state inside a detached task.
-pub(crate) struct PreparedCredentialEviction(Box<dyn FnOnce() + Send + 'static>);
+pub struct PreparedCredentialEviction(Box<dyn FnOnce() + Send + 'static>);
 
 impl PreparedCredentialEviction {
-    pub(crate) fn evict(self) {
+    pub fn evict(self) {
         (self.0)();
     }
 }
@@ -712,7 +712,7 @@ impl PreparedCredentialEviction {
 
 /// Captures a `'static` eviction handle that stops accessing the table's storage
 /// location with vended credentials once a drop completes or becomes indeterminate.
-pub(crate) fn prepare_table_storage_credentials_eviction<C: SessionExtensionAccessor + ?Sized>(
+pub fn prepare_table_storage_credentials_eviction<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     manager: &CatalogManager,
     table: &[String],
@@ -772,7 +772,7 @@ pub(crate) fn prepare_database_storage_credentials_eviction<
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Mutex;
 

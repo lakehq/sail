@@ -73,7 +73,7 @@ fn validate_and_split_raw_url_path(raw_path: &str) -> Result<(Vec<String>, Vec<S
     }
     // Strip at most one trailing `/`; repeated slashes (`//`) leave an empty segment
     // and are rejected.
-    let stripped = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    let stripped = raw_path.trim_suffix('/');
     let mut raw_segments = Vec::new();
     let mut decoded_segments = Vec::new();
     for segment in stripped.split('/') {
@@ -261,7 +261,7 @@ impl StorageLocationPrefix {
             return Err("storage location authority must not be empty".to_string());
         }
 
-        let url_raw_path = url.path().strip_prefix('/').unwrap_or(url.path());
+        let url_raw_path = url.path().trim_prefix('/');
         let (_, url_decoded_segments) = validate_and_split_raw_url_path(url_raw_path)?;
         if url_decoded_segments != decoded_segments {
             return Err(
@@ -305,7 +305,7 @@ impl StorageLocationPrefix {
         if after_root.is_empty() {
             return Err("local storage path must not be root '/'".to_string());
         }
-        let stripped = after_root.strip_suffix('/').unwrap_or(after_root);
+        let stripped = after_root.trim_suffix('/');
         let mut decoded_segments = Vec::new();
         for segment in stripped.split('/') {
             if segment.is_empty() {
@@ -321,8 +321,7 @@ impl StorageLocationPrefix {
 
         let url = Url::from_file_path(trimmed)
             .map_err(|()| "local storage path must be a valid absolute file path".to_string())?;
-        let url_raw_path = url.path().strip_prefix('/').unwrap_or(url.path());
-        let url_stripped = url_raw_path.strip_suffix('/').unwrap_or(url_raw_path);
+        let url_stripped = url.path().trim_prefix('/').trim_suffix('/');
         let raw_segments = if url_stripped.is_empty() {
             Vec::new()
         } else {

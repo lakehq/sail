@@ -143,6 +143,7 @@ async fn matching_partition_prefixes(
     equalities: &[PartitionEquality],
     options: &BasePathOptions,
     null_name: &str,
+    concurrency: usize,
 ) -> Result<Vec<Option<Path>>> {
     if !table.is_collection() || equalities.is_empty() {
         return Ok(vec![None]);
@@ -170,14 +171,30 @@ async fn matching_partition_prefixes(
             let value = cast_partition_value_with_null_name(options, raw, field, null_name);
             equality.matches(&value)
         };
+        let listed_parents: Vec<_> = stream::iter(parents)
+            .map(|candidate| async move {
+                match candidate {
+                    CandidateParent::Live(parent) => {
+                        let result = store.list_with_delimiter(Some(&parent)).await;
+                        (CandidateParent::Live(parent), Some(result))
+                    }
+                    other => (other, None),
+                }
+            })
+            .buffered(concurrency)
+            .collect()
+            .await;
         let mut matches = Vec::new();
-        for candidate in parents {
+        for (candidate, listed) in listed_parents {
             match candidate {
                 CandidateParent::Live(parent) => {
                     let descendant_dirs = vended.as_deref().map_or_else(Vec::new, |v| {
                         v.descendant_read_child_prefixes(store_url.as_ref(), &parent)
                     });
-                    match store.list_with_delimiter(Some(&parent)).await {
+                    let Some(listed) = listed else {
+                        unreachable!("Live candidate always fetches listing");
+                    };
+                    match listed {
                         Ok(listing) => {
                             for dir in &listing.common_prefixes {
                                 if matches_dir(dir)? {
@@ -608,8 +625,17 @@ async fn pruned_partition_list_inner<'a>(
         None
     };
     let prefixes = if cached.is_none() {
-        matching_partition_prefixes(ctx, store, table_path, &equalities, &options, null_name)
-            .await?
+        let concurrency: usize = ctx.config_options().execution.meta_fetch_concurrency.into();
+        matching_partition_prefixes(
+            ctx,
+            store,
+            table_path,
+            &equalities,
+            &options,
+            null_name,
+            concurrency,
+        )
+        .await?
     } else {
         vec![]
     };

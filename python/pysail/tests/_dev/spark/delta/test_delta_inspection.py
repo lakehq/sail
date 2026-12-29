@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.sql import Row
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -544,7 +545,9 @@ def test_detail_resolves_logical_clustering_columns(spark, delta_jvm_spark, tmp_
         spark.sql("DROP TABLE inspection_clustered")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L163-L241
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L163-L241
 @pytest.mark.integration
 def test_inspection_refreshes_external_snapshot(spark, delta_jvm_spark, semantic_table):
     name, path = semantic_table
@@ -565,7 +568,12 @@ def test_inspection_refreshes_external_snapshot(spark, delta_jvm_spark, semantic
     assert spark.table(name).collect() == [Row(id=7, part="external")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L142-L192
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L142-L192
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
 def test_detail_alias_metadata(spark, semantic_table, populated):
     name, path = semantic_table
@@ -596,7 +604,12 @@ def test_detail_alias_metadata(spark, semantic_table, populated):
         spark.sql(f"DROP TABLE IF EXISTS {alias}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaHistorySuite.scala#L252-L290
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaHistorySuite.scala#L252-L290
 @pytest.mark.parametrize("limit", [0, 1, 2, 3, 10])
 def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
     name, path = semantic_table
@@ -621,6 +634,9 @@ def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
             assert result[0].operationParameters["mode"] == "Overwrite"
     assert _tree(path) == before
     assert spark.table(name).collect() == [Row(id=2, part="b")]
+
+
+# SPDX-SnippetEnd
 
 
 def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_path):
@@ -675,7 +691,7 @@ def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_pat
 
 
 def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tmp_path):
-    """Non-ratified memory catalog preserves managed Delta CREATE OR REPLACE, REPLACE, and Parquet->Delta replace."""
+    """Non-ratified memory catalog supports atomic managed Delta replace and rejects Parquet->Delta replace."""
     db = "mem_managed_delta_replace_db"
     warehouse = escape_sql_string_literal(str(tmp_path / "warehouse"))
     managed = f"{db}.mem_managed_delta_replace"
@@ -693,13 +709,13 @@ def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tm
         spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()  # noqa: S608
         assert spark.table(managed).collect() == [Row(id=3)]
 
-        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table succeeds.
+        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table is rejected
+        # without dropping or modifying the existing Parquet table.
         spark.sql(f"CREATE TABLE {cross} (id INT) USING parquet").collect()
         spark.sql(f"INSERT INTO {cross} VALUES (10)")  # noqa: S608
         assert spark.table(cross).collect() == [Row(id=10)]
-        spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
-        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()  # noqa: S608
-        assert spark.table(cross).collect() == [Row(id=20, tag="delta")]
-        assert spark.sql(f"DESCRIBE DETAIL {cross}").first().format == "delta"
+        with pytest.raises(PySparkException, match=r"(?i)not supported|same.*format"):
+            spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
+        assert spark.table(cross).collect() == [Row(id=10)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE").collect()

@@ -29,6 +29,7 @@ mod logical;
 mod manifest;
 mod migration;
 mod register_table;
+mod register_view;
 mod remove_orphan_files;
 mod rewrite_data_files;
 mod rewrite_manifests;
@@ -38,6 +39,7 @@ mod rewrite_table_path;
 pub(crate) mod snapshot;
 pub(crate) mod stats;
 pub(crate) mod table;
+mod unregister_table;
 
 use arguments::{
     optional_i64, optional_string, required_i64, required_string, required_timestamp_micros,
@@ -47,7 +49,9 @@ pub(crate) use logical::IcebergProcedureNode;
 pub(crate) use manifest::read_entries as read_manifest_for_rewrite;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
-pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};
+pub(crate) use rewrite_data_files::{
+    RewriteDataFilesRunNode, RewriteDataFilesScanNode, RewriteStatisticsMode,
+};
 pub(crate) use rewrite_sort::RewriteSort;
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 pub(crate) use stats::IcebergTableStatsNode;
@@ -217,6 +221,8 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     IcebergProcedureType::Migrate
                         | IcebergProcedureType::Snapshot
                         | IcebergProcedureType::RegisterTable
+                        | IcebergProcedureType::RegisterView
+                        | IcebergProcedureType::UnregisterTable
                 ) =>
             {
                 None
@@ -248,6 +254,8 @@ pub(crate) async fn execute_catalog_procedure(
 ) -> Result<RecordBatch> {
     match IcebergProcedureType::parse(&call.invocation.procedure.name) {
         Some(IcebergProcedureType::RegisterTable) => register_table::execute(ctx, call).await,
+        Some(IcebergProcedureType::RegisterView) => register_view::execute(ctx, call).await,
+        Some(IcebergProcedureType::UnregisterTable) => unregister_table::execute(ctx, call).await,
         Some(IcebergProcedureType::Migrate | IcebergProcedureType::Snapshot) => {
             migration::execute(ctx, call).await
         }
@@ -501,6 +509,8 @@ mod tests {
             "add_files",
             "ancestors_of",
             "register_table",
+            "register_view",
+            "unregister_table",
             "publish_changes",
             "create_changelog_view",
             "rewrite_position_delete_files",
@@ -551,6 +561,8 @@ mod tests {
                 "add_files",
                 "ancestors_of",
                 "register_table",
+                "register_view",
+                "unregister_table",
                 "publish_changes",
                 "create_changelog_view",
                 "rewrite_position_delete_files",

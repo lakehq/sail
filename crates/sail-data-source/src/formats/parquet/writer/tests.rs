@@ -2780,6 +2780,7 @@ async fn test_partition_sorted_keys_keep_input_ordering() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_partition_sorted_keys_use_temporary_files() -> Result<()> {
     // The rows that are sorted do not fit in the memory pool of the task.
     let rows = 400_000;
@@ -4811,6 +4812,7 @@ async fn test_task_emits_its_staged_files_and_keeps_them_after_emission() -> Res
 /// them in bounded batches, and dropping the stream mid-emission aborts only
 /// the unemitted tail while leaving already-emitted batches staged for commit.
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_task_streams_multi_batch_staged_files_and_aborts_unemitted_tail_on_drop() -> Result<()>
 {
     let total_files = WRITER_OUTPUT_BATCH_ROWS + 5;
@@ -5987,6 +5989,7 @@ async fn test_boolean_column_is_written_with_content_defined_chunking() -> Resul
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_row_groups_end_where_the_options_say() -> Result<()> {
     // The batches have 4, 100, 8, 0 and 200 rows, so that row groups end
     // before, at and inside the batches for the row limits below.
@@ -6269,6 +6272,7 @@ async fn check_encoding_with_random_settings(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow test"]
 async fn test_encoding_with_random_settings_writes_the_same_file() -> Result<()> {
     let source = all_types_batch(100)?;
     // The files are written at the same time, so that their jobs share the threads
@@ -6857,6 +6861,7 @@ async fn check_many_files_share_limits(files: usize, limits: Arc<EncodeLimits>) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow test"]
 async fn test_many_files_share_the_limits_of_their_jobs() -> Result<()> {
     // No file waits for another file to receive rows, so the files are written
     // whatever the files that received rows before them have started, and
@@ -7787,6 +7792,7 @@ fn check_file_has_values(data: Bytes, batches: &[RecordBatch]) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow test"]
 async fn test_dictionaries_of_all_types_are_written_with_their_values() -> Result<()> {
     // Each batch has dictionaries of its own with 100 values, so the rows of
     // a file refer to more values than keys of 8 bits can refer to.
@@ -7908,6 +7914,7 @@ fn row_lines(columns: &[ArrayRef]) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_partitioned_rows_with_dictionaries_of_their_own_are_written() -> Result<()> {
     // Each batch has dictionaries of its own with 100 values. The rows are
     // distributed by the partition column. They are sorted by it in the plan
@@ -8951,6 +8958,7 @@ async fn test_rows_larger_than_slab_pack_into_multi_row_row_groups() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "slow test"]
 async fn test_per_column_chunk_limit_tracks_open_row_group_and_skew() -> Result<()> {
     const KB: usize = 1024;
     const MB: usize = 1024 * 1024;
@@ -9157,6 +9165,7 @@ async fn test_partition_sorting_columns_guarded_by_clustering() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_sub_additive_shared_backing_slab_and_row_group_sizing() -> Result<()> {
     const KB: usize = 1024;
     const MB: usize = 1024 * KB;
@@ -9630,6 +9639,7 @@ fn test_logical_size_parts_decomposition() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_non_byte_array_dictionary_default_settings_no_offset_overflow() -> Result<()> {
     const KB: usize = 1024;
     // 4,800 rows x 500 KiB = 2.4 GiB > i32::MAX (2.147 GiB), so an unsplit mega-slab
@@ -9747,6 +9757,7 @@ async fn test_non_byte_array_dictionary_default_settings_no_offset_overflow() ->
 }
 
 #[tokio::test]
+#[ignore = "slow test"]
 async fn test_non_byte_array_dictionary_explicit_max_row_group_bytes_no_shattering() -> Result<()> {
     const KB: usize = 1024;
     const ROWS: usize = 2_000;

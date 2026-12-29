@@ -281,6 +281,7 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                 snapshot_properties: Default::default(),
                 lakehouse_table,
                 schema: None,
+                writer_schema: None,
                 partition_spec: None,
             };
 

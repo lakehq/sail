@@ -1,8 +1,8 @@
-# ruff: noqa: S608
-"""REST replacement transactions through public SQL and DataFrame APIs.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileComment: Credit: https://github.com/apache/iceberg/blob/2234c549de60ae6bb9cf6f319dff0f6f94df76e3/core/src/test/java/org/apache/iceberg/TestReplaceTransaction.java
 
-[CREDIT]: https://github.com/apache/iceberg/blob/2234c549de60/core/src/test/java/org/apache/iceberg/TestReplaceTransaction.java
-"""
+# ruff: noqa: S608
+"""REST replacement transactions through public SQL and DataFrame APIs."""
 
 import os
 import subprocess

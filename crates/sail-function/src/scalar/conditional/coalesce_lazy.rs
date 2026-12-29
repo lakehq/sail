@@ -183,7 +183,7 @@ impl HigherOrderUDFImpl for CoalesceLazy {
 
         // For each output row, the (argument, position) to take its value from.
         // Rows that stay NULL keep pointing at the (NULL) first argument.
-        let mut picks = (0..number_rows).map(|row| (0, row)).collect::<Vec<_>>();
+        let mut picks = Vec::from_fn(number_rows, |row| (0, row));
         let mut sources = vec![first];
         for arg in args {
             if pending.is_empty() {

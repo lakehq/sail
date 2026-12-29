@@ -98,6 +98,10 @@ pub(crate) async fn plan_delta_scan(
             Some(snapshot.version()),
             true,
             None,
+            source
+                .catalog_table
+                .as_ref()
+                .map(|(provider, parts)| (provider.as_str(), parts.as_slice())),
         )
         .await
         .ok()

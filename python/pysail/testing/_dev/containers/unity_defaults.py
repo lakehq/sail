@@ -18,7 +18,9 @@ class UnityCatalogServer:
     delta_api: bool
 
 
+DEFAULT_DELTA_API_IMAGE = "unitycatalog/unitycatalog:v0.8.0"
+
 UNITY_CATALOG_SERVERS = (
-    UnityCatalogServer("uc-0.7.0", "unitycatalog/unitycatalog:v0.7.0", delta_api=True),
+    UnityCatalogServer("uc-0.8.0", DEFAULT_DELTA_API_IMAGE, delta_api=True),
     UnityCatalogServer("uc-0.4.0", "unitycatalog/unitycatalog:v0.4.0", delta_api=False),
 )

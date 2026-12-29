@@ -1,0 +1,17 @@
+[package]
+name = "sail-plan-optimizer"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+sail-plan-core = { path = "../sail-plan-core" }
+sail-plan-macro = { path = "../sail-plan-macro" }
