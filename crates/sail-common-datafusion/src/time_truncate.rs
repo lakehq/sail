@@ -25,7 +25,7 @@ use crate::data_type::{
 };
 use crate::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, field_time_precision, field_with_type_metadata,
-    time_precision_for_data_type,
+    sync_top_level_type_metadata, time_precision_for_data_type,
 };
 
 fn truncate_ticks_i64(ticks: i64, scale: i64) -> i64 {
@@ -311,7 +311,19 @@ fn merged_child_field(source: Option<&Field>, target: &Field) -> Field {
     } else {
         merged_child_type(source.map(Field::data_type), target.data_type())
     };
-    field_with_type_metadata(target.name(), target, nullable).with_data_type(data_type)
+    target
+        .clone()
+        .with_data_type(data_type)
+        .with_nullable(nullable)
+}
+
+fn clean_target_field(target: &Field) -> Field {
+    let data_type = if crate::schema::is_opaque_storage_field(target) {
+        target.data_type().clone()
+    } else {
+        merged_child_type(None, target.data_type())
+    };
+    field_with_type_metadata(target.name(), target, target.is_nullable()).with_data_type(data_type)
 }
 
 fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
@@ -320,7 +332,13 @@ fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
     } else {
         merged_child_type(Some(source.data_type()), target.data_type())
     };
-    field_with_type_metadata(target.name(), target, source.is_nullable()).with_data_type(data_type)
+    let metadata = sync_top_level_type_metadata(source.metadata(), target.metadata());
+    let field = Field::new(target.name(), data_type, source.is_nullable());
+    if metadata.is_empty() {
+        field
+    } else {
+        field.with_metadata(metadata)
+    }
 }
 
 /// Truncates sub-precision fractional-second digits toward zero on `array` (whose physical shape
@@ -714,7 +732,7 @@ fn truncate_time_expr_inner(
     mode: StructMatchMode,
 ) -> Expr {
     if field_needs_time_truncation_inner(src_field, target_field, mode) {
-        let clean_target = Arc::new(merged_child_field(None, target_field));
+        let clean_target = Arc::new(clean_target_field(target_field));
         if is_already_time_truncated_to(&expr, &clean_target) {
             expr
         } else {

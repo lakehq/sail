@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import pytest
+from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql import types as T  # noqa: N812
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -1846,6 +1847,91 @@ def test_dataframe_to_schema_time_precisions(spark):
             "s.a = CAST(TIME '12:34:56.78' AS TIME(2))",
         ).collect()
     ] == [("struct<a:time(2),b:time(6)>", "12:34:56.78", "01:02:03", True)]
+
+    # Preserves nested StructField metadata across Struct and Array<Struct> during TIME(p) truncation and widening.
+    nested_with_meta = T.StructType(
+        [
+            T.StructField("b", T.IntegerType(), True, metadata={"comment": "keep_me"}),
+            T.StructField("a", T.TimeType(3), True, metadata={"comment": "time_meta"}),
+        ]
+    )
+    df_to_meta = spark.sql("SELECT named_struct('b', 42, 'a', TIME '12:34:56.789') AS s").to(
+        T.StructType([T.StructField("s", nested_with_meta, True)])
+    )
+    assert df_to_meta.schema["s"].dataType["b"].metadata == {"comment": "keep_me"}
+    assert df_to_meta.schema["s"].dataType["a"].metadata == {"comment": "time_meta"}
+    assert df_to_meta.select("s.b").schema["b"].metadata == {"comment": "keep_me"}
+    assert [tuple(r) for r in df_to_meta.selectExpr("s.b", "typeof(s.a)", "CAST(s.a AS STRING)").collect()] == [
+        (42, "time(3)", "12:34:56.789")
+    ]
+
+    df_to_arr_meta = spark.sql("SELECT array(named_struct('b', 42, 'a', TIME '12:34:56.789123')) AS arr").to(
+        T.StructType([T.StructField("arr", T.ArrayType(nested_with_meta, True), True)])
+    )
+    arr_elem = df_to_arr_meta.schema["arr"].dataType.elementType
+    assert arr_elem["b"].metadata == {"comment": "keep_me"}
+    assert arr_elem["a"].metadata == {"comment": "time_meta"}
+    assert [
+        tuple(r)
+        for r in df_to_arr_meta.selectExpr("arr[0].b", "typeof(arr[0].a)", "CAST(arr[0].a AS STRING)").collect()
+    ] == [(42, "time(3)", "12:34:56.789")]
+
+    df_to_mixed_meta = spark.sql(
+        "SELECT named_struct('w', CAST(TIME '01:02:03.45' AS TIME(2)), 'n', TIME '12:34:56.789123') AS s"
+    ).to(
+        T.StructType(
+            [
+                T.StructField(
+                    "s",
+                    T.StructType(
+                        [
+                            T.StructField("w", T.TimeType(6), True, metadata={"comment": "widened"}),
+                            T.StructField("n", T.TimeType(3), True, metadata={"comment": "narrowed"}),
+                        ]
+                    ),
+                    True,
+                    metadata={"comment": "top_s"},
+                )
+            ]
+        )
+    )
+    assert df_to_mixed_meta.schema["s"].metadata == {"comment": "top_s"}
+    assert df_to_mixed_meta.schema["s"].dataType["w"].metadata == {"comment": "widened"}
+    assert df_to_mixed_meta.schema["s"].dataType["n"].metadata == {"comment": "narrowed"}
+    assert [
+        tuple(r)
+        for r in df_to_mixed_meta.selectExpr("typeof(s)", "CAST(s.w AS STRING)", "CAST(s.n AS STRING)").collect()
+    ] == [("struct<w:time(6),n:time(3)>", "01:02:03.45", "12:34:56.789")]
+
+
+def test_cast_nested_struct_preserves_field_metadata_on_time_truncation(spark):
+    nested_struct = T.StructType(
+        [
+            T.StructField("b", T.IntegerType(), True, metadata={"comment": "keep_me"}),
+            T.StructField("a", T.TimeType(3), True, metadata={"comment": "time_meta"}),
+        ]
+    )
+    df_cast = (
+        spark.range(1)
+        .selectExpr("named_struct('b', CAST(id + 42 AS INT), 'a', TIME '12:34:56.789123') AS s")
+        .select(F.col("s").cast(nested_struct).alias("s"))
+    )
+    assert df_cast.schema["s"].dataType["b"].metadata == {"comment": "keep_me"}
+    assert df_cast.schema["s"].dataType["a"].metadata == {"comment": "time_meta"}
+    assert df_cast.select("s.b").schema["b"].metadata == {"comment": "keep_me"}
+    assert [tuple(r) for r in df_cast.selectExpr("s.b", "typeof(s.a)", "CAST(s.a AS STRING)").collect()] == [
+        (42, "time(3)", "12:34:56.789")
+    ]
+
+    df_arr_cast = spark.sql("SELECT array(named_struct('b', 42, 'a', TIME '12:34:56.789123')) AS arr").select(
+        F.col("arr").cast(T.ArrayType(nested_struct, True)).alias("arr")
+    )
+    arr_elem = df_arr_cast.schema["arr"].dataType.elementType
+    assert arr_elem["b"].metadata == {"comment": "keep_me"}
+    assert arr_elem["a"].metadata == {"comment": "time_meta"}
+    assert [
+        tuple(r) for r in df_arr_cast.selectExpr("arr[0].b", "typeof(arr[0].a)", "CAST(arr[0].a AS STRING)").collect()
+    ] == [(42, "time(3)", "12:34:56.789")]
 
 
 @pytest.mark.spark(

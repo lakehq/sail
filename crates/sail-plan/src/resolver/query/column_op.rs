@@ -114,7 +114,9 @@ impl PlanResolver<'_> {
                     target_field.as_ref(),
                 );
                 let (_, out_field) = truncated.to_field(&input.schema())?;
-                let synced = if out_field.metadata() != target_field.metadata() {
+                let synced = if out_field.metadata() != target_field.metadata()
+                    || out_field.data_type() != target_field.data_type()
+                {
                     Expr::Cast(Cast::new_from_field(Box::new(truncated), cast_field))
                 } else {
                     truncated
