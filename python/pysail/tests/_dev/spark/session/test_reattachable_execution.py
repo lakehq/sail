@@ -9,6 +9,8 @@ import uuid
 import grpc
 import pyspark.sql.connect.functions as F  # noqa: N812
 import pytest
+from google.rpc.error_details_pb2 import ErrorInfo
+from grpc_status import rpc_status
 from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect import proto as pb
 from pyspark.sql.types import Row
@@ -70,6 +72,47 @@ def _raw_execution(spark):
         )
 
 
+def _assert_reattach_error(stub, request, metadata, condition, handle, sql_state):
+    with pytest.raises(grpc.RpcError) as exc:
+        list(stub.ReattachExecute(request, metadata=metadata))
+    assert exc.value.code() == grpc.StatusCode.INTERNAL
+    status = rpc_status.from_call(exc.value)
+    # PySpark checks the status message to decide whether it can retry ExecutePlan.
+    assert status.message.startswith(f"[{condition}]")
+    info = ErrorInfo()
+    assert status.details[0].Unpack(info)
+    assert info.reason == "org.apache.spark.SparkSQLException"
+    assert info.metadata["errorClass"] == condition
+    assert json.loads(info.metadata["messageParameters"]) == {"handle": handle}
+    assert info.metadata["sqlState"] == sql_state
+
+
+def test_reattach_does_not_create_a_missing_session(raw_execution):
+    stub, request, metadata = raw_execution
+    reattach = pb.ReattachExecuteRequest(
+        session_id=str(uuid.uuid4()),
+        user_context=request.user_context,
+        operation_id=request.operation_id,
+    )
+    # A second attempt must still see a missing session, even with a previously observed server ID.
+    _assert_reattach_error(stub, reattach, metadata, "INVALID_HANDLE.SESSION_NOT_FOUND", reattach.session_id, "08003")
+    if hasattr(reattach, "client_observed_server_side_session_id"):
+        reattach.client_observed_server_side_session_id = str(uuid.uuid4())
+    _assert_reattach_error(stub, reattach, metadata, "INVALID_HANDLE.SESSION_NOT_FOUND", reattach.session_id, "08003")
+
+
+def test_reattach_unknown_operation(raw_execution):
+    stub, request, metadata = raw_execution
+    reattach = pb.ReattachExecuteRequest(
+        session_id=request.session_id,
+        user_context=request.user_context,
+        operation_id=request.operation_id,
+    )
+    _assert_reattach_error(
+        stub, reattach, metadata, "INVALID_HANDLE.OPERATION_NOT_FOUND", request.operation_id, "HY000"
+    )
+
+
 @pytest.mark.parametrize("plan_kind", ["sql_query", "sql_command", "relation"])
 def test_completed_execution_responses_can_be_replayed(spark, raw_execution, plan_kind):
     stub, request, metadata = raw_execution
@@ -127,8 +170,9 @@ def test_completed_execution_responses_can_be_replayed(spark, raw_execution, pla
             ),
             metadata=metadata,
         )
-        with pytest.raises(grpc.RpcError):
-            list(stub.ReattachExecute(reattach, metadata=metadata))
+        _assert_reattach_error(
+            stub, reattach, metadata, "INVALID_HANDLE.OPERATION_NOT_FOUND", request.operation_id, "HY000"
+        )
     finally:
         if plan_kind == "sql_command":
             spark.sql(f"DROP VIEW IF EXISTS {view}")

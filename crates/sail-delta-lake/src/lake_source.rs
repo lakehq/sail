@@ -4483,7 +4483,9 @@ fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &Arro
     }
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala#L709-L744
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala#L709-L744
 fn validate_existing_delta_create_table_properties(
     snapshot: &DeltaSnapshot,
     mut declared: HashMap<String, String>,
@@ -4556,6 +4558,7 @@ fn validate_existing_delta_create_table_properties(
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn validate_existing_delta_create_table_schema(
     existing: &Schema,

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from collections import Counter
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -106,3 +107,11 @@ def test_insert_gets_target_table_once(spark, moto_endpoint):
         assert calls == {"t_parquet": 1}, sql
     rows = spark.sql(f"SELECT id FROM {name} ORDER BY id").collect()
     assert [row.id for row in rows] == [1, 2, 3, 11, 12, 13]
+
+
+def test_show_partitions_relative_delta_path_skips_catalog(spark, moto_endpoint, tmp_path):
+    spark.createDataFrame([(1, 2)], ["id", "p"]).write.format("delta").partitionBy("p").save(str(tmp_path / "events"))
+    relative = os.path.relpath(tmp_path / "events")
+    with _get_table_calls(moto_endpoint) as calls:
+        assert spark.sql(f"SHOW PARTITIONS delta.`{relative}`").collect() == [(2,)]
+    assert not calls

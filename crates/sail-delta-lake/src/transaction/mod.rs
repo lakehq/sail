@@ -4653,7 +4653,9 @@ mod tests {
         rows
     }
 
-    // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeConflictSuite.scala#L43-L97
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/optimize/OptimizeConflictSuite.scala#L43-L97
     #[tokio::test]
     async fn optimize_prepared_commit_checks_intervening_business_writes() {
         for case in [
@@ -4890,6 +4892,7 @@ mod tests {
             assert_eq!(versions, (0..=version).collect::<Vec<_>>());
         }
     }
+    // SPDX-SnippetEnd
 
     fn deletion_vector_add(stats: Option<&str>, cardinality: i64) -> Add {
         Add {

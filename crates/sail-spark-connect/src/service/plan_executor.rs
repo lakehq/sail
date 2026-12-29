@@ -175,9 +175,7 @@ async fn handle_execute_plan(
             } else {
                 match Planner::from_context(ctx).as_ref() {
                     Planner::Legacy => {
-                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-                            .await?
-                            .0
+                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan, None).await?
                     }
                     Planner::Unified(unified) => unified
                         .build_physical_plan(ctx, &plan)
@@ -355,7 +353,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
+    let mut info = vec![];
+    let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;

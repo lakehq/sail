@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
-use crate::error::{SparkError, SparkResult, SparkThrowable};
+use crate::error::{InvalidHandle, SparkError, SparkResult, SparkThrowable};
 use crate::executor::Executor;
 use crate::spark::config::SparkConfigKey;
 use crate::streaming::{
@@ -283,10 +283,9 @@ impl SparkSession {
         runtime: &RuntimeHandle,
     ) -> SparkResult<(Arc<Executor>, ExecutorAttachment)> {
         let mut state = self.state.lock()?;
-        let entry = state
-            .executors
-            .get_mut(id)
-            .ok_or_else(|| SparkError::invalid(format!("operation not found: {id}")))?;
+        let entry = state.executors.get_mut(id).ok_or_else(|| {
+            SparkError::InvalidHandle(id.to_string(), InvalidHandle::OperationNotFound)
+        })?;
         if !entry.executor.metadata.reattachable {
             return Err(SparkError::invalid(format!(
                 "operation not reattachable: {id}"

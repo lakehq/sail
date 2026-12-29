@@ -6,7 +6,7 @@ mod options;
 mod runtime;
 
 pub use cache::*;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
@@ -450,7 +450,24 @@ pub trait CatalogProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Lists registered partition values in source column order without requiring storage
+    /// descriptors. Providers with a cheaper name listing can override this projection.
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        _partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        Ok(self
+            .list_file_partitions(database, table, partition_values)
+            .await?
+            .map(|partitions| partitions.into_iter().map(|p| p.values).collect()))
+    }
+
     /// Registers file partitions in the catalog, inheriting table storage metadata.
+    /// When a write also creates the table, `expected_table` carries its planned
+    /// definition so the provider can check the registration target under its lock.
     /// Existing partitions are ignored when `if_not_exists` is true.
     async fn create_file_partitions(
         &self,
@@ -458,6 +475,7 @@ pub trait CatalogProvider: Send + Sync {
         _table: &str,
         _partitions: Vec<CreateFilePartitionOptions>,
         _if_not_exists: bool,
+        _expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         Ok(())
     }

@@ -1327,7 +1327,9 @@ def test_cdf_generated_columns_preserve_column_names(spark, tmp_path):
         spark.sql("DROP TABLE cdf_generated_names")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L133-L204
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L133-L204
 def test_cdf_table_functions(spark, tmp_path):
     path = tmp_path / "cdf"
     location = escape_sql_string_literal(str(path))
@@ -1360,7 +1362,12 @@ def test_cdf_table_functions(spark, tmp_path):
         spark.sql("DROP TABLE cdf_sql_test")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L327-L376
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L327-L376
 def test_cdf_table_function_timestamp_boundaries(spark, tmp_path):
     path = tmp_path / "cdf_time"
     spark.range(1).write.format("delta").option("delta.enableChangeDataFeed", "true").save(str(path))
@@ -1382,6 +1389,9 @@ def test_cdf_table_function_timestamp_boundaries(spark, tmp_path):
             spark.sql(f"SELECT * FROM {source} 0, current_timestamp())").collect()  # noqa: S608
     finally:
         spark.conf.set("spark.sql.session.timeZone", zone)
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize(
@@ -1411,7 +1421,9 @@ def test_cdf_table_function_local_timestamp(spark, tmp_path, boundary, instant):
         spark.conf.set("spark.sql.session.timeZone", zone)
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L206-L292
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L206-L292
 @pytest.mark.parametrize(
     ("call", "message"),
     [
@@ -1431,7 +1443,12 @@ def test_cdf_table_function_invalid_arguments(spark, call, message):
         spark.sql(f"SELECT * FROM {call}").collect()  # noqa: S608
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L444-L464
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/a81a18776480a060c33abb5930dc06fbd035a20f/spark/src/test/scala/org/apache/spark/sql/delta/DeltaCDCSQLSuite.scala#L444-L464
 def test_cdf_table_function_requires_delta(spark, tmp_path):
     location = escape_sql_string_literal(str(tmp_path / "parquet"))
     spark.sql(f"CREATE TABLE cdf_non_delta (id INT) USING parquet LOCATION '{location}'")
@@ -1440,3 +1457,6 @@ def test_cdf_table_function_requires_delta(spark, tmp_path):
             spark.sql("SELECT * FROM table_changes('cdf_non_delta', 0)").collect()
     finally:
         spark.sql("DROP TABLE cdf_non_delta")
+
+
+# SPDX-SnippetEnd

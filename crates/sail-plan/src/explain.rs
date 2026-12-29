@@ -86,6 +86,7 @@ impl ExplainOptions {
 #[derive(Debug, Clone)]
 pub struct ExplainString {
     pub output: String,
+    /// Intermediate plans are collected only for CODEGEN.
     pub stringified_plans: Vec<StringifiedPlan>,
 }
 
@@ -283,6 +284,7 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
 
 async fn collect_plan_with(
     ctx: &SessionContext,
+    kind: ExplainKind,
     plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
 ) -> PlanResult<CollectedPlan> {
     let (plan, fields) = plan_future.await?;
@@ -297,26 +299,32 @@ async fn collect_plan_with(
     let mut analyzed_logical = None;
     let mut restart = false;
     let records = Arc::new(Mutex::new(PhysicalPlanRecords::default()));
-    let optimizers = std::iter::once(None)
-        .chain(
-            session_state
-                .physical_optimizers()
-                .iter()
-                .cloned()
-                .map(Some),
-        )
-        .map(|optimizer| {
-            Arc::new(PhysicalPlanObserver {
-                optimizer,
-                records: Arc::clone(&records),
-            }) as Arc<dyn PhysicalOptimizerRule + Send + Sync>
-        })
-        .collect();
-    // Capture within the real optimizer lifecycle: initial plans need not yet
-    // satisfy the executable invariants enforced after the last rule.
-    let explain_state = SessionStateBuilder::new_from_existing(session_state.clone())
-        .with_physical_optimizer_rules(optimizers)
-        .build();
+    // Only CODEGEN renders the optimizer steps. Verbose scan displays include
+    // every file range, so retaining a copy per rule can dwarf the plan itself.
+    let capture_steps = kind == ExplainKind::Codegen;
+    let explain_state = capture_steps.then(|| {
+        let optimizers = std::iter::once(None)
+            .chain(
+                session_state
+                    .physical_optimizers()
+                    .iter()
+                    .cloned()
+                    .map(Some),
+            )
+            .map(|optimizer| {
+                Arc::new(PhysicalPlanObserver {
+                    optimizer,
+                    records: Arc::clone(&records),
+                }) as Arc<dyn PhysicalOptimizerRule + Send + Sync>
+            })
+            .collect();
+        // Capture within the real optimizer lifecycle: initial plans need not yet
+        // satisfy the executable invariants enforced after the last rule.
+        SessionStateBuilder::new_from_existing(session_state.clone())
+            .with_physical_optimizer_rules(optimizers)
+            .build()
+    });
+    let explain_state = explain_state.as_ref().unwrap_or(&session_state);
 
     let (optimized_logical, result, records) = optimize_and_plan_shared_ctes(
         plan,
@@ -333,22 +341,32 @@ async fn collect_plan_with(
                 &session_state
             };
             initial_logical = plan.clone();
-            stringified = vec![initial_logical.to_stringified(PlanType::InitialLogicalPlan)];
+            if capture_steps {
+                stringified = vec![initial_logical.to_stringified(PlanType::InitialLogicalPlan)];
+            }
             let analyzed = session_state.analyzer().execute_and_check(
                 plan,
                 config_options.as_ref(),
                 |analyzed_plan, analyzer| {
+                    if !capture_steps {
+                        return;
+                    }
                     let plan_type = PlanType::AnalyzedLogicalPlan {
                         analyzer_name: analyzer.name().to_string(),
                     };
                     stringified.push(analyzed_plan.to_stringified(plan_type));
                 },
             )?;
-            stringified.push(analyzed.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
+            if capture_steps {
+                stringified.push(analyzed.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
+            }
             let optimized = session_state.optimizer().optimize(
                 analyzed.clone(),
                 session_state,
                 |optimized_plan, optimizer| {
+                    if !capture_steps {
+                        return;
+                    }
                     let plan_type = PlanType::OptimizedLogicalPlan {
                         optimizer_name: optimizer.name().to_string(),
                     };
@@ -360,7 +378,7 @@ async fn collect_plan_with(
         },
         |optimized| {
             let records = Arc::clone(&records);
-            let explain_state = &explain_state;
+
             async move {
                 let lock = || {
                     records.lock().map_err(|_| {
@@ -382,8 +400,10 @@ async fn collect_plan_with(
     .await?;
     let analyzed_logical = analyzed_logical
         .ok_or_else(|| DataFusionError::Internal("the query plan is not analyzed".into()))?;
-    stringified.push(optimized_logical.to_stringified(PlanType::FinalLogicalPlan));
-    stringified.extend(records.plans);
+    if capture_steps {
+        stringified.push(optimized_logical.to_stringified(PlanType::FinalLogicalPlan));
+        stringified.extend(records.plans);
+    }
     let mut physical_error = None;
     let mut physical_plan = match result {
         Ok(plan) => Some(plan),
@@ -419,10 +439,12 @@ async fn collect_plan_with(
         };
 
         if let Some(plan) = plan {
-            stringified.push(StringifiedPlan::new(
-                PlanType::FinalPhysicalPlan,
-                displayable(plan.as_ref()).indent(true).to_string(),
-            ));
+            if capture_steps {
+                stringified.push(StringifiedPlan::new(
+                    PlanType::FinalPhysicalPlan,
+                    displayable(plan.as_ref()).indent(true).to_string(),
+                ));
+            }
             physical_plan = Some(plan);
         } else {
             physical_plan = None;
@@ -499,7 +521,7 @@ pub async fn explain_string(
     plan: spec::Plan,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, async {
+    let collected = collect_plan_with(ctx, options.kind, async {
         let resolver = PlanResolver::new(ctx, Arc::clone(&config)).with_shared_ctes();
         let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
         Ok((plan, fields))
@@ -514,7 +536,7 @@ pub async fn explain_string_from_logical_plan(
     fields: Option<Vec<String>>,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, async move { Ok((plan, fields)) }).await?;
+    let collected = collect_plan_with(ctx, options.kind, async move { Ok((plan, fields)) }).await?;
     explain_from_collected(ctx, collected, options).await
 }
 
@@ -526,15 +548,6 @@ async fn explain_from_collected(
     maybe_collect_metrics(&options, &collected.physical_plan, ctx)
         .await
         .map_err(PlanError::from)?;
-
-    let logical_simple =
-        collected.logical_string(&collected.initial_logical, PlanType::InitialLogicalPlan);
-    let logical_analyzed_schema = collected.logical_string_with_schema(
-        &collected.analyzed_logical,
-        PlanType::FinalAnalyzedLogicalPlan,
-    );
-    let logical_optimized =
-        collected.logical_string(&collected.optimized_logical, PlanType::FinalLogicalPlan);
 
     let mut physical = PhysicalStrings::default();
 
@@ -560,10 +573,24 @@ async fn explain_from_collected(
         }
         ExplainKind::Extended => {
             vec![
-                render_section("Parsed Logical Plan", &logical_simple),
+                render_section(
+                    "Parsed Logical Plan",
+                    &collected
+                        .logical_string(&collected.initial_logical, PlanType::InitialLogicalPlan),
+                ),
                 // prepend schema to make analyzed plan distinct from optimized plan
-                render_section("Analyzed Logical Plan", &logical_analyzed_schema),
-                render_section("Optimized Logical Plan", &logical_optimized),
+                render_section(
+                    "Analyzed Logical Plan",
+                    &collected.logical_string_with_schema(
+                        &collected.analyzed_logical,
+                        PlanType::FinalAnalyzedLogicalPlan,
+                    ),
+                ),
+                render_section(
+                    "Optimized Logical Plan",
+                    &collected
+                        .logical_string(&collected.optimized_logical, PlanType::FinalLogicalPlan),
+                ),
                 render_section(
                     "Physical Plan",
                     if options.analyze {
@@ -600,7 +627,11 @@ async fn explain_from_collected(
         }
         ExplainKind::Cost => {
             vec![
-                render_section("Optimized Logical Plan", &logical_optimized),
+                render_section(
+                    "Optimized Logical Plan",
+                    &collected
+                        .logical_string(&collected.optimized_logical, PlanType::FinalLogicalPlan),
+                ),
                 // TODO: Spark COST mode shows logical plan + stats; we currently return physical +
                 // stats
                 render_section(
@@ -693,6 +724,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_codegen_collects_optimizer_steps() -> PlanResult<()> {
+        let context = SessionContext::new();
+        for mode in [
+            spec::ExplainMode::Simple,
+            spec::ExplainMode::Extended,
+            spec::ExplainMode::Cost,
+            spec::ExplainMode::Formatted,
+            spec::ExplainMode::Verbose,
+            spec::ExplainMode::Analyze,
+            spec::ExplainMode::Codegen,
+        ] {
+            let options = ExplainOptions::from_mode(mode);
+            let plan = LogicalPlanBuilder::empty(true).build()?;
+            let result = explain_string_from_logical_plan(&context, plan, None, options).await?;
+            assert!(!result.output.is_empty());
+            assert_eq!(
+                result.stringified_plans.is_empty(),
+                options.kind != ExplainKind::Codegen
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn explain_repairs_join_distribution_before_executable_validation() -> PlanResult<()> {
         let config = SessionConfig::new()
             .with_target_partitions(4)
@@ -723,7 +778,7 @@ mod tests {
             )?
             .project(vec![col("l.k").alias("lk"), col("r.k").alias("rk")])?
             .build()?;
-        let collected = collect_plan_with(&context, async {
+        let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
             Ok((logical, Some(vec!["left_key".into(), "right_key".into()])))
         })
         .await?;
@@ -798,8 +853,10 @@ mod tests {
                             .build(),
                     );
                     let logical = LogicalPlanBuilder::empty(false).build()?;
-                    let collected =
-                        collect_plan_with(&context, async { Ok((logical, None)) }).await?;
+                    let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+                        Ok((logical, None))
+                    })
+                    .await?;
                     assert!(collected.physical_error.is_none());
                     assert!(collected.physical_plan.is_some());
                     assert_eq!(calls.load(Ordering::SeqCst), usize::from(enable_rule));
@@ -863,7 +920,10 @@ mod tests {
                     .build(),
             );
             let logical = LogicalPlanBuilder::empty(false).build()?;
-            let collected = collect_plan_with(&context, async { Ok((logical, None)) }).await?;
+            let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+                Ok((logical, None))
+            })
+            .await?;
             assert_eq!(failure_calls.load(Ordering::SeqCst), 1);
             assert_eq!(later_calls.load(Ordering::SeqCst), 0);
             assert!(collected.physical_plan.is_none());

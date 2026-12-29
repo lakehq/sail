@@ -568,6 +568,7 @@ pub(super) async fn plan_rewrite_data_files(
                 sort_order: vec![],
                 options,
                 lakehouse_table,
+                snapshot_pins: None,
                 planned_metadata_location: Some(table.metadata_location().to_string()),
                 defer_commit: true,
                 target_file_size: Some(rewrite_options.target_file_size),
@@ -1167,7 +1168,9 @@ mod tests {
         Ok(())
     }
 
-    // [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/test/java/org/apache/iceberg/actions/TestBinPackRewriteFilePlanner.java#L371-L453
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/test/java/org/apache/iceberg/actions/TestBinPackRewriteFilePlanner.java#L371-L453
     #[test]
     fn binpack_selects_groups_by_file_count_or_content_size() -> Result<()> {
         for (sizes, min, target, max, min_count, expected) in [
@@ -1198,6 +1201,7 @@ mod tests {
         }
         Ok(())
     }
+    // SPDX-SnippetEnd
 
     #[test]
     fn rewrite_groups_scale_and_keep_partitions_separate() -> Result<()> {

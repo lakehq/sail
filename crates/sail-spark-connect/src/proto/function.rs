@@ -90,8 +90,9 @@ mod tests {
                     let result = handle.compute().block_on(async {
                         let spark = context.extension::<SparkSession>()?;
                         let service = context.extension::<JobService>()?;
-                        let (plan, _) =
-                            resolve_and_execute_plan(&context, spark.plan_config()?, plan).await?;
+                        let plan =
+                            resolve_and_execute_plan(&context, spark.plan_config()?, plan, None)
+                                .await?;
                         let stream = service.runner().execute(&context, plan).await?;
                         stream.err_into().try_collect::<Vec<_>>().await
                     });
