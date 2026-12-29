@@ -1440,6 +1440,20 @@ mod tests {
     }
 
     #[test]
+    fn parquet_metadata_cache_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let defaults =
+            Figment::from(ConfigDefinition::new(APP_CONFIG)).merge(InternalConfigPlaceholder);
+        let config: AppConfig = defaults.extract()?;
+        assert_eq!(config.parquet.file_metadata_cache.size_limit, Some(1 << 30));
+
+        let config: AppConfig = defaults
+            .merge(("parquet.file_metadata_cache.size_limit", 0))
+            .extract()?;
+        assert_eq!(config.parquet.file_metadata_cache.size_limit, None);
+        Ok(())
+    }
+
+    #[test]
     fn loads_iceberg_statistics_defaults_and_validates_values()
     -> Result<(), Box<dyn std::error::Error>> {
         let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))

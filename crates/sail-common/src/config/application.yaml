@@ -1045,9 +1045,9 @@
 
 - key: parquet.file_metadata_cache.size_limit
   type: number
-  default: "0"
+  default: "1073741824"
   description: |
-    (Reading) Maximum size in bytes for the Parquet metadata cache.
+    (Reading) Maximum size in bytes for the Parquet metadata cache (default 1 GiB).
     Setting the value to `0` disables the limit.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
@@ -1229,8 +1229,10 @@
     if every reference is the build side of a hash join, which holds the rows that it
     reads, and is evaluated for each reference otherwise. Sharing a CTE of the last two
     kinds can keep one more copy of the output of the CTE in memory than evaluating it
-    for each reference. With a memory limit, only the first two kinds are shared if
-    temporary files are disabled or in cluster mode.
+    for each reference. In local mode with a memory limit and temporary files disabled,
+    only the first two kinds are shared. For distributed queries, workers retain the rows,
+    so the server memory limit does not affect this decision. `EXPLAIN ANALYZE` collects
+    metrics on the driver and shares only the first two kinds if the driver has a memory limit.
     If the value is `false`, the CTE is planned and evaluated for each reference.
   experimental: true
 

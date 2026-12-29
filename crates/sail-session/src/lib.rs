@@ -524,8 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cte_references_share_without_spilling() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn test_cte_sharing_with_a_memory_limit() -> Result<(), Box<dyn std::error::Error>> {
         use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use sail_common_datafusion::session::shared_cte::SharedCteConfig;
@@ -535,11 +534,11 @@ mod tests {
 
         // A memory limit without temporary files lets only the CTEs that must be evaluated
         // once be shared: the volatile CTEs and the CTEs that refer to other shared CTEs.
-        // So does a memory limit when the rows that are kept are not written to temporary
-        // files, as in cluster mode.
-        for (disk, spill) in [
+        // In cluster mode the driver memory limit does not apply to CTE rows.
+        for (disk, cluster) in [
+            (DiskManagerMode::Disabled, false),
             (DiskManagerMode::Disabled, true),
-            (DiskManagerMode::OsTmpDirectory, false),
+            (DiskManagerMode::OsTmpDirectory, true),
         ] {
             let runtime = RuntimeEnvBuilder::new()
                 .with_memory_limit(64 << 20, 1.0)
@@ -554,7 +553,7 @@ mod tests {
                 .write()
                 .config_mut()
                 .set_extension(Arc::new(
-                    SharedCteConfig::new(true).with_spills_kept_rows(spill),
+                    SharedCteConfig::new(true).with_cluster_mode(cluster),
                 ));
             let cte = |body: &str| {
                 format!("c AS (SELECT a, {body} AS b FROM VALUES (1), (2) AS t(a) GROUP BY a)")
@@ -565,7 +564,15 @@ mod tests {
                         "WITH {} SELECT x.b FROM c x JOIN c y ON x.a = y.a",
                         cte("count(*)")
                     ),
-                    0,
+                    if cluster { 2 } else { 0 },
+                ),
+                // A nested loop join on a worker is independent of driver spilling.
+                (
+                    format!(
+                        "WITH {} SELECT x.b FROM c x JOIN c y ON x.a < y.a",
+                        cte("count(*)")
+                    ),
+                    if cluster { 2 } else { 0 },
                 ),
                 (
                     format!(

@@ -147,7 +147,7 @@ impl ServerSessionFactory {
             )))
             .with_extension(Arc::new(
                 SharedCteConfig::new(self.config.optimizer.share_cte_definitions)
-                    .with_spills_kept_rows(!cluster),
+                    .with_cluster_mode(cluster),
             ))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
