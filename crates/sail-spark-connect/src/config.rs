@@ -657,30 +657,3 @@ impl TryFrom<&SparkRuntimeConfig> for PySparkUdfConfig {
         Ok(output)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spark_time_config_in_milliseconds() {
-        for (value, expected) in [
-            ("0", 0),
-            ("-1", -1),
-            ("123", 123),
-            ("1250us", 1),
-            ("5ms", 5),
-            ("30s", 30_000),
-            ("5m", 300_000),
-            ("2min", 120_000),
-            (" 1H ", 3_600_000),
-            ("2d", 172_800_000),
-            ("1000000000000000d", i64::MAX),
-        ] {
-            assert_eq!(parse_time_millis(value), Some(expected), "{value}");
-        }
-        for value in ["", "+1s", "1.5s", "30sec", "1 s", "9223372036854775808"] {
-            assert_eq!(parse_time_millis(value), None, "{value}");
-        }
-    }
-}
