@@ -43,7 +43,14 @@ impl UnityCatalogProvider {
                 .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
                 .await?
             {
-                ResolvedDeltaCommitApi::V1 { .. } => {
+                ResolvedDeltaCommitApi::V1 { capabilities, .. } => {
+                    if !capabilities.supports_update_table() {
+                        return Err(CatalogError::NotSupported(format!(
+                            "Unity Catalog {} does not advertise support for Delta table updates \
+                             (POST /v1/catalogs/{catalog_name}/schemas/{{schema}}/tables/{{table}})",
+                            self.get_name()
+                        )));
+                    }
                     let request = delta_update_table_request(commit)?;
                     match self
                         .send_delta_with_auth_refresh(|client| {
@@ -176,7 +183,10 @@ impl UnityCatalogProvider {
         if self.is_external_delta_sync_unsupported(&catalog_name) {
             return Ok(true);
         }
-        let ResolvedDeltaCommitApi::V1 { probed_table } = self
+        let ResolvedDeltaCommitApi::V1 {
+            capabilities,
+            probed_table,
+        } = self
             .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
             .await?
         else {
@@ -185,6 +195,9 @@ impl UnityCatalogProvider {
             // transaction log remains the sole authority.
             return Ok(true);
         };
+        if !capabilities.supports_load_table() || !capabilities.supports_update_table() {
+            return Ok(true);
+        }
         let version = sync.version;
         let unchanged = sync.delta_log.metadata.is_none()
             && sync.delta_log.protocol.is_none()
@@ -468,7 +481,17 @@ impl UnityCatalogProvider {
             .await?;
         let identity = &request.context.table_identity;
         match resolved_api {
-            ResolvedDeltaCommitApi::V1 { probed_table } => {
+            ResolvedDeltaCommitApi::V1 {
+                capabilities,
+                probed_table,
+            } => {
+                if probed_table.is_none() && !capabilities.supports_load_table() {
+                    return Err(CatalogError::NotSupported(format!(
+                        "Unity Catalog {} does not advertise support for loading Delta tables \
+                         (GET /v1/catalogs/{catalog_name}/schemas/{{schema}}/tables/{{table}})",
+                        self.get_name()
+                    )));
+                }
                 // On V1, `load_table` only needs `table_id` (to verify `table_uuid`), so
                 // skip legacy `GET /tables` even when `table_uri` is absent.
                 let table_id = match identity.table_id.as_deref().filter(|id| !id.is_empty()) {

@@ -38,7 +38,7 @@ impl InferredType {
             (InferredType::Null, other) | (other, InferredType::Null) => other,
             (left, right) if left == right => left,
             (InferredType::Array(left), InferredType::Array(right)) => {
-                InferredType::Array(Box::new(left.merge_with(*right, merger)))
+                InferredType::Array(Box::map(left, |left| left.merge_with(*right, merger)))
             }
             (InferredType::Struct(left), InferredType::Struct(right)) => {
                 InferredType::Struct(merge_fields(left, right, merger))

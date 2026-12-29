@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Field, SchemaRef};
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
@@ -522,18 +522,49 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn list_file_partition_values(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_columns: &[Field],
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<Vec<String>>>> {
+        let database = database.clone();
+        let table = table.to_string();
+        let partition_columns = partition_columns.to_vec();
+        let partition_values = partition_values.to_vec();
+        self.run_read("list_file_partition_values", move |inner| async move {
+            inner
+                .list_file_partition_values(
+                    &database,
+                    &table,
+                    &partition_columns,
+                    &partition_values,
+                )
+                .await
+        })
+        .await
+    }
+
     async fn create_file_partitions(
         &self,
         database: &Namespace,
         table: &str,
         partitions: Vec<super::CreateFilePartitionOptions>,
         if_not_exists: bool,
+        expected_table: Option<CreateTableOptions>,
     ) -> CatalogResult<()> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("create_file_partitions", move |inner| async move {
             inner
-                .create_file_partitions(&database, &table, partitions, if_not_exists)
+                .create_file_partitions(
+                    &database,
+                    &table,
+                    partitions,
+                    if_not_exists,
+                    expected_table,
+                )
                 .await
         })
         .await

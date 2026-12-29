@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::convert::Infallible;
-
 use datafusion::common::DataFusionError;
 use thiserror::Error;
 
@@ -19,8 +17,8 @@ pub enum SystemStoreError {
     Fjall(#[from] fjall::Error),
 }
 
-impl From<Infallible> for SystemStoreError {
-    fn from(error: Infallible) -> Self {
+impl From<!> for SystemStoreError {
+    fn from(error: !) -> Self {
         match error {}
     }
 }

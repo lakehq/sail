@@ -365,13 +365,13 @@ pub struct CatalogFileCommit {
     pub write_options: Vec<(String, String)>,
     /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
     pub table_options: Vec<(String, String)>,
-    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    /// Whether the catalog table existed at planning time, including before a replacement.
     pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).
     pub static_partition: Vec<Option<String>>,
-    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    /// JSON-serialized `CreateTableOptions` when creating or replacing a Hive-style table on commit.
     pub replace_table_json: Option<String>,
     /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
     pub path_glob_filter: Option<String>,

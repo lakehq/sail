@@ -41,7 +41,12 @@ def unity_server(request: pytest.FixtureRequest) -> UnityCatalogServer:
 @pytest.fixture(scope="session")
 def unity_storage_root(tmp_path_factory: pytest.TempPathFactory, unity_server: UnityCatalogServer) -> Path:
     """Return the host path mounted for managed Unity Catalog table storage."""
-    return tmp_path_factory.mktemp(f"unity_storage_root_{unity_server.id}")
+    path = tmp_path_factory.mktemp(f"unity_storage_root_{unity_server.id}")
+    # `mktemp` creates directories with mode 0700 owned by the host user, while the
+    # Unity Catalog container runs as `uid=100(unitycatalog)`. UC OSS v0.8.0+ verifies
+    # published Delta commit files on local storage inside the container.
+    path.chmod(0o777)
+    return path
 
 
 @pytest.fixture(scope="session")

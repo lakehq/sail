@@ -78,7 +78,7 @@ jobs:
         run: |
           scripts/spark-tests/build-pyspark.sh
 
-      - name: Download Python Package
+      - name: Download Python package
         uses: actions/download-artifact@v7
         with:
           name: python-package
@@ -86,7 +86,7 @@ jobs:
 
       # We do not cache the environments since package installation via `uv` is fast, while downloading
       # the environments from the cache still takes time.
-      - name: Set Up Hatch Environment
+      - name: Set up Hatch environment
         run: |
           hatch run install-pyspark
           hatch run install-pysail
@@ -96,15 +96,15 @@ jobs:
         run: |
           hatch run uv pip freeze || hatch run python -m pip freeze
 
-      - name: Run Spark Connect Server
+      - name: Run Spark Connect server
         run: |
           nohup hatch run scripts/spark-tests/run-server.sh > /dev/null 2>&1 < /dev/null &
 
-      - name: Wait for Spark Connect Server to Start
+      - name: Wait for Spark Connect server to start
         run: |
           scripts/spark-tests/wait-for-server.sh
 
-      - name: Run Spark Tests
+      - name: Run Spark tests
         # We set a timeout to prevent the tests from hanging indefinitely,
         # which can happen occasionally for unknown reasons.
         # The timeout value should be adjusted as we add more tests.
@@ -115,7 +115,7 @@ jobs:
         run: |
           hatch run scripts/spark-tests/run-tests.sh
 
-      - name: Shutdown Spark Connect Server
+      - name: Shut down Spark Connect server
         if: ${{ !cancelled() }}
         # TODO: investigate if the sleep is still needed for grcov
         run: |
@@ -141,12 +141,13 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-spark-${{ inputs.spark_version }}.info
+          disable_search: true
           flags: spark-tests
           name: spark-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
           env_vars: OS
 
-      - name: Upload Test Logs
+      - name: Upload test logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -175,13 +176,13 @@ jobs:
           workflow_name: Build
           artifact_name: spark-${{ inputs.spark_version }}-test-logs
 
-      - name: Download Test Logs
+      - name: Download test logs
         uses: actions/download-artifact@v7
         with:
           name: spark-${{ inputs.spark_version }}-test-logs
           path: /tmp/test-after
 
-      - name: Download Test Logs (Baseline)
+      - name: Download test logs (baseline)
         if: ${{ steps.baseline-workflow.outputs.workflow_run_id != '' }}
         uses: actions/download-artifact@v7
         with:
@@ -190,12 +191,12 @@ jobs:
           run-id: ${{ steps.baseline-workflow.outputs.workflow_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download Test Logs (No Baseline)
+      - name: Download test logs (no baseline)
         if: ${{ steps.baseline-workflow.outputs.workflow_run_id == '' }}
         run: |
           cp -r /tmp/test-after /tmp/test-before
 
-      - name: Generate Test Report
+      - name: Generate test report
         env:
           TEST_REPORT_NAME: "Spark ${{ inputs.spark_version }} Test Report"
           BASELINE_WORKFLOW_RUN_ID: ${{ steps.baseline-workflow.outputs.workflow_run_id }}

@@ -1148,13 +1148,13 @@ impl WriteCommit {
             let probe_error = probe_uncertain_destinations(uncertain_dests, &mut published).await;
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 probe_error,
                 error,
                 "the files of the write could not be published",
@@ -1163,22 +1163,22 @@ impl WriteCommit {
             .await);
         }
 
-        if let Err(error) = execute_catalog_table_replace(&context, &prepared).await {
+        if let Err(error) = execute_catalog_table_replace(&context, &mut prepared).await {
             if is_commit_state_unknown(&error) {
                 return Err(error);
             }
             return Err(rollback_catalog_publish(
                 &table_store,
-                &prepared.stores,
+                &table_store_url,
+                &self.table_path,
+                &prepared,
                 &context,
-                &prepared.destinations,
                 &published,
                 moved_aside,
                 &success_file,
-                prepared.has_success_file,
                 None,
                 error,
-                "the table replacement failed",
+                "the table registration failed",
                 "the newly published files could not be removed",
             )
             .await);
@@ -1430,23 +1430,31 @@ enum CatalogPublishOutcome {
 #[expect(clippy::too_many_arguments)]
 async fn rollback_catalog_publish(
     table_store: &Arc<dyn ObjectStore>,
-    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    prepared: &PreparedCatalogCommit,
     context: &TaskContext,
-    destinations: &[(ObjectStoreUrl, Path)],
     published: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
     moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
     success_file: &Path,
-    had_success_file: bool,
     probe_error: Option<DataFusionError>,
     error: DataFusionError,
     failure_context: &str,
     rollback_context: &str,
 ) -> DataFusionError {
-    let deleted = delete_objects_by_store(stores, context, published).await;
-    let restored_aside =
-        restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
+    let deleted = delete_objects_by_store(&prepared.stores, context, published).await;
+    prepared
+        .cleanup_rolled_back_partitions(table_store_url, table_path)
+        .await;
+    let restored_aside = restore_moved_aside_by_store(
+        &prepared.stores,
+        context,
+        &prepared.destinations,
+        moved_aside,
+    )
+    .await;
     let combined = combine_rollback_errors(deleted, restored_aside, probe_error);
-    let restored = match (combined, had_success_file) {
+    let restored = match (combined, prepared.has_success_file) {
         (Ok(()), true) => table_store
             .put(success_file, PutPayload::default())
             .await
@@ -3398,15 +3406,8 @@ mod tests {
         // 4. Real `LocalFileSystem` inaccessible partition directory (`chmod 0000` / `0444`).
         #[cfg(unix)]
         {
+            use std::mem::DropGuard;
             use std::os::unix::fs::PermissionsExt;
-
-            struct RestoreMode(std::path::PathBuf);
-            impl Drop for RestoreMode {
-                fn drop(&mut self) {
-                    let _ =
-                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-                }
-            }
 
             let dir = tempfile::tempdir()?;
             let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
@@ -3427,7 +3428,9 @@ mod tests {
 
             let p2_fs = dir.path().join("p=2");
             std::fs::create_dir_all(&p2_fs)?;
-            let _guard = RestoreMode(p2_fs.clone());
+            let _guard = DropGuard::new(p2_fs.clone(), |path| {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            });
             std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o000))?;
 
             let perm_enforced = std::fs::metadata(p2_fs.join("probe"))

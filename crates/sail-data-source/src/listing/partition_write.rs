@@ -331,7 +331,7 @@ fn format_binary_values<'a>(
 }
 
 /// Spark converts BINARY keys to Java strings before escaping the directory names.
-fn binary_partition_string(mut bytes: &[u8]) -> Cow<'_, str> {
+pub fn binary_partition_string(mut bytes: &[u8]) -> Cow<'_, str> {
     let mut output = String::new();
     loop {
         match std::str::from_utf8(bytes) {

@@ -7043,6 +7043,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-glue",
  "aws-sdk-lakeformation",
+ "datafusion-common",
  "regex",
  "sail-catalog",
  "sail-common",

@@ -46,6 +46,7 @@ pub struct CommitMeta {
     pub snapshot_properties: BTreeMap<String, String>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     pub schema: Option<IcebergSchema>,
+    pub writer_schema: Option<IcebergSchema>,
     pub partition_spec: Option<PartitionSpec>,
     /// Minimum total rows required to commit write-time Puffin statistics, when collection is enabled.
     pub write_statistics_min_rows: Option<u64>,
@@ -69,6 +70,8 @@ pub struct CommitMetaAction {
     pub lakehouse_table_json: Option<String>,
     /// Optional Iceberg Schema JSON (rare) to avoid huge Arrow schema.
     pub schema_json: Option<String>,
+    /// Schema to validate at commit, before any schema update by this writer.
+    pub writer_schema_json: Option<String>,
     /// Optional PartitionSpec JSON (rare) to avoid huge Arrow schema.
     pub partition_spec_json: Option<String>,
     #[serde(default)]
@@ -594,6 +597,12 @@ pub fn encode_commit_meta(meta: CommitMeta) -> Result<RecordBatch> {
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let writer_schema_json = meta
+        .writer_schema
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let partition_spec_json = meta
         .partition_spec
         .as_ref()
@@ -614,6 +623,7 @@ pub fn encode_commit_meta(meta: CommitMeta) -> Result<RecordBatch> {
             snapshot_properties_json,
             lakehouse_table_json,
             schema_json,
+            writer_schema_json,
             partition_spec_json,
             write_statistics_min_rows: meta.write_statistics_min_rows,
         }),
@@ -698,6 +708,12 @@ pub fn decode_writer_output_from_batch(
                     .map(serde_json::from_str::<IcebergSchema>)
                     .transpose()
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let writer_schema: Option<IcebergSchema> = m
+                    .writer_schema_json
+                    .as_deref()
+                    .map(serde_json::from_str::<IcebergSchema>)
+                    .transpose()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 let partition_spec: Option<PartitionSpec> = m
                     .partition_spec_json
                     .as_deref()
@@ -716,6 +732,7 @@ pub fn decode_writer_output_from_batch(
                     snapshot_properties,
                     lakehouse_table,
                     schema,
+                    writer_schema,
                     partition_spec,
                     write_statistics_min_rows: m.write_statistics_min_rows,
                 });
@@ -827,6 +844,17 @@ mod tests {
             snapshot_properties: BTreeMap::from([("run-id".into(), "first".into())]),
             lakehouse_table: None,
             schema: None,
+            writer_schema: Some(
+                IcebergSchema::builder()
+                    .with_schema_id(0)
+                    .with_fields([Arc::new(crate::spec::NestedField::optional(
+                        1,
+                        "id",
+                        crate::spec::Type::Primitive(PrimitiveType::Int),
+                    ))])
+                    .build()
+                    .map_err(DataFusionError::Plan)?,
+            ),
             partition_spec: None,
             write_statistics_min_rows: Some(10_000),
         };

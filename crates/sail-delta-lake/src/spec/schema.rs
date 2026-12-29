@@ -242,8 +242,10 @@ const COLUMN_NAME_ESCAPE: char = '`';
 const COLUMN_NAME_FIELD_SEPARATOR: char = '.';
 const COLUMN_NAME_SEPARATOR: char = ',';
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L710-L716
 // Delta parses stats columns as SQL multipart identifiers. Comments separate tokens outside backticks.
-// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L710-L716
 fn skip_column_name_whitespace(chars: &mut ColumnNameChars<'_>) -> DeltaResult<()> {
     loop {
         while chars.next_if(|c| c.is_whitespace()).is_some() {}
@@ -278,6 +280,7 @@ fn skip_column_name_whitespace(chars: &mut ColumnNameChars<'_>) -> DeltaResult<(
         }
     }
 }
+// SPDX-SnippetEnd
 
 fn parse_column_name(
     chars: &mut ColumnNameChars<'_>,
@@ -330,7 +333,9 @@ fn parse_simple_column_name_field(chars: &mut ColumnNameChars<'_>) -> DeltaResul
     Ok(field)
 }
 
-// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L632-L679
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseLexer.g4#L632-L679
 fn is_numeric_column_token(field: &str) -> bool {
     let suffix = field.trim_start_matches(|c: char| c.is_ascii_digit());
     if suffix.len() == field.len() {
@@ -343,6 +348,7 @@ fn is_numeric_column_token(field: &str) -> bool {
     }
     matches!(suffix.as_str(), "" | "L" | "S" | "Y" | "F" | "D" | "BD")
 }
+// SPDX-SnippetEnd
 
 fn parse_escaped_column_name_field(chars: &mut ColumnNameChars<'_>) -> DeltaResult<String> {
     let mut field = String::new();
