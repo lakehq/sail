@@ -86,6 +86,22 @@ def _jdbc_url_to_dsn(url: str, user: str | None, password: str | None) -> str:
     return dsn
 
 
+def _read_sql(conn_str: str, query: str, access_token: str | None) -> pa.Table:
+    """Read Arrow data, forwarding a token only when explicitly supplied."""
+    if access_token is None:
+        return cx.read_sql(conn_str, query, return_type="arrow")
+    try:
+        return cx.read_sql(
+            conn_str,
+            query,
+            return_type="arrow",
+            source_options=cx.MsSqlOptions(access_token=access_token),
+        )
+    except Exception as e:
+        # Do not expose the raw token even if a backend includes it in an error.
+        raise RuntimeError(str(e).replace(access_token, "<redacted>")) from None
+
+
 # ============================================================================
 # Identifier quoting
 # ============================================================================
@@ -138,10 +154,11 @@ def _filter_to_sql(f: Filter) -> str | None:
 class JdbcInputPartition(InputPartition):
     """A single JDBC read partition holding a self-contained SQL query."""
 
-    def __init__(self, partition_id: int, query: str, conn_str: str) -> None:
+    def __init__(self, partition_id: int, query: str, conn_str: str, access_token: str | None = None) -> None:
         super().__init__(partition_id)
         self.query = query
         self.conn_str = conn_str
+        self.access_token = access_token
 
 
 # ============================================================================
@@ -163,7 +180,9 @@ class JdbcDataSourceReader(DataSourceReader):
         lower_bound: int | None,
         upper_bound: int | None,
         push_down_predicate: bool,
+        access_token: str | None = None,
     ) -> None:
+        self.access_token = access_token
         self.conn_str = conn_str
         self.dbtable = dbtable
         self.query = query
@@ -223,7 +242,7 @@ class JdbcDataSourceReader(DataSourceReader):
             # Single partition — may include pushed-down filters
             where = _build_where(self._sql_filters)
             q = f"SELECT * FROM {base}{where}"  # noqa: S608
-            return [JdbcInputPartition(0, q, self.conn_str)]
+            return [JdbcInputPartition(0, q, self.conn_str, self.access_token)]
 
         # Range-stride partitioning
         col = _quote_identifier(self.partition_column)
@@ -245,7 +264,7 @@ class JdbcDataSourceReader(DataSourceReader):
 
             conditions = [range_cond, *self._sql_filters]
             q = f"SELECT * FROM {base} WHERE {' AND '.join(conditions)}"  # noqa: S608
-            parts.append(JdbcInputPartition(i, q, self.conn_str))
+            parts.append(JdbcInputPartition(i, q, self.conn_str, self.access_token))
 
         return parts
 
@@ -259,7 +278,7 @@ class JdbcDataSourceReader(DataSourceReader):
             raise TypeError(msg)
 
         try:
-            table: pa.Table = cx.read_sql(partition.conn_str, partition.query, return_type="arrow")
+            table: pa.Table = _read_sql(partition.conn_str, partition.query, partition.access_token)
         except Exception as e:
             msg = f"JDBC read failed. Query: {partition.query!r}. Error: {e}"
             raise RuntimeError(msg) from e
@@ -334,6 +353,10 @@ class JdbcDataSource(DataSource):
     | customSchema       | No       |         | Spark DDL to override inferred types       |
     +--------------------+----------+---------+--------------------------------------------+
 
+    ``accessToken`` optionally supplies a Microsoft Entra ID token for MSSQL
+    through ConnectorX 0.4.7+ (mssql-tds). Use an encrypted MSSQL URI without
+    username/password or trusted_connection=true. The caller refreshes tokens.
+
     * Exactly one of ``dbtable`` or ``query`` is required.
 
     Not supported: ``driver``, ``predicates`` list, write operations,
@@ -380,6 +403,11 @@ class JdbcDataSource(DataSource):
         user = opts.get("user") or None
         password = opts.get("password") or None
         conn_str = _jdbc_url_to_dsn(url, user, password)
+        access_token = opts.get("accessToken")
+        if access_token is not None and (user is not None or password is not None):
+            raise ValueError("Option 'accessToken' cannot be combined with user or password")
+        if access_token is not None and not access_token.strip():
+            raise ValueError("Option 'accessToken' cannot be empty")
 
         # --- partitioning ---
         num_partitions = int(opts.get("numPartitions", "1"))
@@ -436,6 +464,7 @@ class JdbcDataSource(DataSource):
 
         return {
             "conn_str": conn_str,
+            "access_token": access_token,
             "dbtable": dbtable,
             "query": query,
             "num_partitions": num_partitions,
@@ -462,7 +491,7 @@ class JdbcDataSource(DataSource):
             schema_query = f"SELECT * FROM {source} LIMIT 0"  # noqa: S608
 
         try:
-            table: pa.Table = cx.read_sql(conn_str, schema_query, return_type="arrow")
+            table: pa.Table = _read_sql(conn_str, schema_query, resolved["access_token"])
         except Exception as e:
             msg = f"Failed to infer schema from JDBC source. Query: {schema_query!r}. Error: {e}"
             raise RuntimeError(msg) from e
