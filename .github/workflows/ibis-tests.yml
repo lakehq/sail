@@ -82,7 +82,7 @@ jobs:
         run: |
           hatch run test-ibis:env scripts/spark-tests/run-tests.sh || true
 
-      - name: Shutdown Spark Connect server
+      - name: Shut down Spark Connect server
         if: ${{ !cancelled() }}
         # TODO: investigate if the sleep is still needed for grcov
         run: |
