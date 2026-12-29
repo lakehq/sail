@@ -389,7 +389,7 @@ fn alter_columns(
             }
         }
     }
-    replace_columns_with_partitions(input, &updated, partition_names)
+    replace_columns_with_partitions(input, &updated, partition_names, true)
 }
 
 fn replace_columns(input: &mut TableInput, schema: &arrow::datatypes::Schema) -> CatalogResult<()> {
@@ -399,13 +399,14 @@ fn replace_columns(input: &mut TableInput, schema: &arrow::datatypes::Schema) ->
         .flatten()
         .map(|c| c.name.clone())
         .collect();
-    replace_columns_with_partitions(input, schema, partition_names)
+    replace_columns_with_partitions(input, schema, partition_names, false)
 }
 
 fn replace_columns_with_partitions(
     input: &mut TableInput,
     updated: &arrow::datatypes::Schema,
     partition_names: Vec<String>,
+    preserve_partition_types: bool,
 ) -> CatalogResult<()> {
     use aws_sdk_glue::types::Column;
 
@@ -413,7 +414,7 @@ fn replace_columns_with_partitions(
     let mut columns = Vec::new();
     let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
     for field in updated.fields() {
-        let column = Column::builder()
+        let mut column = Column::builder()
             .name(field.name())
             .r#type(arrow_to_glue_type(field.data_type())?)
             .set_comment(field.metadata().get("comment").cloned())
@@ -431,6 +432,21 @@ fn replace_columns_with_partitions(
             .iter()
             .position(|name| name.eq_ignore_ascii_case(field.name()))
         {
+            if partition_slots[index].is_some() {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Duplicate partition column: {}",
+                    field.name()
+                )));
+            }
+            // Rebuilding the Arrow schema loses declared CHAR/VARCHAR widths.
+            if preserve_partition_types
+                && let Some(key) = input
+                    .partition_keys
+                    .as_ref()
+                    .and_then(|keys| keys.get(index))
+            {
+                column.r#type.clone_from(&key.r#type);
+            }
             partition_slots[index] = Some(column);
         } else {
             columns.push(column);

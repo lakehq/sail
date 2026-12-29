@@ -99,6 +99,13 @@ When Sail runs in the `local-cluster` or `kubernetes-cluster` mode, the driver r
 - A worker sends the token to the driver to get the storage credentials for a location when it first reads or writes the location, and again before the credentials expire.
 - With the token, a worker can get the storage credentials for reading or writing every table that the session has used, as far as the catalog issues them to the user of the session.
 
+## Delta Lake DDL and Maintenance
+
+- **Managed Delta tables (`catalogManaged`)**: Support `CREATE TABLE`, `CTAS`, `CREATE TABLE ... LIKE`, in-place `REPLACE TABLE` / `CREATE OR REPLACE TABLE` (with or without `AS SELECT`), `ALTER TABLE` (column evolution, nested type widening, defaults, `CLUSTER BY`, `ADD`/`DROP CONSTRAINT`, `SYNC IDENTITY`, table properties, and same-schema `RENAME TO`), `COMMENT ON TABLE/COLUMN`, `OPTIMIZE`, `REORG TABLE ... APPLY (PURGE)`, `VACUUM`, and `RESTORE TABLE`. `DROP FEATURE`, `SET LOCATION`, `DROP TABLE ... PURGE`, and `GENERATE symlink_format_manifest` are not supported on catalog-managed tables.
+- **External Delta tables**: Support `CREATE TABLE ... LOCATION`, `ALTER TABLE`, `COMMENT ON`, `CLUSTER BY`, `CHECK` constraints, `SYNC IDENTITY`, same-schema `RENAME TO`, and in-place `REPLACE TABLE` (same location, unchanged schema and partitioning). When the Unity Catalog server supports external table updates through the Unity Catalog Delta API, DDL updates sync metadata back to Unity Catalog; on servers without that support, updates commit to the Delta transaction log only. `SET LOCATION` and `ALTER TABLE` on non-Delta external tables are rejected.
+
+See the [Delta Lake DDL support matrix](./index.md#delta-lake) for the full list of supported operations.
+
 ## Example
 
 ```bash

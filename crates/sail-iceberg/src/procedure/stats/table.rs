@@ -1160,7 +1160,9 @@ pub(crate) fn repartition_scan_for_stats(
     }
 }
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/NDVSketchUtil.java
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/NDVSketchUtil.java
 pub(super) async fn compute(
     ctx: &TaskContext,
     store: &StoreContext,
@@ -1232,6 +1234,7 @@ async fn compute_for_selected_columns(
     let stream = execute_stream(worker, session.task_ctx())?;
     merge_sketch_stream(&stats_plan, stream).await
 }
+// SPDX-SnippetEnd
 
 const THETA_BLOB_TYPE: &str = "apache-datasketches-theta-v1";
 

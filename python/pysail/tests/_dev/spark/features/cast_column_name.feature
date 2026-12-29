@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 Feature: Cast column names
   Background:
     Given config spark.sql.ansi.enabled = true

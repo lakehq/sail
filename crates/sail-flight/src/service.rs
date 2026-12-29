@@ -102,12 +102,9 @@ impl SailFlightSqlService {
             None => config,
         };
         let plan = match Planner::from_context(&ctx).as_ref() {
-            Planner::Legacy => {
-                resolve_and_execute_plan(&ctx, config, plan)
-                    .await
-                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
-                    .0
-            }
+            Planner::Legacy => resolve_and_execute_plan(&ctx, config, plan, None)
+                .await
+                .map_err(|e| Status::internal(format!("plan error: {e}")))?,
             Planner::Unified(unified) => unified
                 .build_physical_plan(&ctx, &plan)
                 .await

@@ -559,6 +559,7 @@ def test_ctas_live_catalog_handshake_before_worker_completion(spark, observer_sp
             raise errors[0]
 
 
+@pytest.mark.suite(name="slow")
 def test_ctas_failing_precondition_runs_zero_worker_tasks_and_leaves_zero_files(
     spark, observer_spark, session_id, tmp_path
 ):

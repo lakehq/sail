@@ -21,7 +21,7 @@ use sail_session::unified_planner::Planner;
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
-use crate::error::{ProtoFieldExt, SparkError, SparkResult};
+use crate::error::{InvalidHandle, ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::{
     Executor, ExecutorBatch, ExecutorMetadata, ExecutorMode, ExecutorOutput, to_arrow_batch,
 };
@@ -160,9 +160,7 @@ async fn handle_execute_plan(
             } else {
                 match Planner::from_context(ctx).as_ref() {
                     Planner::Legacy => {
-                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-                            .await?
-                            .0
+                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan, None).await?
                     }
                     Planner::Unified(unified) => unified
                         .build_physical_plan(ctx, &plan)
@@ -339,7 +337,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
+    let mut info = vec![];
+    let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
@@ -674,9 +673,12 @@ pub(crate) async fn handle_reattach_execute(
     response_id: Option<String>,
 ) -> SparkResult<ExecutePlanResponseStream> {
     let spark = ctx.extension::<SparkSession>()?;
-    let executor = spark
-        .get_executor(operation_id.as_str())?
-        .ok_or_else(|| SparkError::invalid(format!("operation not found: {operation_id}")))?;
+    let Some(executor) = spark.get_executor(&operation_id)? else {
+        return Err(SparkError::InvalidHandle(
+            operation_id,
+            InvalidHandle::OperationNotFound,
+        ));
+    };
     if !executor.metadata.reattachable {
         return Err(SparkError::invalid(format!(
             "operation not reattachable: {operation_id}"

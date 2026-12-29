@@ -19,7 +19,9 @@ You can configure a OneLake catalog using the following options.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
-The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>.
+The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>, or in GUID form as <code><SyntaxText raw="<workspace-id>'/'<item-id>" /></code> without `.<item-type>`.
+
+With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint). With `api="delta"`, OneLake connects through the legacy Unity Catalog table API for read-only discovery and reads.
 
 If `bearer_token` is not specified, Sail creates credentials from environment variables, similar to how authentication is handled in [Azure storage](../storage/azure.md).
 These credentials acquire Microsoft Entra tokens for the Azure Storage audience required by OneLake.

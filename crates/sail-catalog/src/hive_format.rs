@@ -6,6 +6,18 @@ use percent_encoding::percent_decode_str;
 
 use crate::error::{CatalogError, CatalogResult};
 
+/// HMS lists partition names in key order, with each key and value escaped separately.
+pub fn partition_values_from_name(name: &str) -> CatalogResult<Vec<String>> {
+    name.split('/')
+        .map(|segment| {
+            let (_, value) = segment.split_once('=').ok_or_else(|| {
+                CatalogError::External(format!("Invalid Hive partition name: {name}"))
+            })?;
+            Ok(sail_common::utils::hive_partition::unescape_path_name(value).into_owned())
+        })
+        .collect()
+}
+
 /// The partition SerDe time zone used by Spark when casting catalog partition values.
 pub fn partition_time_zone(properties: Option<&HashMap<String, String>>) -> Option<String> {
     properties?

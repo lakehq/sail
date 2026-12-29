@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/bb1057f4367f555b01e299fd1690d85aafc0ac4c/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L100-L255
 
 # ruff: noqa: S608
 from __future__ import annotations
@@ -15,8 +16,6 @@ from pyspark.errors import AnalysisException, PySparkException
 
 from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-
-# [CREDIT]: https://github.com/delta-io/delta/blob/bb1057f4367f555b01e299fd1690d85aafc0ac4c/spark/src/test/scala/org/apache/spark/sql/delta/CloneTableSuiteBase.scala#L100-L255
 
 
 def _identifier(path):

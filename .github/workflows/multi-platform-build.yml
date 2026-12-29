@@ -106,7 +106,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build Wheels
+      - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           rust-toolchain: stable
@@ -117,7 +117,7 @@ jobs:
           # for the debug build: `LINK : fatal error LNK1318: Unexpected PDB error; LIMIT (12)`.
           RUSTFLAGS: ${{ matrix.platform.os == 'windows' && '-C linker=rust-lld.exe' || '' }}
 
-      - name: Upload Wheels
+      - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
           name: python-package-${{ matrix.platform.os }}-${{ matrix.platform.target }}
@@ -144,7 +144,7 @@ jobs:
           name: python-package-${{ matrix.platform.os }}-${{ matrix.platform.target }}
           path: target/wheels
 
-      - name: Install Package
+      - name: Install package
         shell: bash
         env:
           PACKAGE_VERSION: ${{ needs.setup.outputs.package_version }}
@@ -154,5 +154,5 @@ jobs:
       # We run the tests in the installed package without using Hatch and
       # without the source code being present in the current working directory.
       # This is a closer setup to how users will run the tests.
-      - name: Run Tests
+      - name: Run tests
         run: pytest --pyargs pysail
