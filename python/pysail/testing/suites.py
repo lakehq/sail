@@ -163,8 +163,12 @@ def marker_group(item: pytest.Item, marker_name: str) -> str | None:
     return min(groups) if groups else None
 
 
+SUITE_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+INTEGRATION_SUITE_PATTERN = re.compile(r"integration-[a-z0-9][a-z0-9-]*")
+
+
 def validate_suite_name(name: str) -> None:
-    if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None:
+    if not isinstance(name, str) or SUITE_NAME_PATTERN.fullmatch(name) is None:
         msg = f"Invalid suite name: {name!r}"
         raise pytest.UsageError(msg)
 
@@ -202,10 +206,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             raise pytest.UsageError(msg)
         if names:
             name = next(iter(names))
-            if item.get_closest_marker("integration") is not None and (
-                not name.startswith("integration-") or len(name) == len("integration-")
-            ):
+            is_integration = item.get_closest_marker("integration") is not None
+            if is_integration and INTEGRATION_SUITE_PATTERN.fullmatch(name) is None:
                 msg = f"{item.nodeid}: integration test must use an 'integration-' suite, got {name!r}"
+                raise pytest.UsageError(msg)
+            if not is_integration and name.startswith("integration-"):
+                msg = f"{item.nodeid}: non-integration test cannot use an 'integration-' suite, got {name!r}"
                 raise pytest.UsageError(msg)
         else:
             name = infer_suite(item, path)

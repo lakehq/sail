@@ -204,8 +204,18 @@ def test_custom_catalog(): pass
             def test_empty_integration_suite(): pass
             """,
         ),
+        (
+            "test_leading_hyphen.py",
+            """
+            import pytest
+
+            @pytest.mark.integration
+            @pytest.mark.suite(name="integration--custom")
+            def test_leading_hyphen_integration_suite(): pass
+            """,
+        ),
     ],
-    ids=["inferred-path", "explicit-marker", "empty-group"],
+    ids=["inferred-path", "explicit-marker", "empty-group", "leading-hyphen"],
 )
 def test_integration_test_rejects_non_integration_explicit_suite(suite_tests, rel_path, source):
     target = suite_tests.path / rel_path
@@ -214,6 +224,20 @@ def test_integration_test_rejects_non_integration_explicit_suite(suite_tests, re
     result = suite_tests.runpytest("--collect-only")
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines(["*integration test must use an 'integration-' suite*"])
+
+
+def test_non_integration_test_rejects_integration_explicit_suite(suite_tests):
+    suite_tests.makepyfile(
+        test_non_integration="""
+        import pytest
+
+        @pytest.mark.suite(name="integration-custom")
+        def test_non_integration(): pass
+        """
+    )
+    result = suite_tests.runpytest("--collect-only")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*non-integration test cannot use an 'integration-' suite*"])
 
 
 def test_bdd_slow_tag_overrides_inferred_suite(suite_tests):

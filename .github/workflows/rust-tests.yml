@@ -50,7 +50,7 @@ jobs:
         if: ${{ inputs.run_ignored_tests }}
         env:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%p-%m.profraw
-        run: cargo nextest run --no-fail-fast --run-ignored only
+        run: cargo nextest run --no-fail-fast --run-ignored only --no-tests warn
 
       # Generate coverage report after Rust tests (runs in PRs, pushes, and scheduled builds)
       - name: Generate Rust test coverage report
