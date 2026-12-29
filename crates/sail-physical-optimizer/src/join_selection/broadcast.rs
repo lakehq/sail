@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -70,6 +70,52 @@ pub(crate) fn can_collect(
     reduction_bytes(plan, width, max_bytes, &get_stats, &mut HashMap::new()).is_some()
 }
 
+/// Filters and semi/anti joins emit a projected subset of a single input.
+/// Matching rows on the other side decide membership, but can neither add
+/// payload to the output nor repeat a retained row.
+struct RowSelection<'a> {
+    input: &'a Arc<dyn ExecutionPlan>,
+    projection: Option<&'a [usize]>,
+}
+
+fn row_selection(node: &dyn ExecutionPlan) -> Option<RowSelection<'_>> {
+    if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        return Some(RowSelection {
+            input: filter.input(),
+            projection: filter.projection().as_deref(),
+        });
+    }
+    let (kind, left, right, projection) = if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        (
+            *join.join_type(),
+            join.left(),
+            join.right(),
+            join.projection.as_deref(),
+        )
+    } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
+        (
+            join.join_type(),
+            join.left(),
+            join.right(),
+            join.projection.as_deref(),
+        )
+    } else {
+        let join = node.downcast_ref::<NestedLoopJoinExec>()?;
+        (
+            *join.join_type(),
+            join.left(),
+            join.right(),
+            join.projection().as_deref(),
+        )
+    };
+    let input = match kind {
+        JoinType::LeftSemi | JoinType::LeftAnti => left,
+        JoinType::RightSemi | JoinType::RightAnti => right,
+        _ => return None,
+    };
+    Some(RowSelection { input, projection })
+}
+
 /// Bound a variable-width build using the Parquet footer *before* filtering.
 /// Only follow operators that cannot increase the row count. Trace each
 /// retained payload separately so repeated aliases count and unused columns
@@ -107,13 +153,13 @@ fn parquet_build_bytes(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
             project(&mut payloads, projection.expr())?;
             plan = projection.input();
-        } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
-            if let Some(projection) = filter.projection() {
+        } else if let Some(selection) = row_selection(plan.as_ref()) {
+            if let Some(projection) = selection.projection {
                 for index in &mut payloads {
                     *index = *projection.get(*index)?;
                 }
             }
-            plan = filter.input();
+            plan = selection.input;
         } else {
             break;
         }
@@ -194,14 +240,19 @@ fn reduction_bytes(
     // widths the retained rows can carry the entire input payload.
     let variable_fetch =
         width.is_none() && (node.fetch().is_some() || node.is::<GlobalLimitExec>());
+    let selection = row_selection(node.as_ref());
     let reduces = variable_fetch
-        || node.is::<FilterExec>()
+        || selection.is_some()
         || node.is::<HashJoinExec>()
         || node.is::<SortMergeJoinExec>()
         || node.is::<NestedLoopJoinExec>();
     let mut result = Reduction::default();
     let mut inputs = Vec::new();
-    for input in node.children() {
+    let children = match &selection {
+        Some(selection) => vec![selection.input],
+        None => node.children(),
+    };
+    for input in children {
         let mut size = 0;
         if reduces || union {
             let before = get_stats(input).ok()?;
@@ -226,10 +277,21 @@ fn reduction_bytes(
         inputs.push(child.unfiltered);
     }
 
-    if let Some(filter) = node.downcast_ref::<FilterExec>() {
-        let stats = inputs.pop()?.or_else(|| get_stats(filter.input()).ok())?;
-        result.unfiltered = Some(match filter.projection() {
-            Some(indices) => Arc::new(stats.as_ref().clone().project(Some(indices))),
+    if let Some(selection) = selection {
+        // A parent join can still multiply these rows. Replay its estimate
+        // with the retained input's pre-selection row count and key domains.
+        let stats = inputs.pop()?.or_else(|| get_stats(selection.input).ok())?;
+        result.unfiltered = Some(match selection.projection {
+            Some(indices) => {
+                // Statistics::project preserves total bytes even for duplicates.
+                if indices.iter().any(|&i| i >= stats.column_statistics.len())
+                    || (width.is_none()
+                        && indices.iter().collect::<HashSet<_>>().len() != indices.len())
+                {
+                    return None;
+                }
+                Arc::new(stats.as_ref().clone().project(Some(&indices)))
+            }
             None => stats,
         });
     } else if inputs.iter().any(Option::is_some)

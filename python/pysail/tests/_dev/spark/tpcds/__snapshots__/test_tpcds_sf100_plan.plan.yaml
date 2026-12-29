@@ -710,60 +710,57 @@ data:
                         ProjectionExec: expr=[store as #530, #485@0 as #531, #487@1 as #532, #489@2 as #533, sum(store_sales.#465 * store_sales.#467)@3 as #534, count(Int64(1))@4 as #535]
                           FilterExec: CAST(sum(store_sales.#465 * store_sales.#467)@3 AS Decimal128(32, 6)) > scalar_subquery(<pending>)
                             AggregateExec: mode=FinalPartitioned, gby=[#485@0 as #485, #487@1 as #487, #489@2 as #489], aggr=[sum(store_sales.#465 * store_sales.#467), count(Int64(1))]
-                              RepartitionExec: partitioning=Hash([#485@0, #487@1, #489@2], 256), input_partitions=256
+                              RepartitionExec: partitioning=Hash([#485@0, #487@1, #489@2], 256), input_partitions=104
                                 AggregateExec: mode=Partial, gby=[#485@2 as #485, #487@3 as #487, #489@4 as #489], aggr=[sum(store_sales.#465 * store_sales.#467), count(Int64(1))]
-                                  HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#528@0, #457@0)], projection=[#465@1, #467@2, #485@3, #487@4, #489@5]
-                                    RepartitionExec: partitioning=Hash([#528@0], 256), input_partitions=256
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#528@0, #457@0)], projection=[#465@1, #467@2, #485@3, #487@4, #489@5]
+                                    CoalescePartitionsExec
                                       ProjectionExec: expr=[#272@0 as #528]
                                         SharedCteScanExec: cte=cross_items#1, projection=[0]
-                                    RepartitionExec: partitioning=Hash([#457@0], 256), input_partitions=104
-                                      ProjectionExec: expr=[ss_item_sk@0 as #457, ss_quantity@1 as #465, ss_list_price@2 as #467, i_brand_id@3 as #485, i_class_id@4 as #487, i_category_id@5 as #489]
-                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[ss_item_sk@4, ss_quantity@5, ss_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                    ProjectionExec: expr=[ss_item_sk@0 as #457, ss_quantity@1 as #465, ss_list_price@2 as #467, i_brand_id@3 as #485, i_class_id@4 as #487, i_category_id@5 as #489]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[ss_item_sk@4, ss_quantity@5, ss_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                        CoalescePartitionsExec
+                                          DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
                                           CoalescePartitionsExec
-                                            DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
-                                            CoalescePartitionsExec
-                                              FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
-                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
-                                            DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                            FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
+                                              DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
+                                          DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                         ProjectionExec: expr=[catalog as #530, #577@0 as #531, #579@1 as #532, #581@2 as #533, sum(catalog_sales.#554 * catalog_sales.#556)@3 as #534, count(Int64(1))@4 as #535]
                           FilterExec: CAST(sum(catalog_sales.#554 * catalog_sales.#556)@3 AS Decimal128(32, 6)) > scalar_subquery(<pending>)
                             AggregateExec: mode=FinalPartitioned, gby=[#577@0 as #577, #579@1 as #579, #581@2 as #581], aggr=[sum(catalog_sales.#554 * catalog_sales.#556), count(Int64(1))]
-                              RepartitionExec: partitioning=Hash([#577@0, #579@1, #581@2], 256), input_partitions=256
+                              RepartitionExec: partitioning=Hash([#577@0, #579@1, #581@2], 256), input_partitions=80
                                 AggregateExec: mode=Partial, gby=[#577@2 as #577, #579@3 as #579, #581@4 as #581], aggr=[sum(catalog_sales.#554 * catalog_sales.#556), count(Int64(1))]
-                                  HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#621@0, #551@0)], projection=[#554@1, #556@2, #577@3, #579@4, #581@5]
-                                    RepartitionExec: partitioning=Hash([#621@0], 256), input_partitions=256
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#621@0, #551@0)], projection=[#554@1, #556@2, #577@3, #579@4, #581@5]
+                                    CoalescePartitionsExec
                                       ProjectionExec: expr=[#272@0 as #621]
                                         SharedCteScanExec: cte=cross_items#1, projection=[0]
-                                    RepartitionExec: partitioning=Hash([#551@0], 256), input_partitions=80
-                                      ProjectionExec: expr=[cs_item_sk@0 as #551, cs_quantity@1 as #554, cs_list_price@2 as #556, i_brand_id@3 as #577, i_class_id@4 as #579, i_category_id@5 as #581]
-                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@0)], projection=[cs_item_sk@4, cs_quantity@5, cs_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                    ProjectionExec: expr=[cs_item_sk@0 as #551, cs_quantity@1 as #554, cs_list_price@2 as #556, i_brand_id@3 as #577, i_class_id@4 as #579, i_category_id@5 as #581]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@0)], projection=[cs_item_sk@4, cs_quantity@5, cs_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                        CoalescePartitionsExec
+                                          DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[cs_item_sk@2, cs_quantity@3, cs_list_price@4]
                                           CoalescePartitionsExec
-                                            DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[cs_item_sk@2, cs_quantity@3, cs_list_price@4]
-                                            CoalescePartitionsExec
-                                              FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
-                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
-                                            DataSourceExec: file_groups={80 groups: [catalog_sales.parquet]}, projection=[cs_sold_date_sk, cs_item_sk, cs_quantity, cs_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                            FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
+                                              DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
+                                          DataSourceExec: file_groups={80 groups: [catalog_sales.parquet]}, projection=[cs_sold_date_sk, cs_item_sk, cs_quantity, cs_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                         ProjectionExec: expr=[web as #530, #671@0 as #531, #673@1 as #532, #675@2 as #533, sum(web_sales.#648 * web_sales.#650)@3 as #534, count(Int64(1))@4 as #535]
                           FilterExec: CAST(sum(web_sales.#648 * web_sales.#650)@3 AS Decimal128(32, 6)) > scalar_subquery(<pending>)
                             AggregateExec: mode=FinalPartitioned, gby=[#671@0 as #671, #673@1 as #673, #675@2 as #675], aggr=[sum(web_sales.#648 * web_sales.#650), count(Int64(1))]
-                              RepartitionExec: partitioning=Hash([#671@0, #673@1, #675@2], 256), input_partitions=256
+                              RepartitionExec: partitioning=Hash([#671@0, #673@1, #675@2], 256), input_partitions=36
                                 AggregateExec: mode=Partial, gby=[#671@2 as #671, #673@3 as #673, #675@4 as #675], aggr=[sum(web_sales.#648 * web_sales.#650), count(Int64(1))]
-                                  HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#715@0, #633@0)], projection=[#648@1, #650@2, #671@3, #673@4, #675@5]
-                                    RepartitionExec: partitioning=Hash([#715@0], 256), input_partitions=256
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#715@0, #633@0)], projection=[#648@1, #650@2, #671@3, #673@4, #675@5]
+                                    CoalescePartitionsExec
                                       ProjectionExec: expr=[#272@0 as #715]
                                         SharedCteScanExec: cte=cross_items#1, projection=[0]
-                                    RepartitionExec: partitioning=Hash([#633@0], 256), input_partitions=36
-                                      ProjectionExec: expr=[ws_item_sk@0 as #633, ws_quantity@1 as #648, ws_list_price@2 as #650, i_brand_id@3 as #671, i_class_id@4 as #673, i_category_id@5 as #675]
-                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@0)], projection=[ws_item_sk@4, ws_quantity@5, ws_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                    ProjectionExec: expr=[ws_item_sk@0 as #633, ws_quantity@1 as #648, ws_list_price@2 as #650, i_brand_id@3 as #671, i_class_id@4 as #673, i_category_id@5 as #675]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@0)], projection=[ws_item_sk@4, ws_quantity@5, ws_list_price@6, i_brand_id@1, i_class_id@2, i_category_id@3]
+                                        CoalescePartitionsExec
+                                          DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[ws_item_sk@2, ws_quantity@3, ws_list_price@4]
                                           CoalescePartitionsExec
-                                            DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[ws_item_sk@2, ws_quantity@3, ws_list_price@4]
-                                            CoalescePartitionsExec
-                                              FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
-                                                DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
-                                            DataSourceExec: file_groups={36 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk, ws_item_sk, ws_quantity, ws_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                            FilterExec: d_year@1 = 2001 AND d_moy@2 = 11, projection=[d_date_sk@0]
+                                              DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_year, d_moy], file_type=parquet, predicate=d_year@6 = 2001 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (2001)]
+                                          DataSourceExec: file_groups={36 groups: [web_sales.parquet]}, projection=[ws_sold_date_sk, ws_item_sk, ws_quantity, ws_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
           ProjectionExec: expr=[CAST(#454@0 AS Decimal128(32, 6)) as avg_sales.#529]
             ProjectionExec: expr=[#454@0 as #454]
               ProjectionExec: expr=[avg(x.#324 * x.#325)@0 as #454]
@@ -849,41 +846,39 @@ data:
                     ProjectionExec: expr=[store as #559, #485@0 as #560, #487@1 as #561, #489@2 as #562, sum(store_sales.#465 * store_sales.#467)@3 as #563, count(Int64(1))@4 as #564]
                       FilterExec: CAST(sum(store_sales.#465 * store_sales.#467)@3 AS Decimal128(32, 6)) > scalar_subquery(<pending>)
                         AggregateExec: mode=FinalPartitioned, gby=[#485@0 as #485, #487@1 as #487, #489@2 as #489], aggr=[sum(store_sales.#465 * store_sales.#467), count(Int64(1))]
-                          RepartitionExec: partitioning=Hash([#485@0, #487@1, #489@2], 256), input_partitions=256
+                          RepartitionExec: partitioning=Hash([#485@0, #487@1, #489@2], 256), input_partitions=104
                             AggregateExec: mode=Partial, gby=[#485@2 as #485, #487@3 as #487, #489@4 as #489], aggr=[sum(store_sales.#465 * store_sales.#467), count(Int64(1))]
-                              HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#528@0, #457@0)], projection=[#465@1, #467@2, #485@3, #487@4, #489@5]
-                                RepartitionExec: partitioning=Hash([#528@0], 256), input_partitions=256
+                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#528@0, #457@0)], projection=[#465@1, #467@2, #485@3, #487@4, #489@5]
+                                CoalescePartitionsExec
                                   ProjectionExec: expr=[#272@0 as #528]
                                     SharedCteScanExec: cte=cross_items#1, projection=[0]
-                                RepartitionExec: partitioning=Hash([#457@0], 256), input_partitions=104
-                                  ProjectionExec: expr=[ss_item_sk@3 as #457, ss_quantity@4 as #465, ss_list_price@5 as #467, i_brand_id@0 as #485, i_class_id@1 as #487, i_category_id@2 as #489]
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, ss_item_sk@4, ss_quantity@5, ss_list_price@6]
+                                ProjectionExec: expr=[ss_item_sk@3 as #457, ss_quantity@4 as #465, ss_list_price@5 as #467, i_brand_id@0 as #485, i_class_id@1 as #487, i_category_id@2 as #489]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, ss_item_sk@4, ss_quantity@5, ss_list_price@6]
+                                    CoalescePartitionsExec
+                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
                                       CoalescePartitionsExec
-                                        DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
-                                        CoalescePartitionsExec
-                                          FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date_sk@0]
-                                            DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
-                                        DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                        FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date_sk@0]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
+                                      DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                     ProjectionExec: expr=[store as #671, #595@0 as #672, #597@1 as #673, #599@2 as #674, sum(store_sales.#575 * store_sales.#577)@3 as #675, count(Int64(1))@4 as #676]
                       FilterExec: CAST(sum(store_sales.#575 * store_sales.#577)@3 AS Decimal128(32, 6)) > scalar_subquery(<pending>)
                         AggregateExec: mode=FinalPartitioned, gby=[#595@0 as #595, #597@1 as #597, #599@2 as #599], aggr=[sum(store_sales.#575 * store_sales.#577), count(Int64(1))]
-                          RepartitionExec: partitioning=Hash([#595@0, #597@1, #599@2], 256), input_partitions=256
+                          RepartitionExec: partitioning=Hash([#595@0, #597@1, #599@2], 256), input_partitions=104
                             AggregateExec: mode=Partial, gby=[#595@2 as #595, #597@3 as #597, #599@4 as #599], aggr=[sum(store_sales.#575 * store_sales.#577), count(Int64(1))]
-                              HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#639@0, #567@0)], projection=[#575@1, #577@2, #595@3, #597@4, #599@5]
-                                RepartitionExec: partitioning=Hash([#639@0], 256), input_partitions=256
+                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#639@0, #567@0)], projection=[#575@1, #577@2, #595@3, #597@4, #599@5]
+                                CoalescePartitionsExec
                                   ProjectionExec: expr=[#272@0 as #639]
                                     SharedCteScanExec: cte=cross_items#1, projection=[0]
-                                RepartitionExec: partitioning=Hash([#567@0], 256), input_partitions=104
-                                  ProjectionExec: expr=[ss_item_sk@3 as #567, ss_quantity@4 as #575, ss_list_price@5 as #577, i_brand_id@0 as #595, i_class_id@1 as #597, i_category_id@2 as #599]
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, ss_item_sk@4, ss_quantity@5, ss_list_price@6]
+                                ProjectionExec: expr=[ss_item_sk@3 as #567, ss_quantity@4 as #575, ss_list_price@5 as #577, i_brand_id@0 as #595, i_class_id@1 as #597, i_category_id@2 as #599]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, ss_item_sk@4, ss_quantity@5, ss_list_price@6]
+                                    CoalescePartitionsExec
+                                      DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
                                       CoalescePartitionsExec
-                                        DataSourceExec: file_groups={1 group: [item.parquet]}, projection=[i_item_sk, i_brand_id, i_class_id, i_category_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_quantity@3, ss_list_price@4]
-                                        CoalescePartitionsExec
-                                          FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date_sk@0]
-                                            DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
-                                        DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                        FilterExec: d_week_seq@1 = scalar_subquery(<pending>), projection=[d_date_sk@0]
+                                          DataSourceExec: file_groups={1 group: [date_dim.parquet]}, projection=[d_date_sk, d_week_seq], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
+                                      DataSourceExec: file_groups={104 groups: [store_sales.parquet]}, projection=[ss_sold_date_sk, ss_item_sk, ss_quantity, ss_list_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
           ProjectionExec: expr=[CAST(#454@0 AS Decimal128(32, 6)) as avg_sales.#558]
             ProjectionExec: expr=[#454@0 as #454]
               ProjectionExec: expr=[avg(x.#324 * x.#325)@0 as #454]

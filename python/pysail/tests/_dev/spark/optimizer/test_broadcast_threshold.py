@@ -240,12 +240,26 @@ def test_join_filter_build_size(tmp_path):
             )
             SELECT count(*) FROM range(100000) r JOIN matches m ON r.id = m.id
         """
+        # The semi join retains at most 128 rows from duplicates, even with
+        # 100,000 lookup keys. The next inner join can still produce 128 x 128.
+        semi = """
+            WITH kept AS (
+                SELECT a.id, a.k FROM duplicates a LEFT SEMI JOIN range(100000) m ON a.id = m.id
+                WHERE length(a.v) > 1
+            ), matches AS (
+                SELECT a.id FROM kept a JOIN duplicates b ON a.k = b.k
+            )
+            SELECT count(*) FROM range(100000) r JOIN matches m ON r.id = m.id
+        """
         for threshold, mode in [("64k", "Partitioned"), ("128k", "CollectLeft")]:
             spark.conf.set(KEY, threshold)
             for predicate in ["a.id + b.id >= 0", "length(a.v) > 1", "length(a.v) > 1 AND length(b.v) > 1"]:
                 duplicates = query.format(key="k", predicate=predicate)
                 assert join_modes(spark, duplicates) == [mode, "CollectLeft"]
                 assert spark.sql(duplicates).first()[0] == 128 * 128
+
+            assert join_modes(spark, semi) == [mode, "CollectLeft", "CollectLeft"]
+            assert spark.sql(semi).first()[0] == 128 * 128
 
         # The same filter with distinct join keys leaves just 128 matches.
         spark.conf.set(KEY, "64k")

@@ -251,3 +251,85 @@ fn filtered_sort_merge_join_checks_the_size_of_matching_pairs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn semi_and_anti_build_size_uses_the_projected_retained_side() -> Result<()> {
+    use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+    let schema = Schema::new(vec![
+        Field::new("unused", DataType::Int64, false),
+        Field::new("k", DataType::Int32, false),
+    ]);
+    let mut stats = Statistics::new_unknown(&schema);
+    stats.num_rows = Exact(100);
+    stats.total_byte_size = Exact(1200);
+    let retained: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(stats, schema));
+    let matches = input("m", DataType::Int32, Exact(100_000), Exact(400_000));
+    let k = Arc::new(Column::new("k", 1));
+    let m = Arc::new(Column::new("m", 0));
+    for kind in [
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+        JoinType::RightSemi,
+        JoinType::RightAnti,
+    ] {
+        let (left, right, keys) = if matches!(kind, JoinType::LeftSemi | JoinType::LeftAnti) {
+            (retained.clone(), matches.clone(), (k.clone(), m.clone()))
+        } else {
+            (matches.clone(), retained.clone(), (m.clone(), k.clone()))
+        };
+        let on = vec![(keys.0 as _, keys.1 as _)];
+        let plans: [Arc<dyn ExecutionPlan>; 3] = [
+            Arc::new(HashJoinExec::try_new(
+                left.clone(),
+                right.clone(),
+                on.clone(),
+                None,
+                &kind,
+                Some(vec![1]),
+                PartitionMode::Partitioned,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?),
+            Arc::new(
+                SortMergeJoinExec::try_new(
+                    left.clone(),
+                    right.clone(),
+                    on,
+                    None,
+                    kind,
+                    vec![Default::default()],
+                    NullEquality::NullEqualsNothing,
+                )?
+                .with_projection(Some(vec![1]))?,
+            ),
+            Arc::new(NestedLoopJoinExec::try_new(
+                left,
+                right,
+                None,
+                &kind,
+                Some(vec![1]),
+            )?),
+        ];
+        for plan in plans {
+            // Even if we expect only one row to survive, all 100 keys could pass.
+            let mut estimate = Statistics::new_unknown(&plan.schema());
+            estimate.num_rows = Inexact(1);
+            estimate.total_byte_size = Inexact(4);
+            for (threshold, expected) in [(399, false), (400, true)] {
+                let mut config = ConfigOptions::new();
+                config.optimizer.hash_join_single_partition_threshold = threshold;
+                let context = ConfigOnlyContext::new(&config);
+                assert_eq!(
+                    broadcast::can_collect(&plan, &estimate, None, &config.optimizer, |p| {
+                        get_stats(p, &context)
+                    }),
+                    expected,
+                    "{} {kind} {threshold}",
+                    plan.name()
+                );
+            }
+        }
+    }
+    Ok(())
+}
