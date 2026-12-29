@@ -210,10 +210,14 @@ fn plan_row_group_ranges(files: &[FileGroup], min_size: usize) -> Option<RowGrou
         return None;
     }
 
-    // Keep small adjacent row groups together. The byte budget leaves several
-    // units per partition for balancing. The group cap ensures that even a
-    // single oversized row group cannot starve the other partitions of work.
-    let byte_budget = total_size / count as u64 / 8;
+    // Only split input ranges when there are multiple partitions to balance.
+    let byte_budget = if count == 1 {
+        u64::MAX
+    } else {
+        total_size / count as u64 / 8
+    };
+    // The group cap ensures that even a single oversized row group cannot
+    // starve the other partitions of work.
     let group_cap = num_groups / count;
     let mut units = Vec::with_capacity(inputs.len());
     for (file, mut groups, end) in inputs {
@@ -321,6 +325,23 @@ mod tests {
             offsets,
             (4..2564).chain(3004..5124).step_by(10).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn single_partition_keeps_each_input_range_intact() {
+        let file = input(&[1; 32]);
+        let groups = [
+            FileGroup::new(vec![file.clone().with_range(4, 164)]),
+            FileGroup::new(vec![file.with_range(244, 324)]),
+        ];
+        let plan = plan_row_group_ranges(&groups, 24).unwrap();
+        assert_eq!(plan.count, 1);
+        let ranges = plan
+            .units
+            .iter()
+            .map(|(_, _, range)| (range.start, range.end))
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [(4, 164), (244, 324)]);
     }
 
     #[test]
