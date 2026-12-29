@@ -90,16 +90,12 @@ def _read_sql(conn_str: str, query: str, access_token: str | None) -> pa.Table:
     """Read Arrow data, forwarding a token only when explicitly supplied."""
     if access_token is None:
         return cx.read_sql(conn_str, query, return_type="arrow")
-    try:
-        return cx.read_sql(
-            conn_str,
-            query,
-            return_type="arrow",
-            source_options=cx.MsSqlOptions(access_token=access_token),
-        )
-    except Exception as e:  # noqa: BLE001 - sanitize backend errors to avoid exposing the access token
-        # Do not expose the raw token even if a backend includes it in an error.
-        raise RuntimeError(str(e).replace(access_token, "<redacted>")) from None
+    return cx.read_sql(
+        conn_str,
+        query,
+        return_type="arrow",
+        source_options=cx.MsSqlOptions(access_token=access_token),
+    )
 
 
 # ============================================================================
@@ -404,11 +400,8 @@ class JdbcDataSource(DataSource):
         password = opts.get("password") or None
         conn_str = _jdbc_url_to_dsn(url, user, password)
         access_token = opts.get("accessToken")
-        if access_token is not None and (user is not None or password is not None):
-            msg = "Option 'accessToken' cannot be combined with user or password"
-            raise ValueError(msg)
-        if access_token is not None and not access_token.strip():
-            msg = "Option 'accessToken' cannot be empty"
+        if access_token is not None and not hasattr(cx, "MsSqlOptions"):
+            msg = "Option 'accessToken' requires connectorx>=0.4.7. Upgrade it with: pip install -U 'connectorx>=0.4.7'"
             raise ValueError(msg)
 
         # --- partitioning ---

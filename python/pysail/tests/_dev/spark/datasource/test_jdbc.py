@@ -580,7 +580,7 @@ def test_mssql_schema_query_uses_top(monkeypatch, source, expected_query, access
         queries.append(query)
         return pa.table({"id": [1]})
 
-    monkeypatch.setattr(jdbc.cx, "MsSqlOptions", mssql_options)
+    monkeypatch.setattr(jdbc.cx, "MsSqlOptions", mssql_options, raising=False)
     monkeypatch.setattr(jdbc.cx, "read_sql", read_sql)
 
     options = {"url": "jdbc:mssql://localhost:1433/test?encrypt=true", **source}
@@ -596,25 +596,18 @@ def test_mssql_schema_query_uses_top(monkeypatch, source, expected_query, access
         list(reader.read(partition))
 
 
-@pytest.mark.parametrize(
-    ("extra_options", "message"),
-    [
-        ({"user": "alice"}, "cannot be combined"),
-        ({"password": "secret"}, "cannot be combined"),
-        ({"accessToken": " "}, "cannot be empty"),
-    ],
-)
-def test_access_token_invalid_options_unit(extra_options, message):
-    from pysail.spark.datasource.jdbc import JdbcDataSource
+def test_access_token_requires_mssql_options_unit(monkeypatch):
+    from pysail.spark.datasource import jdbc
+
+    monkeypatch.delattr(jdbc.cx, "MsSqlOptions", raising=False)
 
     options = {
         "url": "jdbc:mssql://localhost:1433/test?encrypt=true",
         "dbtable": "events",
         "accessToken": "test-token",
-        **extra_options,
     }
-    with pytest.raises(ValueError, match=message):
-        JdbcDataSource(options=options)._resolve_options()  # noqa: SLF001
+    with pytest.raises(ValueError, match=r"connectorx>=0\.4\.7"):
+        jdbc.JdbcDataSource(options=options)._resolve_options()  # noqa: SLF001
 
 
 def test_filter_to_sql_unit():
