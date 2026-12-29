@@ -10,9 +10,14 @@ use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    cast_expr_to_field, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    cast_output_nullable, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    field_with_type_metadata,
 };
+use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::values_coercion;
+use sail_function::scalar::r#struct::struct_rename::{
+    cast_struct_for_coercion_to_field, unique_struct_field_names,
+};
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
@@ -233,7 +238,8 @@ impl PlanResolver<'_> {
                 }
                 has_map |= contains_map_type(field.data_type());
                 has_temporal_or_meta |= contains_temporal_or_interval_type(field.data_type())
-                    || field_has_type_metadata(field.as_ref());
+                    || field_has_type_metadata(field.as_ref())
+                    || unique_struct_field_names(field.data_type()) != *field.data_type();
                 col_fields.push(field);
             }
             if (!has_map && !has_temporal_or_meta) || (all_same_type && all_same_meta) {
@@ -372,7 +378,20 @@ fn apply_values_column_coercion(
             Expr::Literal(sv, _) if src_field.data_type() == target_dt => {
                 Expr::Literal(sv, meta_opt.clone())
             }
-            other => cast_expr_to_field(other, src_field.as_ref(), unified_field),
+            other => {
+                let target = Arc::new(field_with_type_metadata(
+                    "cast",
+                    unified_field,
+                    cast_output_nullable(src_field.as_ref(), target_dt),
+                ));
+                let casted =
+                    cast_struct_for_coercion_to_field(other, src_field.data_type(), target, false);
+                truncate_time_expr_for_coercion_if_needed(
+                    casted,
+                    Some(src_field.as_ref()),
+                    unified_field,
+                )
+            }
         };
     }
 }

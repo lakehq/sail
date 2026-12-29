@@ -3,6 +3,7 @@
 //! Spark's casts between TIMESTAMP_NTZ and TIMESTAMP, which use the session time zone.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
@@ -36,8 +37,8 @@ use sail_function::scalar::datetime::timestamp_cast::{
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_rename::{
-    StructRename, all_nested_structs_aligned_and_unique, cast_struct_positionally_to_field,
-    list_element_field, struct_names_aligned_and_unique,
+    StructRename, all_nested_structs_coercible_by_name, cast_struct_for_coercion_to_field,
+    list_element_field, struct_names_aligned_and_unique, struct_names_same_unique_set,
 };
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 
@@ -315,10 +316,21 @@ impl Rewriter<'_> {
             {
                 self.has_session_cast(a.data_type(), b.data_type(), true)
             }
-            (DataType::Struct(a), DataType::Struct(b)) if a.len() == b.len() => a
-                .iter()
-                .zip(b.iter())
-                .any(|(fa, fb)| self.has_session_cast(fa.data_type(), fb.data_type(), true)),
+            (DataType::Struct(a), DataType::Struct(b)) if a.len() == b.len() => {
+                if !struct_names_aligned_and_unique(a, b) && struct_names_same_unique_set(a, b) {
+                    let b_by_name: BTreeMap<&str, &FieldRef> =
+                        b.iter().map(|f| (f.name().as_str(), f)).collect();
+                    a.iter().any(|fa| {
+                        b_by_name.get(fa.name().as_str()).is_some_and(|fb| {
+                            self.has_session_cast(fa.data_type(), fb.data_type(), true)
+                        })
+                    })
+                } else {
+                    a.iter()
+                        .zip(b.iter())
+                        .any(|(fa, fb)| self.has_session_cast(fa.data_type(), fb.data_type(), true))
+                }
+            }
             (DataType::Map(a, _), DataType::Map(b, _)) => {
                 let (DataType::Struct(fa), DataType::Struct(fb)) = (a.data_type(), b.data_type())
                 else {
@@ -382,18 +394,30 @@ impl Rewriter<'_> {
                 nested(a, b, &|field| DataType::Map(field, *sorted))
             }
             (DataType::Struct(a), DataType::Struct(b)) => {
-                if a.len() != b.len() || !struct_names_aligned_and_unique(a, b) {
+                if a.len() != b.len() || !struct_names_same_unique_set(a, b) {
                     return None;
                 }
-                let fields = a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(fa, fb)| {
-                        let (ntz, converted, is_target) =
-                            self.nested_convert_tz_input_type(fa.data_type(), fb.data_type())?;
-                        Some((with_type(fb, ntz), converted, is_target))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+                let fields = if struct_names_aligned_and_unique(a, b) {
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(fa, fb)| {
+                            let (ntz, converted, is_target) =
+                                self.nested_convert_tz_input_type(fa.data_type(), fb.data_type())?;
+                            Some((with_type(fb, ntz), converted, is_target))
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                } else {
+                    let a_by_name: BTreeMap<&str, &FieldRef> =
+                        a.iter().map(|f| (f.name().as_str(), f)).collect();
+                    b.iter()
+                        .map(|fb| {
+                            let fa = a_by_name.get(fb.name().as_str())?;
+                            let (ntz, converted, is_target) =
+                                self.nested_convert_tz_input_type(fa.data_type(), fb.data_type())?;
+                            Some((with_type(fb, ntz), converted, is_target))
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                };
                 let converted = fields.iter().any(|(_, c, _)| *c);
                 let is_target = fields.iter().all(|(_, _, t)| *t);
                 let struct_fields: Fields = fields.into_iter().map(|(f, _, _)| f).collect();
@@ -402,7 +426,7 @@ impl Rewriter<'_> {
             (from_leaf, to_leaf)
                 if has_timestamp_ntz(to_leaf)
                     || self.has_session_cast(from_leaf, to_leaf, true)
-                    || !all_nested_structs_aligned_and_unique(from_leaf, to_leaf) =>
+                    || !all_nested_structs_coercible_by_name(from_leaf, to_leaf) =>
             {
                 None
             }
@@ -722,7 +746,7 @@ impl Rewriter<'_> {
             (DataType::Struct(from_fields), DataType::Struct(to_fields))
                 if from_fields.len() == to_fields.len() =>
             {
-                if !struct_names_aligned_and_unique(from_fields, to_fields) {
+                if !struct_names_same_unique_set(from_fields, to_fields) {
                     let work_names = (0..from_fields.len())
                         .map(|i| format!("__sail_tz_field_{i}"))
                         .collect::<Vec<_>>();
@@ -795,8 +819,24 @@ impl Rewriter<'_> {
                     let extracted = array_element(transformed, lit(1_i64));
                     return align_container_field(extracted, target_field, schema, is_try);
                 }
+                let field_pairs: Vec<(&FieldRef, &FieldRef)> =
+                    if struct_names_aligned_and_unique(from_fields, to_fields) {
+                        from_fields.iter().zip(to_fields.iter()).collect()
+                    } else {
+                        let to_by_name: BTreeMap<&str, &FieldRef> =
+                            to_fields.iter().map(|f| (f.name().as_str(), f)).collect();
+                        from_fields
+                            .iter()
+                            .filter_map(|from_f| {
+                                to_by_name
+                                    .get(from_f.name().as_str())
+                                    .copied()
+                                    .map(|to_f| (from_f, to_f))
+                            })
+                            .collect()
+                    };
                 let mut acc = value.clone();
-                for (from_f, to_f) in from_fields.iter().zip(to_fields.iter()) {
+                for (from_f, to_f) in field_pairs {
                     if self.has_session_cast(from_f.data_type(), to_f.data_type(), true) {
                         let extracted = get_field(value.clone(), from_f.name().as_str());
                         let converted =
@@ -807,7 +847,7 @@ impl Rewriter<'_> {
                         || from_f.metadata() != to_f.metadata()
                     {
                         let extracted = get_field(value.clone(), from_f.name().as_str());
-                        let converted = cast_struct_positionally_to_field(
+                        let converted = cast_struct_for_coercion_to_field(
                             extracted,
                             from_f.data_type(),
                             Arc::clone(to_f),
@@ -819,7 +859,7 @@ impl Rewriter<'_> {
                 }
                 align_container_field(acc, target_field, schema, is_try)
             }
-            _ => Ok(cast_struct_positionally_to_field(
+            _ => Ok(cast_struct_for_coercion_to_field(
                 value,
                 source_field.data_type(),
                 Arc::clone(target_field),
@@ -1111,7 +1151,7 @@ fn align_container_field(
     {
         Ok(expr)
     } else {
-        Ok(cast_struct_positionally_to_field(
+        Ok(cast_struct_for_coercion_to_field(
             expr,
             current_field.data_type(),
             Arc::clone(target_field),

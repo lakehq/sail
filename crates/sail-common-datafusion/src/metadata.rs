@@ -250,12 +250,16 @@ pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
 }
 
 fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
+    unwrap_field_time_encodings_inner(field, true)
+}
+
+fn unwrap_field_time_encodings_inner(field: &FieldRef, promote_nullable: bool) -> FieldRef {
     if !data_type_contains_time(field.data_type()) {
         return Arc::clone(field);
     }
     let src_p = field_time_precision(field.as_ref());
-    let nullable =
-        field.is_nullable() || crate::data_type::unpacked_values_nullable(field.data_type());
+    let nullable = field.is_nullable()
+        || (promote_nullable && crate::data_type::unpacked_values_nullable(field.data_type()));
     let unwrapped_dt = unwrap_time_encodings(field.data_type());
     let updated = field
         .as_ref()
@@ -288,7 +292,26 @@ pub fn unwrap_time_encodings(dt: &DataType) -> DataType {
         DataType::Struct(fields) => {
             DataType::Struct(fields.iter().map(unwrap_field_time_encodings).collect())
         }
-        DataType::Map(f, sorted) => DataType::Map(unwrap_field_time_encodings(f), *sorted),
+        DataType::Map(entries, sorted) => {
+            let entries_dt = match entries.data_type() {
+                DataType::Struct(kv) if let [key_field, val_field] = kv.as_ref() => {
+                    DataType::Struct(
+                        vec![
+                            unwrap_field_time_encodings_inner(key_field, false),
+                            unwrap_field_time_encodings_inner(val_field, true),
+                        ]
+                        .into(),
+                    )
+                }
+                other => unwrap_time_encodings(other),
+            };
+            let updated_entries = entries
+                .as_ref()
+                .clone()
+                .with_data_type(entries_dt)
+                .with_nullable(false);
+            DataType::Map(Arc::new(updated_entries), *sorted)
+        }
         DataType::Union(fields, mode) => {
             let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
                 .iter()
@@ -543,7 +566,11 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
     } else {
         expr
     };
-    crate::time_truncate::truncate_time_expr_if_needed(casted, Some(src_field), target_field)
+    crate::time_truncate::truncate_time_expr_for_coercion_if_needed(
+        casted,
+        Some(src_field),
+        target_field,
+    )
 }
 
 fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
@@ -554,7 +581,7 @@ fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef
             .all(|(t, s)| t.name() == s.name())
 }
 
-fn has_unique_field_names(fields: &[FieldRef]) -> bool {
+pub(crate) fn has_unique_field_names(fields: &[FieldRef]) -> bool {
     let mut seen = BTreeSet::new();
     fields
         .iter()
@@ -565,7 +592,7 @@ fn has_unique_field_names(fields: &[FieldRef]) -> bool {
 /// length and contain the same unique set of field names in a different order. Returns `None`
 /// when names already align positionally or cannot be uniquely matched by name, signaling
 /// positional lookup.
-fn struct_fields_by_name<'a>(
+pub(crate) fn struct_fields_by_name<'a>(
     target_fields: &[FieldRef],
     source_fields: &'a [FieldRef],
     target_unique_names: bool,
@@ -1074,6 +1101,9 @@ pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) ->
         },
         (DataType::Map(f, sorted), DataType::Map(source, _)) => {
             let mut updated_entries = field(f, source);
+            if updated_entries.is_nullable() {
+                updated_entries = Arc::new(updated_entries.as_ref().clone().with_nullable(false));
+            }
             if let (DataType::Struct(tgt_kv), DataType::Struct(src_kv), DataType::Struct(new_kv)) = (
                 f.data_type(),
                 source.data_type(),
@@ -1089,7 +1119,8 @@ pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) ->
                         updated_entries
                             .as_ref()
                             .clone()
-                            .with_data_type(fixed_entries_dt),
+                            .with_data_type(fixed_entries_dt)
+                            .with_nullable(false),
                     );
                 }
             }

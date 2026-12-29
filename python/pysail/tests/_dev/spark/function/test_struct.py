@@ -213,3 +213,150 @@ def test_struct_comparison_inside_arrow_list_view(spark, tmp_path, large):
         (False, False, False),
         (None, None, True),
     ]
+
+
+def test_union_by_name_reorders_nested_struct_fields_with_session_timestamps(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df1 = spark.sql("SELECT 1 AS id, named_struct('a', 1, 'b', 'hello') AS s")
+        df2 = spark.sql("SELECT 2 AS id, named_struct('b', 'world', 'a', 2) AS s")
+        for allow_missing in [False, True]:
+            rows = df1.unionByName(df2, allowMissingColumns=allow_missing).orderBy("id").collect()
+            assert rows == [
+                Row(id=1, s=Row(a=1, b="hello")),
+                Row(id=2, s=Row(a=2, b="world")),
+            ]
+
+        ts_df1 = spark.sql("SELECT 1 AS id, named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello') AS s")
+        ts_df2 = spark.sql("SELECT 2 AS id, named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s")
+        ts_rows = [
+            tuple(r)
+            for r in ts_df1.unionByName(ts_df2)
+            .selectExpr("id", "typeof(s) AS ty", "CAST(s AS STRING) AS s_str", "unix_seconds(s.a) AS epoch")
+            .orderBy("id")
+            .collect()
+        ]
+        assert ts_rows == [
+            (1, "struct<a:timestamp,b:string>", "{2024-07-15 12:34:56, hello}", 1721061296),
+            (2, "struct<a:timestamp,b:string>", "{2024-01-15 01:02:03, world}", 1705298523),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail by-name struct coercion for permuted unique-field structs in UNION ALL, CASE WHEN, COALESCE, and ARRAY",
+)
+def test_by_name_coercion_for_reordered_unique_field_structs(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+
+        union_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT branch, s.a AS a, s.b AS b
+                FROM (
+                    SELECT 1 AS branch, named_struct('a', 1, 'b', 'hello') AS s
+                    UNION ALL
+                    SELECT 2 AS branch, named_struct('b', 'world', 'a', 2) AS s
+                )
+                ORDER BY branch
+                """
+            ).collect()
+        ]
+        assert union_rows == [(1, 1, "hello"), (2, 2, "world")]
+
+        case_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, s.a AS a, s.b AS b
+                FROM (
+                    SELECT
+                        id,
+                        CASE WHEN id = 0
+                            THEN named_struct('a', 1, 'b', 'hello')
+                            ELSE named_struct('b', 'world', 'a', 2)
+                        END AS s
+                    FROM VALUES (0), (1) AS t(id)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert case_rows == [(0, 1, "hello"), (1, 2, "world")]
+
+        arr_row = spark.sql(
+            """
+            SELECT
+                a[0].a AS a0, a[0].b AS b0,
+                a[1].a AS a1, a[1].b AS b1
+            FROM (
+                SELECT array(
+                    named_struct('a', 1, 'b', 'hello'),
+                    named_struct('b', 'world', 'a', 2)
+                ) AS a
+            )
+            """
+        ).first()
+        assert (arr_row.a0, arr_row.b0, arr_row.a1, arr_row.b1) == (1, "hello", 2, "world")
+
+        tz_row = spark.sql(
+            """
+            SELECT
+                typeof(u_s) AS u_ty,
+                CAST(u_s AS STRING) AS u_str,
+                unix_seconds(u_s.a) AS u_epoch,
+                typeof(c_s) AS c_ty,
+                CAST(c_s AS STRING) AS c_str,
+                unix_seconds(c_s.a) AS c_epoch,
+                typeof(arr_s) AS arr_ty,
+                CAST(arr_s AS STRING) AS arr_str,
+                unix_seconds(arr_s[1].a) AS arr_epoch
+            FROM (
+                SELECT
+                    (
+                        SELECT s FROM (
+                            SELECT 1 AS branch, named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 10) AS s
+                            UNION ALL
+                            SELECT 2 AS branch, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s
+                        ) WHERE branch = 2
+                    ) AS u_s,
+                    CASE WHEN false
+                        THEN named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello')
+                        ELSE named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03')
+                    END AS c_s,
+                    array(
+                        named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello'),
+                        named_struct('b', 'world', 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03')
+                    ) AS arr_s
+            )
+            """
+        ).first()
+        assert (
+            tz_row.u_ty,
+            tz_row.u_str,
+            tz_row.u_epoch,
+            tz_row.c_ty,
+            tz_row.c_str,
+            tz_row.c_epoch,
+            tz_row.arr_ty,
+            tz_row.arr_str,
+            tz_row.arr_epoch,
+        ) == (
+            "struct<a:timestamp,b:int>",
+            "{2024-01-15 01:02:03, 20}",
+            1705298523,
+            "struct<b:string,a:timestamp>",
+            "{world, 2024-01-15 01:02:03}",
+            1705298523,
+            "array<struct<a:timestamp,b:string>>",
+            "[{2024-07-15 12:34:56, hello}, {2024-01-15 01:02:03, world}]",
+            1705298523,
+        )
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

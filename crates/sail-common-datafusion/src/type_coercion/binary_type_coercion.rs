@@ -28,8 +28,7 @@ use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, TimeUnit,
 };
 use datafusion_common::{
-    Diagnostic, Result, Span, Spans, exec_err, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err,
+    Diagnostic, Result, Span, Spans, exec_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::Operator;
 use itertools::Itertools;
@@ -740,7 +739,13 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
         }
     }
 
-    candidate_type
+    candidate_type.map(|dt| {
+        if crate::metadata::data_type_contains_ree_time(&dt) {
+            crate::metadata::unwrap_time_encodings(&dt)
+        } else {
+            dt
+        }
+    })
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for [type_union_resolution]
@@ -772,6 +777,13 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 // Dict with View type is redundant, use value type instead
                 // TODO: Add binary view, list view with tests
                 Some(DataType::Utf8View) => Some(DataType::Utf8View),
+                Some(new_value_type)
+                    if crate::metadata::data_type_contains_time(&new_value_type)
+                        && (value_type.as_ref() != &new_value_type
+                            || other_type != &new_value_type) =>
+                {
+                    Some(crate::metadata::unwrap_time_encodings(&new_value_type))
+                }
                 Some(new_value_type) => Some(DataType::Dictionary(
                     index_type.clone(),
                     Box::new(new_value_type),
@@ -800,43 +812,8 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 Arc::new(val.as_ref().clone().with_data_type(new_val)),
             ))
         }
-        (DataType::Struct(lhs), DataType::Struct(rhs)) => {
-            if lhs.len() != rhs.len() {
-                return None;
-            }
-
-            // Search the field in the right hand side with the SAME field name
-            fn search_corresponding_coerced_type(
-                lhs_field: &FieldRef,
-                rhs: &Fields,
-            ) -> Option<DataType> {
-                for rhs_field in rhs.iter() {
-                    if lhs_field.name() == rhs_field.name() {
-                        let t = type_union_resolution_coercion(
-                            lhs_field.data_type(),
-                            rhs_field.data_type(),
-                        )?;
-                        return Some(t);
-                    }
-                }
-
-                None
-            }
-
-            let coerced_types = lhs
-                .iter()
-                .map(|lhs_field| search_corresponding_coerced_type(lhs_field, rhs))
-                .collect::<Option<Vec<_>>>()?;
-
-            // preserve the field name and nullability
-            let orig_fields = std::iter::zip(lhs.iter(), rhs.iter());
-
-            let fields: Vec<FieldRef> = coerced_types
-                .into_iter()
-                .zip(orig_fields)
-                .map(|(datatype, (lhs, rhs))| coerce_fields(datatype, lhs, rhs))
-                .collect();
-            Some(DataType::Struct(fields.into()))
+        (DataType::Struct(_), DataType::Struct(_)) => {
+            struct_coercion(lhs_type, rhs_type, type_union_resolution_coercion)
         }
         _ => binary_numeric_coercion(lhs_type, rhs_type)
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
@@ -886,12 +863,9 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         }
     }
 
-    let mut struct_types: Vec<DataType> = if let DataType::Struct(fields) = &data_types[0] {
-        fields.iter().map(|f| f.data_type().to_owned()).collect()
-    } else {
-        return internal_err!(
-            "Struct type is checked is the previous function, so this should be unreachable"
-        );
+    let mut struct_types: Vec<DataType> = match data_types.first() {
+        Some(DataType::Struct(fields)) => fields.iter().map(|f| f.data_type().to_owned()).collect(),
+        _ => return exec_err!("Expect at least one struct data type"),
     };
 
     for data_type in data_types.iter().skip(1) {
@@ -916,17 +890,37 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         }
     }
 
+    for dt in &mut struct_types {
+        if crate::metadata::data_type_contains_ree_time(dt) {
+            *dt = crate::metadata::unwrap_time_encodings(dt);
+        }
+    }
+
     let mut final_struct_types = Vec::with_capacity(data_types.len());
     for s in data_types {
         let mut new_fields = Vec::with_capacity(struct_types.len());
         if let DataType::Struct(fields) = s {
-            for (i, f) in fields.iter().enumerate() {
-                let field =
-                    Arc::unwrap_or_clone(Arc::clone(f)).with_data_type(struct_types[i].to_owned());
+            for (f, target_dt) in fields.iter().zip(&struct_types) {
+                let had_ree_time = crate::metadata::data_type_contains_ree_time(f.data_type());
+                let src_p = had_ree_time
+                    .then(|| crate::metadata::field_time_precision(f.as_ref()))
+                    .flatten();
+                let nullable = if had_ree_time {
+                    crate::metadata::cast_output_nullable(f.as_ref(), target_dt)
+                } else {
+                    f.is_nullable()
+                };
+                let field = Arc::unwrap_or_clone(Arc::clone(f))
+                    .with_data_type(target_dt.to_owned())
+                    .with_nullable(nullable);
+                let field = match src_p {
+                    Some(p) => crate::metadata::field_with_time_precision(field, p),
+                    None => field,
+                };
                 new_fields.push(Arc::new(field));
             }
         }
-        final_struct_types.push(DataType::Struct(new_fields.into()))
+        final_struct_types.push(DataType::Struct(new_fields.into()));
     }
 
     Ok(final_struct_types)
@@ -1517,47 +1511,31 @@ where
     }
 }
 
-/// Return true if every left-field name exists in the right fields (and lengths are equal).
-///
-/// # Assumptions
-/// **This function assumes field names within each struct are unique.** This assumption is safe
-/// because field name uniqueness is enforced at multiple levels:
-/// - **Arrow level:** `StructType` construction enforces unique field names at the schema level
-/// - **DataFusion level:** SQL parser rejects duplicate field names in `CREATE TABLE` and struct type definitions
-/// - **Runtime level:** `StructArray::try_new()` validates field uniqueness
-///
-/// Therefore, we don't need to handle degenerate cases like:
-/// - `struct<c1 int> -> struct<c1 int, c1 int>` (target has duplicate field names)
-/// - `struct<c1 int, c1 int> -> struct<c1 int>` (source has duplicate field names)
+/// Return `true` iff `lhs_fields` and `rhs_fields` both have unique field names and contain the
+/// exact same set of field names. Structs with duplicate field names fall back to positional
+/// coercion.
 fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
-    // Debug assertions: field names should be unique within each struct
-    #[cfg(debug_assertions)]
-    {
-        let lhs_names: HashSet<_> = lhs_fields.iter().map(|f| f.name()).collect();
-        assert_eq!(
-            lhs_names.len(),
-            lhs_fields.len(),
-            "Struct has duplicate field names (should be caught by Arrow schema validation)"
-        );
-
-        let rhs_names_check: HashSet<_> = rhs_fields.iter().map(|f| f.name()).collect();
-        assert_eq!(
-            rhs_names_check.len(),
-            rhs_fields.len(),
-            "Struct has duplicate field names (should be caught by Arrow schema validation)"
-        );
+    if lhs_fields.len() != rhs_fields.len() {
+        return false;
     }
-
+    let lhs_names: HashSet<&str> = lhs_fields.iter().map(|f| f.name().as_str()).collect();
+    if lhs_names.len() != lhs_fields.len() {
+        return false;
+    }
     let rhs_names: HashSet<&str> = rhs_fields.iter().map(|f| f.name().as_str()).collect();
-    lhs_fields
-        .iter()
-        .all(|lf| rhs_names.contains(lf.name().as_str()))
+    rhs_names.len() == rhs_fields.len() && lhs_names == rhs_names
 }
 
 /// Returns `true` when casting a non-null leaf value from `from` to `to` can yield `NULL`
 /// (matching Spark's `Cast.forceNullable` for `StringType -> non-string/non-binary` inside
-/// complex types).
+/// complex types, and accounting for inner nulls exposed when unpacking `Dictionary` or
+/// `RunEndEncoded` fields).
 pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
+    if !matches!(to, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
+        && crate::data_type::unpacked_values_nullable(from)
+    {
+        return true;
+    }
     let from_leaf = crate::data_type::unwrap_dictionary_and_ree(from);
     let to_leaf = crate::data_type::unwrap_dictionary_and_ree(to);
     if from_leaf == to_leaf || from_leaf.is_null() || to_leaf.is_null() {
@@ -1572,8 +1550,7 @@ pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
 }
 
 /// Coerce two structs by matching fields by name using `coerce_fn`.
-/// Assumes the name-sets match.
-#[expect(clippy::unwrap_used)]
+/// Assumes both structs have unique field names with matching name sets.
 fn coerce_struct_by_name<F>(
     lhs_fields: &Fields,
     rhs_fields: &Fields,
@@ -1590,7 +1567,7 @@ where
     let mut coerced: Vec<FieldRef> = Vec::with_capacity(lhs_fields.len());
 
     for lhs in lhs_fields.iter() {
-        let rhs = rhs_by_name.get(lhs.name().as_str()).unwrap(); // safe: caller ensured names match
+        let rhs = rhs_by_name.get(lhs.name().as_str())?;
         let coerced_type = coerce_fn(lhs.data_type(), rhs.data_type())?;
         let is_nullable = lhs.is_nullable()
             || rhs.is_nullable()

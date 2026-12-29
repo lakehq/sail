@@ -92,8 +92,12 @@ fn replace_encoded_leaf_time_type(dt: &DataType, target_leaf: DataType) -> DataT
 }
 
 fn normalize_local_relation_field(field: &Field) -> Field {
-    let nullable =
-        field.is_nullable() || crate::data_type::logical_values_nullable(field.data_type());
+    normalize_local_relation_field_inner(field, true)
+}
+
+fn normalize_local_relation_field_inner(field: &Field, promote_nullable: bool) -> Field {
+    let nullable = field.is_nullable()
+        || (promote_nullable && crate::data_type::logical_values_nullable(field.data_type()));
     let field = field.clone().with_nullable(nullable);
     if crate::schema::is_opaque_storage_field(&field) {
         return field;
@@ -153,7 +157,24 @@ fn normalize_local_relation_data_type(data_type: &DataType) -> DataType {
             DataType::LargeListView(Arc::new(normalize_local_relation_field(item)))
         }
         DataType::Map(entries, sorted) => {
-            DataType::Map(Arc::new(normalize_local_relation_field(entries)), *sorted)
+            let entries_dt = match entries.data_type() {
+                DataType::Struct(kv) if let [key_field, val_field] = kv.as_ref() => {
+                    DataType::Struct(
+                        vec![
+                            Arc::new(normalize_local_relation_field_inner(key_field, false)),
+                            Arc::new(normalize_local_relation_field_inner(val_field, true)),
+                        ]
+                        .into(),
+                    )
+                }
+                other => normalize_local_relation_data_type(other),
+            };
+            let normalized_entries = entries
+                .as_ref()
+                .clone()
+                .with_data_type(entries_dt)
+                .with_nullable(false);
+            DataType::Map(Arc::new(normalized_entries), *sorted)
         }
         DataType::Dictionary(key_type, val_type) => DataType::Dictionary(
             key_type.clone(),

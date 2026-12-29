@@ -16,7 +16,9 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, data_type_contains_ree_time, unwrap_time_encodings,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -159,6 +161,8 @@ impl ScalarUDFImpl for ArrayFromValues {
             && arg_types.iter().any(|dt| dt.is_floating())
         {
             DataType::Float64
+        } else if data_type_contains_ree_time(&new_type) {
+            unwrap_time_encodings(&new_type)
         } else {
             new_type
         };

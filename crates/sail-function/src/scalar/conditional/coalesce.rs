@@ -19,7 +19,8 @@ use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, widest_interval_metadata,
+    coerce_nested_type, coerced_type_field, data_type_contains_ree_time, unwrap_time_encodings,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::udf::relabel_columnar_to_type;
@@ -88,7 +89,11 @@ impl ScalarUDFImpl for CoalesceFunc {
             .find_or_first(|d| !d.is_null())
             .cloned()
         {
-            dt
+            if data_type_contains_ree_time(&dt) {
+                unwrap_time_encodings(&dt)
+            } else {
+                dt
+            }
         } else {
             return plan_err!("coalesce must have at least one argument");
         };
@@ -208,6 +213,9 @@ impl ScalarUDFImpl for CoalesceFunc {
 
         if let [arg] = args.as_slice() {
             let (_, arg_field) = arg.to_field(info.schema())?;
+            if data_type_contains_ree_time(arg_field.data_type()) {
+                return Ok(ExprSimplifyResult::Original(args));
+            }
             if !arg_field.metadata().is_empty() {
                 let scalar_argument = match arg {
                     Expr::Literal(v, _) => Some(v),

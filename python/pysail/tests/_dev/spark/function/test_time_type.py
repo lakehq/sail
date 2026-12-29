@@ -1539,3 +1539,294 @@ def test_duplicate_field_struct_session_cast_preserves_distinct_positions_with_m
         ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow MapArray LocalRelation with Dictionary and RunEndEncoded keys",
+)
+def test_local_relation_map_with_dictionary_and_ree_keys(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    us_b = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 120_000  # 01:02:03.12
+    us_c = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 450_000  # 01:02:03.45
+    ns_p7 = (12 * 3600 + 34 * 60 + 56) * 1_000_000_000 + 789_123_400  # 12:34:56.7891234
+
+    for key_kind, k_arr, v_arr, expected in [
+        (
+            "dict_utf8",
+            pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array(["k1", "k2"], pa.string())),
+            pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], pa.int16()), pa.array([100, None], pa.int32())),
+            [(0, "[k1]", "[100]"), (1, "[k2]", "[null]")],
+        ),
+        (
+            "dict_int32",
+            pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array([10, 20], pa.int32())),
+            pa.array([100, 200], pa.int32()),
+            [(0, "[10]", "[100]"), (1, "[20]", "[200]")],
+        ),
+        (
+            "ree_utf8",
+            pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], pa.int16()), pa.array(["k1", "k2"], pa.string())),
+            pa.array([100, 200], pa.int32()),
+            [(0, "[k1]", "[100]"), (1, "[k2]", "[200]")],
+        ),
+        (
+            "ree_time_us",
+            pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], pa.int16()), pa.array([us_b, us_c], pa.time64("us"))),
+            pa.array([100, 200], pa.int32()),
+            [(0, "[01:02:03.12]", "[100]"), (1, "[01:02:03.45]", "[200]")],
+        ),
+    ]:
+        m_arr = pa.MapArray.from_arrays(pa.array([0, 1, 2], pa.int32()), k_arr, v_arr)
+        batch = pa.record_batch([pa.array([0, 1], pa.int32()), m_arr], names=["id", "m"])
+        df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+        rows = (
+            df.selectExpr(
+                "id",
+                "CAST(map_keys(m) AS STRING) AS ks",
+                "CAST(map_values(m) AS STRING) AS vs",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [(r.id, r.ks, r.vs) for r in rows] == expected, key_kind
+
+    k_dict_t2 = pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array([us_b, us_c], pa.time64("us")))
+    v_ree_t7 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], pa.int16()),
+        pa.array([ns_p7, None], pa.time64("ns")),
+    )
+    map_ty = pa.map_(
+        pa.field("keys", k_dict_t2.type, nullable=False, metadata={b"SPARK::time::precision": b"2"}),
+        pa.field("values", v_ree_t7.type, nullable=True, metadata={b"SPARK::time::precision": b"7"}),
+    )
+    offsets = pa.array([0, 1, 2], pa.int32())
+    entries_arr = pa.StructArray.from_arrays(
+        [k_dict_t2, v_ree_t7],
+        fields=[map_ty.key_field, map_ty.item_field],
+    )
+    m_time = pa.Array.from_buffers(map_ty, 2, [None, offsets.buffers()[1]], children=[entries_arr])
+    batch = pa.record_batch([pa.array([0, 1], pa.int32()), m_time], names=["id", "m"])
+    df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+    rows = (
+        df.selectExpr(
+            "id",
+            "typeof(CASE WHEN id = 0 THEN m ELSE m END) AS case2_ty",
+            "typeof(CASE WHEN id = 0 THEN m END) AS case1_ty",
+            "CAST(map_keys(CASE WHEN id = 0 THEN m ELSE m END) AS STRING) AS ks",
+            "CAST(map_values(CASE WHEN id = 0 THEN m ELSE m END) AS STRING) AS vs",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.case2_ty, r.case1_ty, r.ks, r.vs) for r in rows] == [
+        (0, "map<dictionary<tinyint,time(2)>,time(7)>", "map<time(2),time(7)>", "[01:02:03.12]", "[12:34:56.7891234]"),
+        (1, "map<dictionary<tinyint,time(2)>,time(7)>", "map<time(2),time(7)>", "[01:02:03.45]", "[null]"),
+    ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail nested Dictionary/REE TIME scaling in coalesce and single-non-null REE TIME unwrapping",
+)
+def test_nested_encoded_time_coalesce_scaling_and_single_nonnull_ree(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    us_b = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 120_000  # 01:02:03.12
+    ns_p8 = (12 * 3600 + 34 * 60 + 56) * 1_000_000_000 + 789_123_450  # 12:34:56.78912345
+
+    r_us2 = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], pa.int16()), pa.array([us_b, None], pa.time64("us")))
+    p_us2 = pa.array([us_b, None], pa.time64("us"))
+    d_ns8 = pa.DictionaryArray.from_arrays(pa.array([0, 0], pa.int8()), pa.array([ns_p8], pa.time64("ns")))
+
+    list_r_us2 = pa.ListArray.from_arrays(
+        pa.array([0, 1, 2], pa.int32()),
+        r_us2,
+        type=pa.list_(pa.field("item", r_us2.type, nullable=False, metadata={b"SPARK::time::precision": b"2"})),
+    )
+    list_p_us2 = pa.ListArray.from_arrays(
+        pa.array([0, 1, 2], pa.int32()),
+        p_us2,
+        type=pa.list_(pa.field("item", p_us2.type, nullable=True, metadata={b"SPARK::time::precision": b"2"})),
+    )
+    list_d_ns8 = pa.ListArray.from_arrays(
+        pa.array([0, 1, 2], pa.int32()),
+        d_ns8,
+        type=pa.list_(pa.field("item", d_ns8.type, nullable=False, metadata={b"SPARK::time::precision": b"8"})),
+    )
+    s_r_us2_ty = pa.struct([pa.field("t", r_us2.type, nullable=True, metadata={b"SPARK::time::precision": b"2"})])
+    s_r_us2 = pa.StructArray.from_arrays([r_us2], fields=list(s_r_us2_ty))
+    s_d_ns8_ty = pa.struct([pa.field("t", d_ns8.type, nullable=False, metadata={b"SPARK::time::precision": b"8"})])
+    s_d_ns8 = pa.StructArray.from_arrays([d_ns8], fields=list(s_d_ns8_ty))
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("list_r_us2", list_r_us2.type, nullable=False),
+            pa.field("list_p_us2", list_p_us2.type, nullable=False),
+            pa.field("list_d_ns8", list_d_ns8.type, nullable=False),
+            pa.field("s_r_us2", s_r_us2.type, nullable=False),
+            pa.field("s_d_ns8", s_d_ns8.type, nullable=False),
+        ]
+    )
+    batch = pa.record_batch(
+        [pa.array([0, 1], pa.int32()), list_r_us2, list_p_us2, list_d_ns8, s_r_us2, s_d_ns8],
+        schema=schema,
+    )
+    df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+
+    rows = (
+        df.selectExpr(
+            "id",
+            "typeof(coalesce(list_p_us2, list_d_ns8)) AS lp_ty",
+            "CAST(coalesce(list_p_us2, list_d_ns8) AS STRING) AS lp_s",
+            "typeof(coalesce(list_r_us2, list_d_ns8)) AS lr_ty",
+            "CAST(coalesce(list_r_us2, list_d_ns8) AS STRING) AS lr_s",
+            "typeof(coalesce(s_r_us2, s_d_ns8)) AS sr_ty",
+            "CAST(coalesce(s_r_us2, s_d_ns8) AS STRING) AS sr_s",
+            "typeof(coalesce(NULL, list_r_us2)) AS cn_lr_ty",
+            "CAST(coalesce(NULL, list_r_us2) AS STRING) AS cn_lr_s",
+            "typeof(coalesce(list_r_us2)) AS c1_lr_ty",
+            "CAST(coalesce(list_r_us2) AS STRING) AS c1_lr_s",
+            "typeof(coalesce(NULL, s_r_us2)) AS cn_sr_ty",
+            "CAST(coalesce(NULL, s_r_us2) AS STRING) AS cn_sr_s",
+            "typeof(array(list_r_us2)) AS a2_lr_ty",
+            "CAST(array(list_r_us2) AS STRING) AS a2_lr_s",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [tuple(r) for r in rows] == [
+        (
+            0,
+            "array<time(8)>",
+            "[01:02:03.12]",
+            "array<time(8)>",
+            "[01:02:03.12]",
+            "struct<t:time(8)>",
+            "{01:02:03.12}",
+            "array<time(2)>",
+            "[01:02:03.12]",
+            "array<time(2)>",
+            "[01:02:03.12]",
+            "struct<t:time(2)>",
+            "{01:02:03.12}",
+            "array<array<time(2)>>",
+            "[[01:02:03.12]]",
+        ),
+        (
+            1,
+            "array<time(8)>",
+            "[null]",
+            "array<time(8)>",
+            "[null]",
+            "struct<t:time(8)>",
+            "{null}",
+            "array<time(2)>",
+            "[null]",
+            "array<time(2)>",
+            "[null]",
+            "struct<t:time(2)>",
+            "{null}",
+            "array<array<time(2)>>",
+            "[[null]]",
+        ),
+    ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail cross-tier TIME(2) and TIME(8) coercion on duplicate-field structs in UNION ALL, CASE WHEN, and VALUES",
+)
+def test_cross_tier_duplicate_field_struct_time_coercion(spark):
+    union_rows = [
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT branch, typeof(s) AS ty, CAST(s AS STRING) AS s_str
+            FROM (
+                SELECT 1 AS branch, CAST(named_struct('x', TIME '01:02:03.12', 'y', 42) AS STRUCT<a: TIME(2), a: INT>) AS s
+                UNION ALL
+                SELECT 2 AS branch, CAST(named_struct('x', TIME '12:34:56.78912345', 'y', 99) AS STRUCT<a: TIME(8), a: INT>) AS s
+            )
+            ORDER BY branch
+            """
+        ).collect()
+    ]
+    assert union_rows == [
+        (1, "struct<a:time(8),a:int>", "{01:02:03.12, 42}"),
+        (2, "struct<a:time(8),a:int>", "{12:34:56.78912345, 99}"),
+    ]
+
+    case_rows = [
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT
+                id,
+                typeof(s) AS ty,
+                CAST(s AS STRING) AS s_str
+            FROM (
+                SELECT
+                    id,
+                    CASE WHEN id = 0
+                        THEN CAST(named_struct('x', TIME '01:02:03.12', 'y', 42) AS STRUCT<a: TIME(2), a: INT>)
+                        ELSE CAST(named_struct('x', TIME '12:34:56.78912345', 'y', 99) AS STRUCT<a: TIME(8), a: INT>)
+                    END AS s
+                FROM VALUES (0), (1) AS t(id)
+            )
+            ORDER BY id
+            """
+        ).collect()
+    ]
+    assert case_rows == [
+        (0, "struct<a:time(8),a:int>", "{01:02:03.12, 42}"),
+        (1, "struct<a:time(8),a:int>", "{12:34:56.78912345, 99}"),
+    ]
+
+    values_rows = [
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT typeof(col1) AS ty, CAST(col1 AS STRING) AS s_str
+            FROM VALUES
+                (CAST(named_struct('x', TIME '01:02:03.12', 'y', 42) AS STRUCT<a: TIME(2), a: INT>)),
+                (CAST(named_struct('x', TIME '12:34:56.78912345', 'y', 99) AS STRUCT<a: TIME(8), a: INT>))
+            """
+        ).collect()
+    ]
+    assert values_rows == [
+        ("struct<a:time(8),a:int>", "{01:02:03.12, 42}"),
+        ("struct<a:time(8),a:int>", "{12:34:56.78912345, 99}"),
+    ]
+
+
+def test_duplicate_field_struct_constant_folded_case_nullability(spark):
+    rows = [
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT
+                id,
+                typeof(arr) AS ty,
+                CAST(arr AS STRING) AS arr_str
+            FROM (
+                SELECT
+                    id,
+                    CASE WHEN id = 0
+                        THEN array(named_struct('a', CASE WHEN true THEN 1 END, 'a', 2))
+                        ELSE array(named_struct('a', CAST(NULL AS INT), 'a', 3))
+                    END AS arr
+                FROM VALUES (0), (1) AS t(id)
+            )
+            ORDER BY id
+            """
+        ).collect()
+    ]
+    assert rows == [
+        (0, "array<struct<a:int,a:int>>", "[{1, 2}]"),
+        (1, "array<struct<a:int,a:int>>", "[{null, 3}]"),
+    ]

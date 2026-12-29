@@ -69,6 +69,23 @@ fn list_element_field(data_type: &DataType) -> Option<&Field> {
 /// can leave non-zero fractional-second digits narrower than `target_field`'s `TIME(p)`
 /// precision at the top level or inside any nested `Struct`/`List`/`Map`/`Union` child.
 pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Field) -> bool {
+    field_needs_time_truncation_inner(src_field, target_field, false)
+}
+
+/// Coercion-aware variant of [`field_needs_time_truncation`] that matches reordered unique-field
+/// structs by field name rather than positionally.
+pub fn field_needs_time_truncation_for_coercion(
+    src_field: Option<&Field>,
+    target_field: &Field,
+) -> bool {
+    field_needs_time_truncation_inner(src_field, target_field, true)
+}
+
+fn field_needs_time_truncation_inner(
+    src_field: Option<&Field>,
+    target_field: &Field,
+    coercion_mode: bool,
+) -> bool {
     let target_leaf = unwrap_encoded_field(target_field);
     let src_leaf = src_field.map(unwrap_encoded_field);
     if src_leaf.as_ref().is_some_and(|s| s.data_type().is_null()) {
@@ -102,9 +119,20 @@ pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Fie
                 Some(DataType::Struct(sf)) if sf.len() == target_fields.len() => Some(sf),
                 _ => None,
             };
+            let by_name = src_fields.filter(|_| coercion_mode).and_then(|sf| {
+                crate::metadata::struct_fields_by_name(
+                    target_fields,
+                    sf,
+                    crate::metadata::has_unique_field_names(target_fields),
+                )
+            });
             target_fields.iter().enumerate().any(|(idx, tf)| {
-                let sf = src_fields.and_then(|sf| sf.get(idx)).map(AsRef::as_ref);
-                field_needs_time_truncation(sf, tf.as_ref())
+                let sf = match (&by_name, src_fields) {
+                    (Some(map), _) => map.get(tf.name().as_str()).copied().map(AsRef::as_ref),
+                    (None, Some(sf)) => sf.get(idx).map(AsRef::as_ref),
+                    (None, None) => None,
+                };
+                field_needs_time_truncation_inner(sf, tf.as_ref(), coercion_mode)
             })
         }
         DataType::List(target_item)
@@ -115,14 +143,31 @@ pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Fie
             let src_item = src_leaf
                 .as_ref()
                 .and_then(|s| list_element_field(s.data_type()));
-            field_needs_time_truncation(src_item, target_item.as_ref())
+            field_needs_time_truncation_inner(src_item, target_item.as_ref(), coercion_mode)
         }
         DataType::Map(target_entries, _) => {
             let src_entries = match src_leaf.as_ref().map(Field::data_type) {
                 Some(DataType::Map(se, _)) => Some(se.as_ref()),
                 _ => None,
             };
-            field_needs_time_truncation(src_entries, target_entries.as_ref())
+            if let (Some(DataType::Struct(src_kv)), DataType::Struct(tgt_kv)) = (
+                src_entries.map(Field::data_type),
+                target_entries.data_type(),
+            ) && let ([sk, sv], [tk, tv]) = (src_kv.as_ref(), tgt_kv.as_ref())
+            {
+                field_needs_time_truncation_inner(Some(sk.as_ref()), tk.as_ref(), coercion_mode)
+                    || field_needs_time_truncation_inner(
+                        Some(sv.as_ref()),
+                        tv.as_ref(),
+                        coercion_mode,
+                    )
+            } else {
+                field_needs_time_truncation_inner(
+                    src_entries,
+                    target_entries.as_ref(),
+                    coercion_mode,
+                )
+            }
         }
         DataType::Union(target_fields, _) => {
             let src_fields = match src_leaf.as_ref().map(Field::data_type) {
@@ -133,7 +178,7 @@ pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Fie
                 let sf = src_fields
                     .and_then(|sf| sf.iter().find(|(id, _)| *id == type_id))
                     .map(|(_, f)| f.as_ref());
-                field_needs_time_truncation(sf, tf.as_ref())
+                field_needs_time_truncation_inner(sf, tf.as_ref(), coercion_mode)
             })
         }
         _ => false,
@@ -197,10 +242,22 @@ fn merged_child_type(source_dt: Option<&DataType>, target_dt: &DataType) -> Data
                 Some(DataType::Map(se, _)) => Some(se.as_ref()),
                 _ => None,
             };
-            DataType::Map(
-                Arc::new(merged_child_field(src_entries, target_entries.as_ref())),
-                *sorted,
-            )
+            let mut merged_entries =
+                merged_child_field(src_entries, target_entries.as_ref()).with_nullable(false);
+            let fixed_entries_dt = match merged_entries.data_type() {
+                DataType::Struct(kv)
+                    if let [k, v] = kv.as_ref()
+                        && k.is_nullable() =>
+                {
+                    let non_null_k = Arc::new(k.as_ref().clone().with_nullable(false));
+                    Some(DataType::Struct(vec![non_null_k, Arc::clone(v)].into()))
+                }
+                _ => None,
+            };
+            if let Some(dt) = fixed_entries_dt {
+                merged_entries = merged_entries.with_data_type(dt);
+            }
+            DataType::Map(Arc::new(merged_entries), *sorted)
         }
         DataType::Dictionary(key_type, target_val) => {
             let src_val = match source_dt {
@@ -636,7 +693,26 @@ pub fn truncate_time_expr_if_needed(
     src_field: Option<&Field>,
     target_field: &Field,
 ) -> Expr {
-    if field_needs_time_truncation(src_field, target_field) {
+    truncate_time_expr_inner(expr, src_field, target_field, false)
+}
+
+/// Coercion-aware variant of [`truncate_time_expr_if_needed`] that matches reordered unique-field
+/// structs by field name rather than positionally.
+pub fn truncate_time_expr_for_coercion_if_needed(
+    expr: Expr,
+    src_field: Option<&Field>,
+    target_field: &Field,
+) -> Expr {
+    truncate_time_expr_inner(expr, src_field, target_field, true)
+}
+
+fn truncate_time_expr_inner(
+    expr: Expr,
+    src_field: Option<&Field>,
+    target_field: &Field,
+    coercion_mode: bool,
+) -> Expr {
+    if field_needs_time_truncation_inner(src_field, target_field, coercion_mode) {
         let clean_target = Arc::new(merged_child_field(None, target_field));
         if is_already_time_truncated_to(&expr, &clean_target) {
             expr
