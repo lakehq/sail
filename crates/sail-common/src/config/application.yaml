@@ -1045,9 +1045,9 @@
 
 - key: parquet.file_metadata_cache.size_limit
   type: number
-  default: "0"
+  default: "1073741824"
   description: |
-    (Reading) Maximum size in bytes for the Parquet metadata cache.
+    (Reading) Maximum size in bytes for the Parquet metadata cache (default 1 GiB).
     Setting the value to `0` disables the limit.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true

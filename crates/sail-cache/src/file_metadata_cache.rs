@@ -1,19 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
+use moka::ops::compute::{CompResult, Op};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::path::Path;
 
+#[derive(Clone)]
+struct MetadataEntry {
+    value: CachedFileMetadataEntry,
+    // Computing this walks the decoded metadata. Do it once, outside Moka's locks.
+    bytes: usize,
+}
+
 pub struct MokaFileMetadataCache {
     size_limit: Option<u64>,
     ttl: Option<Duration>,
-    metadata: Cache<Path, CachedFileMetadataEntry>,
+    metadata: Cache<Path, MetadataEntry>,
+    // Moka's weighted_size() may omit pending writes. Include them when
+    // deciding whether to drain the cache's pending tasks.
+    size_bytes: Arc<AtomicU64>,
 }
 
 impl MokaFileMetadataCache {
@@ -21,6 +34,7 @@ impl MokaFileMetadataCache {
 
     pub fn new(ttl: Option<u64>, size_limit: Option<u64>) -> Self {
         let mut builder = Cache::builder().eviction_policy(EvictionPolicy::lru());
+        let size_bytes = Arc::new(AtomicU64::new(0));
 
         let ttl = ttl.map(Duration::from_secs);
         if let Some(ttl) = ttl {
@@ -32,9 +46,13 @@ impl MokaFileMetadataCache {
                 "Setting size limit for {} to {size_limit} byte(s)",
                 Self::NAME
             );
+            let size_bytes = Arc::clone(&size_bytes);
             builder = builder
-                .weigher(|_key: &Path, entry: &CachedFileMetadataEntry| -> u32 {
-                    entry.file_metadata.memory_size() as u32
+                .eviction_listener(move |_, entry: MetadataEntry, _| {
+                    size_bytes.fetch_sub(entry.bytes as u64, Ordering::Relaxed);
+                })
+                .weigher(|_: &Path, entry: &MetadataEntry| {
+                    u32::try_from(entry.bytes).unwrap_or(u32::MAX)
                 })
                 .max_capacity(size_limit);
         } else {
@@ -45,23 +63,82 @@ impl MokaFileMetadataCache {
             size_limit,
             ttl,
             metadata: builder.build(),
+            size_bytes,
         }
     }
 }
 
 impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
     fn get(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        self.metadata.get(key)
+        self.metadata.get(key).map(|entry| entry.value)
     }
 
     fn put(&self, key: &Path, value: CachedFileMetadataEntry) -> Option<CachedFileMetadataEntry> {
-        let previous = self.metadata.get(key);
-        self.metadata.insert(key.clone(), value);
+        if self.size_limit == Some(0) {
+            return None;
+        }
+        let bytes = if let Some(limit) = self.size_limit {
+            let bytes = value.file_metadata.memory_size();
+            // Moka's weigher is u32. Never truncate a large entry into a small weight.
+            if bytes as u64 > limit || bytes > u32::MAX as usize {
+                return self.remove(key);
+            }
+            self.size_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            bytes
+        } else {
+            0
+        };
+        let mut previous = None;
+        let mut replaced = false;
+        self.metadata.entry_by_ref(key).and_upsert_with(|current| {
+            if self.size_limit.is_some() {
+                // Never change an admitted entry's weight in place. A removal
+                // can otherwise subtract its new weight before Moka applies the
+                // update. A miss can still hide an expired or invalidated entry.
+                replaced = match current.as_ref() {
+                    Some(entry) if entry.value().bytes == bytes => true,
+                    _ => self.metadata.remove(key).is_some(),
+                };
+            }
+            previous = current.map(|entry| entry.into_value().value);
+            MetadataEntry { value, bytes }
+        });
+        if let Some(limit) = self.size_limit {
+            // Pending read and write records can still hold the old value.
+            if replaced {
+                self.metadata.run_pending_tasks();
+            }
+            // With a listener, Moka can time out mid-eviction. Keep draining
+            // while making progress, without waiting on concurrent writers.
+            let mut bytes = self.size_bytes.load(Ordering::Relaxed);
+            while bytes > limit {
+                self.metadata.run_pending_tasks();
+                let remaining = self.size_bytes.load(Ordering::Relaxed);
+                if remaining >= bytes {
+                    break;
+                }
+                bytes = remaining;
+            }
+        }
         previous
     }
 
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        self.metadata.remove(key)
+        // Serialize removals with upserts for this key.
+        let result = self
+            .metadata
+            .entry_by_ref(key)
+            .and_compute_with(|_| Op::Remove);
+        match result {
+            CompResult::Removed(entry) => {
+                // The pending removal itself retains the removed value.
+                if self.size_limit.is_some() {
+                    self.metadata.run_pending_tasks();
+                }
+                Some(entry.into_value().value)
+            }
+            _ => None,
+        }
     }
 
     fn contains_key(&self, key: &Path) -> bool {
@@ -74,6 +151,7 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
 
     fn clear(&self) {
         self.metadata.invalidate_all();
+        self.metadata.run_pending_tasks();
     }
 
     fn name(&self) -> String {
@@ -109,8 +187,8 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
                 (
                     path.as_ref().clone(),
                     CacheEntryInfo {
-                        size_bytes: entry.size(),
-                        value: entry,
+                        size_bytes: entry.value.size(),
+                        value: entry.value,
                         hits: 0,
                         expires: None,
                     },
@@ -151,10 +229,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_file_metadata_cache() {
+    fn entry(path: &str, metadata: &str) -> CachedFileMetadataEntry {
         let object_meta = ObjectMeta {
-            location: Path::from("test"),
+            location: Path::from(path),
             last_modified: DateTime::parse_from_rfc3339("2025-07-29T12:12:12+00:00")
                 .unwrap()
                 .into(),
@@ -162,12 +239,97 @@ mod tests {
             e_tag: None,
             version: None,
         };
+        CachedFileMetadataEntry::new(
+            object_meta,
+            Arc::new(TestFileMetadata {
+                metadata: metadata.to_owned(),
+            }),
+        )
+    }
 
-        let file_metadata: Arc<dyn FileMetadata> = Arc::new(TestFileMetadata {
-            metadata: "retrieved_metadata".to_owned(),
-        });
-        let entry = CachedFileMetadataEntry::new(object_meta.clone(), Arc::clone(&file_metadata));
+    #[test]
+    fn bounded_cache_accounts_for_pending_writes_and_replacements() {
+        let cache = MokaFileMetadataCache::new(None, Some(5));
+        let a = Path::from("a");
+        let b = Path::from("b");
+        let usage = || (cache.size_bytes.load(Ordering::Relaxed), cache.len());
+        cache.put(&a, entry("a", "123"));
+        cache.put(&a, entry("a", "1234"));
+        assert_eq!(usage(), (4, 1));
+        // Pending records retain old values even after the listener runs.
+        assert_eq!(cache.metadata.weighted_size(), 4);
+        cache.put(&b, entry("b", "56"));
+        assert_eq!(usage(), (2, 1));
+        assert!(!cache.contains_key(&a));
+        assert!(cache.contains_key(&b));
+        cache.put(&b, entry("b", "oversized"));
+        assert!(!cache.contains_key(&b));
+        assert_eq!(usage(), (0, 0));
+        assert_eq!(cache.metadata.weighted_size(), 0);
+        cache.put(&a, entry("a", "123"));
+        cache.clear();
+        assert_eq!(usage(), (0, 0));
+    }
 
+    #[test]
+    fn one_large_entry_evicts_many_small_entries() {
+        const LIMIT: usize = 100_000;
+        let cache = MokaFileMetadataCache::new(Some(1800), Some(LIMIT as u64));
+        let small = entry("small", "x");
+        for i in 0..LIMIT {
+            cache.put(&Path::from(i.to_string()), small.clone());
+        }
+
+        let key = Path::from("large");
+        cache.put(&key, entry("large", &"x".repeat(LIMIT)));
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), LIMIT as u64);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&key));
+    }
+
+    #[test]
+    fn rejecting_an_entry_after_a_weight_change_preserves_capacity() {
+        let cache = MokaFileMetadataCache::new(None, Some(5));
+        let a = Path::from("a");
+        let b = Path::from("b");
+        let c = Path::from("c");
+        cache.put(&a, entry("a", "1"));
+        cache.put(&b, entry("b", "123"));
+        cache.metadata.run_pending_tasks();
+
+        cache.put(&a, entry("a", "12"));
+        cache.put(&a, entry("a", "oversized"));
+        cache.put(&c, entry("c", "123"));
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), 3);
+        assert!(!cache.contains_key(&b));
+        assert!(cache.contains_key(&c));
+    }
+
+    #[test]
+    fn refreshing_an_expired_entry_preserves_capacity() {
+        let cache = MokaFileMetadataCache::new(Some(1800), Some(10));
+        let a = Path::from("a");
+        let b = Path::from("b");
+        let c = Path::from("c");
+        cache.put(&a, entry("a", "1"));
+        cache.metadata.run_pending_tasks();
+
+        // As with TTL expiry, the old value is hidden but still admitted.
+        cache.metadata.invalidate_all();
+        cache.put(&b, entry("b", "1234"));
+        assert!(cache.put(&a, entry("a", "12345")).is_none());
+        cache.put(&a, entry("a", "123456"));
+        cache.put(&c, entry("c", "1234"));
+        assert_eq!(cache.size_bytes.load(Ordering::Relaxed), 10);
+        assert!(!cache.contains_key(&b));
+        assert!(cache.contains_key(&a));
+        assert!(cache.contains_key(&c));
+    }
+
+    #[test]
+    fn test_file_metadata_cache() {
+        let entry = entry("test", "retrieved_metadata");
+        let object_meta = entry.meta.clone();
         let cache = MokaFileMetadataCache::new(None, None);
         assert!(cache.get(&object_meta.location).is_none());
 
