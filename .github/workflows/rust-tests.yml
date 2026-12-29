@@ -18,8 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Coverage environment variables
+      # Use `%4m` online profile merging (matching 4-vCPU runners) instead of `%p-%m`
+      # so `cargo nextest` does not emit thousands of per-PID `.profraw` files,
+      # reducing disk I/O and `grcov` merge time.
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/.github/scripts/rustc-workspace-wrapper.sh
-      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-build/sail-%p-%m.profraw
+      LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-build/sail-%4m.profraw
     steps:
       - uses: actions/checkout@v7
 
@@ -43,13 +46,13 @@ jobs:
 
       - name: Run Cargo tests
         env:
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-tests/sail-%p-%m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-tests/sail-%4m.profraw
         run: cargo nextest run --no-fail-fast
 
       - name: Run Cargo tests (ignored tests)
         if: ${{ inputs.run_ignored_tests }}
         env:
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%p-%m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/llvm-profiles/rust-ignored-tests/sail-%4m.profraw
         run: cargo nextest run --no-fail-fast --run-ignored only --no-tests warn
 
       # Generate coverage report after Rust tests (runs in PRs, pushes, and scheduled builds)
