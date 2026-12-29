@@ -13,28 +13,35 @@ pub mod update;
 
 use alloc::vec::Vec;
 
-pub use self::assignment::Assignment;
-pub use self::delete::Delete;
-pub use self::input::{ColumnMapping, WriteInput, WriteOptions};
-pub use self::insert::{
-    Insert, InsertMode, ReplaceOn, ReplaceUsing, ReplaceWhere, WriteExistencePolicy, WriteSaveMode,
-};
-pub use self::load::Load;
-pub use self::merge::{Merge, MergeActionKind, MergeClause, MergeClauseKind};
-pub use self::partition::{PartitionItem, PartitionSpec};
-pub use self::target::{PathTarget, SinkTarget, TargetRelation, WriteTarget};
-pub use self::truncate::Truncate;
-pub use self::update::Update;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::scope::ScopedExpression;
+pub use crate::graph::command::write::assignment::Assignment;
+pub use crate::graph::command::write::delete::Delete;
+pub use crate::graph::command::write::input::{ColumnMapping, WriteInput, WriteOptions};
+pub use crate::graph::command::write::insert::{
+    Insert, InsertMode, ReplaceOn, ReplaceUsing, ReplaceWhere, WriteExistencePolicy, WriteSaveMode,
+};
+pub use crate::graph::command::write::load::Load;
+pub use crate::graph::command::write::merge::{
+    Merge, MergeActionKind, MergeClause, MergeClauseKind,
+};
 use crate::graph::command::write::partition::apply_partition_scoped_expressions;
+pub use crate::graph::command::write::partition::{PartitionItem, PartitionSpec};
+pub use crate::graph::command::write::target::{
+    PathTarget, SinkTarget, TargetRelation, WriteTarget,
+};
+pub use crate::graph::command::write::truncate::Truncate;
+pub use crate::graph::command::write::update::Update;
 use crate::graph::id::{ExpressionId, RelationId};
 use crate::graph::origin::Origin;
 
 /// Consolidated family of commands modifying stored data.
-#[expect(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "direct payload ownership avoids unnecessary heap indirection in no_std graphs"
+)]
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum WriteCommand {

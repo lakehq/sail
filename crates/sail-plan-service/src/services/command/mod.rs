@@ -150,26 +150,29 @@ pub(crate) fn noop_prepare_response() -> CommandPrepareResponse {
     CommandPrepareResponse
 }
 
-pub(crate) fn sym_str(graph: &PlanGraph, sym: SymbolId) -> PlanServiceResult<String> {
+pub(crate) fn symbol_string(graph: &PlanGraph, sym: SymbolId) -> PlanServiceResult<String> {
     Ok(require_symbol(graph.symbols(), sym)?)
 }
 
-pub(crate) fn sym_opt(
+pub(crate) fn optional_symbol_string(
     graph: &PlanGraph,
     sym: Option<SymbolId>,
 ) -> PlanServiceResult<Option<String>> {
-    sym.map(|s| sym_str(graph, s)).transpose()
+    sym.map(|s| symbol_string(graph, s)).transpose()
 }
 
-pub(crate) fn sym_vec(graph: &PlanGraph, syms: &[SymbolId]) -> PlanServiceResult<Vec<String>> {
-    syms.iter().map(|&s| sym_str(graph, s)).collect()
+pub(crate) fn symbol_strings(
+    graph: &PlanGraph,
+    syms: &[SymbolId],
+) -> PlanServiceResult<Vec<String>> {
+    syms.iter().map(|&s| symbol_string(graph, s)).collect()
 }
 
 pub(crate) fn name_parts(graph: &PlanGraph, name: &ObjectName) -> PlanServiceResult<Vec<String>> {
-    sym_vec(graph, name.parts())
+    symbol_strings(graph, name.parts())
 }
 
-pub(crate) fn opt_name_parts(
+pub(crate) fn optional_name_parts(
     graph: &PlanGraph,
     name: Option<&ObjectName>,
 ) -> PlanServiceResult<Vec<String>> {
@@ -183,15 +186,20 @@ pub(crate) fn column_path_parts(
     graph: &PlanGraph,
     path: &ColumnPath,
 ) -> PlanServiceResult<Vec<String>> {
-    sym_vec(graph, path.parts())
+    symbol_strings(graph, path.parts())
 }
 
-pub(crate) fn cmd_options(
+pub(crate) fn command_options(
     graph: &PlanGraph,
     opts: &[CommandOption],
 ) -> PlanServiceResult<Vec<(String, String)>> {
     opts.iter()
-        .map(|opt| Ok((sym_str(graph, opt.key)?, sym_str(graph, opt.value)?)))
+        .map(|opt| {
+            Ok((
+                symbol_string(graph, opt.key)?,
+                symbol_string(graph, opt.value)?,
+            ))
+        })
         .collect()
 }
 
@@ -203,13 +211,13 @@ pub(crate) fn bool_result_schema() -> Arc<arrow_schema::Schema> {
     )]))
 }
 
-pub(crate) fn make_schema_desc(
+pub(crate) fn build_schema_description(
     arrow_schema: &arrow_schema::Schema,
     expression_target_arrow: Option<&arrow_schema::Schema>,
     effects: CommandEffects,
     requires_driver_handle: bool,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    make_schema_desc_with_contract(
+    build_schema_description_with_contract(
         arrow_schema,
         None,
         expression_target_arrow,
@@ -218,7 +226,7 @@ pub(crate) fn make_schema_desc(
     )
 }
 
-pub(crate) fn make_schema_desc_with_contract(
+pub(crate) fn build_schema_description_with_contract(
     arrow_schema: &arrow_schema::Schema,
     result: Option<CommandResultContract>,
     expression_target_arrow: Option<&arrow_schema::Schema>,

@@ -5,9 +5,13 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
-use crate::graph::command::write::assignment::{Assignment, all_assignments_ok, remap_assignments};
+use crate::graph::command::write::assignment::{
+    Assignment, are_assignments_valid, remap_assignments,
+};
 use crate::graph::command::write::target::TargetRelation;
-use crate::graph::command::{map_opt_expr, opt_expr_ok, opt_sym_ok};
+use crate::graph::command::{
+    is_optional_expression_valid, is_optional_symbol_valid, map_optional_expression,
+};
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -68,7 +72,7 @@ impl Update {
     ) -> PlanResult<Self> {
         Ok(Self {
             target: self.target.remap_relations(relation_map, origin)?,
-            condition: map_opt_expr(expression_map, self.condition, origin)?,
+            condition: map_optional_expression(expression_map, self.condition, origin)?,
             condition_source: self.condition_source,
             assignments: remap_assignments(self.assignments.as_slice(), expression_map, origin)?,
         })
@@ -76,8 +80,8 @@ impl Update {
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         self.target.is_valid(graph)
-            && opt_expr_ok(graph, self.condition)
-            && opt_sym_ok(graph, self.condition_source)
-            && all_assignments_ok(graph, self.assignments.as_slice())
+            && is_optional_expression_valid(graph, self.condition)
+            && is_optional_symbol_valid(graph, self.condition_source)
+            && are_assignments_valid(graph, self.assignments.as_slice())
     }
 }

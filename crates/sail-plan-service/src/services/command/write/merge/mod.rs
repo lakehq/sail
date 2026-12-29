@@ -16,6 +16,7 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::lakesource::WriteOutputKind;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_plan_analyzer::analysis::{
     ExternalCommandAnalysis, ExternalDynamicExpression, ExternalSchemaDescription,
 };
@@ -42,16 +43,19 @@ use crate::services::command::write::evolution::{
     validate_and_align_explicit_merge_assignment_types,
 };
 use crate::services::command::write::merge::clause::{
-    build_merge_update_assignments, merge_name_key, merge_names_equal,
+    are_merge_names_equal, build_merge_update_assignments, merge_name_key,
     resolve_merge_insert_target_column, validate_merge_clause_order,
 };
 use crate::services::command::write::merge::preparation::{
     PhysicalMergeBuilder, bind_merge_expression, build_merge_read_target, split_merge_on_predicates,
 };
 use crate::services::command::write::target::resolve_row_level_target;
-use crate::services::command::write::{expr_contains_default, expr_is_default, expr_is_volatile};
+use crate::services::command::write::{
+    has_default_expression, is_default_expression, is_expression_volatile,
+};
 use crate::services::command::{
-    make_schema_desc, name_parts, noop_prepare_response, sym_opt, sym_vec,
+    build_schema_description, name_parts, noop_prepare_response, optional_symbol_string,
+    symbol_strings,
 };
 
 pub(crate) async fn resolve(
@@ -81,7 +85,7 @@ pub(crate) async fn resolve(
     let lake_source = Arc::clone(&resolved.lake_source);
     op.catalog_state
         .pin_write_target(WriteTargetHandle(site), Arc::new(resolved));
-    let mut desc = make_schema_desc(
+    let mut desc = build_schema_description(
         output_schema.as_ref(),
         Some(target_schema.as_ref()),
         CommandEffects::data_only(),
@@ -146,8 +150,8 @@ pub(crate) async fn analyze(
             source_rel_schema,
         )?);
         let table_parts = name_parts(graph, &cmd.target.name)?;
-        let target_alias = sym_opt(graph, cmd.target.alias)?;
-        let source_alias = sym_opt(graph, cmd.source_alias)?;
+        let target_alias = optional_symbol_string(graph, cmd.target.alias)?;
+        let source_alias = optional_symbol_string(graph, cmd.source_alias)?;
         let original_target_names: Vec<String> = resolved
             .schema
             .fields()
@@ -484,8 +488,8 @@ fn prepare_merge_builder(
     }
 
     let session_tz = op.config.session_timezone.clone();
-    let resolved_tz = sail_common_datafusion::utils::datetime::resolve_spark_timezone(&session_tz);
-    let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(&resolved_tz);
+    let resolved_tz = resolve_spark_timezone(&session_tz);
+    let tz_label = arrow_timezone_label(&resolved_tz);
     let (evolved_target_schema, target_bindings) = build_merge_read_target(
         &resolved.schema,
         &write_fields,
@@ -493,12 +497,12 @@ fn prepare_merge_builder(
         &tz_label,
     )?;
 
-    if expr_is_volatile(graph, match_condition) {
+    if is_expression_volatile(graph, match_condition) {
         return Err(PlanServiceError::InvalidInput(
             "Non-deterministic expressions are not allowed in MERGE ON condition".to_string(),
         ));
     }
-    if expr_contains_default(graph, match_condition) {
+    if has_default_expression(graph, match_condition) {
         return Err(PlanServiceError::InvalidInput(
             "DEFAULT is not allowed in a MERGE search condition".to_string(),
         ));
@@ -557,17 +561,17 @@ fn prepare_merge_builder(
             MergeClauseKind::Matched => {
                 let cond = match merge_clause.condition {
                     Some(cond_id) => {
-                        if expr_is_volatile(graph, cond_id) {
+                        if is_expression_volatile(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE MATCHED condition".to_string(),
                             ));
                         }
-                        if expr_contains_default(graph, cond_id) {
+                        if has_default_expression(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "DEFAULT is not allowed in a MERGE clause condition".to_string(),
                             ));
                         }
-                        let lowered = build_write_graph_expr(
+                        let translated = build_write_graph_expr(
                             op,
                             graph,
                             cond_id,
@@ -575,7 +579,7 @@ fn prepare_merge_builder(
                             &combined_rel_schema,
                             None,
                         )?;
-                        let bound = bind_merge_expression(lowered, &target_bindings)?;
+                        let bound = bind_merge_expression(translated, &target_bindings)?;
                         if bound.is_volatile() {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE MATCHED condition".to_string(),
@@ -623,17 +627,17 @@ fn prepare_merge_builder(
             MergeClauseKind::NotMatchedBySource => {
                 let cond = match merge_clause.condition {
                     Some(cond_id) => {
-                        if expr_is_volatile(graph, cond_id) {
+                        if is_expression_volatile(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED BY SOURCE condition".to_string(),
                             ));
                         }
-                        if expr_contains_default(graph, cond_id) {
+                        if has_default_expression(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "DEFAULT is not allowed in a MERGE clause condition".to_string(),
                             ));
                         }
-                        let lowered = build_write_graph_expr(
+                        let translated = build_write_graph_expr(
                             op,
                             graph,
                             cond_id,
@@ -641,7 +645,7 @@ fn prepare_merge_builder(
                             target_rel_schema,
                             target_alias.as_deref().or(target_leaf.as_deref()),
                         )?;
-                        let bound = bind_merge_expression(lowered, &target_bindings)?;
+                        let bound = bind_merge_expression(translated, &target_bindings)?;
                         if bound.is_volatile() {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED BY SOURCE condition".to_string(),
@@ -688,17 +692,17 @@ fn prepare_merge_builder(
             MergeClauseKind::NotMatchedByTarget => {
                 let cond = match merge_clause.condition {
                     Some(cond_id) => {
-                        if expr_is_volatile(graph, cond_id) {
+                        if is_expression_volatile(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED condition".to_string(),
                             ));
                         }
-                        if expr_contains_default(graph, cond_id) {
+                        if has_default_expression(graph, cond_id) {
                             return Err(PlanServiceError::InvalidInput(
                                 "DEFAULT is not allowed in a MERGE clause condition".to_string(),
                             ));
                         }
-                        let lowered = build_write_graph_expr(
+                        let translated = build_write_graph_expr(
                             op,
                             graph,
                             cond_id,
@@ -706,12 +710,12 @@ fn prepare_merge_builder(
                             source_rel_schema,
                             source_alias.as_deref(),
                         )?;
-                        if lowered.is_volatile() {
+                        if translated.is_volatile() {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED condition".to_string(),
                             ));
                         }
-                        Some(ExprWithSource::new(lowered, clause_cond_source))
+                        Some(ExprWithSource::new(translated, clause_cond_source))
                     }
                     None => None,
                 };
@@ -726,7 +730,7 @@ fn prepare_merge_builder(
                         let mut seen_cols = HashSet::new();
                         let mut cols = Vec::with_capacity(columns.len());
                         for col_syms in columns {
-                            let parts = sym_vec(graph, col_syms.parts())?;
+                            let parts = symbol_strings(graph, col_syms.parts())?;
                             let target_col = resolve_merge_insert_target_column(
                                 &parts,
                                 &evolved_target_schema,
@@ -746,7 +750,7 @@ fn prepare_merge_builder(
                         }
                         let mut vals = Vec::with_capacity(values.len());
                         for (col_idx, &val_id) in values.iter().enumerate() {
-                            let lowered = if expr_is_default(graph, val_id) {
+                            let translated = if is_default_expression(graph, val_id) {
                                 let target_col = &cols[col_idx];
                                 if let Ok(field) = evolved_target_schema.field_with_name(target_col)
                                 {
@@ -758,7 +762,7 @@ fn prepare_merge_builder(
                                 } else {
                                     lit(ScalarValue::Null)
                                 }
-                            } else if expr_contains_default(graph, val_id) {
+                            } else if has_default_expression(graph, val_id) {
                                 return Err(PlanServiceError::InvalidInput(
                                     "DEFAULT can only be used as a standalone expression, not inside a complex expression"
                                         .to_string(),
@@ -773,7 +777,7 @@ fn prepare_merge_builder(
                                     source_alias.as_deref(),
                                 )?
                             };
-                            vals.push(lowered);
+                            vals.push(translated);
                         }
                         MergeNotMatchedByTargetAction::InsertColumns {
                             columns: cols,
@@ -816,10 +820,10 @@ fn prepare_merge_builder(
                     || ColumnFeatures::from_field(field).is_not_null_constraint())
                     && !supplied
                         .iter()
-                        .any(|col| merge_names_equal(col, name, op.config.case_sensitive))
+                        .any(|col| are_merge_names_equal(col, name, op.config.case_sensitive))
                     && !default_column_exprs
                         .iter()
-                        .any(|(col, _)| merge_names_equal(col, name, op.config.case_sensitive))
+                        .any(|(col, _)| are_merge_names_equal(col, name, op.config.case_sensitive))
                 {
                     return Err(PlanServiceError::InvalidInput(format!(
                         "[DATATYPE_MISMATCH.INVALID_ROW_LEVEL_OPERATION_ASSIGNMENTS] MERGE INSERT omits required column `{name}` without a default value."

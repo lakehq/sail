@@ -24,7 +24,7 @@ fn unwrap_explain_command(graph: &PlanGraph, start: CommandId) -> Option<Command
     None
 }
 
-fn owns_temp_view_definition(graph: &PlanGraph) -> bool {
+fn is_temp_view_owner(graph: &PlanGraph) -> bool {
     let PlanRoot::Command(root_cmd) = graph.root() else {
         return false;
     };
@@ -41,18 +41,18 @@ fn owns_temp_view_definition(graph: &PlanGraph) -> bool {
 }
 
 fn sample_input_of_relation(graph: &PlanGraph, id: RelationId) -> Option<RelationId> {
-    let rel = graph.relation(id)?;
-    match &rel.kind {
+    let relation = graph.relation(id)?;
+    match &relation.kind {
         RelationKind::Sample(sample) => Some(sample.input),
         _ => None,
     }
 }
 
-fn relation_matches_scan_site(graph: &PlanGraph, id: RelationId, site: SiteId) -> bool {
-    let Some(rel) = graph.relation(id) else {
+fn is_scan_site_relation(graph: &PlanGraph, id: RelationId, site: SiteId) -> bool {
+    let Some(relation) = graph.relation(id) else {
         return false;
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Scan(scan) => scan.site == site,
         _ => false,
     }
@@ -63,7 +63,7 @@ fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
     let mut i = 0usize;
     while i < len {
         if let Some(child_id) = sample_input_of_relation(graph, RelationId(i as u32))
-            && relation_matches_scan_site(graph, child_id, site)
+            && is_scan_site_relation(graph, child_id, site)
         {
             return true;
         }
@@ -75,6 +75,6 @@ fn is_scan_site_sampled(graph: &PlanGraph, site: SiteId) -> bool {
 /// Determines whether a scan at `site` may use the O(1) schema-only lookup path for nested
 /// unified temporary views when validating a `CreateTemporaryView` body (including under
 /// `EXPLAIN`).
-pub fn scan_allows_temp_view_schema_stub(graph: &PlanGraph, site: SiteId) -> bool {
-    owns_temp_view_definition(graph) && !is_scan_site_sampled(graph, site)
+pub fn is_temp_view_schema_stub_allowed(graph: &PlanGraph, site: SiteId) -> bool {
+    is_temp_view_owner(graph) && !is_scan_site_sampled(graph, site)
 }

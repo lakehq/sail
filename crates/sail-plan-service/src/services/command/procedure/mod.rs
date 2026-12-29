@@ -29,7 +29,7 @@ use crate::services::command::procedure::argument::{BoundProcedureArg, bind_proc
 use crate::services::command::procedure::invocation::{
     analyze_lake_procedure, plan_lake_procedure,
 };
-use crate::services::command::{make_schema_desc, name_parts, noop_prepare_response};
+use crate::services::command::{build_schema_description, name_parts, noop_prepare_response};
 
 pub(super) struct ResolvedLakeProcedure {
     pub catalog: String,
@@ -39,7 +39,7 @@ pub(super) struct ResolvedLakeProcedure {
     pub procedure: LakeProcedure,
 }
 
-async fn lookup_procedure_for_command(
+async fn find_procedure_for_command(
     context: &SessionContext,
     graph: &PlanGraph,
     command: &ProcedureCommand,
@@ -199,8 +199,7 @@ pub(crate) async fn resolve(
     graph: &PlanGraph,
     cmd: &ProcedureCommand,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    let (resolved, positional, named) =
-        lookup_procedure_for_command(&op.context, graph, cmd).await?;
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
     resolved.procedure.validate()?;
     let _ = bind_procedure_arguments(&resolved.procedure, positional, named)?;
     let output_schema = resolved.procedure.schema();
@@ -211,7 +210,7 @@ pub(crate) async fn resolve(
         }
         (LakeProcedureAccess::MetadataCommit, _) => CommandEffects::data_only(),
     };
-    make_schema_desc(output_schema.as_ref(), None, effects, false)
+    build_schema_description(output_schema.as_ref(), None, effects, false)
 }
 
 /// Runs scheduled post-input procedure analysis in the authoritative `PlanGraph`, importing any
@@ -226,8 +225,7 @@ pub(crate) async fn analyze(
     round: u8,
     cmd: &ProcedureCommand,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
-    let (resolved, positional, named) =
-        lookup_procedure_for_command(&op.context, graph, cmd).await?;
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
     analyze_lake_procedure(op, graph, command_id, round, resolved, positional, named).await
 }
 
@@ -242,8 +240,7 @@ pub(crate) async fn prepare(
     _for_explain: bool,
     cmd: &ProcedureCommand,
 ) -> PlanServiceResult<CommandPrepareResponse> {
-    let (resolved, positional, named) =
-        lookup_procedure_for_command(&op.context, graph, cmd).await?;
+    let (resolved, positional, named) = find_procedure_for_command(&op.context, graph, cmd).await?;
     let builder = plan_lake_procedure(op, graph, command_id, resolved, positional, named).await?;
     op.registry.register_site_builder(scope_id, site, builder);
     Ok(noop_prepare_response())

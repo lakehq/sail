@@ -21,15 +21,21 @@ use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
-use crate::services::command::write::assignment::{DefaultColumnContext, build_write_graph_expr};
+use crate::services::command::write::assignment::{
+    DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
+};
 use crate::services::command::write::constraint::{
     build_analyzed_dynamic_table_exprs, collect_table_dynamic_expressions,
 };
 use crate::services::command::write::target::resolve_row_level_target;
-use crate::services::command::write::{expr_contains_default, expr_is_default, expr_is_volatile};
+use crate::services::command::write::{
+    has_default_expression, is_default_expression, is_expression_volatile,
+};
 use crate::services::command::{
-    column_path_parts, make_schema_desc, name_parts, noop_prepare_response, sym_opt,
+    build_schema_description, column_path_parts, name_parts, noop_prepare_response,
+    optional_symbol_string,
 };
 
 pub(crate) async fn resolve(
@@ -54,7 +60,7 @@ pub(crate) async fn resolve(
     let lake_source = Arc::clone(&resolved.lake_source);
     op.catalog_state
         .pin_write_target(WriteTargetHandle(site), Arc::new(resolved));
-    let mut desc = make_schema_desc(
+    let mut desc = build_schema_description(
         output_schema.as_ref(),
         Some(target_schema.as_ref()),
         CommandEffects::data_only(),
@@ -119,8 +125,8 @@ fn build_physical_update_request(
             PlanServiceError::InvalidInput(format!("missing pinned write target for site {site}"))
         })?;
     let parsed_target_identifier = name_parts(graph, &cmd.target.name)?;
-    let table_alias_str = sym_opt(graph, cmd.target.alias)?;
-    let cond_source_str = sym_opt(graph, cmd.condition_source)?;
+    let table_alias_str = optional_symbol_string(graph, cmd.target.alias)?;
+    let cond_source_str = optional_symbol_string(graph, cmd.condition_source)?;
     let target_rel_schema = graph.relation_schema(cmd.target.relation).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing target relation schema for UPDATE".to_string())
     })?;
@@ -134,7 +140,7 @@ fn build_physical_update_request(
     let outer_qual = alias_str.or(table_leaf);
     let df_condition = match cmd.condition {
         Some(cond_id) => {
-            if expr_is_volatile(graph, cond_id) {
+            if is_expression_volatile(graph, cond_id) {
                 return Err(PlanServiceError::InvalidInput(
                     "Non-deterministic expressions are not allowed in UPDATE conditions"
                         .to_string(),
@@ -258,13 +264,15 @@ fn build_physical_update_request(
         }
         paths.push(canonical_path.clone());
 
-        let built_val = if canonical_path.len() == 1 && expr_is_default(graph, assignment.value) {
-            crate::services::command::write::assignment::resolve_default_column_from_analyzed(
+        let built_val = if canonical_path.len() == 1
+            && is_default_expression(graph, assignment.value)
+        {
+            resolve_default_column_from_analyzed(
                 root_field,
                 &pre_analyzed_defaults,
                 DefaultColumnContext::Update,
             )?
-        } else if expr_contains_default(graph, assignment.value) {
+        } else if has_default_expression(graph, assignment.value) {
             return Err(PlanServiceError::InvalidInput(
                 "DEFAULT can only be used as a standalone expression, not inside a complex expression"
                     .to_string(),
@@ -370,7 +378,7 @@ impl PinnedPlanBuilder for PhysicalUpdateBuilder {
             .lake_source
             .plan_physical_update(state, self.request.clone())
             .await?;
-        Ok(crate::execute::optimize_required_physical_plan(
+        Ok(optimize_required_physical_plan(
             plan,
             state.config_options().as_ref(),
         )?)

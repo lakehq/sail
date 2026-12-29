@@ -8,7 +8,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_expr::Partitioning;
-use sail_logical_plan::range::Range as LogicalRange;
+use sail_logical_plan::range;
 use sail_logical_plan::show_string::{ShowStringFormat, ShowStringStyle};
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::range::RangeExec;
@@ -152,7 +152,7 @@ pub fn build_range_execution_plan(
     range: &Range,
     expected_schema: Arc<arrow_schema::Schema>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let logical_range = LogicalRange {
+    let logical_range = range::Range {
         start: range.start,
         end: range.end,
         step: range.step,

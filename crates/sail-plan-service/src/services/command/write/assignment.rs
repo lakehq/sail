@@ -8,11 +8,13 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::{TableProvider, TableType, provider_as_source};
-use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr::{PhysicalExpr, expressions};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
 use datafusion_common::{Column, ScalarValue, TableReference};
+use datafusion_expr::expr::{AggregateFunction, Exists, InSubquery};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Subquery, lit};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_plan_backend::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
@@ -25,28 +27,28 @@ use sail_plan_backend::registry::{
 };
 use sail_plan_core::graph::{
     AttributeId, BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind,
-    FunctionKind, JoinKind, PlanGraph, RelationId, RelationKind, RelationSchema, SelectItem,
-    SetOpKind, UnaryOperator,
+    FunctionKind, JoinKind, Metadata, PlanGraph, RelationId, RelationKind, RelationSchema,
+    SelectItem, SetOpKind, UnaryOperator,
 };
 
 use crate::config::{ServicePlanConfig, StoreAssignmentPolicy};
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::write::evolution::{MergeAssignmentKind, MergeEvolutionAssignment};
-use crate::services::command::write::expr_has_subquery;
-use crate::services::command::write::merge::clause::merge_names_equal;
+use crate::services::command::write::has_expression_subquery;
+use crate::services::command::write::merge::clause::are_merge_names_equal;
 
 pub(crate) fn build_write_graph_expr(
     op: &PlanningOperation,
     graph: &PlanGraph,
     expr_id: ExpressionId,
     arrow_schema: &Arc<arrow_schema::Schema>,
-    rel_schema: &RelationSchema,
+    relation_schema: &RelationSchema,
     outer_qualifier: Option<&str>,
 ) -> PlanServiceResult<datafusion_expr::Expr> {
-    if expr_has_subquery(graph, expr_id) {
+    if has_expression_subquery(graph, expr_id) {
         let mut outer_map: HashMap<AttributeId, (Field, Option<String>)> = HashMap::new();
-        for (idx, col) in rel_schema.attributes.iter().enumerate() {
+        for (idx, col) in relation_schema.attributes.iter().enumerate() {
             if let Some(field) = arrow_schema.fields().get(idx) {
                 outer_map.insert(
                     col.id,
@@ -60,7 +62,7 @@ pub(crate) fn build_write_graph_expr(
             graph,
             expr_id,
             arrow_schema,
-            Some(rel_schema),
+            Some(relation_schema),
             &outer_map,
             &op.registry,
             op.kernels.as_ref(),
@@ -71,18 +73,23 @@ pub(crate) fn build_write_graph_expr(
         graph,
         expr_id,
         arrow_schema,
-        Some(rel_schema),
+        Some(relation_schema),
         op.kernels.as_ref(),
         &op.registry,
     )? {
         return Ok(expr);
     }
-    build_datafusion_filter_expression(graph, expr_id, arrow_schema.as_ref(), Some(rel_schema))?
-        .ok_or_else(|| {
-            PlanServiceError::Unsupported(
-                "write expression cannot be built as DataFusion expression".to_string(),
-            )
-        })
+    build_datafusion_filter_expression(
+        graph,
+        expr_id,
+        arrow_schema.as_ref(),
+        Some(relation_schema),
+    )?
+    .ok_or_else(|| {
+        PlanServiceError::Unsupported(
+            "write expression cannot be built as DataFusion expression".to_string(),
+        )
+    })
 }
 
 /// Resolves a column `DEFAULT` expression using pre-analyzed `ColumnDefault` entries from
@@ -277,7 +284,7 @@ impl TableProvider for LocalExecTableProvider {
                 .map(|&idx| {
                     let field = schema.field(idx);
                     ProjectionExpr {
-                        expr: Arc::new(PhysicalColumn::new(field.name(), idx)),
+                        expr: Arc::new(expressions::Column::new(field.name(), idx)),
                         alias: field.name().clone(),
                     }
                 })
@@ -292,7 +299,7 @@ impl TableProvider for LocalExecTableProvider {
     }
 }
 
-fn graph_expr_has_subquery(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+fn has_graph_expression_subquery(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
     let Some(node) = graph.expression(expr_id) else {
         return false;
     };
@@ -300,42 +307,48 @@ fn graph_expr_has_subquery(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
         ExpressionKind::ScalarSubquery { .. }
         | ExpressionKind::Exists { .. }
         | ExpressionKind::InSubquery { .. } => true,
-        ExpressionKind::Unary { expression, .. } => graph_expr_has_subquery(graph, *expression),
-        ExpressionKind::Binary { left, right, .. } => {
-            graph_expr_has_subquery(graph, *left) || graph_expr_has_subquery(graph, *right)
+        ExpressionKind::Unary { expression, .. } => {
+            has_graph_expression_subquery(graph, *expression)
         }
-        ExpressionKind::Cast(c) => graph_expr_has_subquery(graph, c.expression),
+        ExpressionKind::Binary { left, right, .. } => {
+            has_graph_expression_subquery(graph, *left)
+                || has_graph_expression_subquery(graph, *right)
+        }
+        ExpressionKind::Cast(c) => has_graph_expression_subquery(graph, c.expression),
         ExpressionKind::Case(c) => {
-            c.operand.is_some_and(|e| graph_expr_has_subquery(graph, e))
+            c.operand
+                .is_some_and(|e| has_graph_expression_subquery(graph, e))
                 || c.when_then.iter().any(|(w, t)| {
-                    graph_expr_has_subquery(graph, *w) || graph_expr_has_subquery(graph, *t)
+                    has_graph_expression_subquery(graph, *w)
+                        || has_graph_expression_subquery(graph, *t)
                 })
                 || c.else_expr
-                    .is_some_and(|e| graph_expr_has_subquery(graph, e))
+                    .is_some_and(|e| has_graph_expression_subquery(graph, e))
         }
         ExpressionKind::InList(in_list) => {
-            graph_expr_has_subquery(graph, in_list.expression)
+            has_graph_expression_subquery(graph, in_list.expression)
                 || in_list
                     .list
                     .iter()
-                    .any(|e| graph_expr_has_subquery(graph, *e))
+                    .any(|e| has_graph_expression_subquery(graph, *e))
         }
         ExpressionKind::Like(like) => {
-            graph_expr_has_subquery(graph, like.expression)
-                || graph_expr_has_subquery(graph, like.pattern)
+            has_graph_expression_subquery(graph, like.expression)
+                || has_graph_expression_subquery(graph, like.pattern)
         }
-        ExpressionKind::GetStructField(g) => graph_expr_has_subquery(graph, g.expression),
+        ExpressionKind::GetStructField(g) => has_graph_expression_subquery(graph, g.expression),
         ExpressionKind::ExtractValue { child, extraction } => {
-            graph_expr_has_subquery(graph, *child) || graph_expr_has_subquery(graph, *extraction)
+            has_graph_expression_subquery(graph, *child)
+                || has_graph_expression_subquery(graph, *extraction)
         }
-        ExpressionKind::Alias(a) => graph_expr_has_subquery(graph, a.expression),
+        ExpressionKind::Alias(a) => has_graph_expression_subquery(graph, a.expression),
         ExpressionKind::FunctionCall(call) => {
             call.arguments
                 .iter()
-                .any(|a| graph_expr_has_subquery(graph, a.expression))
+                .any(|a| has_graph_expression_subquery(graph, a.expression))
                 || call
                     .filter
-                    .is_some_and(|e| graph_expr_has_subquery(graph, e))
+                    .is_some_and(|e| has_graph_expression_subquery(graph, e))
         }
         _ => false,
     }
@@ -345,7 +358,7 @@ fn build_leaf_expr_with_outer_refs(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
-    rel_schema: Option<&RelationSchema>,
+    relation_schema: Option<&RelationSchema>,
     outer_map: &HashMap<AttributeId, (Field, Option<String>)>,
     registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
@@ -367,7 +380,7 @@ fn build_leaf_expr_with_outer_refs(
         graph,
         expr_id,
         &extended_schema,
-        rel_schema,
+        relation_schema,
         kernels,
         registry,
     )?
@@ -375,11 +388,11 @@ fn build_leaf_expr_with_outer_refs(
         graph,
         expr_id,
         extended_schema.as_ref(),
-        rel_schema,
+        relation_schema,
     )?)
     .ok_or_else(|| {
         PlanServiceError::Unsupported(
-            "row-level expression cannot be lowered to DataFusion expression".to_string(),
+            "row-level expression cannot be translated to DataFusion expression".to_string(),
         )
     })?;
     let transformed = raw
@@ -403,24 +416,27 @@ fn build_leaf_expr_with_outer_refs(
     Ok(transformed)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "expression translation requires session, graph, schema bindings, and subquery context"
+)]
 pub(crate) fn build_analyzed_expr_with_subqueries(
     context: &SessionContext,
     graph: &PlanGraph,
     expr_id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
-    rel_schema: Option<&RelationSchema>,
+    relation_schema: Option<&RelationSchema>,
     outer_map: &HashMap<AttributeId, (Field, Option<String>)>,
     registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
     used_outer_refs: &mut Vec<Expr>,
 ) -> PlanServiceResult<Expr> {
-    if !graph_expr_has_subquery(graph, expr_id) {
+    if !has_graph_expression_subquery(graph, expr_id) {
         return build_leaf_expr_with_outer_refs(
             graph,
             expr_id,
             input_schema,
-            rel_schema,
+            relation_schema,
             outer_map,
             registry,
             kernels,
@@ -469,7 +485,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     used_outer_refs.push(r.clone());
                 }
             }
-            Ok(Expr::Exists(datafusion_expr::expr::Exists {
+            Ok(Expr::Exists(Exists {
                 subquery: Subquery {
                     subquery: Arc::new(sub_plan),
                     outer_ref_columns: sub_outer_refs,
@@ -488,7 +504,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                 graph,
                 *expression,
                 input_schema,
-                rel_schema,
+                relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -509,7 +525,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     used_outer_refs.push(r.clone());
                 }
             }
-            Ok(Expr::InSubquery(datafusion_expr::expr::InSubquery {
+            Ok(Expr::InSubquery(InSubquery {
                 expr: Box::new(lhs),
                 subquery: Subquery {
                     subquery: Arc::new(sub_plan),
@@ -528,7 +544,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                 graph,
                 *expression,
                 input_schema,
-                rel_schema,
+                relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -562,7 +578,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                 graph,
                 *left,
                 input_schema,
-                rel_schema,
+                relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -573,7 +589,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                 graph,
                 *right,
                 input_schema,
-                rel_schema,
+                relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -613,7 +629,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                 graph,
                 cast_expr.expression,
                 input_schema,
-                rel_schema,
+                relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -644,7 +660,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     graph,
                     op,
                     input_schema,
-                    rel_schema,
+                    relation_schema,
                     outer_map,
                     registry,
                     kernels,
@@ -659,7 +675,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     graph,
                     cond_id,
                     input_schema,
-                    rel_schema,
+                    relation_schema,
                     outer_map,
                     registry,
                     kernels,
@@ -670,7 +686,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     graph,
                     res_id,
                     input_schema,
-                    rel_schema,
+                    relation_schema,
                     outer_map,
                     registry,
                     kernels,
@@ -684,7 +700,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
                     graph,
                     el,
                     input_schema,
-                    rel_schema,
+                    relation_schema,
                     outer_map,
                     registry,
                     kernels,
@@ -701,7 +717,7 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
             graph,
             a.expression,
             input_schema,
-            rel_schema,
+            relation_schema,
             outer_map,
             registry,
             kernels,
@@ -713,12 +729,12 @@ pub(crate) fn build_analyzed_expr_with_subqueries(
     }
 }
 
-fn rel_schema_internal_arrow(
+fn relation_schema_internal_arrow(
     graph: &PlanGraph,
-    rel_schema: &RelationSchema,
+    relation_schema: &RelationSchema,
 ) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let mut fields = Vec::with_capacity(rel_schema.attributes.len());
-    for col in &rel_schema.attributes {
+    let mut fields = Vec::with_capacity(relation_schema.attributes.len());
+    for col in &relation_schema.attributes {
         let f = field_to_arrow(graph.symbols(), graph.data_types(), &col.field)?;
         fields.push(Arc::new(f.with_name(format!("#{}", col.id.0))));
     }
@@ -728,21 +744,21 @@ fn rel_schema_internal_arrow(
 fn build_subquery_relation(
     context: &SessionContext,
     graph: &PlanGraph,
-    rel_id: RelationId,
+    relation_id: RelationId,
     outer_map: &HashMap<AttributeId, (Field, Option<String>)>,
     registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
     used_outer_refs: &mut Vec<Expr>,
 ) -> PlanServiceResult<LogicalPlan> {
-    let rel = graph.relation(rel_id).ok_or_else(|| {
+    let relation = graph.relation(relation_id).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing subquery relation node".to_string())
     })?;
-    let Deferred::Ready(rel_schema) = &rel.schema else {
+    let Deferred::Ready(relation_schema) = &relation.schema else {
         return Err(PlanServiceError::InvalidInput(
             "unresolved subquery relation schema".to_string(),
         ));
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Scan(scan) => {
             let Deferred::Ready(source_id) = scan.source else {
                 return Err(PlanServiceError::InvalidInput(
@@ -765,7 +781,7 @@ fn build_subquery_relation(
                 context: context.clone(),
                 provider: Arc::clone(&pinned.provider),
             });
-            let scan_name = format!("__subq_scan_{}", rel_id.0);
+            let scan_name = format!("__subq_scan_{}", relation_id.0);
             let plan =
                 LogicalPlanBuilder::scan(scan_name, provider_as_source(provider), None)?.build()?;
             let scan_schema = Arc::clone(plan.schema().inner());
@@ -794,7 +810,7 @@ fn build_subquery_relation(
                 }
                 Deferred::Pending(_) => None,
             };
-            let proj_exprs: Vec<Expr> = rel_schema
+            let proj_exprs: Vec<Expr> = relation_schema
                 .attributes
                 .iter()
                 .enumerate()
@@ -820,13 +836,13 @@ fn build_subquery_relation(
                 plan: Arc::clone(exec),
             });
             let plan = LogicalPlanBuilder::scan(
-                format!("__subq_local_{}", rel_id.0),
+                format!("__subq_local_{}", relation_id.0),
                 provider_as_source(provider),
                 None,
             )?
             .build()?;
             let local_schema = plan.schema().inner();
-            let proj_exprs: Vec<Expr> = rel_schema
+            let proj_exprs: Vec<Expr> = relation_schema
                 .attributes
                 .iter()
                 .enumerate()
@@ -862,7 +878,7 @@ fn build_subquery_relation(
             }
             let plan = LogicalPlanBuilder::values(rows)?.build()?;
             let val_schema = plan.schema().inner();
-            let proj_exprs: Vec<Expr> = rel_schema
+            let proj_exprs: Vec<Expr> = relation_schema
                 .attributes
                 .iter()
                 .enumerate()
@@ -899,7 +915,7 @@ fn build_subquery_relation(
                     cur = cur.saturating_add(range.step);
                 }
             }
-            let col_name = rel_schema
+            let col_name = relation_schema
                 .attributes
                 .first()
                 .map(|c| format!("#{}", c.id.0))
@@ -931,15 +947,15 @@ fn build_subquery_relation(
                 kernels,
                 used_outer_refs,
             )?;
-            let child_rel = graph.relation(proj.input).ok_or_else(|| {
+            let child_relation = graph.relation(proj.input).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing project input in subquery".to_string())
             })?;
-            let Deferred::Ready(child_rel_schema) = &child_rel.schema else {
+            let Deferred::Ready(child_relation_schema) = &child_relation.schema else {
                 return Err(PlanServiceError::InvalidInput(
                     "unresolved project input schema in subquery".to_string(),
                 ));
             };
-            let child_arrow = rel_schema_internal_arrow(graph, child_rel_schema)?;
+            let child_arrow = relation_schema_internal_arrow(graph, child_relation_schema)?;
             let mut exprs = Vec::with_capacity(proj.items.len());
             for (idx, item) in proj.items.iter().enumerate() {
                 let SelectItem::Expression { expression, .. } = item else {
@@ -947,23 +963,23 @@ fn build_subquery_relation(
                         "wildcard item in row-level subquery projection".to_string(),
                     ));
                 };
-                let lowered = build_analyzed_expr_with_subqueries(
+                let translated = build_analyzed_expr_with_subqueries(
                     context,
                     graph,
                     *expression,
                     &child_arrow,
-                    Some(child_rel_schema),
+                    Some(child_relation_schema),
                     outer_map,
                     registry,
                     kernels,
                     used_outer_refs,
                 )?;
-                let alias = rel_schema
+                let alias = relation_schema
                     .attributes
                     .get(idx)
                     .map(|c| format!("#{}", c.id.0))
                     .unwrap_or_else(|| format!("__proj_{idx}"));
-                exprs.push(lowered.alias(alias));
+                exprs.push(translated.alias(alias));
             }
             Ok(LogicalPlanBuilder::from(child).project(exprs)?.build()?)
         }
@@ -977,21 +993,21 @@ fn build_subquery_relation(
                 kernels,
                 used_outer_refs,
             )?;
-            let child_rel = graph.relation(filter.input).ok_or_else(|| {
+            let child_relation = graph.relation(filter.input).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing filter input in subquery".to_string())
             })?;
-            let Deferred::Ready(child_rel_schema) = &child_rel.schema else {
+            let Deferred::Ready(child_relation_schema) = &child_relation.schema else {
                 return Err(PlanServiceError::InvalidInput(
                     "unresolved filter input schema in subquery".to_string(),
                 ));
             };
-            let child_arrow = rel_schema_internal_arrow(graph, child_rel_schema)?;
+            let child_arrow = relation_schema_internal_arrow(graph, child_relation_schema)?;
             let pred = build_analyzed_expr_with_subqueries(
                 context,
                 graph,
                 filter.predicate,
                 &child_arrow,
-                Some(child_rel_schema),
+                Some(child_relation_schema),
                 outer_map,
                 registry,
                 kernels,
@@ -1009,15 +1025,15 @@ fn build_subquery_relation(
                 kernels,
                 used_outer_refs,
             )?;
-            let child_rel = graph.relation(agg.input).ok_or_else(|| {
+            let child_relation = graph.relation(agg.input).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing aggregate input in subquery".to_string())
             })?;
-            let Deferred::Ready(child_rel_schema) = &child_rel.schema else {
+            let Deferred::Ready(child_relation_schema) = &child_relation.schema else {
                 return Err(PlanServiceError::InvalidInput(
                     "unresolved aggregate input schema in subquery".to_string(),
                 ));
             };
-            let child_arrow = rel_schema_internal_arrow(graph, child_rel_schema)?;
+            let child_arrow = relation_schema_internal_arrow(graph, child_relation_schema)?;
             let mut group_exprs = Vec::with_capacity(agg.grouping.len());
             for (i, &g_id) in agg.grouping.iter().enumerate() {
                 let expr = build_analyzed_expr_with_subqueries(
@@ -1025,7 +1041,7 @@ fn build_subquery_relation(
                     graph,
                     g_id,
                     &child_arrow,
-                    Some(child_rel_schema),
+                    Some(child_relation_schema),
                     outer_map,
                     registry,
                     kernels,
@@ -1047,7 +1063,7 @@ fn build_subquery_relation(
                     expr_id,
                     &agg.grouping,
                     &child_arrow,
-                    child_rel_schema,
+                    child_relation_schema,
                     outer_map,
                     registry,
                     kernels,
@@ -1063,7 +1079,7 @@ fn build_subquery_relation(
                 .into_iter()
                 .enumerate()
                 .map(|(i, expr)| {
-                    let alias = rel_schema
+                    let alias = relation_schema
                         .attributes
                         .get(i)
                         .map(|c| format!("#{}", c.id.0))
@@ -1113,15 +1129,15 @@ fn build_subquery_relation(
                 kernels,
                 used_outer_refs,
             )?;
-            let child_rel = graph.relation(sort.input).ok_or_else(|| {
+            let child_relation = graph.relation(sort.input).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing sort input in subquery".to_string())
             })?;
-            let Deferred::Ready(child_rel_schema) = &child_rel.schema else {
+            let Deferred::Ready(child_relation_schema) = &child_relation.schema else {
                 return Err(PlanServiceError::InvalidInput(
                     "unresolved sort input schema in subquery".to_string(),
                 ));
             };
-            let child_arrow = rel_schema_internal_arrow(graph, child_rel_schema)?;
+            let child_arrow = relation_schema_internal_arrow(graph, child_relation_schema)?;
             let mut sort_exprs = Vec::with_capacity(sort.order.len());
             for item in &sort.order {
                 let expr = build_analyzed_expr_with_subqueries(
@@ -1129,7 +1145,7 @@ fn build_subquery_relation(
                     graph,
                     item.expression,
                     &child_arrow,
-                    Some(child_rel_schema),
+                    Some(child_relation_schema),
                     outer_map,
                     registry,
                     kernels,
@@ -1166,14 +1182,14 @@ fn build_subquery_relation(
                 kernels,
                 used_outer_refs,
             )?;
-            let left_rel = graph.relation(join.left).ok_or_else(|| {
+            let left_relation = graph.relation(join.left).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing left join input in subquery".to_string())
             })?;
-            let right_rel = graph.relation(join.right).ok_or_else(|| {
+            let right_relation = graph.relation(join.right).ok_or_else(|| {
                 PlanServiceError::InvalidInput("missing right join input in subquery".to_string())
             })?;
             let (Deferred::Ready(left_schema), Deferred::Ready(right_schema)) =
-                (&left_rel.schema, &right_rel.schema)
+                (&left_relation.schema, &right_relation.schema)
             else {
                 return Err(PlanServiceError::InvalidInput(
                     "unresolved join input schema in subquery".to_string(),
@@ -1183,11 +1199,11 @@ fn build_subquery_relation(
             combined_attrs.extend(right_schema.attributes.clone());
             let combined_rel_schema = RelationSchema {
                 attributes: combined_attrs,
-                metadata: sail_plan_core::graph::Metadata {
+                metadata: Metadata {
                     entries: Vec::new(),
                 },
             };
-            let combined_arrow = rel_schema_internal_arrow(graph, &combined_rel_schema)?;
+            let combined_arrow = relation_schema_internal_arrow(graph, &combined_rel_schema)?;
             let join_type = match join.kind {
                 JoinKind::Inner | JoinKind::Cross => JoinType::Inner,
                 JoinKind::LeftOuter => JoinType::Left,
@@ -1288,7 +1304,7 @@ fn build_subquery_relation(
             )?;
             let align = |plan: LogicalPlan| -> PlanServiceResult<LogicalPlan> {
                 let in_schema = plan.schema().inner();
-                let exprs: Vec<Expr> = rel_schema
+                let exprs: Vec<Expr> = relation_schema
                     .attributes
                     .iter()
                     .enumerate()
@@ -1332,14 +1348,17 @@ fn build_subquery_relation(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "expression translation requires session, graph, schema bindings, and subquery context"
+)]
 fn build_agg_output_expr(
     context: &SessionContext,
     graph: &PlanGraph,
     expr_id: ExpressionId,
     grouping: &[ExpressionId],
     child_arrow: &Arc<arrow_schema::Schema>,
-    child_rel_schema: &RelationSchema,
+    child_relation_schema: &RelationSchema,
     outer_map: &HashMap<AttributeId, (Field, Option<String>)>,
     registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
@@ -1361,7 +1380,7 @@ fn build_agg_output_expr(
             a.expression,
             grouping,
             child_arrow,
-            child_rel_schema,
+            child_relation_schema,
             outer_map,
             registry,
             kernels,
@@ -1375,7 +1394,7 @@ fn build_agg_output_expr(
                 c.expression,
                 grouping,
                 child_arrow,
-                child_rel_schema,
+                child_relation_schema,
                 outer_map,
                 registry,
                 kernels,
@@ -1437,7 +1456,7 @@ fn build_agg_output_expr(
                     graph,
                     arg.expression,
                     child_arrow,
-                    Some(child_rel_schema),
+                    Some(child_relation_schema),
                     outer_map,
                     registry,
                     kernels,
@@ -1452,10 +1471,8 @@ fn build_agg_output_expr(
                     ));
                 };
                 let arg_arrow = field_to_arrow(graph.symbols(), graph.data_types(), arg_field)?;
-                let dummy_phys: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                    Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                        ScalarValue::try_from(arg_arrow.data_type())?,
-                    ));
+                let dummy_phys: Arc<dyn PhysicalExpr> =
+                    Arc::new(Literal::new(ScalarValue::try_from(arg_arrow.data_type())?));
                 let constant = match &arg_node.kind {
                     ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
                     _ => None,
@@ -1504,7 +1521,7 @@ fn build_agg_output_expr(
                     graph,
                     f_id,
                     child_arrow,
-                    Some(child_rel_schema),
+                    Some(child_relation_schema),
                     outer_map,
                     registry,
                     kernels,
@@ -1514,16 +1531,15 @@ fn build_agg_output_expr(
             };
             let udf = Arc::new(agg_phys.fun().clone());
             let alias = format!("__agg_{}", aggr_exprs.len());
-            let df_agg =
-                Expr::AggregateFunction(datafusion_expr::expr::AggregateFunction::new_udf(
-                    udf,
-                    df_args,
-                    call.is_distinct,
-                    df_filter,
-                    vec![],
-                    None,
-                ))
-                .alias(alias.clone());
+            let df_agg = Expr::AggregateFunction(AggregateFunction::new_udf(
+                udf,
+                df_args,
+                call.is_distinct,
+                df_filter,
+                vec![],
+                None,
+            ))
+            .alias(alias.clone());
             aggr_exprs.push(df_agg);
             Ok(Expr::Column(Column::new_unqualified(alias)))
         }
@@ -1536,7 +1552,7 @@ fn build_agg_output_expr(
             graph,
             expr_id,
             child_arrow,
-            Some(child_rel_schema),
+            Some(child_relation_schema),
             outer_map,
             registry,
             kernels,
@@ -1618,7 +1634,7 @@ pub(crate) fn store_assignment_compatible(
         list_element_field(write_type),
         list_element_field(target_type),
     ) {
-        return resolvable_nullability(write_field.is_nullable(), target_field.is_nullable())
+        return is_nullability_resolvable(write_field.is_nullable(), target_field.is_nullable())
             && store_assignment_compatible(
                 write_field.data_type(),
                 target_field.data_type(),
@@ -1630,7 +1646,7 @@ pub(crate) fn store_assignment_compatible(
     if let (Some((write_key, write_value)), Some((target_key, target_value))) =
         (map_fields(write_type), map_fields(target_type))
     {
-        return resolvable_nullability(write_value.is_nullable(), target_value.is_nullable())
+        return is_nullability_resolvable(write_value.is_nullable(), target_value.is_nullable())
             && store_assignment_compatible(
                 write_key.data_type(),
                 target_key.data_type(),
@@ -1664,14 +1680,14 @@ pub(crate) fn store_assignment_compatible(
         }
         let all_write_fields_valid = write_fields.iter().all(|write_field| {
             let mut matching_targets = target_fields.iter().filter(|target_field| {
-                merge_names_equal(write_field.name(), target_field.name(), case_sensitive)
+                are_merge_names_equal(write_field.name(), target_field.name(), case_sensitive)
             });
             let Some(target_field) = matching_targets.next() else {
                 return false;
             };
             matching_targets.next().is_none()
                 && (evolution.is_some()
-                    || resolvable_nullability(
+                    || is_nullability_resolvable(
                         write_field.is_nullable(),
                         target_field.is_nullable(),
                     ))
@@ -1688,7 +1704,7 @@ pub(crate) fn store_assignment_compatible(
         }
         return target_fields.iter().all(|target_field| {
             let mut matching_fields = write_fields.iter().filter(|write_field| {
-                merge_names_equal(write_field.name(), target_field.name(), case_sensitive)
+                are_merge_names_equal(write_field.name(), target_field.name(), case_sensitive)
             });
             match matching_fields.next() {
                 Some(_) => matching_fields.next().is_none(),
@@ -1747,7 +1763,7 @@ pub(crate) fn is_nested_type(data_type: &DataType) -> bool {
     )
 }
 
-fn resolvable_nullability(write_nullable: bool, target_nullable: bool) -> bool {
+fn is_nullability_resolvable(write_nullable: bool, target_nullable: bool) -> bool {
     !write_nullable || target_nullable
 }
 
@@ -1767,16 +1783,16 @@ pub(crate) fn strict_store_assignment_compatible(
     target_type: &DataType,
 ) -> bool {
     write_type == target_type
-        || decimal_wider_than(target_type, write_type)
-        || decimal_tighter_than(write_type, target_type)
-        || legal_numeric_precedence(write_type, target_type)
+        || is_decimal_wider_than(target_type, write_type)
+        || is_decimal_tighter_than(write_type, target_type)
+        || is_legal_numeric_precedence(write_type, target_type)
         || (is_date_type(write_type) && is_timestamp_type(target_type))
         || (is_timestamp_type(write_type) && is_timestamp_type(target_type))
         || (is_atomic_type(write_type) && is_string_type(target_type))
         || (is_interval_type(write_type) && is_string_type(target_type))
         || (is_timestamp_ltz_type(write_type) && matches!(target_type, DataType::Int64))
         || (matches!(write_type, DataType::Int64) && is_timestamp_ltz_type(target_type))
-        || interval_family_matches(write_type, target_type)
+        || is_matching_interval_family(write_type, target_type)
 }
 
 fn is_numeric_type(data_type: &DataType) -> bool {
@@ -1854,7 +1870,7 @@ fn integral_decimal_precision(data_type: &DataType) -> Option<u8> {
     }
 }
 
-fn decimal_wider_than(target_type: &DataType, write_type: &DataType) -> bool {
+fn is_decimal_wider_than(target_type: &DataType, write_type: &DataType) -> bool {
     let Some((target_precision, target_scale)) = decimal_parts(target_type) else {
         return false;
     };
@@ -1868,7 +1884,7 @@ fn decimal_wider_than(target_type: &DataType, write_type: &DataType) -> bool {
         && target_scale >= write_scale
 }
 
-fn decimal_tighter_than(write_type: &DataType, target_type: &DataType) -> bool {
+fn is_decimal_tighter_than(write_type: &DataType, target_type: &DataType) -> bool {
     let Some((write_precision, write_scale)) = decimal_parts(write_type) else {
         return false;
     };
@@ -1881,7 +1897,7 @@ fn decimal_tighter_than(write_type: &DataType, target_type: &DataType) -> bool {
         .is_some_and(|target_precision| write_precision < target_precision && write_scale == 0)
 }
 
-fn legal_numeric_precedence(write_type: &DataType, target_type: &DataType) -> bool {
+fn is_legal_numeric_precedence(write_type: &DataType, target_type: &DataType) -> bool {
     let rank = |data_type: &DataType| match data_type {
         DataType::Int8 => Some(0),
         DataType::Int16 => Some(1),
@@ -1924,7 +1940,7 @@ fn legal_numeric_precedence(write_type: &DataType, target_type: &DataType) -> bo
     false
 }
 
-fn interval_family_matches(write_type: &DataType, target_type: &DataType) -> bool {
+fn is_matching_interval_family(write_type: &DataType, target_type: &DataType) -> bool {
     matches!(
         (write_type, target_type),
         (

@@ -8,7 +8,9 @@ use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, Scoped
 use crate::graph::command::write::input::WriteInput;
 use crate::graph::command::write::partition::{PartitionSpec, push_partition_scoped_expressions};
 use crate::graph::command::write::target::WriteTarget;
-use crate::graph::command::{expr_ok, map_expr, opt_sym_ok, syms_ok};
+use crate::graph::command::{
+    are_symbols_valid, is_expression_valid, is_optional_symbol_valid, map_expression,
+};
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -157,11 +159,11 @@ impl Insert {
     ) -> PlanResult<Self> {
         let mode = match &self.mode {
             InsertMode::ReplaceWhere(r) => InsertMode::ReplaceWhere(ReplaceWhere {
-                condition: map_expr(expression_map, r.condition, origin)?,
+                condition: map_expression(expression_map, r.condition, origin)?,
                 condition_source: r.condition_source,
             }),
             InsertMode::ReplaceOn(r) => InsertMode::ReplaceOn(ReplaceOn {
-                condition: map_expr(expression_map, r.condition, origin)?,
+                condition: map_expression(expression_map, r.condition, origin)?,
                 condition_source: r.condition_source,
                 target_alias: r.target_alias,
             }),
@@ -185,14 +187,15 @@ impl Insert {
         let mode_ok = match &self.mode {
             InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => true,
             InsertMode::ReplaceWhere(r) => {
-                expr_ok(graph, r.condition) && opt_sym_ok(graph, r.condition_source)
+                is_expression_valid(graph, r.condition)
+                    && is_optional_symbol_valid(graph, r.condition_source)
             }
             InsertMode::ReplaceOn(r) => {
-                expr_ok(graph, r.condition)
-                    && opt_sym_ok(graph, r.condition_source)
-                    && opt_sym_ok(graph, r.target_alias)
+                is_expression_valid(graph, r.condition)
+                    && is_optional_symbol_valid(graph, r.condition_source)
+                    && is_optional_symbol_valid(graph, r.target_alias)
             }
-            InsertMode::ReplaceUsing(r) => syms_ok(graph, r.columns.as_slice()),
+            InsertMode::ReplaceUsing(r) => are_symbols_valid(graph, r.columns.as_slice()),
         };
         self.target.is_valid(graph)
             && self.input.is_valid(graph)

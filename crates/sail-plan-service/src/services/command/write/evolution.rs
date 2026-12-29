@@ -13,6 +13,7 @@ use sail_common_datafusion::datasource::{
     MergeMatchedAction, MergeMatchedClause, MergeNotMatchedBySourceAction,
     MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause,
 };
+use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_logical_plan::row_level::{
     StructFieldAlignment, align_row_level_value, evolve_row_level_field, evolved_new_field,
 };
@@ -24,13 +25,13 @@ use sail_plan_core::graph::{
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::sym_vec;
+use crate::services::command::symbol_strings;
 use crate::services::command::write::assignment::{
     expr_contains_unshadowed_default, is_default_column_expr, list_element_field, map_fields,
     validate_store_assignment_type_with_evolution,
 };
 use crate::services::command::write::merge::clause::{
-    merge_name_key, merge_names_equal, merge_update_target,
+    are_merge_names_equal, merge_name_key, merge_update_target,
 };
 use crate::services::command::write::merge::preparation::build_merge_read_target;
 use crate::services::command::write::target::ResolvedWriteTarget;
@@ -122,10 +123,8 @@ pub(crate) fn finalize_evolved_merge_target_schema(
             )?;
         }
     }
-    let resolved_tz = sail_common_datafusion::utils::datetime::resolve_spark_timezone(
-        &op.config.session_timezone,
-    );
-    let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(&resolved_tz);
+    let resolved_tz = resolve_spark_timezone(&op.config.session_timezone);
+    let tz_label = arrow_timezone_label(&resolved_tz);
     let (evolved_target_schema, _) = build_merge_read_target(
         &resolved.schema,
         &write_fields,
@@ -137,12 +136,12 @@ pub(crate) fn finalize_evolved_merge_target_schema(
         schema
             .fields()
             .iter()
-            .find(|f| merge_names_equal(f.name(), parent, op.config.case_sensitive))
+            .find(|f| are_merge_names_equal(f.name(), parent, op.config.case_sensitive))
             .is_some_and(|f| {
                 if let DataType::Struct(children) = f.data_type() {
                     children
                         .iter()
-                        .any(|c| merge_names_equal(c.name(), child, op.config.case_sensitive))
+                        .any(|c| are_merge_names_equal(c.name(), child, op.config.case_sensitive))
                 } else {
                     false
                 }
@@ -152,10 +151,9 @@ pub(crate) fn finalize_evolved_merge_target_schema(
         .fields()
         .iter()
         .filter_map(|field| {
-            let in_original =
-                resolved.schema.fields().iter().any(|orig| {
-                    merge_names_equal(orig.name(), field.name(), op.config.case_sensitive)
-                });
+            let in_original = resolved.schema.fields().iter().any(|orig| {
+                are_merge_names_equal(orig.name(), field.name(), op.config.case_sensitive)
+            });
             if in_original {
                 return Some(Arc::clone(field));
             }
@@ -274,7 +272,7 @@ fn merge_nested_type<'a>(
         };
         fields
             .iter()
-            .find(|child| merge_names_equal(child.name(), part, case_sensitive))
+            .find(|child| are_merge_names_equal(child.name(), part, case_sensitive))
             .map(|child| child.data_type())
     })
 }
@@ -293,7 +291,7 @@ fn validate_merge_added_names(
     for child in incoming {
         let Some(existing) = fields
             .iter()
-            .find(|f| merge_names_equal(f.name(), child.name(), case_sensitive))
+            .find(|f| are_merge_names_equal(f.name(), child.name(), case_sensitive))
         else {
             continue;
         };
@@ -404,7 +402,7 @@ pub(crate) fn resolve_merge_star_fields(
     }
     for (index, target_field) in fields.iter_mut().enumerate() {
         let Some(source_index) = source_names.iter().position(|source_name| {
-            merge_names_equal(source_name, target_field.name(), config.case_sensitive)
+            are_merge_names_equal(source_name, target_field.name(), config.case_sensitive)
         }) else {
             if with_schema_evolution
                 || ColumnFeatures::from_field(target_field)
@@ -463,7 +461,7 @@ pub(crate) fn resolve_merge_star_fields(
         for (name, field) in source_names.iter().zip(source_schema.fields()) {
             if !fields
                 .iter()
-                .any(|target| merge_names_equal(target.name(), name, config.case_sensitive))
+                .any(|target| are_merge_names_equal(target.name(), name, config.case_sensitive))
             {
                 let added = if widen_types {
                     evolved_new_field(field)
@@ -477,7 +475,10 @@ pub(crate) fn resolve_merge_star_fields(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "schema evolution passes target, source, policy, and clause contexts together"
+)]
 pub(crate) fn plan_merge_evolution_steps(
     graph: &PlanGraph,
     clauses: &[MergeClause],
@@ -514,7 +515,7 @@ pub(crate) fn plan_merge_evolution_steps(
                 (MergeClauseKind::Matched, MergeActionKind::UpdateSet(assignments)) => {
                     let mut out = Vec::with_capacity(assignments.len());
                     for a in assignments {
-                        out.push((sym_vec(graph, a.column.parts())?, a.value));
+                        out.push((symbol_strings(graph, a.column.parts())?, a.value));
                     }
                     (out, false)
                 }
@@ -524,7 +525,7 @@ pub(crate) fn plan_merge_evolution_steps(
                 ) => {
                     let mut out = Vec::with_capacity(columns.len());
                     for (col_syms, &val_id) in columns.iter().zip(values.iter()) {
-                        out.push((sym_vec(graph, col_syms.parts())?, val_id));
+                        out.push((symbol_strings(graph, col_syms.parts())?, val_id));
                     }
                     (out, true)
                 }
@@ -555,7 +556,7 @@ pub(crate) fn plan_merge_evolution_steps(
             let target_exists = target_schema
                 .fields()
                 .iter()
-                .find(|f| merge_names_equal(f.name(), &column, config.case_sensitive))
+                .find(|f| are_merge_names_equal(f.name(), &column, config.case_sensitive))
                 .and_then(|f| merge_nested_type(f, &path, config.case_sensitive))
                 .is_some();
             let reference = match graph.expression(value_id).map(|e| &e.kind) {
@@ -615,7 +616,10 @@ pub(crate) fn plan_merge_evolution_steps(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "schema evolution passes target, source, policy, and clause contexts together"
+)]
 pub(crate) fn apply_merge_evolution_plan(
     plan: &MergeEvolutionPlan,
     resolved_batch: &[Option<datafusion_expr::Expr>],
@@ -667,7 +671,10 @@ pub(crate) fn apply_merge_evolution_plan(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "schema evolution passes target, source, policy, and clause contexts together"
+)]
 pub(crate) fn evolve_merge_assignment(
     fields: &mut Vec<Field>,
     column: &str,
@@ -684,7 +691,7 @@ pub(crate) fn evolve_merge_assignment(
     let original_field = target_schema
         .fields()
         .iter()
-        .find(|f| merge_names_equal(f.name(), column, case_sensitive));
+        .find(|f| are_merge_names_equal(f.name(), column, case_sensitive));
     let target_type = original_field.and_then(|f| merge_nested_type(f, path, case_sensitive));
     let mut requested_key_iter = requested_key.iter().rev();
     let mut requested_iter = requested.unwrap_or_default().iter().rev();
@@ -709,7 +716,7 @@ pub(crate) fn evolve_merge_assignment(
         let req_part = requested_iter.next().map_or(name.as_str(), String::as_str);
         (function.func.inner().is::<GetFieldFunc>()
             && req_part == key
-            && merge_names_equal(name, part, case_sensitive))
+            && are_merge_names_equal(name, part, case_sensitive))
         .then_some(child)
     });
     let root = requested_key_iter.next().map_or(column, String::as_str);
@@ -720,7 +727,7 @@ pub(crate) fn evolve_merge_assignment(
             .enumerate()
             .find_map(|(idx, (orig_name, alias))| {
                 (alias == &src_col.name
-                    && merge_names_equal(orig_name, column, case_sensitive)
+                    && are_merge_names_equal(orig_name, column, case_sensitive)
                     && requested_iter
                         .next()
                         .map_or(orig_name.as_str(), String::as_str)
@@ -757,7 +764,7 @@ pub(crate) fn evolve_merge_assignment(
             };
             children
                 .iter()
-                .find(|child| merge_names_equal(child.name(), part, case_sensitive))
+                .find(|child| are_merge_names_equal(child.name(), part, case_sensitive))
                 .map(Arc::as_ref)
         });
     let leaf_metadata = source_leaf
@@ -774,7 +781,7 @@ pub(crate) fn evolve_merge_assignment(
     };
     if let Some(field) = fields
         .iter_mut()
-        .find(|f| merge_names_equal(f.name(), column, case_sensitive))
+        .find(|f| are_merge_names_equal(f.name(), column, case_sensitive))
     {
         if let Some(initial) = original_field {
             if !exact_target
@@ -803,7 +810,10 @@ pub(crate) fn evolve_merge_assignment(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "schema evolution passes target, source, policy, and clause contexts together"
+)]
 pub(crate) fn validate_and_align_explicit_merge_assignment_types(
     matched_clauses: &mut [MergeMatchedClause],
     not_matched_by_source_clauses: &mut [MergeNotMatchedBySourceClause],
@@ -824,11 +834,11 @@ pub(crate) fn validate_and_align_explicit_merge_assignment_types(
         let field = match evolved {
             Some(fields) => fields
                 .iter()
-                .find(|f| merge_names_equal(f.name(), column, config.case_sensitive)),
+                .find(|f| are_merge_names_equal(f.name(), column, config.case_sensitive)),
             None => original_target_arrow
                 .fields()
                 .iter()
-                .find(|f| merge_names_equal(f.name(), column, config.case_sensitive))
+                .find(|f| are_merge_names_equal(f.name(), column, config.case_sensitive))
                 .map(Arc::as_ref),
         };
         let Some(field) = field else {

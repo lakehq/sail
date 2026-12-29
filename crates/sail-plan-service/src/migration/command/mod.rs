@@ -10,9 +10,9 @@ mod write;
 
 use sail_common::spec;
 use sail_plan_core::graph::{
-    Command, CommandKind, CommandOption, DataTypeId, DisplayCommand, Explain, ExplainMode,
-    HtmlString, Metadata, MetadataEntry, ObjectName, Origin, PartitionItem, PlanRoot, Relation,
-    RelationKind, ShowString, SymbolId, WithRelations,
+    Command, CommandKind, CommandOption, DataType, DataTypeId, DisplayCommand, Explain,
+    ExplainMode, Field, HtmlString, Metadata, MetadataEntry, ObjectName, Origin, PartitionItem,
+    PlanRoot, Relation, RelationId, RelationKind, ShowString, SymbolId, SymbolTable, WithRelations,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -36,14 +36,14 @@ impl SpecTranslator<'_> {
         Ok(ObjectName::new(self.intern_object_name(name)?))
     }
 
-    pub(super) fn intern_opt_name(
+    pub(super) fn intern_optional_name(
         &mut self,
         name: Option<&spec::ObjectName>,
     ) -> PlanServiceResult<Option<ObjectName>> {
         name.map(|n| self.intern_name(n)).transpose()
     }
 
-    pub(super) fn intern_opt_str(
+    pub(super) fn intern_optional_str(
         &mut self,
         value: Option<&str>,
     ) -> PlanServiceResult<Option<SymbolId>> {
@@ -85,13 +85,16 @@ impl SpecTranslator<'_> {
         &mut self,
         arrow_dt: &arrow_schema::DataType,
     ) -> PlanServiceResult<DataTypeId> {
-        let mut tmp_syms = sail_plan_core::graph::SymbolTable::new();
+        let mut temp_symbols = SymbolTable::new();
         let mut tmp_dts = Vec::new();
-        let tmp_id =
-            sail_plan_backend::arrow::data_type_from_arrow(&mut tmp_syms, &mut tmp_dts, arrow_dt)?;
-        let mut sym_map = Vec::with_capacity(tmp_syms.len());
-        for i in 0..tmp_syms.len() {
-            let text = tmp_syms
+        let tmp_id = sail_plan_backend::arrow::data_type_from_arrow(
+            &mut temp_symbols,
+            &mut tmp_dts,
+            arrow_dt,
+        )?;
+        let mut sym_map = Vec::with_capacity(temp_symbols.len());
+        for i in 0..temp_symbols.len() {
+            let text = temp_symbols
                 .get(SymbolId(i as u32))
                 .ok_or_else(|| PlanServiceError::InvalidInput("missing symbol".to_string()))?;
             sym_map.push(self.intern(text)?);
@@ -395,9 +398,9 @@ impl SpecTranslator<'_> {
             let mut inputs = Vec::new();
             cmd.push_input_relations(&mut inputs);
             if !inputs.is_empty() {
-                let rel_count = self.graph.relations().len();
-                let mut rel_map: Vec<Option<sail_plan_core::graph::RelationId>> = (0..rel_count)
-                    .map(|i| Some(sail_plan_core::graph::RelationId(i as u32)))
+                let relation_count = self.graph.relations().len();
+                let mut relation_map: Vec<Option<RelationId>> = (0..relation_count)
+                    .map(|i| Some(RelationId(i as u32)))
                     .collect();
                 for inp in inputs {
                     let wrapped = self.add_relation(Relation::new(
@@ -407,12 +410,12 @@ impl SpecTranslator<'_> {
                         }),
                         origin,
                     ))?;
-                    if let Some(slot) = rel_map.get_mut(inp.0 as usize) {
+                    if let Some(slot) = relation_map.get_mut(inp.0 as usize) {
                         *slot = Some(wrapped);
                     }
                 }
                 let remapped = cmd
-                    .remap_relations(&rel_map)
+                    .remap_relations(&relation_map)
                     .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
                 if let Some(cmd_mut) = self.graph.command_mut(cmd_id) {
                     *cmd_mut = remapped;
@@ -440,10 +443,10 @@ fn remap_portable_meta(meta: &Metadata, sym_map: &[SymbolId]) -> PlanServiceResu
 }
 
 fn remap_portable_field(
-    field: &sail_plan_core::graph::Field,
+    field: &Field,
     sym_map: &[SymbolId],
     dt_map: &[DataTypeId],
-) -> PlanServiceResult<sail_plan_core::graph::Field> {
+) -> PlanServiceResult<Field> {
     let name = sym_map
         .get(field.name.0 as usize)
         .copied()
@@ -453,7 +456,7 @@ fn remap_portable_field(
         .copied()
         .ok_or_else(|| PlanServiceError::InvalidInput("invalid data type id".to_string()))?;
     let metadata = remap_portable_meta(&field.metadata, sym_map)?;
-    Ok(sail_plan_core::graph::Field {
+    Ok(Field {
         name,
         data_type,
         nullable: field.nullable,
@@ -462,10 +465,10 @@ fn remap_portable_field(
 }
 
 fn remap_portable_data_type(
-    dt: &sail_plan_core::graph::DataType,
+    dt: &DataType,
     sym_map: &[SymbolId],
     dt_map: &[DataTypeId],
-) -> PlanServiceResult<sail_plan_core::graph::DataType> {
+) -> PlanServiceResult<DataType> {
     use sail_plan_core::graph::{DataType, TimestampZone, UnionField};
     match dt {
         DataType::Timestamp { unit, zone } => {

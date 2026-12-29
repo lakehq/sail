@@ -6,16 +6,20 @@ use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::table::{
     ColumnChange, ColumnPosition, SnapshotReferenceCreateMode, SnapshotReferenceOperation,
     SnapshotReferenceType,
 };
-use sail_common_datafusion::catalog::TableKind;
+use sail_common_datafusion::catalog::{CatalogSortField, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::{
+    LakeSource, LakeWriteRequirementsRequest, WriteOutputKind,
+};
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_backend::arrow::{data_type_to_arrow, metadata_to_arrow, relation_schema_to_arrow};
@@ -23,11 +27,11 @@ use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::kernel::build_datafusion_expression;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    AlterTable, AlterTableOp, ColumnChange as GraphColumnChange,
+    AlterTable, AlterTableOperation, ColumnChange as GraphColumnChange,
     ColumnPosition as GraphColumnPosition, Command, CommandEffects, CommandId,
     CommandResultContract, ExpressionId, PlanGraph,
     SnapshotReferenceCreateMode as GraphSnapshotReferenceCreateMode,
-    SnapshotReferenceOp as GraphSnapshotReferenceOp,
+    SnapshotReferenceOperation as GraphSnapshotReferenceOp,
     SnapshotReferenceType as GraphSnapshotReferenceType,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
@@ -39,14 +43,16 @@ use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
 use crate::services::command::write::constraint::{
-    build_raise_error_expr, delta_constraint_names_equal, validate_check_graph_expr,
-    validate_resolved_delta_check_df_expr, validate_resolved_delta_check_graph_expr,
+    are_delta_constraint_names_equal, build_raise_error_expr, validate_check_graph_expr,
+    validate_resolved_delta_check_expression, validate_resolved_delta_check_graph_expr,
 };
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
+use crate::services::command::write::{is_expression_volatile, lake_write_capabilities};
 use crate::services::command::{
-    cmd_options, column_path_parts, make_schema_desc, make_schema_desc_with_contract, name_parts,
-    noop_prepare_response, sym_opt, sym_str, sym_vec,
+    build_schema_description, build_schema_description_with_contract, column_path_parts,
+    command_options, name_parts, noop_prepare_response, optional_symbol_string, symbol_string,
+    symbol_strings,
 };
 
 pub(crate) async fn resolve(
@@ -61,10 +67,10 @@ pub(crate) async fn resolve(
     let config = &op.config;
     let table_parts = name_parts(graph, &cmd.table)?;
     match &cmd.operation {
-        AlterTableOp::RenameTable { name } => {
+        AlterTableOperation::RenameTable { name } => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::RenameTable {
+                command::CatalogCommand::RenameTable {
                     table: table_parts,
                     destination: name_parts(graph, name)?,
                     if_exists: cmd.if_exists,
@@ -73,14 +79,14 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
-        AlterTableOp::AddCheckConstraint {
+        AlterTableOperation::AddCheckConstraint {
             name,
             expression,
             source,
         } => {
-            let name_str = sym_str(graph, *name)?;
+            let name_str = symbol_string(graph, *name)?;
             origins.attach_expression_tree_context(
                 graph,
                 *expression,
@@ -88,7 +94,7 @@ pub(crate) async fn resolve(
                     name: name_str.clone(),
                 },
             );
-            let source_str = sym_opt(graph, *source)?;
+            let source_str = optional_symbol_string(graph, *source)?;
             let target_schema = validate_delta_add_check_constraint(
                 context,
                 config,
@@ -101,7 +107,7 @@ pub(crate) async fn resolve(
             )
             .await?;
             let output_schema = Arc::new(arrow_schema::Schema::empty());
-            let mut desc = make_schema_desc_with_contract(
+            let mut desc = build_schema_description_with_contract(
                 &output_schema,
                 Some(CommandResultContract::empty()),
                 target_schema.as_deref(),
@@ -122,7 +128,7 @@ pub(crate) async fn resolve(
             let alter_options = convert_alter_table_op(graph, other, config.case_sensitive)?;
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::AlterTable {
+                command::CatalogCommand::AlterTable {
                     table: table_parts,
                     if_exists: cmd.if_exists,
                     options: alter_options,
@@ -131,7 +137,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
     }
 }
@@ -142,7 +148,7 @@ pub(crate) async fn analyze(
     command_id: CommandId,
     cmd: &AlterTable,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
-    let AlterTableOp::AddCheckConstraint {
+    let AlterTableOperation::AddCheckConstraint {
         name,
         expression,
         source,
@@ -156,8 +162,8 @@ pub(crate) async fn analyze(
     if command.skipped {
         return Ok(ExternalCommandAnalysis::done());
     }
-    let name_str = sym_str(graph, *name)?;
-    let source_str = sym_opt(graph, *source)?.ok_or_else(|| {
+    let name_str = symbol_string(graph, *name)?;
+    let source_str = optional_symbol_string(graph, *source)?.ok_or_else(|| {
         PlanServiceError::InvalidInput(format!(
             "ALTER TABLE ADD CONSTRAINT `{name_str}` requires SQL source text for the CHECK expression"
         ))
@@ -174,7 +180,7 @@ pub(crate) async fn prepare(
     scope_id: u32,
     cmd: &AlterTable,
 ) -> PlanServiceResult<CommandPrepareResponse> {
-    let AlterTableOp::AddCheckConstraint {
+    let AlterTableOperation::AddCheckConstraint {
         name,
         expression,
         source,
@@ -192,8 +198,8 @@ pub(crate) async fn prepare(
         return Ok(noop_prepare_response());
     }
     let table_parts = name_parts(graph, &cmd.table)?;
-    let name_str = sym_str(graph, *name)?;
-    let source_str = sym_opt(graph, *source)?;
+    let name_str = symbol_string(graph, *name)?;
+    let source_str = optional_symbol_string(graph, *source)?;
     let builder = build_delta_add_check_constraint(
         op,
         graph,
@@ -228,10 +234,10 @@ async fn validate_delta_add_check_constraint(
     let manager = context.extension::<CatalogManager>()?;
     let status = match manager.get_table(table_parts).await {
         Ok(status) => status,
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) if if_exists => {
+        Err(CatalogError::NotFound(_, _)) if if_exists => {
             return Ok(None);
         }
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {
+        Err(CatalogError::NotFound(_, _)) => {
             return Err(PlanServiceError::InvalidInput(format!(
                 "table does not exist: {}",
                 table_parts.join(".")
@@ -251,7 +257,7 @@ async fn validate_delta_add_check_constraint(
             "ALTER TABLE ADD CONSTRAINT is only supported for tables".to_string(),
         ));
     };
-    let caps = crate::services::command::write::lake_write_capabilities(context, format);
+    let caps = lake_write_capabilities(context, format);
     if !caps.check_constraints {
         return Err(PlanServiceError::Unsupported(
             "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables".to_string(),
@@ -296,11 +302,11 @@ async fn validate_delta_add_check_constraint(
     let existing_req = lake_source
         .write_requirements(
             &context.state(),
-            sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+            LakeWriteRequirementsRequest {
                 table_properties: effective_properties.clone(),
                 write_options: Vec::new(),
                 schema: Arc::new(arrow_schema::Schema::empty()),
-                kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                kind: WriteOutputKind::Insert,
                 is_replace: false,
             },
         )
@@ -308,7 +314,7 @@ async fn validate_delta_add_check_constraint(
     if existing_req
         .check_constraints
         .iter()
-        .any(|c| delta_constraint_names_equal(&c.name, name))
+        .any(|c| are_delta_constraint_names_equal(&c.name, name))
     {
         return Err(PlanServiceError::InvalidInput(format!(
             "[DELTA_CONSTRAINT_ALREADY_EXISTS] Delta constraint `{name}` already exists"
@@ -353,12 +359,12 @@ fn build_and_validate_add_check_expr(
             "ALTER TABLE ADD CONSTRAINT `{name}` requires SQL source text for the CHECK expression"
         ))
     })?;
-    if crate::services::command::write::expr_is_volatile(graph, expression) {
+    if is_expression_volatile(graph, expression) {
         return Err(PlanServiceError::InvalidInput(format!(
             "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use non-deterministic expressions"
         )));
     }
-    let rel_schema = command
+    let relation_schema = command
         .schema_bindings
         .first()
         .map(|b| &b.schema)
@@ -370,7 +376,7 @@ fn build_and_validate_add_check_expr(
     let live_schema = Arc::new(relation_schema_to_arrow(
         graph.symbols(),
         graph.data_types(),
-        rel_schema,
+        relation_schema,
     )?);
     let resolved_expr = build_datafusion_expression(
         graph,
@@ -384,7 +390,12 @@ fn build_and_validate_add_check_expr(
             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] Unable to build CHECK constraint `{name}`"
         ))
     })?;
-    validate_resolved_delta_check_df_expr(name, &expression_source, &resolved_expr, &live_schema)?;
+    validate_resolved_delta_check_expression(
+        name,
+        &expression_source,
+        &resolved_expr,
+        &live_schema,
+    )?;
     Ok((expression_source, resolved_expr))
 }
 
@@ -454,7 +465,7 @@ async fn build_delta_add_check_constraint(
         "[DELTA_NEW_CHECK_CONSTRAINT_VIOLATION] CHECK constraint `{name}` (expression: {expression_source}) would be violated by existing data."
     );
     let validation_error_expr = build_raise_error_expr(&raise_msg);
-    let catalog_command = HostCatalogCommand::AlterTable {
+    let catalog_command = command::CatalogCommand::AlterTable {
         table: table_parts.to_vec(),
         if_exists,
         options: AlterTableOptions::AddCheckConstraint {
@@ -479,12 +490,12 @@ async fn build_delta_add_check_constraint(
 }
 
 struct DeltaAddCheckConstraintBuilder {
-    lake_source: Arc<dyn sail_common_datafusion::lakesource::LakeSource>,
+    lake_source: Arc<dyn LakeSource>,
     source_info: SourceInfo,
     table_name: String,
     resolved_expr: datafusion_expr::Expr,
     validation_error_expr: datafusion_expr::Expr,
-    command: HostCatalogCommand,
+    command: command::CatalogCommand,
     output_schema: Arc<arrow_schema::Schema>,
 }
 
@@ -545,7 +556,7 @@ fn convert_snapshot_reference_op(
             min_snapshots_to_keep,
             max_snapshot_age_ms,
         } => Ok(SnapshotReferenceOperation::Create {
-            name: sym_str(graph, name)?,
+            name: symbol_string(graph, name)?,
             kind: conv_type(reference_type),
             mode: match mode {
                 GraphSnapshotReferenceCreateMode::Create => SnapshotReferenceCreateMode::Create,
@@ -567,7 +578,7 @@ fn convert_snapshot_reference_op(
             reference_type,
             if_exists,
         } => Ok(SnapshotReferenceOperation::Drop {
-            name: sym_str(graph, name)?,
+            name: symbol_string(graph, name)?,
             kind: conv_type(reference_type),
             if_exists,
         }),
@@ -580,22 +591,22 @@ fn convert_column_position(
 ) -> PlanServiceResult<ColumnPosition> {
     match pos {
         GraphColumnPosition::First => Ok(ColumnPosition::First),
-        GraphColumnPosition::After(sym) => Ok(ColumnPosition::After(sym_str(graph, sym)?)),
+        GraphColumnPosition::After(sym) => Ok(ColumnPosition::After(symbol_string(graph, sym)?)),
     }
 }
 
 fn convert_alter_table_op(
     graph: &PlanGraph,
-    operation: &AlterTableOp,
+    operation: &AlterTableOperation,
     case_sensitive: bool,
 ) -> PlanServiceResult<AlterTableOptions> {
     match operation {
-        AlterTableOp::AlterSnapshotReference { operation } => {
+        AlterTableOperation::AlterSnapshotReference { operation } => {
             Ok(AlterTableOptions::AlterSnapshotReference {
                 operation: convert_snapshot_reference_op(graph, *operation)?,
             })
         }
-        AlterTableOp::AlterIdentifierFields { names, drop } => {
+        AlterTableOperation::AlterIdentifierFields { names, drop } => {
             let mapped = names
                 .iter()
                 .map(|n| column_path_parts(graph, n))
@@ -605,12 +616,12 @@ fn convert_alter_table_op(
                 drop: *drop,
             })
         }
-        AlterTableOp::AlterPartitionSpec { add, drop } => {
+        AlterTableOperation::AlterPartitionSpec { add, drop } => {
             let add_field = add
                 .as_ref()
                 .map(|(transform, name)| {
                     let field = convert_partition_transform(graph, transform)?;
-                    Ok::<_, PlanServiceError>((field, sym_opt(graph, *name)?))
+                    Ok::<_, PlanServiceError>((field, optional_symbol_string(graph, *name)?))
                 })
                 .transpose()?;
             let drop_field = drop
@@ -622,14 +633,14 @@ fn convert_alter_table_op(
                 drop: drop_field,
             })
         }
-        AlterTableOp::SetWriteOrder {
+        AlterTableOperation::SetWriteOrder {
             order,
             distribution,
         } => {
             let mut sort_fields = Vec::with_capacity(order.len());
             for item in order {
                 let field = convert_partition_transform(graph, &item.field)?;
-                sort_fields.push(sail_common_datafusion::catalog::CatalogSortField {
+                sort_fields.push(CatalogSortField {
                     field,
                     ascending: item.ascending,
                     nulls_first: item.nulls_first,
@@ -637,14 +648,14 @@ fn convert_alter_table_op(
             }
             Ok(AlterTableOptions::SetWriteOrder {
                 order: sort_fields,
-                distribution: sym_opt(graph, *distribution)?,
+                distribution: optional_symbol_string(graph, *distribution)?,
                 case_sensitive,
             })
         }
-        AlterTableOp::SetLocation { location } => Ok(AlterTableOptions::SetLocation {
-            location: normalize_table_location_url(&sym_str(graph, *location)?)?,
+        AlterTableOperation::SetLocation { location } => Ok(AlterTableOptions::SetLocation {
+            location: normalize_table_location_url(&symbol_string(graph, *location)?)?,
         }),
-        AlterTableOp::ReplaceColumns { columns } => {
+        AlterTableOperation::ReplaceColumns { columns } => {
             let mut fields = Vec::with_capacity(columns.len());
             for col in columns {
                 let GraphColumnChange::Add {
@@ -668,7 +679,7 @@ fn convert_alter_table_op(
                 })?;
                 let arrow_dt = data_type_to_arrow(graph.symbols(), graph.data_types(), *data_type)?;
                 let mut field_meta = metadata_to_arrow(graph.symbols(), metadata)?;
-                if let Some(c) = sym_opt(graph, *comment)? {
+                if let Some(c) = optional_symbol_string(graph, *comment)? {
                     field_meta.insert("comment".to_string(), c);
                 }
                 fields.push(Arc::new(
@@ -680,7 +691,7 @@ fn convert_alter_table_op(
                 case_sensitive,
             })
         }
-        AlterTableOp::AlterColumns { changes } => {
+        AlterTableOperation::AlterColumns { changes } => {
             let mut mapped = Vec::with_capacity(changes.len());
             for change in changes {
                 let converted = match change {
@@ -703,8 +714,8 @@ fn convert_alter_table_op(
                             data_type: arrow_dt,
                             metadata: btree_meta,
                             nullable: *nullable,
-                            comment: sym_opt(graph, *comment)?,
-                            default: sym_opt(graph, *default_sql)?,
+                            comment: optional_symbol_string(graph, *comment)?,
+                            default: optional_symbol_string(graph, *default_sql)?,
                             position: position
                                 .map(|p| convert_column_position(graph, p))
                                 .transpose()?,
@@ -716,11 +727,11 @@ fn convert_alter_table_op(
                     },
                     GraphColumnChange::Rename { path, new_name } => ColumnChange::Rename {
                         path: column_path_parts(graph, path)?,
-                        name: sym_str(graph, *new_name)?,
+                        name: symbol_string(graph, *new_name)?,
                     },
                     GraphColumnChange::UpdateComment { path, comment } => ColumnChange::Comment {
                         path: column_path_parts(graph, path)?,
-                        comment: sym_opt(graph, *comment)?,
+                        comment: optional_symbol_string(graph, *comment)?,
                     },
                     GraphColumnChange::UpdateNullability { path, nullable } => {
                         ColumnChange::Nullability {
@@ -748,18 +759,18 @@ fn convert_alter_table_op(
                 case_sensitive,
             })
         }
-        AlterTableOp::SetTableProperties { properties } => {
+        AlterTableOperation::SetTableProperties { properties } => {
             Ok(AlterTableOptions::SetTableProperties {
-                properties: cmd_options(graph, properties)?,
+                properties: command_options(graph, properties)?,
             })
         }
-        AlterTableOp::UnsetTableProperties { keys, if_exists } => {
+        AlterTableOperation::UnsetTableProperties { keys, if_exists } => {
             Ok(AlterTableOptions::UnsetTableProperties {
-                keys: sym_vec(graph, keys)?,
+                keys: symbol_strings(graph, keys)?,
                 if_exists: *if_exists,
             })
         }
-        AlterTableOp::AlterColumnType {
+        AlterTableOperation::AlterColumnType {
             name,
             data_type,
             metadata,
@@ -774,40 +785,40 @@ fn convert_alter_table_op(
                 case_sensitive,
             })
         }
-        AlterTableOp::AlterColumnDefault { name, default_sql } => {
+        AlterTableOperation::AlterColumnDefault { name, default_sql } => {
             Ok(AlterTableOptions::AlterColumnDefault {
                 name: column_path_parts(graph, name)?,
-                default: sym_opt(graph, *default_sql)?,
+                default: optional_symbol_string(graph, *default_sql)?,
             })
         }
-        AlterTableOp::SyncIdentity { name } => Ok(AlterTableOptions::SyncIdentity {
+        AlterTableOperation::SyncIdentity { name } => Ok(AlterTableOptions::SyncIdentity {
             name: column_path_parts(graph, name)?,
             case_sensitive,
         }),
-        AlterTableOp::DropCheckConstraint { name, if_exists } => {
+        AlterTableOperation::DropCheckConstraint { name, if_exists } => {
             Ok(AlterTableOptions::DropCheckConstraint {
-                name: sym_str(graph, *name)?,
+                name: symbol_string(graph, *name)?,
                 if_exists: *if_exists,
             })
         }
-        AlterTableOp::AddCheckConstraint { name, source, .. } => {
+        AlterTableOperation::AddCheckConstraint { name, source, .. } => {
             Ok(AlterTableOptions::AddCheckConstraint {
-                name: sym_str(graph, *name)?,
-                expression: sym_opt(graph, *source)?.unwrap_or_default(),
+                name: symbol_string(graph, *name)?,
+                expression: optional_symbol_string(graph, *source)?.unwrap_or_default(),
                 validated_version: None,
             })
         }
-        AlterTableOp::ClusterBy { columns } => Ok(AlterTableOptions::ClusterBy {
+        AlterTableOperation::ClusterBy { columns } => Ok(AlterTableOptions::ClusterBy {
             columns: columns
                 .iter()
                 .map(|c| column_path_parts(graph, c))
                 .collect::<PlanServiceResult<Vec<_>>>()?,
             case_sensitive,
         }),
-        AlterTableOp::RenameTable { .. } => Err(PlanServiceError::InvalidInput(
+        AlterTableOperation::RenameTable { .. } => Err(PlanServiceError::InvalidInput(
             "RenameTable handled separately".to_string(),
         )),
-        AlterTableOp::Unknown => Err(PlanServiceError::Unsupported(
+        AlterTableOperation::Unknown => Err(PlanServiceError::Unsupported(
             "unknown ALTER TABLE operation".to_string(),
         )),
     }

@@ -9,11 +9,15 @@ use datafusion_common::ScalarValue;
 use sail_common_datafusion::lakeprocedure::{
     LakeProcedure, LakeProcedureDataType, LakeProcedureValue,
 };
+use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_plan_backend::arrow::field_to_arrow;
 use sail_plan_core::graph::{Deferred, ExpressionId, PlanGraph};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
+use crate::services::function::{
+    ConstantCastOptions, ConstantEvalOutcome, evaluate_constant_expression_with_cast,
+};
 
 #[derive(Clone)]
 pub(super) enum BoundProcedureArg {
@@ -60,7 +64,7 @@ fn procedure_target_arrow_type(data_type: LakeProcedureDataType, timezone: &str)
         | LakeProcedureDataType::SqlPredicate
         | LakeProcedureDataType::RelationName => DataType::Utf8,
         LakeProcedureDataType::TimestampMicros => {
-            let tz_label = sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone);
+            let tz_label = arrow_timezone_label(timezone);
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz_label.as_ref())))
         }
         LakeProcedureDataType::StringArray => {
@@ -136,10 +140,10 @@ pub(super) fn evaluate_procedure_argument(
 
     let target_type = procedure_target_arrow_type(data_type, &op.config.session_timezone);
     let target_field = Field::new("arg", target_type, true);
-    let value = match crate::services::function::evaluate_constant_expression_with_cast(
+    let value = match evaluate_constant_expression_with_cast(
         graph,
         expr_id,
-        crate::services::function::ConstantCastOptions {
+        ConstantCastOptions {
             target_field: &target_field,
             is_try: false,
             ansi_mode: op.config.ansi_mode,
@@ -148,13 +152,13 @@ pub(super) fn evaluate_procedure_argument(
         op.kernels.as_ref(),
         &op.registry,
     ) {
-        crate::services::function::ConstantEvalOutcome::Value(s) => s,
-        crate::services::function::ConstantEvalOutcome::NotFoldable => {
+        ConstantEvalOutcome::Value(s) => s,
+        ConstantEvalOutcome::NotFoldable => {
             return Err(PlanServiceError::InvalidInput(
                 "Procedure arguments must be foldable constants".to_string(),
             ));
         }
-        crate::services::function::ConstantEvalOutcome::Error(error) => {
+        ConstantEvalOutcome::Error(error) => {
             return Err(PlanServiceError::InvalidInput(format!(
                 "Procedure arguments must be foldable constants: {error}"
             )));

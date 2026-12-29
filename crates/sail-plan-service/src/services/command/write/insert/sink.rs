@@ -13,6 +13,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use datafusion_common::DataFusionError;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use futures::TryStreamExt;
 use sail_common::table::SaveMode;
 use sail_common_datafusion::catalog::{CatalogPartitionField, LakehouseExecutionContext};
@@ -26,12 +27,15 @@ use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 
 use crate::config::ServicePlanConfig;
+use crate::execute::optimize_physical_plan;
 use crate::operation::parse_multipart_identifier;
 use crate::services::command::catalog::table::create::PlannedTableDefinition;
-use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::insert::path::execute_path_write;
 use crate::services::command::write::insert::publish::execute_table_publication;
 use crate::services::command::write::insert::table::execute_table_data_write;
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, lake_output_schema, lake_source_for_format,
+};
 
 /// Column mapping and replacement policy for table data writes.
 #[derive(Debug, Clone)]
@@ -201,11 +205,7 @@ fn deferred_write_output_schema(
             .file_format
             .as_deref()
             .unwrap_or(&config.default_table_file_format);
-        return crate::services::command::write::lake_output_schema(
-            context,
-            format,
-            WriteOutputKind::CreateTableAsSelect,
-        );
+        return lake_output_schema(context, format, WriteOutputKind::CreateTableAsSelect);
     }
     Arc::new(arrow_schema::Schema::empty())
 }
@@ -262,13 +262,9 @@ impl ExecutionPlan for DeferredWriteExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
+    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -309,8 +305,7 @@ impl ExecutionPlan for DeferredWriteExec {
                 pre_analyzed.as_ref(),
             )
             .await?;
-            let writer_plan =
-                crate::execute::optimize_physical_plan(writer_plan, &session_ctx.state())?;
+            let writer_plan = optimize_physical_plan(writer_plan, &session_ctx.state())?;
             let mut writer_stream = if let Ok(job_service) = session_ctx.extension::<JobService>() {
                 job_service
                     .runner()
@@ -375,7 +370,10 @@ async fn prepare_physical_writer(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
+)]
 pub(crate) async fn build_streaming_writer(
     context: &SessionContext,
     state: &SessionState,
@@ -410,7 +408,10 @@ pub(crate) async fn build_streaming_writer(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
+)]
 pub(crate) async fn build_streaming_writer_with_cluster(
     context: &SessionContext,
     state: &SessionState,
@@ -446,7 +447,10 @@ pub(crate) async fn build_streaming_writer_with_cluster(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
+)]
 pub(crate) async fn build_streaming_writer_with_identities(
     context: &SessionContext,
     state: &SessionState,
@@ -482,7 +486,10 @@ pub(crate) async fn build_streaming_writer_with_identities(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
+)]
 pub(crate) async fn build_streaming_writer_metadata_only(
     context: &SessionContext,
     state: &SessionState,
@@ -534,7 +541,10 @@ pub(crate) async fn build_streaming_writer_metadata_only(
     data_source.create_physical_writer(state, sink_info).await
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming writer construction forwards sink layout and lakehouse options to PhysicalSinkInfo"
+)]
 pub(crate) async fn build_streaming_writer_full(
     context: &SessionContext,
     state: &SessionState,
@@ -595,7 +605,7 @@ pub(crate) fn filter_create_table_properties(
     base_properties: Vec<(String, String)>,
     options: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let lake_source = crate::services::command::write::lake_source_for_format(context, format);
+    let lake_source = lake_source_for_format(context, format);
     base_properties
         .into_iter()
         .chain(options.iter().filter_map(|(k, v)| {

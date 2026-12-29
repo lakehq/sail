@@ -13,7 +13,7 @@ use sail_catalog::storage_credentials::begin_table_access_and_install_credential
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    TableKind,
+    TableKind, TableStatus,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
@@ -291,14 +291,14 @@ pub(crate) async fn resolve_row_level_target(
 
 pub(crate) enum WritableTargetLookup {
     Found {
-        status: Box<sail_common_datafusion::catalog::TableStatus>,
+        status: Box<TableStatus>,
         effective_parts: Vec<String>,
         options: Vec<(String, String)>,
     },
     NotFound(CatalogError),
 }
 
-pub(crate) async fn lookup_writable_table_or_lake_relation(
+pub(crate) async fn find_writable_table_or_lake_relation(
     session_ctx: &SessionContext,
     manager: &CatalogManager,
     table_parts: &[String],
@@ -372,13 +372,8 @@ pub(crate) async fn resolve_writable_table_or_lake_relation(
     manager: &CatalogManager,
     table_parts: &[String],
     allow_view: bool,
-) -> datafusion_common::Result<(
-    sail_common_datafusion::catalog::TableStatus,
-    Vec<String>,
-    Vec<(String, String)>,
-)> {
-    match lookup_writable_table_or_lake_relation(session_ctx, manager, table_parts, allow_view)
-        .await
+) -> datafusion_common::Result<(TableStatus, Vec<String>, Vec<(String, String)>)> {
+    match find_writable_table_or_lake_relation(session_ctx, manager, table_parts, allow_view).await
     {
         Ok(WritableTargetLookup::Found {
             status,
@@ -537,7 +532,7 @@ pub(crate) fn merge_refreshed_target_columns(
     refreshed
 }
 
-pub(crate) async fn lookup_insert_target_columns(
+pub(crate) async fn find_insert_target_columns(
     session_ctx: &SessionContext,
     config: &ServicePlanConfig,
     table_parts: &[String],
@@ -558,7 +553,7 @@ pub(crate) async fn lookup_insert_target_columns(
         status,
         effective_parts: effective_table_parts,
         ..
-    } = lookup_writable_table_or_lake_relation(session_ctx, manager.as_ref(), table_parts, true)
+    } = find_writable_table_or_lake_relation(session_ctx, manager.as_ref(), table_parts, true)
         .await?
     else {
         return Ok(Vec::new());

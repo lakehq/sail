@@ -5,17 +5,20 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::definition::{
-    BucketBy, PartitionTransform, all_partition_transforms_ok, bucket_by_ok,
+    BucketBy, PartitionTransform, are_partition_transforms_valid, is_bucket_by_valid,
 };
 use crate::graph::command::{
-    CommandOption, WriteSortColumn, all_write_sorts_ok, map_rel, opt_sym_ok, options_ok, rel_ok,
-    syms_ok,
+    CommandOption, WriteSortColumn, are_options_valid, are_symbols_valid, are_write_sorts_valid,
+    is_optional_symbol_valid, is_relation_valid, map_relation,
 };
 use crate::graph::id::{RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
 /// Column assignment policy for input-driven writes.
-#[expect(clippy::enum_variant_names)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "variant names reflect the distinct column mapping policies"
+)]
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ColumnMapping {
@@ -28,7 +31,7 @@ impl ColumnMapping {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             ColumnMapping::ByPosition | ColumnMapping::ByName => true,
-            ColumnMapping::ByColumns(cols) => syms_ok(graph, cols.as_slice()),
+            ColumnMapping::ByColumns(cols) => are_symbols_valid(graph, cols.as_slice()),
         }
     }
 }
@@ -48,13 +51,13 @@ pub struct WriteOptions {
 
 impl WriteOptions {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        options_ok(graph, self.options.as_slice())
-            && all_write_sorts_ok(graph, self.sort_columns.as_slice())
-            && all_partition_transforms_ok(graph, self.partitioning_columns.as_slice())
-            && syms_ok(graph, self.clustering_columns.as_slice())
-            && bucket_by_ok(graph, &self.bucket_by)
-            && options_ok(graph, self.table_properties.as_slice())
-            && opt_sym_ok(graph, self.provider)
+        are_options_valid(graph, self.options.as_slice())
+            && are_write_sorts_valid(graph, self.sort_columns.as_slice())
+            && are_partition_transforms_valid(graph, self.partitioning_columns.as_slice())
+            && are_symbols_valid(graph, self.clustering_columns.as_slice())
+            && is_bucket_by_valid(graph, &self.bucket_by)
+            && are_options_valid(graph, self.table_properties.as_slice())
+            && is_optional_symbol_valid(graph, self.provider)
     }
 }
 
@@ -74,13 +77,15 @@ impl WriteInput {
         origin: Origin,
     ) -> PlanResult<Self> {
         Ok(Self {
-            relation: map_rel(relation_map, self.relation, origin)?,
+            relation: map_relation(relation_map, self.relation, origin)?,
             mapping: self.mapping.clone(),
             options: self.options.clone(),
         })
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        rel_ok(graph, self.relation) && self.mapping.is_valid(graph) && self.options.is_valid(graph)
+        is_relation_valid(graph, self.relation)
+            && self.mapping.is_valid(graph)
+            && self.options.is_valid(graph)
     }
 }

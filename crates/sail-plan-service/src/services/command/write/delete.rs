@@ -15,12 +15,15 @@ use sail_plan_core::graph::{CommandEffects, Delete, PlanGraph};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::execute::optimize_required_physical_plan;
 use crate::operation::{PlanningOperation, WriteTargetHandle};
 use crate::services::command::write::assignment::build_write_graph_expr;
-use crate::services::command::write::expr_is_volatile;
+use crate::services::command::write::is_expression_volatile;
 use crate::services::command::write::target::resolve_row_level_target;
 use crate::services::command::write::truncate::wrap_empty_barrier;
-use crate::services::command::{make_schema_desc, name_parts, noop_prepare_response, sym_opt};
+use crate::services::command::{
+    build_schema_description, name_parts, noop_prepare_response, optional_symbol_string,
+};
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
@@ -35,7 +38,7 @@ pub(crate) async fn resolve(
         .write_output_schema(WriteOutputKind::Delete);
     op.catalog_state
         .pin_write_target(WriteTargetHandle(site), Arc::new(resolved));
-    let mut desc = make_schema_desc(
+    let mut desc = build_schema_description(
         output_schema.as_ref(),
         None,
         CommandEffects::data_only(),
@@ -59,8 +62,8 @@ fn build_physical_delete_request(
             PlanServiceError::InvalidInput(format!("missing pinned write target for site {site}"))
         })?;
     let table_parts = name_parts(graph, &cmd.target.name)?;
-    let table_alias_str = sym_opt(graph, cmd.target.alias)?;
-    let cond_source_str = sym_opt(graph, cmd.condition_source)?;
+    let table_alias_str = optional_symbol_string(graph, cmd.target.alias)?;
+    let cond_source_str = optional_symbol_string(graph, cmd.condition_source)?;
     let target_rel_schema = graph.relation_schema(cmd.target.relation).ok_or_else(|| {
         PlanServiceError::InvalidInput("missing target relation schema for DELETE".to_string())
     })?;
@@ -74,7 +77,7 @@ fn build_physical_delete_request(
         .or_else(|| table_parts.last().map(String::as_str));
     let df_condition = match cmd.condition {
         Some(cond_id) => {
-            if expr_is_volatile(graph, cond_id) {
+            if is_expression_volatile(graph, cond_id) {
                 return Err(PlanServiceError::InvalidInput(
                     "Non-deterministic expressions are not allowed in DELETE conditions"
                         .to_string(),
@@ -154,8 +157,7 @@ impl PinnedPlanBuilder for PhysicalDeleteBuilder {
             .lake_source
             .plan_physical_delete(state, self.request.clone())
             .await?;
-        let plan =
-            crate::execute::optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        let plan = optimize_required_physical_plan(plan, state.config_options().as_ref())?;
         if self.empty_output {
             Ok(wrap_empty_barrier(plan))
         } else {

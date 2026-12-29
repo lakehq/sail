@@ -13,9 +13,11 @@ use sail_plan_core::graph::{
 };
 use sail_plan_macro::rule;
 
-use self::effect::resolve_command_effects;
-use self::placement::resolve_command_placement;
-use self::write::{resolve_command_executable_inputs, resolve_command_result_contract};
+use crate::physical::command::effect::resolve_command_effects;
+use crate::physical::command::placement::resolve_command_placement;
+use crate::physical::command::write::{
+    resolve_command_executable_inputs, resolve_command_result_contract,
+};
 
 /// Declares command schema, result contract, independent effects, executable input slots, and
 /// placement requirements, establishing `EffectsPlanned`.

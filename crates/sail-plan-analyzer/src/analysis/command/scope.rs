@@ -36,10 +36,10 @@ fn resolve_single_scope_input(
     origin: Origin,
 ) -> PlanResult<RelationSchema> {
     match input {
-        ScopeInput::Relation(rel_id) => {
+        ScopeInput::Relation(relation_id) => {
             let effective = match mapped {
-                Some(map) => require_mapped_relation(map, rel_id, origin)?,
-                None => rel_id,
+                Some(map) => require_mapped_relation(map, relation_id, origin)?,
+                None => relation_id,
             };
             Ok(graph.require_relation_schema(effective, origin)?.clone())
         }

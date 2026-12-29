@@ -16,11 +16,14 @@ use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::insert::{
     DeferredWriteBuilder, PlannedInsertMode, PreparedPathWrite, PreparedTableDataWrite,
     PreparedWritePlan, TableDataSemantics, find_option_ci, parse_cluster_by_identifiers,
+    validate_write_options_before_create,
 };
 use crate::services::command::write::target::{
-    WritableTargetLookup, lookup_writable_table_or_lake_relation,
+    WritableTargetLookup, find_writable_table_or_lake_relation,
 };
-use crate::services::command::{cmd_options, make_schema_desc, name_parts, sym_str, sym_vec};
+use crate::services::command::{
+    build_schema_description, command_options, name_parts, symbol_string, symbol_strings,
+};
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
@@ -40,26 +43,27 @@ pub(crate) async fn resolve(
             "foreach batch is not supported in write stream".to_string(),
         ));
     }
-    let fmt = sym_str(graph, stream.format)?;
-    let fmt_lower = fmt.to_ascii_lowercase();
-    let mut opts = cmd_options(graph, &stream.options.options)?;
-    crate::services::command::write::insert::validate_write_options_before_create(
+    let fmt = symbol_string(graph, stream.format)?;
+    let lowercase_format = fmt.to_ascii_lowercase();
+    let mut opts = command_options(graph, &stream.options.options)?;
+    validate_write_options_before_create(
         &op.context,
         &op.context.state(),
         &op.config,
-        &fmt_lower,
+        &lowercase_format,
         &[],
         &opts,
         false,
     )?;
-    let part_cols: Vec<CatalogPartitionField> = sym_vec(graph, &stream.partitioning_columns)?
-        .into_iter()
-        .map(|column| CatalogPartitionField {
-            column,
-            transform: None,
-        })
-        .collect();
-    let cluster_cols = sym_vec(graph, &stream.clustering_columns)?;
+    let part_cols: Vec<CatalogPartitionField> =
+        symbol_strings(graph, &stream.partitioning_columns)?
+            .into_iter()
+            .map(|column| CatalogPartitionField {
+                column,
+                transform: None,
+            })
+            .collect();
+    let cluster_cols = symbol_strings(graph, &stream.clustering_columns)?;
     let _ = parse_cluster_by_identifiers(&cluster_cols)?;
     let plan = match &stream.sink {
         StreamingSink::Default => {
@@ -79,7 +83,7 @@ pub(crate) async fn resolve(
             })
         }
         StreamingSink::Path(p) => {
-            let path = sym_str(graph, *p)?;
+            let path = symbol_string(graph, *p)?;
             opts.push(("path".to_string(), path.clone()));
             PreparedWritePlan::Path(PreparedPathWrite {
                 path,
@@ -105,7 +109,7 @@ pub(crate) async fn resolve(
                             .is_ok()
                     });
             if !is_format_path && let Ok(manager) = op.context.extension::<CatalogManager>() {
-                match lookup_writable_table_or_lake_relation(
+                match find_writable_table_or_lake_relation(
                     &op.context,
                     manager.as_ref(),
                     &table_parts,
@@ -166,5 +170,5 @@ pub(crate) async fn resolve(
     });
     let req = builder.requires_driver_handle();
     op.registry.register_site_builder(scope_id, site, builder);
-    make_schema_desc(&schema, None, CommandEffects::session_and_data(), req)
+    build_schema_description(&schema, None, CommandEffects::session_and_data(), req)
 }

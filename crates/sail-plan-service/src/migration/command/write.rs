@@ -27,7 +27,7 @@ impl SpecTranslator<'_> {
             } => {
                 let origin = self.origins.record("Delete", plan_id);
                 let name = self.intern_name(table)?;
-                let alias = self.intern_opt_str(table_alias.as_ref().map(AsRef::as_ref))?;
+                let alias = self.intern_optional_str(table_alias.as_ref().map(AsRef::as_ref))?;
                 let relation =
                     self.translate_write_named_table(table, table_alias.as_ref(), origin)?;
                 let cond_expr = condition
@@ -35,7 +35,7 @@ impl SpecTranslator<'_> {
                     .map(|c| self.translate_expression(&c.expr, plan_id))
                     .transpose()?;
                 let cond_source =
-                    self.intern_opt_str(condition.as_ref().and_then(|c| c.source.as_deref()))?;
+                    self.intern_optional_str(condition.as_ref().and_then(|c| c.source.as_deref()))?;
                 self.set_root_site_command(
                     CommandKind::Write(WriteCommand::Delete(Delete {
                         target: TargetRelation {
@@ -57,7 +57,7 @@ impl SpecTranslator<'_> {
             } => {
                 let origin = self.origins.record("Update", plan_id);
                 let name = self.intern_name(table)?;
-                let alias = self.intern_opt_str(table_alias.as_ref().map(AsRef::as_ref))?;
+                let alias = self.intern_optional_str(table_alias.as_ref().map(AsRef::as_ref))?;
                 let relation =
                     self.translate_write_named_table(table, table_alias.as_ref(), origin)?;
                 let cond_expr = condition
@@ -65,7 +65,7 @@ impl SpecTranslator<'_> {
                     .map(|c| self.translate_expression(&c.expr, plan_id))
                     .transpose()?;
                 let cond_source =
-                    self.intern_opt_str(condition.as_ref().and_then(|c| c.source.as_deref()))?;
+                    self.intern_optional_str(condition.as_ref().and_then(|c| c.source.as_deref()))?;
                 let assignments = self.translate_assignments(assignments, plan_id)?;
                 self.set_root_site_command(
                     CommandKind::Write(WriteCommand::Update(Update {
@@ -101,7 +101,7 @@ impl SpecTranslator<'_> {
             } => {
                 let origin = self.origins.record("InsertOverwriteDirectory", plan_id);
                 let relation = self.translate_query(input)?;
-                let location = self.intern_opt_str(location.as_deref())?;
+                let location = self.intern_optional_str(location.as_deref())?;
                 let file_format = self.translate_table_file_format(file_format.as_ref())?;
                 let row_format = self.translate_table_row_format(row_format.as_ref())?;
                 let options = self.intern_command_options(options)?;
@@ -176,14 +176,14 @@ impl SpecTranslator<'_> {
     ) -> PlanServiceResult<()> {
         let origin = self.origins.record("MergeInto", plan_id);
         let name = self.intern_name(&merge.target)?;
-        let alias = self.intern_opt_str(merge.target_alias.as_ref().map(AsRef::as_ref))?;
+        let alias = self.intern_optional_str(merge.target_alias.as_ref().map(AsRef::as_ref))?;
         let relation =
             self.translate_write_named_table(&merge.target, merge.target_alias.as_ref(), origin)?;
         let (source, source_alias) = match &merge.source {
             spec::MergeSource::Table { name, alias } => {
-                let rel = self.translate_write_named_table(name, alias.as_ref(), origin)?;
-                let sa = self.intern_opt_str(alias.as_ref().map(AsRef::as_ref))?;
-                (rel, sa)
+                let relation = self.translate_write_named_table(name, alias.as_ref(), origin)?;
+                let sa = self.intern_optional_str(alias.as_ref().map(AsRef::as_ref))?;
+                (relation, sa)
             }
             spec::MergeSource::Query { input, alias } => {
                 let q = self.translate_query(input)?;
@@ -194,8 +194,8 @@ impl SpecTranslator<'_> {
                         None
                     }
                 });
-                let sa = self.intern_opt_str(effective_alias)?;
-                let rel = if let Some(alias_id) = alias {
+                let sa = self.intern_optional_str(effective_alias)?;
+                let relation = if let Some(alias_id) = alias {
                     let alias_sym = self.intern(alias_id.as_ref())?;
                     self.add_relation(Relation::new(
                         RelationKind::SubqueryAlias(SubqueryAlias {
@@ -209,11 +209,11 @@ impl SpecTranslator<'_> {
                 } else {
                     q
                 };
-                (rel, sa)
+                (relation, sa)
             }
         };
         let condition = self.translate_expression(&merge.on_condition.expr, plan_id)?;
-        let condition_source = self.intern_opt_str(merge.on_condition.source.as_deref())?;
+        let condition_source = self.intern_optional_str(merge.on_condition.source.as_deref())?;
         let mut clauses = Vec::with_capacity(merge.clauses.len());
         for clause in &merge.clauses {
             let translated = match clause {
@@ -223,8 +223,9 @@ impl SpecTranslator<'_> {
                         .as_ref()
                         .map(|cond| self.translate_expression(&cond.expr, plan_id))
                         .transpose()?;
-                    let cond_src = self
-                        .intern_opt_str(c.condition.as_ref().and_then(|x| x.source.as_deref()))?;
+                    let cond_src = self.intern_optional_str(
+                        c.condition.as_ref().and_then(|x| x.source.as_deref()),
+                    )?;
                     let action = match &c.action {
                         spec::MergeMatchedAction::Delete => MergeActionKind::Delete,
                         spec::MergeMatchedAction::UpdateAll => MergeActionKind::UpdateAll,
@@ -247,8 +248,9 @@ impl SpecTranslator<'_> {
                         .as_ref()
                         .map(|cond| self.translate_expression(&cond.expr, plan_id))
                         .transpose()?;
-                    let cond_src = self
-                        .intern_opt_str(c.condition.as_ref().and_then(|x| x.source.as_deref()))?;
+                    let cond_src = self.intern_optional_str(
+                        c.condition.as_ref().and_then(|x| x.source.as_deref()),
+                    )?;
                     let action = match &c.action {
                         spec::MergeNotMatchedByTargetAction::InsertAll => {
                             MergeActionKind::InsertAll
@@ -281,8 +283,9 @@ impl SpecTranslator<'_> {
                         .as_ref()
                         .map(|cond| self.translate_expression(&cond.expr, plan_id))
                         .transpose()?;
-                    let cond_src = self
-                        .intern_opt_str(c.condition.as_ref().and_then(|x| x.source.as_deref()))?;
+                    let cond_src = self.intern_optional_str(
+                        c.condition.as_ref().and_then(|x| x.source.as_deref()),
+                    )?;
                     let action = match &c.action {
                         spec::MergeNotMatchedBySourceAction::Delete => MergeActionKind::Delete,
                         spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
@@ -327,7 +330,7 @@ impl SpecTranslator<'_> {
     ) -> PlanServiceResult<()> {
         let origin = self.origins.record("Write", plan_id);
         let relation = self.translate_query(&write.input)?;
-        let provider = self.intern_opt_str(write.source.as_deref())?;
+        let provider = self.intern_optional_str(write.source.as_deref())?;
         let sort_columns = self.translate_write_sort_columns(&write.sort_columns)?;
         let mut partitioning_columns = Vec::with_capacity(write.partitioning_columns.len());
         for p in &write.partitioning_columns {
@@ -467,7 +470,7 @@ impl SpecTranslator<'_> {
     ) -> PlanServiceResult<()> {
         let origin = self.origins.record("WriteTo", plan_id);
         let relation = self.translate_query(&write_to.input)?;
-        let provider = self.intern_opt_str(write_to.provider.as_deref())?;
+        let provider = self.intern_optional_str(write_to.provider.as_deref())?;
         let name = self.intern_name(&write_to.table)?;
         let mut partitioning_columns = Vec::with_capacity(write_to.partitioning_columns.len());
         for p in &write_to.partitioning_columns {
@@ -626,7 +629,7 @@ impl SpecTranslator<'_> {
                 ColumnMapping::ByPosition,
                 InsertMode::ReplaceWhere(ReplaceWhere {
                     condition: self.translate_expression(&condition.expr, plan_id)?,
-                    condition_source: self.intern_opt_str(condition.source.as_deref())?,
+                    condition_source: self.intern_optional_str(condition.source.as_deref())?,
                 }),
             ),
             spec::InsertMode::ReplaceOn {
@@ -641,8 +644,9 @@ impl SpecTranslator<'_> {
                 },
                 InsertMode::ReplaceOn(ReplaceOn {
                     condition: self.translate_expression(&condition.expr, plan_id)?,
-                    condition_source: self.intern_opt_str(condition.source.as_deref())?,
-                    target_alias: self.intern_opt_str(target_alias.as_ref().map(AsRef::as_ref))?,
+                    condition_source: self.intern_optional_str(condition.source.as_deref())?,
+                    target_alias: self
+                        .intern_optional_str(target_alias.as_ref().map(AsRef::as_ref))?,
                 }),
             ),
             spec::InsertMode::ReplaceUsing { columns, by_name } => {

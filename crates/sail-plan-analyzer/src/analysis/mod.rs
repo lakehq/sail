@@ -12,7 +12,7 @@ mod type_check;
 
 pub use crate::analysis::bind_scopes::BindScopes;
 pub use crate::analysis::command::{
-    combine_relation_schemas, graph_has_default_column_value, insert_default_slot_count,
+    combine_relation_schemas, has_default_column_value, insert_default_slot_count,
 };
 pub use crate::analysis::desugar::DesugarPlan;
 pub use crate::analysis::pivot::{

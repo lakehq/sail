@@ -8,11 +8,14 @@ use crate::graph::PlanGraph;
 use crate::graph::command::scope::{
     ExpressionScope, ExpressionUseContext, ScopeInput, ScopedExpression,
 };
-use crate::graph::command::write::assignment::{Assignment, all_assignments_ok, remap_assignments};
+use crate::graph::command::write::assignment::{
+    Assignment, are_assignments_valid, remap_assignments,
+};
 use crate::graph::command::write::target::TargetRelation;
 use crate::graph::command::{
-    ColumnPath, all_column_paths_ok, all_exprs_ok, expr_ok, map_expr, map_opt_expr, map_rel,
-    opt_expr_ok, opt_sym_ok, rel_ok, remap_expr_list,
+    ColumnPath, are_column_paths_valid, are_expressions_valid, is_expression_valid,
+    is_optional_expression_valid, is_optional_symbol_valid, is_relation_valid, map_expression,
+    map_optional_expression, map_relation, remap_expressions,
 };
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
@@ -184,9 +187,9 @@ impl Merge {
     ) -> PlanResult<Self> {
         Ok(Self {
             target: self.target.remap_relations(relation_map, origin)?,
-            source: map_rel(relation_map, self.source, origin)?,
+            source: map_relation(relation_map, self.source, origin)?,
             source_alias: self.source_alias,
-            condition: map_expr(expression_map, self.condition, origin)?,
+            condition: map_expression(expression_map, self.condition, origin)?,
             condition_source: self.condition_source,
             clauses: remap_merge_clauses(self.clauses.as_slice(), expression_map, origin)?,
             schema_evolution: self.schema_evolution,
@@ -196,11 +199,11 @@ impl Merge {
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         self.target.is_valid(graph)
-            && rel_ok(graph, self.source)
-            && opt_sym_ok(graph, self.source_alias)
-            && expr_ok(graph, self.condition)
-            && opt_sym_ok(graph, self.condition_source)
-            && all_merge_clauses_ok(graph, self.clauses.as_slice())
+            && is_relation_valid(graph, self.source)
+            && is_optional_symbol_valid(graph, self.source_alias)
+            && is_expression_valid(graph, self.condition)
+            && is_optional_symbol_valid(graph, self.condition_source)
+            && are_merge_clauses_valid(graph, self.clauses.as_slice())
     }
 }
 
@@ -209,7 +212,7 @@ fn remap_merge_clause(
     expression_map: Option<&[Option<ExpressionId>]>,
     origin: Origin,
 ) -> PlanResult<MergeClause> {
-    let condition = map_opt_expr(expression_map, clause.condition, origin)?;
+    let condition = map_optional_expression(expression_map, clause.condition, origin)?;
     let action =
         match &clause.action {
             MergeActionKind::Delete => MergeActionKind::Delete,
@@ -220,7 +223,7 @@ fn remap_merge_clause(
             ),
             MergeActionKind::InsertColumns { columns, values } => MergeActionKind::InsertColumns {
                 columns: columns.clone(),
-                values: remap_expr_list(values.as_slice(), expression_map, origin)?,
+                values: remap_expressions(values.as_slice(), expression_map, origin)?,
             },
         };
     Ok(MergeClause {
@@ -245,26 +248,29 @@ fn remap_merge_clauses(
     Ok(out)
 }
 
-fn merge_clause_ok(graph: &PlanGraph, clause: &MergeClause) -> bool {
-    if !opt_expr_ok(graph, clause.condition) || !opt_sym_ok(graph, clause.condition_source) {
+fn is_merge_clause_valid(graph: &PlanGraph, clause: &MergeClause) -> bool {
+    if !is_optional_expression_valid(graph, clause.condition)
+        || !is_optional_symbol_valid(graph, clause.condition_source)
+    {
         return false;
     }
     match &clause.action {
         MergeActionKind::Delete | MergeActionKind::UpdateAll | MergeActionKind::InsertAll => true,
         MergeActionKind::UpdateSet(assignments) => {
-            all_assignments_ok(graph, assignments.as_slice())
+            are_assignments_valid(graph, assignments.as_slice())
         }
         MergeActionKind::InsertColumns { columns, values } => {
-            all_column_paths_ok(graph, columns.as_slice()) && all_exprs_ok(graph, values.as_slice())
+            are_column_paths_valid(graph, columns.as_slice())
+                && are_expressions_valid(graph, values.as_slice())
         }
     }
 }
 
-fn all_merge_clauses_ok(graph: &PlanGraph, clauses: &[MergeClause]) -> bool {
+fn are_merge_clauses_valid(graph: &PlanGraph, clauses: &[MergeClause]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < clauses.len() && valid {
-        valid = merge_clause_ok(graph, &clauses[i]);
+        valid = is_merge_clause_valid(graph, &clauses[i]);
         i += 1;
     }
     valid

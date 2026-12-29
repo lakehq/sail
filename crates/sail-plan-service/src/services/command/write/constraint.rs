@@ -6,11 +6,13 @@ use arrow::datatypes::DataType;
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
+use datafusion_expr::expr::LambdaVariable;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableColumnStatus};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, SinkMode,
@@ -26,16 +28,18 @@ use sail_plan_backend::registry::{BoundFunctionImplementation, parse_leased_udf_
 use sail_plan_core::graph::{
     ColumnReference, CommandId, Deferred, DynamicExpressionRole, DynamicExpressionStatus,
     ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext, FunctionKind, PlanGraph,
-    SymbolTable,
+    RelationSchema, SymbolTable,
 };
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::target::infer_lake_path_metadata_with_ctx;
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, is_expression_volatile, lake_write_capabilities,
+};
 
-pub(crate) fn delta_constraint_names_equal(left: &str, right: &str) -> bool {
+pub(crate) fn are_delta_constraint_names_equal(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
 }
 
@@ -327,7 +331,7 @@ pub(crate) fn validate_resolved_delta_check_graph_expr(
             )));
         }
     }
-    if crate::services::command::write::expr_is_volatile(graph, expr_id) {
+    if is_expression_volatile(graph, expr_id) {
         return Err(PlanServiceError::InvalidInput(format!(
             "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
         )));
@@ -411,7 +415,7 @@ pub(crate) fn validate_resolved_delta_check_graph_expr(
     Ok(())
 }
 
-pub(crate) fn validate_resolved_delta_check_df_expr(
+pub(crate) fn validate_resolved_delta_check_expression(
     name: &str,
     source: &str,
     expr: &datafusion_expr::Expr,
@@ -695,7 +699,7 @@ pub(crate) async fn collect_table_dynamic_expressions(
 /// metadata into `DynamicExpressionRole::ColumnDefault` items for authoritative scheduling.
 pub(crate) fn collect_column_status_default_expressions(
     op: &mut PlanningOperation,
-    columns: &[sail_common_datafusion::catalog::TableColumnStatus],
+    columns: &[TableColumnStatus],
     existing: &[ExternalDynamicExpression],
     symbols: &mut SymbolTable,
 ) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
@@ -822,7 +826,7 @@ pub(crate) fn build_analyzed_dynamic_table_exprs_with_input(
         }
         (base, _) => base.clone(),
     };
-    let empty_rel = sail_plan_core::graph::RelationSchema::new(Vec::new());
+    let empty_rel = RelationSchema::new(Vec::new());
     let empty_arrow = Arc::new(arrow_schema::Schema::empty());
 
     let mut generated_exprs = Vec::new();
@@ -878,7 +882,7 @@ pub(crate) fn build_analyzed_dynamic_table_exprs_with_input(
                 } else {
                     DeltaConstraintViolation::Check
                 };
-                if crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression) {
+                if is_expression_volatile(graph, dyn_expr.expression) {
                     return Err(PlanServiceError::InvalidInput(format!(
                         "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
                     )));
@@ -901,7 +905,7 @@ pub(crate) fn build_analyzed_dynamic_table_exprs_with_input(
                         "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
                     )));
                 }
-                validate_resolved_delta_check_df_expr(name, source, &expr, arrow_s)?;
+                validate_resolved_delta_check_expression(name, source, &expr, arrow_s)?;
                 let expr = rewrite_expr_for_string_partition_normalization(
                     expr,
                     arrow_s.as_ref(),
@@ -1008,7 +1012,7 @@ pub(crate) fn apply_delta_check_constraints_physical(
                                                 if var.name == *first_param =>
                                             {
                                                 Ok(Transformed::yes(Expr::LambdaVariable(
-                                                    datafusion_expr::expr::LambdaVariable::new(
+                                                    LambdaVariable::new(
                                                         var.name,
                                                         Some(Arc::clone(&expected_field)),
                                                     ),
@@ -1031,12 +1035,13 @@ pub(crate) fn apply_delta_check_constraints_physical(
     }
     let predicate_expr = validation.eq(lit(CONSTRAINT_VALID));
     let phys_predicate = state.create_physical_expr(predicate_expr, &df_schema)?;
-    Ok(Arc::new(
-        datafusion::physical_plan::filter::FilterExec::try_new(phys_predicate, input)?,
-    ))
+    Ok(Arc::new(FilterExec::try_new(phys_predicate, input)?))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constraint enforcement binds catalog, storage, and execution contexts"
+)]
 pub(crate) async fn enforce_delta_write_constraints(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -1051,7 +1056,7 @@ pub(crate) async fn enforce_delta_write_constraints(
     pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let session_ctx = context;
-    let caps = crate::services::command::write::lake_write_capabilities(session_ctx, format);
+    let caps = lake_write_capabilities(session_ctx, format);
     if !caps.check_constraints && !caps.generated_columns {
         return Ok(input);
     }
@@ -1140,18 +1145,24 @@ pub(crate) async fn enforce_delta_write_constraints(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use datafusion::prelude::SessionContext;
     use sail_plan_backend::registry::FunctionKernels;
-    use sail_plan_core::graph::{Expression, Origin, PlanContext, UnresolvedColumn};
+    use sail_plan_core::graph::{
+        ColumnReference, Expression, ExpressionKind, Origin, PlanContext, PlanGraph,
+        UnresolvedColumn,
+    };
     use sail_plan_function::registry::FunctionPrimitiveRegistry;
 
-    use super::*;
     use crate::config::ServicePlanConfig;
+    use crate::operation::PlanningOperation;
     use crate::services::command::write::{MergeScopeKind, analyze_scoped_merge_expr_batch};
 
     #[tokio::test]
-    async fn batched_merge_disambiguation_preserves_source_scope_and_scales_in_one_schedule()
+    async fn batched_merge_disambiguation_preserves_source_scope_in_single_schedule()
     -> Result<(), Box<dyn std::error::Error>> {
-        let context = datafusion::prelude::SessionContext::new();
+        let context = SessionContext::new();
         let config = ServicePlanConfig::default();
         let kernels: Arc<dyn FunctionKernels> =
             Arc::new(FunctionPrimitiveRegistry::with_builtins());

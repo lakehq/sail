@@ -7,10 +7,12 @@ use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::scope::ScopedExpression;
 use crate::graph::command::write::partition::{
-    PartitionItem, map_partition_items, partition_items_ok, push_partition_scoped_expressions,
+    PartitionItem, are_partition_items_valid, map_partition_items,
+    push_partition_scoped_expressions,
 };
 use crate::graph::command::{
-    ColumnPath, ObjectName, all_column_paths_ok, name_ok, opt_name_ok, sym_ok,
+    ColumnPath, ObjectName, are_column_paths_valid, is_name_valid, is_optional_name_valid,
+    is_symbol_valid,
 };
 use crate::graph::id::{ExpressionId, SymbolId};
 use crate::graph::origin::Origin;
@@ -125,15 +127,15 @@ impl MaintenanceCommand {
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
-            MaintenanceCommand::RecoverPartitions(cmd) => name_ok(graph, &cmd.table),
-            MaintenanceCommand::RefreshTable(cmd) => name_ok(graph, &cmd.table),
-            MaintenanceCommand::RefreshByPath(cmd) => sym_ok(graph, cmd.path),
+            MaintenanceCommand::RecoverPartitions(cmd) => is_name_valid(graph, &cmd.table),
+            MaintenanceCommand::RefreshTable(cmd) => is_name_valid(graph, &cmd.table),
+            MaintenanceCommand::RefreshByPath(cmd) => is_symbol_valid(graph, cmd.path),
             MaintenanceCommand::AnalyzeTable(cmd) => {
-                name_ok(graph, &cmd.table)
-                    && partition_items_ok(graph, cmd.partition.as_slice())
-                    && all_column_paths_ok(graph, cmd.columns.as_slice())
+                is_name_valid(graph, &cmd.table)
+                    && are_partition_items_valid(graph, cmd.partition.as_slice())
+                    && are_column_paths_valid(graph, cmd.columns.as_slice())
             }
-            MaintenanceCommand::AnalyzeTables(cmd) => opt_name_ok(graph, &cmd.from),
+            MaintenanceCommand::AnalyzeTables(cmd) => is_optional_name_valid(graph, &cmd.from),
         }
     }
 }

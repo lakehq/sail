@@ -8,9 +8,11 @@ use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
+};
 use datafusion_common::{DataFusionError, exec_err, internal_err};
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::udf::PySparkUdfType;
@@ -27,7 +29,10 @@ use crate::operation::{
     FunctionRegistrationHandle, HostFunctionRegistration, HostUdfKind, PlanningOperation,
 };
 use crate::services::command::catalog::catalog_builder;
-use crate::services::command::{make_schema_desc, name_parts, opt_name_parts, sym_opt, sym_str};
+use crate::services::command::{
+    build_schema_description, name_parts, optional_name_parts, optional_symbol_string,
+    symbol_string,
+};
 
 pub(crate) fn resolve(
     op: &mut PlanningOperation,
@@ -41,9 +46,9 @@ pub(crate) fn resolve(
     let (schema, effects, builder) = match cmd {
         CatalogCommand::ShowFunctions(c) => catalog_builder(
             context,
-            HostCatalogCommand::ShowFunctions {
-                database: opt_name_parts(graph, c.database.as_ref())?,
-                pattern: sym_opt(graph, c.pattern)?,
+            command::CatalogCommand::ShowFunctions {
+                database: optional_name_parts(graph, c.database.as_ref())?,
+                pattern: optional_symbol_string(graph, c.pattern)?,
                 system_functions: kernels.list_built_in_function_statuses(),
                 show_user_functions: c.show_user_functions,
                 show_system_functions: c.show_system_functions,
@@ -52,16 +57,16 @@ pub(crate) fn resolve(
         )?,
         CatalogCommand::ListFunctions(c) => catalog_builder(
             context,
-            HostCatalogCommand::ListFunctions {
-                database: opt_name_parts(graph, c.database.as_ref())?,
-                pattern: sym_opt(graph, c.pattern)?,
+            command::CatalogCommand::ListFunctions {
+                database: optional_name_parts(graph, c.database.as_ref())?,
+                pattern: optional_symbol_string(graph, c.pattern)?,
                 system_functions: kernels.list_built_in_function_statuses(),
             },
             CommandEffects::read_only(),
         )?,
         CatalogCommand::GetFunction(c) => catalog_builder(
             context,
-            HostCatalogCommand::GetFunction {
+            command::CatalogCommand::GetFunction {
                 function: name_parts(graph, &c.function)?,
                 system_functions: kernels.list_built_in_function_statuses(),
             },
@@ -69,7 +74,7 @@ pub(crate) fn resolve(
         )?,
         CatalogCommand::FunctionExists(c) => catalog_builder(
             context,
-            HostCatalogCommand::FunctionExists {
+            command::CatalogCommand::FunctionExists {
                 function: name_parts(graph, &c.function)?,
                 system_functions: kernels.list_built_in_function_statuses(),
             },
@@ -77,7 +82,7 @@ pub(crate) fn resolve(
         )?,
         CatalogCommand::DescribeFunction(c) => catalog_builder(
             context,
-            HostCatalogCommand::DescribeFunction {
+            command::CatalogCommand::DescribeFunction {
                 function: name_parts(graph, &c.function)?,
                 extended: c.extended,
                 system_functions: kernels.list_built_in_function_statuses(),
@@ -85,7 +90,7 @@ pub(crate) fn resolve(
             CommandEffects::read_only(),
         )?,
         CatalogCommand::RegisterFunction(c) => {
-            let fn_name = sym_str(graph, c.name)?.to_ascii_lowercase();
+            let fn_name = symbol_string(graph, c.name)?.to_ascii_lowercase();
             let reg = op
                 .catalog_state
                 .function_registration(FunctionRegistrationHandle(c.registration_handle))
@@ -104,7 +109,7 @@ pub(crate) fn resolve(
             (schema, CommandEffects::session_only(), builder)
         }
         CatalogCommand::RegisterTableFunction(c) => {
-            let fn_name = sym_str(graph, c.name)?.to_ascii_lowercase();
+            let fn_name = symbol_string(graph, c.name)?.to_ascii_lowercase();
             let reg = op
                 .catalog_state
                 .function_registration(FunctionRegistrationHandle(c.registration_handle))
@@ -129,7 +134,7 @@ pub(crate) fn resolve(
         }
         CatalogCommand::DropFunction(c) => catalog_builder(
             context,
-            HostCatalogCommand::DropFunction {
+            command::CatalogCommand::DropFunction {
                 function: name_parts(graph, &c.function)?,
                 if_exists: c.if_exists,
                 is_temporary: c.is_temporary,
@@ -148,7 +153,7 @@ pub(crate) fn resolve(
     };
     let req = builder.requires_driver_handle();
     op.registry.register_site_builder(scope_id, site, builder);
-    make_schema_desc(&schema, None, effects, req)
+    build_schema_description(&schema, None, effects, req)
 }
 
 #[derive(Debug, Clone)]
@@ -268,11 +273,14 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    #[expect(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "implements ExecutionPlan::replace_children until removed upstream"
+    )]
     fn replace_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
-        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+        _options: ReplaceChildrenOptions,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.with_new_children(children)
     }
@@ -316,7 +324,7 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
                 .map_err(|e| {
                     NonRetryableError::wrap(datafusion_common::exec_datafusion_err!("{e}"))
                 })?;
-            let batch = HostCatalogCommand::RegisterFunction { udf: tracked }
+            let batch = command::CatalogCommand::RegisterFunction { udf: tracked }
                 .execute(context.as_ref(), manager.as_ref())
                 .await
                 .map_err(|e| match e {

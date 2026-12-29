@@ -6,9 +6,10 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::scope::ScopedExpression;
 use crate::graph::command::write::partition::{
-    PartitionItem, map_partition_items, partition_items_ok, push_partition_scoped_expressions,
+    PartitionItem, are_partition_items_valid, map_partition_items,
+    push_partition_scoped_expressions,
 };
-use crate::graph::command::{ObjectName, name_ok, sym_ok};
+use crate::graph::command::{ObjectName, is_name_valid, is_symbol_valid};
 use crate::graph::id::{ExpressionId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -53,8 +54,8 @@ impl Load {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.location)
-            && name_ok(graph, &self.target)
-            && partition_items_ok(graph, self.partition.as_slice())
+        is_symbol_valid(graph, self.location)
+            && is_name_valid(graph, &self.target)
+            && are_partition_items_valid(graph, self.partition.as_slice())
     }
 }

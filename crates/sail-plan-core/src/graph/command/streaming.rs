@@ -6,7 +6,10 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::write::input::WriteOptions;
-use crate::graph::command::{ObjectName, map_rel, name_ok, opt_sym_ok, rel_ok, sym_ok, syms_ok};
+use crate::graph::command::{
+    ObjectName, are_symbols_valid, is_name_valid, is_optional_symbol_valid, is_relation_valid,
+    is_symbol_valid, map_relation,
+};
 use crate::graph::id::{RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -71,7 +74,7 @@ impl StreamingCommand {
     ) -> PlanResult<Self> {
         match self {
             StreamingCommand::Start(cmd) => Ok(StreamingCommand::Start(StartStream {
-                input: map_rel(relation_map, cmd.input, origin)?,
+                input: map_relation(relation_map, cmd.input, origin)?,
                 sink: cmd.sink.clone(),
                 format: cmd.format,
                 output_mode: cmd.output_mode,
@@ -90,16 +93,16 @@ impl StreamingCommand {
             StreamingCommand::Start(cmd) => {
                 let sink_ok = match &cmd.sink {
                     StreamingSink::Default => true,
-                    StreamingSink::Path(p) => sym_ok(graph, *p),
-                    StreamingSink::Table(t) => name_ok(graph, t),
+                    StreamingSink::Path(p) => is_symbol_valid(graph, *p),
+                    StreamingSink::Table(t) => is_name_valid(graph, t),
                 };
-                rel_ok(graph, cmd.input)
+                is_relation_valid(graph, cmd.input)
                     && sink_ok
-                    && sym_ok(graph, cmd.format)
-                    && opt_sym_ok(graph, cmd.query_name)
+                    && is_symbol_valid(graph, cmd.format)
+                    && is_optional_symbol_valid(graph, cmd.query_name)
                     && cmd.options.is_valid(graph)
-                    && syms_ok(graph, cmd.partitioning_columns.as_slice())
-                    && syms_ok(graph, cmd.clustering_columns.as_slice())
+                    && are_symbols_valid(graph, cmd.partitioning_columns.as_slice())
+                    && are_symbols_valid(graph, cmd.clustering_columns.as_slice())
             }
         }
     }

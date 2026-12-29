@@ -3,10 +3,10 @@
 use alloc::vec::Vec;
 
 use crate::graph::{
-    AlterTableOp, Attribute, BinaryOperator, BinaryOperatorKind, CatalogCommand, ColumnReference,
-    Command, CommandKind, DataType, Deferred, ExchangeDistribution, Expression, ExpressionId,
-    ExpressionKind, ExpressionScope, Field, JoinKeyPair, PlanGraph, PushedFilter, Relation,
-    RelationKind, RelationSchema, RepartitionKind, Schema, ScopeInput, ScopedExpression,
+    AlterTableOperation, Attribute, BinaryOperator, BinaryOperatorKind, CatalogCommand,
+    ColumnReference, Command, CommandKind, DataType, Deferred, ExchangeDistribution, Expression,
+    ExpressionId, ExpressionKind, ExpressionScope, Field, JoinKeyPair, PlanGraph, PushedFilter,
+    Relation, RelationKind, RelationSchema, RepartitionKind, Schema, ScopeInput, ScopedExpression,
     SelectItem, SortOrderExpr, TypedValue, UnaryOperator, WindowItem,
 };
 use crate::rule::Constraint;
@@ -50,7 +50,10 @@ pub(crate) fn is_command_expressions_skipped(command: &Command) -> bool {
     match &command.kind {
         CommandKind::Catalog(CatalogCommand::AlterTable(alter)) => {
             alter.if_exists
-                && matches!(alter.operation, AlterTableOp::AddCheckConstraint { .. })
+                && matches!(
+                    alter.operation,
+                    AlterTableOperation::AddCheckConstraint { .. }
+                )
                 && command.schema_bindings.is_empty()
         }
         _ => false,

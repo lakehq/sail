@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionState;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
@@ -13,6 +13,8 @@ use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::SinkMode;
+use sail_common_datafusion::uuid::contains_uuid;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_plan_analyzer::analysis::insert_default_slot_count;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_physical_cast;
@@ -25,34 +27,42 @@ use crate::compile::scalar_value_to_graph_fragment;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
+use crate::services::command::write::constraint::build_raise_error_expr;
 use crate::services::command::write::insert::PlannedInsertMode;
 use crate::services::command::write::partition::ResolvedInsertPartitions;
-use crate::services::command::write::target::lookup_insert_target_columns;
-use crate::services::command::{sym_str, sym_vec};
+use crate::services::command::write::target::find_insert_target_columns;
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, is_lakehouse_format, lake_write_capabilities,
+};
+use crate::services::command::{symbol_string, symbol_strings};
+use crate::services::replace_matching::{
+    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
+    prepare_replace_matching_input,
+};
 
 fn collect_insert_default_slots(
     graph: &PlanGraph,
-    start_rel: RelationId,
+    start_relation: RelationId,
     slot_count: usize,
 ) -> PlanServiceResult<Vec<bool>> {
     let mut used = vec![false; slot_count];
-    let mut stack = vec![start_rel];
+    let mut stack = vec![start_relation];
     let mut visited = vec![false; graph.relations().len()];
-    while let Some(rel_id) = stack.pop() {
-        let idx = rel_id.0 as usize;
+    while let Some(relation_id) = stack.pop() {
+        let idx = relation_id.0 as usize;
         if idx >= visited.len() || visited[idx] {
             continue;
         }
         visited[idx] = true;
-        let Some(rel) = graph.relation(rel_id) else {
+        let Some(rel) = graph.relation(relation_id) else {
             continue;
         };
         match &rel.kind {
             RelationKind::Values(values) => {
                 for row in &values.rows {
                     for (slot_idx, &expr_id) in row.iter().enumerate() {
-                        if expr_contains_default(graph, expr_id) {
-                            if !expr_is_standalone_default(graph, expr_id) {
+                        if has_default_expression(graph, expr_id) {
+                            if !is_standalone_default_expression(graph, expr_id) {
                                 return Err(PlanServiceError::InvalidInput(
                                     "DEFAULT must be a standalone INSERT value".to_string(),
                                 ));
@@ -67,9 +77,9 @@ fn collect_insert_default_slots(
             RelationKind::Project(project) => {
                 for (slot_idx, item) in project.items.iter().enumerate() {
                     if let SelectItem::Expression { expression, .. } = item
-                        && expr_contains_default(graph, *expression)
+                        && has_default_expression(graph, *expression)
                     {
-                        if !expr_is_standalone_default(graph, *expression) {
+                        if !is_standalone_default_expression(graph, *expression) {
                             return Err(PlanServiceError::InvalidInput(
                                 "DEFAULT must be a standalone INSERT value".to_string(),
                             ));
@@ -95,7 +105,7 @@ fn collect_insert_default_slots(
     Ok(used)
 }
 
-fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
+fn has_default_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut stack = vec![root];
     let mut visited = vec![false; graph.expressions().len()];
     while let Some(id) = stack.pop() {
@@ -115,7 +125,7 @@ fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
     false
 }
 
-fn expr_is_standalone_default(graph: &PlanGraph, mut cur: ExpressionId) -> bool {
+fn is_standalone_default_expression(graph: &PlanGraph, mut cur: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     loop {
         let idx = cur.0 as usize;
@@ -156,15 +166,15 @@ pub(crate) async fn compute_insert_default_fragments(
         .qualify_object_name(table_parts)
         .unwrap_or_else(|| table_parts.to_vec());
     let target_columns =
-        lookup_insert_target_columns(&op.context, &op.config, &qualified_parts).await?;
+        find_insert_target_columns(&op.context, &op.config, &qualified_parts).await?;
     let mode_columns = match &insert.input.mapping {
-        ColumnMapping::ByColumns(cols) => Some(sym_vec(graph, cols)?),
+        ColumnMapping::ByColumns(cols) => Some(symbol_strings(graph, cols)?),
         ColumnMapping::ByPosition | ColumnMapping::ByName => None,
     };
     let mut static_partition_cols = Vec::new();
     for item in &insert.partition.items {
         if item.value.is_some() {
-            static_partition_cols.push(sym_str(graph, item.column)?);
+            static_partition_cols.push(symbol_string(graph, item.column)?);
         }
     }
     let mut fragments = Vec::with_capacity(slot_count);
@@ -278,7 +288,10 @@ pub(crate) fn is_column_omittable(col: &TableColumnStatus) -> bool {
 /// Aligns, renames, and casts streaming input columns to match the target table schema
 /// without buffering batches in memory, returning the aligned plan and any omitted identity
 /// columns to track on commit.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "input alignment requires session, schema, policy, and partition configuration"
+)]
 pub(crate) fn align_input_to_table_columns(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -291,7 +304,7 @@ pub(crate) fn align_input_to_table_columns(
     ansi_mode: bool,
     session_timezone: &str,
     extra_tail_columns: &[(usize, String)],
-    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
+    pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
@@ -306,8 +319,8 @@ pub(crate) fn align_input_to_table_columns(
         }
     };
 
-    let caps = crate::services::command::write::lake_write_capabilities(context, format);
-    let is_lake = crate::services::command::write::is_lakehouse_format(context, format);
+    let caps = lake_write_capabilities(context, format);
+    let is_lake = is_lakehouse_format(context, format);
     let allows_positional_omittable = !is_lake || caps.allows_positional_omittable_columns;
 
     // Map static partition expressions (e.g. `PARTITION (p = 'x')`) by target column index.
@@ -745,7 +758,7 @@ pub(crate) fn eval_omitted_column_physical_expr(
     config: &ServicePlanConfig,
     target: &TableColumnStatus,
     input_schema: &arrow_schema::Schema,
-    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
+    pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
     let session_ctx = context;
     if let Some(default_val) =
@@ -790,7 +803,7 @@ pub(crate) fn apply_generated_columns_if_needed(
     target_columns: &[TableColumnStatus],
     user_provided_gen_indices: &std::collections::HashSet<usize>,
     target_meta_schema: &arrow_schema::Schema,
-    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
+    pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let session_ctx = context;
     if !target_columns
@@ -842,28 +855,22 @@ pub(crate) fn apply_generated_columns_if_needed(
         )?;
         let final_col_expr: Arc<dyn PhysicalExpr> = if user_provided_gen_indices.contains(&idx) {
             let user_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-            let matches_expr: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-                    user_col,
-                    datafusion_expr::Operator::IsNotDistinctFrom,
-                    Arc::clone(&gen_expr),
-                ));
+            let matches_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                user_col,
+                datafusion_expr::Operator::IsNotDistinctFrom,
+                Arc::clone(&gen_expr),
+            ));
             let msg = format!(
                 "[DELTA_GENERATED_COLUMNS_VALUE_MISMATCH] Generated column `{}` value does not match generation expression `{}`",
                 target.name, gen_sql
             );
-            let raise_df =
-                crate::services::command::write::constraint::build_raise_error_expr(&msg);
+            let raise_df = build_raise_error_expr(&msg);
             let raise_call = session_ctx
                 .state()
                 .create_physical_expr(raise_df, &df_schema)?;
             let raise_cast: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::CastExpr::new(
-                    raise_call,
-                    target.data_type.clone(),
-                    None,
-                ));
-            Arc::new(datafusion::physical_expr::expressions::CaseExpr::try_new(
+                Arc::new(CastExpr::new(raise_call, target.data_type.clone(), None));
+            Arc::new(CaseExpr::try_new(
                 None,
                 vec![(matches_expr, gen_expr)],
                 Some(raise_cast),
@@ -880,7 +887,10 @@ pub(crate) fn apply_generated_columns_if_needed(
     )?))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "input alignment requires session, schema, policy, and partition configuration"
+)]
 pub(crate) fn prepare_delta_selective_overwrite_input(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -894,12 +904,12 @@ pub(crate) fn prepare_delta_selective_overwrite_input(
     sink_mode: &mut SinkMode,
     merge_schema: bool,
     replace_on_originals: &[(usize, String)],
-    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
+    pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let session_ctx = context;
     let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } = &*sink_mode
     {
-        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+        let rm_ctx = ReplaceMatchingContext {
             session_ctx,
             state,
             config,
@@ -912,7 +922,7 @@ pub(crate) fn prepare_delta_selective_overwrite_input(
             sql_insert: false,
             merge_schema,
         };
-        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
+        prepare_replace_matching_input(&rm_ctx, input)?
     } else {
         (input, target_columns.to_vec())
     };
@@ -932,13 +942,12 @@ pub(crate) fn prepare_delta_selective_overwrite_input(
         source_keys,
     } = sink_mode
     {
-        *source_keys =
-            crate::services::replace_matching::capture_replace_using_source_keys_aligned(
-                columns,
-                raw_input_schema.as_ref(),
-                aligned.schema().as_ref(),
-                *case_sensitive,
-            )?;
+        *source_keys = capture_replace_using_source_keys_aligned(
+            columns,
+            raw_input_schema.as_ref(),
+            aligned.schema().as_ref(),
+            *case_sensitive,
+        )?;
     }
     Ok(aligned)
 }
@@ -951,7 +960,7 @@ pub(crate) fn align_delta_save_as_table_input(
     merge_schema: bool,
     has_replace_where: bool,
     extra_tail_columns: &[(usize, String)],
-    pre_analyzed: &crate::services::command::write::PreAnalyzedWriteMetadata,
+    pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
@@ -1124,14 +1133,13 @@ fn cast_if_needed(
     session_timezone: &str,
     schema: &arrow_schema::Schema,
 ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
-    let source_is_variant = sail_common_datafusion::variant::is_variant_storage_field(src_field);
-    let target_is_variant = sail_common_datafusion::variant::is_variant_storage_field(target_field);
+    let source_is_variant = is_variant_storage_field(src_field);
+    let target_is_variant = is_variant_storage_field(target_field);
     if source_is_variant && target_is_variant {
         return Ok(expr);
     }
     let needs_variant = source_is_variant != target_is_variant;
-    let needs_uuid = sail_common_datafusion::uuid::contains_uuid(src_field)
-        || sail_common_datafusion::uuid::contains_uuid(target_field);
+    let needs_uuid = contains_uuid(src_field) || contains_uuid(target_field);
     if src_field.data_type() == target_field.data_type() && !needs_uuid && !needs_variant {
         Ok(expr)
     } else {

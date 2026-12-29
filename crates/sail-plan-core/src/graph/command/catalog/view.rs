@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::{
-    CommandOption, ObjectName, map_rel, name_ok, opt_name_ok, opt_sym_ok, options_ok, rel_ok,
-    sym_ok,
+    CommandOption, ObjectName, are_options_valid, is_name_valid, is_optional_name_valid,
+    is_optional_symbol_valid, is_relation_valid, is_symbol_valid, map_relation,
 };
 use crate::graph::id::{RelationId, SymbolId};
 use crate::graph::origin::Origin;
@@ -14,7 +14,7 @@ use crate::graph::origin::Origin;
 /// View column name and optional comment for `CreateView` and `CreateTemporaryView`.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct ViewColumnDef {
+pub struct ViewColumnDefinition {
     pub name: SymbolId,
     pub comment: Option<SymbolId>,
 }
@@ -22,7 +22,7 @@ pub struct ViewColumnDef {
 /// `ALTER VIEW` operation variants.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum AlterViewOp {
+pub enum AlterViewOperation {
     RenameView { name: ObjectName },
     Unknown,
 }
@@ -40,7 +40,7 @@ pub struct CreateView {
     pub view: ObjectName,
     pub definition_sql: SymbolId,
     pub input: RelationId,
-    pub columns: Option<Vec<ViewColumnDef>>,
+    pub columns: Option<Vec<ViewColumnDefinition>>,
     pub if_not_exists: bool,
     pub replace: bool,
     pub comment: Option<SymbolId>,
@@ -59,7 +59,7 @@ pub struct DropView {
 pub struct AlterView {
     pub view: ObjectName,
     pub if_exists: bool,
-    pub operation: AlterViewOp,
+    pub operation: AlterViewOperation,
 }
 
 #[derive(Clone)]
@@ -68,7 +68,7 @@ pub struct CreateTemporaryView {
     pub view: SymbolId,
     pub is_global: bool,
     pub input: RelationId,
-    pub columns: Option<Vec<ViewColumnDef>>,
+    pub columns: Option<Vec<ViewColumnDefinition>>,
     pub if_not_exists: bool,
     pub replace: bool,
     pub comment: Option<SymbolId>,
@@ -83,14 +83,15 @@ pub struct DropTemporaryView {
     pub if_exists: bool,
 }
 
-fn view_cols_ok(graph: &PlanGraph, cols: &Option<Vec<ViewColumnDef>>) -> bool {
+fn are_view_columns_valid(graph: &PlanGraph, cols: &Option<Vec<ViewColumnDefinition>>) -> bool {
     let Some(cols) = cols else {
         return true;
     };
     let mut valid = true;
     let mut i = 0usize;
     while i < cols.len() && valid {
-        valid = sym_ok(graph, cols[i].name) && opt_sym_ok(graph, cols[i].comment);
+        valid = is_symbol_valid(graph, cols[i].name)
+            && is_optional_symbol_valid(graph, cols[i].comment);
         i += 1;
     }
     valid
@@ -98,7 +99,8 @@ fn view_cols_ok(graph: &PlanGraph, cols: &Option<Vec<ViewColumnDef>>) -> bool {
 
 impl ListViews {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
@@ -111,7 +113,7 @@ impl CreateView {
         Ok(Self {
             view: self.view.clone(),
             definition_sql: self.definition_sql,
-            input: map_rel(relation_map, self.input, origin)?,
+            input: map_relation(relation_map, self.input, origin)?,
             columns: self.columns.clone(),
             if_not_exists: self.if_not_exists,
             replace: self.replace,
@@ -121,29 +123,29 @@ impl CreateView {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.view)
-            && sym_ok(graph, self.definition_sql)
-            && rel_ok(graph, self.input)
-            && view_cols_ok(graph, &self.columns)
-            && opt_sym_ok(graph, self.comment)
-            && options_ok(graph, self.properties.as_slice())
+        is_name_valid(graph, &self.view)
+            && is_symbol_valid(graph, self.definition_sql)
+            && is_relation_valid(graph, self.input)
+            && are_view_columns_valid(graph, &self.columns)
+            && is_optional_symbol_valid(graph, self.comment)
+            && are_options_valid(graph, self.properties.as_slice())
     }
 }
 
 impl DropView {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.view)
+        is_name_valid(graph, &self.view)
     }
 }
 
 impl AlterView {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        if !name_ok(graph, &self.view) {
+        if !is_name_valid(graph, &self.view) {
             return false;
         }
         match &self.operation {
-            AlterViewOp::RenameView { name } => name_ok(graph, name),
-            AlterViewOp::Unknown => true,
+            AlterViewOperation::RenameView { name } => is_name_valid(graph, name),
+            AlterViewOperation::Unknown => true,
         }
     }
 }
@@ -157,7 +159,7 @@ impl CreateTemporaryView {
         Ok(Self {
             view: self.view,
             is_global: self.is_global,
-            input: map_rel(relation_map, self.input, origin)?,
+            input: map_relation(relation_map, self.input, origin)?,
             columns: self.columns.clone(),
             if_not_exists: self.if_not_exists,
             replace: self.replace,
@@ -167,16 +169,16 @@ impl CreateTemporaryView {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.view)
-            && rel_ok(graph, self.input)
-            && view_cols_ok(graph, &self.columns)
-            && opt_sym_ok(graph, self.comment)
-            && options_ok(graph, self.properties.as_slice())
+        is_symbol_valid(graph, self.view)
+            && is_relation_valid(graph, self.input)
+            && are_view_columns_valid(graph, &self.columns)
+            && is_optional_symbol_valid(graph, self.comment)
+            && are_options_valid(graph, self.properties.as_slice())
     }
 }
 
 impl DropTemporaryView {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.view)
+        is_symbol_valid(graph, self.view)
     }
 }

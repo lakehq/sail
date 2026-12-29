@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::map_rel;
+use crate::graph::command::map_relation;
 use crate::graph::id::RelationId;
 use crate::graph::origin::Origin;
 
@@ -55,13 +55,13 @@ impl DisplayCommand {
     ) -> PlanResult<Self> {
         match self {
             DisplayCommand::ShowString(cmd) => Ok(DisplayCommand::ShowString(ShowString {
-                input: map_rel(relation_map, cmd.input, origin)?,
+                input: map_relation(relation_map, cmd.input, origin)?,
                 num_rows: cmd.num_rows,
                 truncate: cmd.truncate,
                 vertical: cmd.vertical,
             })),
             DisplayCommand::HtmlString(cmd) => Ok(DisplayCommand::HtmlString(HtmlString {
-                input: map_rel(relation_map, cmd.input, origin)?,
+                input: map_relation(relation_map, cmd.input, origin)?,
                 num_rows: cmd.num_rows,
                 truncate: cmd.truncate,
             })),

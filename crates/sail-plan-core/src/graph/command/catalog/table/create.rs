@@ -7,7 +7,7 @@ use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::definition::TableDefinition;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::write::input::WriteInput;
-use crate::graph::command::{ObjectName, name_ok};
+use crate::graph::command::{ObjectName, is_name_valid};
 use crate::graph::id::RelationId;
 use crate::graph::origin::Origin;
 
@@ -105,9 +105,9 @@ impl CreateTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         let contents_ok = match &self.contents {
             TableContents::Empty => true,
-            TableContents::Like(like) => name_ok(graph, &like.source),
+            TableContents::Like(like) => is_name_valid(graph, &like.source),
             TableContents::Query(input) => input.is_valid(graph),
         };
-        name_ok(graph, &self.name) && self.definition.is_valid(graph) && contents_ok
+        is_name_valid(graph, &self.name) && self.definition.is_valid(graph) && contents_ok
     }
 }

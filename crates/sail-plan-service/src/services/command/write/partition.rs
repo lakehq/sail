@@ -8,6 +8,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, ScalarValue};
+use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, PartitionTransform, TableColumnStatus,
@@ -20,17 +21,19 @@ use sail_plan_core::graph::{
     PlanGraph, SymbolId, UnaryOperator, Value,
 };
 
-use crate::config::ServicePlanConfig;
+use crate::config::{ServicePlanConfig, StoreAssignmentPolicy};
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::{sym_str, sym_vec};
+use crate::services::command::write::lake_write_capabilities;
+use crate::services::command::{symbol_string, symbol_strings};
+use crate::services::function::{ConstantEvalOutcome, evaluate_constant_expression};
 
 pub(crate) fn convert_partition_transform(
     graph: &PlanGraph,
     transform: &GraphPartitionTransform,
 ) -> PlanServiceResult<CatalogPartitionField> {
     let join_col = |syms: &[SymbolId]| -> PlanServiceResult<String> {
-        let parts = sym_vec(graph, syms)?;
+        let parts = symbol_strings(graph, syms)?;
         if parts.is_empty() {
             return Err(PlanServiceError::InvalidInput(
                 "empty partition column name".to_string(),
@@ -71,7 +74,7 @@ pub(crate) fn convert_partition_transform(
             transform: Some(PartitionTransform::Truncate(*width)),
         }),
         GraphPartitionTransform::Unsupported { name } => {
-            let fn_name = sym_str(graph, *name)?;
+            let fn_name = symbol_string(graph, *name)?;
             Err(PlanServiceError::Unsupported(format!(
                 "unsupported partition transform: {fn_name}"
             )))
@@ -85,7 +88,7 @@ pub(crate) fn decode_partition_items(
 ) -> PlanServiceResult<Vec<(String, Option<ExpressionId>)>> {
     partition
         .iter()
-        .map(|item| Ok((sym_str(graph, item.column)?, item.value)))
+        .map(|item| Ok((symbol_string(graph, item.column)?, item.value)))
         .collect()
 }
 
@@ -112,7 +115,7 @@ pub(crate) fn validate_insert_partition_literals(
         let Some(expr_id) = item.value else {
             continue;
         };
-        let col = sym_str(graph, item.column)?;
+        let col = symbol_string(graph, item.column)?;
         let Some(expr) = graph.expression(expr_id) else {
             return Err(PlanServiceError::InvalidInput(format!(
                 "static partition {col} requires a literal"
@@ -160,22 +163,22 @@ pub(crate) fn evaluate_analyzed_insert_partitions(
 ) -> PlanServiceResult<Vec<(String, Option<ScalarValue>)>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let col = sym_str(graph, item.column)?;
+        let col = symbol_string(graph, item.column)?;
         let val = match item.value {
             Some(expr_id) => {
-                let scalar = match crate::services::function::evaluate_constant_expression(
+                let scalar = match evaluate_constant_expression(
                     graph,
                     expr_id,
                     op.kernels.as_ref(),
                     &op.registry,
                 ) {
-                    crate::services::function::ConstantEvalOutcome::Value(s) => s,
-                    crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                    ConstantEvalOutcome::Value(s) => s,
+                    ConstantEvalOutcome::NotFoldable => {
                         return Err(PlanServiceError::InvalidInput(format!(
                             "static partition {col} requires a literal"
                         )));
                     }
-                    crate::services::function::ConstantEvalOutcome::Error(e) => {
+                    ConstantEvalOutcome::Error(e) => {
                         return Err(PlanServiceError::InvalidInput(e.to_string()));
                     }
                 };
@@ -206,8 +209,7 @@ pub(crate) fn resolve_insert_partition_clause(
             static_values: Vec::new(),
         });
     }
-    let supports_partition_writes =
-        crate::services::command::write::lake_write_capabilities(context, format).partition_writes;
+    let supports_partition_writes = lake_write_capabilities(context, format).partition_writes;
     if !supports_partition_writes && !is_listing {
         return Err(DataFusionError::Plan(format!(
             "PARTITION for writes is not supported for format '{format}'"
@@ -324,13 +326,13 @@ fn coerce_static_partition_scalar(
         .flatten()
         .unwrap_or_default()
         .to_string();
-    let ansi = config.store_assignment_policy != crate::config::StoreAssignmentPolicy::Legacy;
+    let ansi = config.store_assignment_policy != StoreAssignmentPolicy::Legacy;
     if matches!(
         target_field.data_type(),
         arrow_schema::DataType::Boolean
             | arrow_schema::DataType::Float32
             | arrow_schema::DataType::Float64
-    ) && text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
+    ) && text != DEFAULT_PARTITION_NAME
     {
         return sail_data_source::listing::cast_catalog_partition_value(
             text,
@@ -372,29 +374,25 @@ pub(crate) fn resolve_truncate_partition_scalar(
         &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
     )
     .map_err(PlanBackendError::from)?;
-    let raw_scalar = match crate::services::function::evaluate_constant_expression(
-        graph,
-        value_expr,
-        op.kernels.as_ref(),
-        &op.registry,
-    ) {
-        crate::services::function::ConstantEvalOutcome::Value(s) => s,
-        crate::services::function::ConstantEvalOutcome::NotFoldable => {
-            return Err(PlanServiceError::InvalidInput(
-                "truncate partition value must be a foldable constant".to_string(),
-            ));
-        }
-        crate::services::function::ConstantEvalOutcome::Error(e) => {
-            return Err(PlanServiceError::InvalidInput(e.to_string()));
-        }
-    };
+    let raw_scalar =
+        match evaluate_constant_expression(graph, value_expr, op.kernels.as_ref(), &op.registry) {
+            ConstantEvalOutcome::Value(s) => s,
+            ConstantEvalOutcome::NotFoldable => {
+                return Err(PlanServiceError::InvalidInput(
+                    "truncate partition value must be a foldable constant".to_string(),
+                ));
+            }
+            ConstantEvalOutcome::Error(e) => {
+                return Err(PlanServiceError::InvalidInput(e.to_string()));
+            }
+        };
     if is_listing && raw_scalar.try_as_str() == Some(Some("")) {
         return Err(PlanServiceError::InvalidInput(format!(
             "static partition column {} cannot have an empty string value",
             field.name()
         )));
     }
-    let legacy = config.store_assignment_policy == crate::config::StoreAssignmentPolicy::Legacy;
+    let legacy = config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
     let use_catalog_cast = |ty: &arrow_schema::DataType| {
         matches!(
             ty,
@@ -410,8 +408,7 @@ pub(crate) fn resolve_truncate_partition_scalar(
     };
     let coerced = match (field.data_type(), raw_scalar) {
         (ty, ScalarValue::Utf8(Some(text)))
-            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
-                && use_catalog_cast(ty) =>
+            if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
             sail_data_source::listing::cast_catalog_partition_value(
                 text,
@@ -422,8 +419,7 @@ pub(crate) fn resolve_truncate_partition_scalar(
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
         (ty, ScalarValue::Utf8View(Some(text)))
-            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
-                && use_catalog_cast(ty) =>
+            if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
             sail_data_source::listing::cast_catalog_partition_value(
                 text,
@@ -434,8 +430,7 @@ pub(crate) fn resolve_truncate_partition_scalar(
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }
         (ty, ScalarValue::LargeUtf8(Some(text)))
-            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
-                && use_catalog_cast(ty) =>
+            if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
         {
             sail_data_source::listing::cast_catalog_partition_value(
                 text,
@@ -451,7 +446,7 @@ pub(crate) fn resolve_truncate_partition_scalar(
             ScalarValue::Utf8(Some(text))
             | ScalarValue::Utf8View(Some(text))
             | ScalarValue::LargeUtf8(Some(text)),
-        ) if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME => {
+        ) if text != DEFAULT_PARTITION_NAME => {
             sail_data_source::listing::cast_interval_partition_value(&text, field)
                 .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
         }

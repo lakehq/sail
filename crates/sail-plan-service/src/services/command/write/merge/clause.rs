@@ -6,22 +6,26 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::{Expr, lit};
+use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::MergeAssignment;
 use sail_logical_plan::row_level::rebuild_row_level_struct;
 use sail_plan_core::graph::{Assignment, MergeClause, MergeClauseKind, PlanGraph, RelationSchema};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
-use crate::services::command::sym_vec;
+use crate::services::command::symbol_strings;
 use crate::services::command::write::assignment::{
     DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
 };
 use crate::services::command::write::merge::preparation::bind_merge_expression;
-use crate::services::command::write::{expr_contains_default, expr_is_default};
+use crate::services::command::write::{has_default_expression, is_default_expression};
 
 type GroupedMergeAssignments = Vec<(String, Vec<(Vec<String>, Expr)>)>;
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "merge assignment construction requires operation, graph, schemas, and alignment policies"
+)]
 pub(crate) fn build_merge_update_assignments(
     op: &PlanningOperation,
     graph: &PlanGraph,
@@ -42,7 +46,7 @@ pub(crate) fn build_merge_update_assignments(
 ) -> PlanServiceResult<Vec<MergeAssignment>> {
     let mut groups: GroupedMergeAssignments = Vec::new();
     for assignment in assignments {
-        let parts = sym_vec(graph, assignment.column.parts())?;
+        let parts = symbol_strings(graph, assignment.column.parts())?;
         let (target_col, path, found_in_schema) = merge_update_target(
             &parts,
             target_alias,
@@ -58,7 +62,7 @@ pub(crate) fn build_merge_update_assignments(
                 "Cannot resolve MERGE target column `{target_col}`"
             )));
         }
-        let val = if path.is_empty() && expr_is_default(graph, assignment.value) {
+        let val = if path.is_empty() && is_default_expression(graph, assignment.value) {
             if let Ok(field) = evolved_target_schema.field_with_name(&target_col) {
                 resolve_default_column_from_analyzed(
                     field,
@@ -68,7 +72,7 @@ pub(crate) fn build_merge_update_assignments(
             } else {
                 lit(ScalarValue::Null)
             }
-        } else if expr_contains_default(graph, assignment.value) {
+        } else if has_default_expression(graph, assignment.value) {
             return Err(PlanServiceError::InvalidInput(
                 "DEFAULT can only be used as a standalone expression, not inside a complex expression"
                     .to_string(),
@@ -87,13 +91,13 @@ pub(crate) fn build_merge_update_assignments(
 
         if let Some((_, list)) = groups
             .iter_mut()
-            .find(|(name, _)| merge_names_equal(name, &target_col, op.config.case_sensitive))
+            .find(|(name, _)| are_merge_names_equal(name, &target_col, op.config.case_sensitive))
         {
             if list.iter().any(|(other, _)| {
                 other
                     .iter()
                     .zip(&path)
-                    .all(|(a, b)| merge_names_equal(a, b, op.config.case_sensitive))
+                    .all(|(a, b)| are_merge_names_equal(a, b, op.config.case_sensitive))
             }) {
                 return Err(PlanServiceError::InvalidInput(format!(
                     "Multiple assignments for MERGE target column `{target_col}`"
@@ -114,7 +118,7 @@ pub(crate) fn build_merge_update_assignments(
         } else {
             let idx = evolved_target_names
                 .iter()
-                .position(|n| merge_names_equal(n, &column, op.config.case_sensitive))
+                .position(|n| are_merge_names_equal(n, &column, op.config.case_sensitive))
                 .ok_or_else(|| {
                     PlanServiceError::InvalidInput(format!(
                         "Cannot resolve MERGE target column `{column}`"
@@ -137,7 +141,7 @@ pub(crate) fn build_merge_update_assignments(
     Ok(out)
 }
 
-pub(crate) fn merge_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
+pub(crate) fn are_merge_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         left == right
     } else {
@@ -199,8 +203,7 @@ pub(crate) fn merge_catalog_default_metadata(
         .fields()
         .iter()
         .map(|field| {
-            let features =
-                sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
+            let features = ColumnFeatures::from_field(field);
             if features.current_default().is_some() {
                 return Arc::clone(field);
             }
@@ -214,8 +217,7 @@ pub(crate) fn merge_catalog_default_metadata(
             let Some(cf) = catalog_field else {
                 return Arc::clone(field);
             };
-            let cf_features =
-                sail_common_datafusion::column_features::ColumnFeatures::from_field(cf);
+            let cf_features = ColumnFeatures::from_field(cf);
             if cf_features.current_default().is_none() {
                 return Arc::clone(field);
             }
@@ -249,7 +251,7 @@ pub(crate) fn merge_target_path<'a>(
     case_sensitive: bool,
 ) -> &'a [String] {
     if let Some(alias) = target_alias {
-        if parts.len() > 1 && merge_names_equal(&parts[0], alias, case_sensitive) {
+        if parts.len() > 1 && are_merge_names_equal(&parts[0], alias, case_sensitive) {
             return &parts[1..];
         }
     } else {
@@ -259,7 +261,7 @@ pub(crate) fn merge_target_path<'a>(
                 if parts[..len]
                     .iter()
                     .zip(suffix)
-                    .all(|(a, b)| merge_names_equal(a, b, case_sensitive))
+                    .all(|(a, b)| are_merge_names_equal(a, b, case_sensitive))
                 {
                     return &parts[len..];
                 }
@@ -290,7 +292,7 @@ pub(crate) fn merge_update_target(
         original_schema
             .fields()
             .iter()
-            .any(|f| merge_names_equal(f.name(), part, case_sensitive))
+            .any(|f| are_merge_names_equal(f.name(), part, case_sensitive))
     };
     if parts.len() < column.len()
         && !parts.first().is_some_and(original_root)
@@ -305,7 +307,7 @@ pub(crate) fn merge_update_target(
     };
     let Some(idx) = target_names
         .iter()
-        .position(|n| merge_names_equal(n, root, case_sensitive))
+        .position(|n| are_merge_names_equal(n, root, case_sensitive))
     else {
         if children.is_empty() {
             return Ok((root.clone(), Vec::new(), false));
@@ -328,7 +330,7 @@ pub(crate) fn merge_update_target(
         };
         if let Some(field) = fields
             .iter()
-            .find(|f| merge_names_equal(f.name(), part, case_sensitive))
+            .find(|f| are_merge_names_equal(f.name(), part, case_sensitive))
         {
             path.push(field.name().clone());
             data_type = field.data_type();
@@ -369,7 +371,7 @@ pub(crate) fn resolve_merge_insert_target_column(
     if let Some(found) = target_schema
         .fields()
         .iter()
-        .find(|f| merge_names_equal(f.name(), col_part, case_sensitive))
+        .find(|f| are_merge_names_equal(f.name(), col_part, case_sensitive))
     {
         return Ok(found.name().clone());
     }

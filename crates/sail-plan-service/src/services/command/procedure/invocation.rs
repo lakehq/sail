@@ -8,13 +8,15 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType, provider_as_source};
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::expressions::Column as PhysicalColumn;
+use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use datafusion_expr::{Expr, LogicalPlanBuilder};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, ResolveLakehouseTableRequest, TableAccessPurpose,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common_datafusion::catalog::{
@@ -39,13 +41,15 @@ use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    CommandId, Deferred, DynamicExpressionRole, ExpressionScope, ExpressionUseContext, Origin,
-    PlanGraph, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
+    CommandId, Deferred, DynamicExpressionRole, ExpressionFragment, ExpressionScope,
+    ExpressionUseContext, Origin, PlanGraph, Relation, RelationKind, Scan, ScopeInput,
+    SnapshotSelector, SourceSyntax,
 };
 use uuid::Uuid;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::execute::optimize_physical_plan;
 use crate::operation::{PlanningOperation, parse_multipart_identifier};
 use crate::services::command::catalog::table::create::resolve_default_table_location;
 use crate::services::command::procedure::argument::{
@@ -53,6 +57,7 @@ use crate::services::command::procedure::argument::{
     evaluate_procedure_argument, expr_arrow_data_type,
 };
 use crate::services::command::procedure::{ResolvedLakeProcedure, is_procedure_path};
+use crate::services::command::write::{is_expression_volatile, lake_write_capabilities};
 
 pub(super) async fn analyze_lake_procedure(
     op: &mut PlanningOperation,
@@ -68,7 +73,7 @@ pub(super) async fn analyze_lake_procedure(
         if let Some(cmd) = graph.command(command_id) {
             for dyn_expr in &cmd.dynamic_expressions {
                 if matches!(dyn_expr.role, DynamicExpressionRole::OptionPredicate)
-                    && crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression)
+                    && is_expression_volatile(graph, dyn_expr.expression)
                 {
                     return Err(PlanServiceError::InvalidInput(
                         "Procedure predicates must be deterministic".to_string(),
@@ -93,8 +98,7 @@ pub(super) async fn analyze_lake_procedure(
     procedure.validate()?;
 
     let bound = bind_procedure_arguments(&procedure, arguments, named_arguments)?;
-    let lake_caps =
-        crate::services::command::write::lake_write_capabilities(&context, &lake_source_name);
+    let lake_caps = lake_write_capabilities(&context, &lake_source_name);
     let mut values = Vec::with_capacity(bound.len());
     for (parameter, argument) in procedure.parameters.iter().zip(bound) {
         values.push(match argument {
@@ -364,7 +368,7 @@ pub(super) async fn analyze_lake_procedure(
                     .map(|p| scan_graph.intern_symbol(p))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(PlanBackendError::from)?;
-                let rel_id = scan_graph
+                let relation_id = scan_graph
                     .add_relation_detached(Relation::new(
                         RelationKind::Scan(Scan {
                             site,
@@ -379,7 +383,7 @@ pub(super) async fn analyze_lake_procedure(
                     ))
                     .map_err(PlanBackendError::from)?;
                 scan_graph
-                    .set_relation_root(rel_id)
+                    .set_relation_root(relation_id)
                     .map_err(PlanBackendError::from)?;
                 out.extra_executable_inputs.push(scan_graph);
                 out.needs_reanalysis = true;
@@ -470,10 +474,7 @@ pub(super) async fn plan_lake_procedure(
             }
             Some(BoundProcedureArg::Expr(expr_id)) => {
                 let source = expr_arrow_data_type(graph, expr_id)?;
-                let lake_caps = crate::services::command::write::lake_write_capabilities(
-                    &context,
-                    &lake_source_name,
-                );
+                let lake_caps = lake_write_capabilities(&context, &lake_source_name);
                 if lake_caps.in_place_table_replace
                     && procedure.name == "restore"
                     && parameter.data_type == LakeProcedureDataType::TimestampMicros
@@ -502,8 +503,7 @@ pub(super) async fn plan_lake_procedure(
         arguments: values,
         procedure,
     };
-    let proc_caps =
-        crate::services::command::write::lake_write_capabilities(&context, &lake_source_name);
+    let proc_caps = lake_write_capabilities(&context, &lake_source_name);
     let location_reservation = if proc_caps.staged_table_replace
         && matches!(
             invocation.procedure.name.as_str(),
@@ -767,10 +767,10 @@ pub(super) async fn plan_lake_procedure(
                     ))
                 })?;
             let binding_idx = match dyn_expr.scope.inputs.first() {
-                Some(sail_plan_core::graph::ScopeInput::Schema { index, .. }) => *index,
+                Some(ScopeInput::Schema { index, .. }) => *index,
                 _ => 0,
             };
-            let rel_schema = &graph
+            let relation_schema = &graph
                 .command_schema_binding(command_id, binding_idx)
                 .ok_or_else(|| {
                     PlanServiceError::InvalidInput(
@@ -781,13 +781,13 @@ pub(super) async fn plan_lake_procedure(
             let arrow_schema = Arc::new(relation_schema_to_arrow(
                 graph.symbols(),
                 graph.data_types(),
-                rel_schema,
+                relation_schema,
             )?);
             let expr = build_datafusion_expression_for_schema(
                 graph,
                 dyn_expr.expression,
                 &arrow_schema,
-                Some(rel_schema),
+                Some(relation_schema),
                 op.kernels.as_ref(),
                 &op.registry,
             )?
@@ -797,9 +797,7 @@ pub(super) async fn plan_lake_procedure(
                     parameter.name
                 ))
             })?;
-            if crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression)
-                || expr.is_volatile()
-            {
+            if is_expression_volatile(graph, dyn_expr.expression) || expr.is_volatile() {
                 return Err(PlanServiceError::InvalidInput(
                     "Procedure predicates must be deterministic".to_string(),
                 ));
@@ -857,8 +855,7 @@ impl TableProvider for ExecutionPlanTableProvider {
                 .map(|&idx| {
                     let field = schema.field(idx);
                     (
-                        Arc::new(PhysicalColumn::new(field.name(), idx))
-                            as Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+                        Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>,
                         field.name().clone(),
                     )
                 })
@@ -893,7 +890,7 @@ impl PinnedPlanBuilder for LakeProcedureBuilder {
             && !inputs.is_empty()
             && let LakeProcedurePlanningTarget::Table { input, .. } = &mut planning_target
         {
-            let physical = crate::execute::optimize_physical_plan(inputs.remove(0), state)
+            let physical = optimize_physical_plan(inputs.remove(0), state)
                 .map_err(|e| PlanBackendError::Analysis(e.to_string()))?;
             let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
             let logical =
@@ -998,7 +995,7 @@ async fn bind_iceberg_catalog_procedure_tables(
         location
     } else if manager
         .catalog_capabilities(catalog)?
-        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
+        .contains(&LakehouseCapability::IcebergRestCommit)
     {
         return Ok(None);
     } else {
@@ -1083,7 +1080,7 @@ fn procedure_path_source(path: String, case_sensitive: bool) -> SourceInfo {
 }
 
 fn validate_procedure_predicate_columns(
-    fragment: &sail_plan_core::graph::ExpressionFragment,
+    fragment: &ExpressionFragment,
     schema: &arrow_schema::Schema,
     case_sensitive: bool,
 ) -> PlanServiceResult<()> {

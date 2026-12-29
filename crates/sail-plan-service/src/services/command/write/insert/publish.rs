@@ -7,7 +7,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::SessionContext;
 use datafusion_common::DataFusionError;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
     DeltaInPlaceReplaceRequest, ExistingDeltaReplaceTarget, ResolveLakehouseTableRequest,
 };
@@ -32,6 +33,9 @@ use crate::services::command::write::insert::sink::{
     validate_write_options_before_create,
 };
 use crate::services::command::write::target::resolve_write_lakehouse_table;
+use crate::services::command::write::{
+    is_lakehouse_format, lake_output_schema, lake_write_capabilities,
+};
 
 /// Executes unified table creation or replacement with initial query data publication (CTAS,
 /// RTAS, `WriteTo.create/replace/createOrReplace`, and rewritten `saveAsTable`).
@@ -50,7 +54,7 @@ pub(crate) async fn execute_table_publication(
         .as_deref()
         .unwrap_or(&config.default_table_file_format)
         .to_ascii_lowercase();
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let format_caps = lake_write_capabilities(context, &format);
 
     let manager = task_ctx.extension::<CatalogManager>()?;
     if let Some(delta_path) = manager
@@ -91,7 +95,7 @@ pub(crate) async fn execute_table_publication(
         .or_else(|| find_option_ci(&definition.options, &["path"]).map(str::to_string));
     if let Some(index) = raw_properties.iter().position(|(k, _)| k == "location") {
         let (_, loc) = raw_properties.remove(index);
-        if crate::services::command::write::is_lakehouse_format(context, &format) {
+        if is_lakehouse_format(context, &format) {
             explicit_location.get_or_insert(loc);
         }
     }
@@ -169,15 +173,11 @@ pub(crate) async fn execute_table_publication(
                 let empty_schema = if plan.empty_result {
                     Arc::new(arrow_schema::Schema::empty())
                 } else {
-                    crate::services::command::write::lake_output_schema(
-                        context,
-                        &format,
-                        WriteOutputKind::CreateTableAsSelect,
-                    )
+                    lake_output_schema(context, &format, WriteOutputKind::CreateTableAsSelect)
                 };
                 return Ok(Arc::new(EmptyExec::new(empty_schema)));
             }
-            Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {}
+            Err(CatalogError::NotFound(_, _)) => {}
             Err(err) => return Err(DataFusionError::External(Box::new(err))),
         }
     }
@@ -266,7 +266,7 @@ pub(crate) async fn execute_table_publication(
         .await;
     }
 
-    let create_cmd = HostCatalogCommand::CreateTable {
+    let create_cmd = command::CatalogCommand::CreateTable {
         table: table_parts.clone(),
         options: create_options.clone(),
     };
@@ -291,7 +291,7 @@ pub(crate) async fn execute_table_publication(
     let lakehouse_table = resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let out_caps = crate::services::command::write::lake_write_capabilities(context, &out_format);
+    let out_caps = lake_write_capabilities(context, &out_format);
     let sink_mode = if out_caps.in_place_table_replace
         && (definition.mode.is_replace() || definition.comment.is_some())
     {
@@ -343,7 +343,7 @@ async fn try_prepare_delta_in_place_replace(
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let status = match manager.get_table(&fqn).await {
         Ok(status) => status,
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => return Ok(None),
+        Err(CatalogError::NotFound(_, _)) => return Ok(None),
         Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };
     let resolved = match manager
@@ -360,10 +360,10 @@ async fn try_prepare_delta_in_place_replace(
     {
         Ok(resolved) => resolved,
         Err(
-            sail_catalog::error::CatalogError::NotFound(_, _)
-            | sail_catalog::error::CatalogError::NotSupported(_)
-            | sail_catalog::error::CatalogError::UnsupportedCapability(_)
-            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::InvalidNamespace(_),
         ) => return Ok(None),
         Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };

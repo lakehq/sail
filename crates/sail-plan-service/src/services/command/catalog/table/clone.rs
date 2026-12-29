@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion_common::ScalarValue;
-use sail_catalog::command::{CatalogCommand as HostCatalogCommand, CloneTarget};
+use sail_catalog::command::{self, CloneTarget};
 use sail_catalog::manager::CatalogManager;
 use sail_common::table::CreateTableMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -18,7 +18,12 @@ use crate::services::command::catalog::table::create::{
     convert_create_table_mode, resolve_default_table_location,
 };
 use crate::services::command::{
-    cmd_options, make_schema_desc, name_parts, noop_prepare_response, sym_opt,
+    build_schema_description, command_options, name_parts, noop_prepare_response,
+    optional_symbol_string,
+};
+use crate::services::function::{
+    ConstantCastOptions, ConstantEvalOutcome, evaluate_constant_expression,
+    evaluate_constant_expression_with_cast,
 };
 
 pub(crate) fn resolve(
@@ -41,7 +46,7 @@ pub(crate) fn resolve(
                 .to_string(),
         ));
     }
-    let props = cmd_options(graph, &def.properties)?;
+    let props = command_options(graph, &def.properties)?;
     let mut seen_keys = std::collections::HashSet::new();
     for (key, _) in &props {
         if !seen_keys.insert(key.as_str()) {
@@ -51,7 +56,7 @@ pub(crate) fn resolve(
             )));
         }
     }
-    let schema = HostCatalogCommand::CloneTable {
+    let schema = command::CatalogCommand::CloneTable {
         target: CloneTarget::Path(String::new()),
         source: Vec::new(),
         version_as_of: None,
@@ -62,7 +67,7 @@ pub(crate) fn resolve(
         is_external: false,
     }
     .schema(&op.context)?;
-    make_schema_desc(&schema, None, CommandEffects::catalog_and_data(), true)
+    build_schema_description(&schema, None, CommandEffects::catalog_and_data(), true)
 }
 
 pub(crate) fn analyze(
@@ -83,8 +88,8 @@ pub(crate) async fn prepare(
 ) -> PlanServiceResult<CommandPrepareResponse> {
     let table_parts = name_parts(graph, &cmd.table)?;
     let source_parts = name_parts(graph, &cmd.source)?;
-    let location = sym_opt(graph, cmd.definition.location)?;
-    let properties = cmd_options(graph, &cmd.definition.properties)?;
+    let location = optional_symbol_string(graph, cmd.definition.location)?;
+    let properties = command_options(graph, &cmd.definition.properties)?;
     let mode = convert_create_table_mode(cmd.mode);
     let (version_as_of, timestamp_as_of) =
         resolve_clone_temporal_target(op, graph, cmd.temporal.as_ref())?;
@@ -103,7 +108,7 @@ pub(crate) async fn prepare(
     };
     let (_, _, builder) = catalog_builder(
         &op.context,
-        HostCatalogCommand::CloneTable {
+        command::CatalogCommand::CloneTable {
             target,
             source: source_parts,
             version_as_of,
@@ -129,19 +134,19 @@ fn resolve_clone_temporal_target(
     };
     match temporal {
         TableTemporal::Version { value } => {
-            let scalar = match crate::services::function::evaluate_constant_expression(
+            let scalar = match evaluate_constant_expression(
                 graph,
                 *value,
                 op.kernels.as_ref(),
                 &op.registry,
             ) {
-                crate::services::function::ConstantEvalOutcome::Value(s) => s,
-                crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                ConstantEvalOutcome::Value(s) => s,
+                ConstantEvalOutcome::NotFoldable => {
                     return Err(PlanServiceError::InvalidInput(
                         "Invalid time travel spec: version must be a foldable constant".to_string(),
                     ));
                 }
-                crate::services::function::ConstantEvalOutcome::Error(err) => return Err(err),
+                ConstantEvalOutcome::Error(err) => return Err(err),
             };
             let version = match scalar {
                 ScalarValue::Int8(Some(n)) => i64::from(n),
@@ -172,10 +177,10 @@ fn resolve_clone_temporal_target(
                 arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(tz)),
                 true,
             );
-            let scalar = match crate::services::function::evaluate_constant_expression_with_cast(
+            let scalar = match evaluate_constant_expression_with_cast(
                 graph,
                 *value,
-                crate::services::function::ConstantCastOptions {
+                ConstantCastOptions {
                     target_field: &target_field,
                     is_try: true,
                     ansi_mode: op.config.ansi_mode,
@@ -184,14 +189,14 @@ fn resolve_clone_temporal_target(
                 op.kernels.as_ref(),
                 &op.registry,
             ) {
-                crate::services::function::ConstantEvalOutcome::Value(s) => s,
-                crate::services::function::ConstantEvalOutcome::NotFoldable => {
+                ConstantEvalOutcome::Value(s) => s,
+                ConstantEvalOutcome::NotFoldable => {
                     return Err(PlanServiceError::InvalidInput(
                         "[DELTA_TIMESTAMP_INVALID] Timestamp expression must be a foldable constant."
                             .to_string(),
                     ));
                 }
-                crate::services::function::ConstantEvalOutcome::Error(err) => {
+                ConstantEvalOutcome::Error(err) => {
                     return Err(PlanServiceError::InvalidInput(err.to_string()));
                 }
             };

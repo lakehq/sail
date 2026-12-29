@@ -4,8 +4,9 @@ use alloc::vec::Vec;
 
 use crate::graph::PlanGraph;
 use crate::graph::command::{
-    ColumnPath, CommandOption, WriteSortColumn, all_column_paths_ok, all_write_sorts_ok,
-    column_path_ok, dt_ok, opt_sym_ok, options_ok, sym_ok, syms_ok,
+    ColumnPath, CommandOption, WriteSortColumn, are_column_paths_valid, are_options_valid,
+    are_symbols_valid, are_write_sorts_valid, is_column_path_valid, is_data_type_valid,
+    is_optional_symbol_valid, is_symbol_valid,
 };
 use crate::graph::id::{DataTypeId, SymbolId};
 use crate::graph::metadata::Metadata;
@@ -45,7 +46,7 @@ pub struct TableColumnIdentity {
 /// Typed column definition inside `CreateTable`, `ConvertTable`, or Hive-style `PARTITIONED BY`.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub struct TableColumnDef {
+pub struct TableColumnDefinition {
     pub name: SymbolId,
     pub data_type: DataTypeId,
     pub metadata: Metadata,
@@ -61,7 +62,7 @@ pub struct TableColumnDef {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum PartitionColumn {
     Transform(PartitionTransform),
-    Definition(TableColumnDef),
+    Definition(TableColumnDefinition),
 }
 
 /// Declarative table constraint inside `TableDefinition`.
@@ -123,7 +124,7 @@ pub struct BucketBy {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct TableDefinition {
     pub external: bool,
-    pub columns: Vec<TableColumnDef>,
+    pub columns: Vec<TableColumnDefinition>,
     pub comment: Option<SymbolId>,
     pub constraints: Vec<TableConstraint>,
     pub location: Option<SymbolId>,
@@ -140,25 +141,28 @@ pub struct TableDefinition {
 impl TableDefinition {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         let cluster_ok = match &self.cluster_by {
-            Some(cluster_by) => all_column_paths_ok(graph, cluster_by.as_slice()),
+            Some(cluster_by) => are_column_paths_valid(graph, cluster_by.as_slice()),
             None => true,
         };
-        all_table_cols_ok(graph, self.columns.as_slice())
-            && opt_sym_ok(graph, self.comment)
-            && opt_sym_ok(graph, self.location)
-            && all_table_constraints_ok(graph, self.constraints.as_slice())
-            && file_format_ok(graph, &self.file_format)
-            && row_format_ok(graph, &self.row_format)
-            && all_partition_cols_ok(graph, self.partition_by.as_slice())
-            && all_write_sorts_ok(graph, self.sort_by.as_slice())
-            && bucket_by_ok(graph, &self.bucket_by)
+        are_table_columns_valid(graph, self.columns.as_slice())
+            && is_optional_symbol_valid(graph, self.comment)
+            && is_optional_symbol_valid(graph, self.location)
+            && are_table_constraints_valid(graph, self.constraints.as_slice())
+            && is_file_format_valid(graph, &self.file_format)
+            && is_row_format_valid(graph, &self.row_format)
+            && are_partition_columns_valid(graph, self.partition_by.as_slice())
+            && are_write_sorts_valid(graph, self.sort_by.as_slice())
+            && is_bucket_by_valid(graph, &self.bucket_by)
             && cluster_ok
-            && options_ok(graph, self.options.as_slice())
-            && options_ok(graph, self.properties.as_slice())
+            && are_options_valid(graph, self.options.as_slice())
+            && are_options_valid(graph, self.properties.as_slice())
     }
 }
 
-pub(crate) fn partition_transform_ok(graph: &PlanGraph, transform: &PartitionTransform) -> bool {
+pub(crate) fn is_partition_transform_valid(
+    graph: &PlanGraph,
+    transform: &PartitionTransform,
+) -> bool {
     match transform {
         PartitionTransform::Identity(cols)
         | PartitionTransform::Year(cols)
@@ -166,55 +170,61 @@ pub(crate) fn partition_transform_ok(graph: &PlanGraph, transform: &PartitionTra
         | PartitionTransform::Day(cols)
         | PartitionTransform::Hour(cols)
         | PartitionTransform::Bucket { column: cols, .. }
-        | PartitionTransform::Truncate { column: cols, .. } => column_path_ok(graph, cols),
-        PartitionTransform::Unsupported { name } => sym_ok(graph, *name),
+        | PartitionTransform::Truncate { column: cols, .. } => is_column_path_valid(graph, cols),
+        PartitionTransform::Unsupported { name } => is_symbol_valid(graph, *name),
     }
 }
 
-pub(crate) fn all_partition_transforms_ok(graph: &PlanGraph, parts: &[PartitionTransform]) -> bool {
+pub(crate) fn are_partition_transforms_valid(
+    graph: &PlanGraph,
+    parts: &[PartitionTransform],
+) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < parts.len() && valid {
-        valid = partition_transform_ok(graph, &parts[i]);
+        valid = is_partition_transform_valid(graph, &parts[i]);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn table_col_def_ok(graph: &PlanGraph, col: &TableColumnDef) -> bool {
-    sym_ok(graph, col.name)
-        && dt_ok(graph, col.data_type)
+pub(crate) fn is_table_column_definition_valid(
+    graph: &PlanGraph,
+    col: &TableColumnDefinition,
+) -> bool {
+    is_symbol_valid(graph, col.name)
+        && is_data_type_valid(graph, col.data_type)
         && graph.is_valid_metadata(&col.metadata)
-        && opt_sym_ok(graph, col.comment)
-        && opt_sym_ok(graph, col.default_sql)
-        && opt_sym_ok(graph, col.generated_always_as)
+        && is_optional_symbol_valid(graph, col.comment)
+        && is_optional_symbol_valid(graph, col.default_sql)
+        && is_optional_symbol_valid(graph, col.generated_always_as)
 }
 
-pub(crate) fn all_table_cols_ok(graph: &PlanGraph, cols: &[TableColumnDef]) -> bool {
+pub(crate) fn are_table_columns_valid(graph: &PlanGraph, cols: &[TableColumnDefinition]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < cols.len() && valid {
-        valid = table_col_def_ok(graph, &cols[i]);
+        valid = is_table_column_definition_valid(graph, &cols[i]);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn file_format_ok(graph: &PlanGraph, format: &Option<TableFileFormat>) -> bool {
+pub(crate) fn is_file_format_valid(graph: &PlanGraph, format: &Option<TableFileFormat>) -> bool {
     match format {
-        Some(TableFileFormat::General { format }) => sym_ok(graph, *format),
+        Some(TableFileFormat::General { format }) => is_symbol_valid(graph, *format),
         Some(TableFileFormat::Table {
             input_format,
             output_format,
-        }) => sym_ok(graph, *input_format) && sym_ok(graph, *output_format),
+        }) => is_symbol_valid(graph, *input_format) && is_symbol_valid(graph, *output_format),
         None => true,
     }
 }
 
-pub(crate) fn row_format_ok(graph: &PlanGraph, format: &Option<TableRowFormat>) -> bool {
+pub(crate) fn is_row_format_valid(graph: &PlanGraph, format: &Option<TableRowFormat>) -> bool {
     match format {
         Some(TableRowFormat::Serde { name, properties }) => {
-            sym_ok(graph, *name) && options_ok(graph, properties.as_slice())
+            is_symbol_valid(graph, *name) && are_options_valid(graph, properties.as_slice())
         }
         Some(TableRowFormat::Delimited {
             fields_terminated_by,
@@ -224,32 +234,33 @@ pub(crate) fn row_format_ok(graph: &PlanGraph, format: &Option<TableRowFormat>) 
             lines_terminated_by,
             null_defined_as,
         }) => {
-            opt_sym_ok(graph, *fields_terminated_by)
-                && opt_sym_ok(graph, *fields_escaped_by)
-                && opt_sym_ok(graph, *collection_items_terminated_by)
-                && opt_sym_ok(graph, *map_keys_terminated_by)
-                && opt_sym_ok(graph, *lines_terminated_by)
-                && opt_sym_ok(graph, *null_defined_as)
+            is_optional_symbol_valid(graph, *fields_terminated_by)
+                && is_optional_symbol_valid(graph, *fields_escaped_by)
+                && is_optional_symbol_valid(graph, *collection_items_terminated_by)
+                && is_optional_symbol_valid(graph, *map_keys_terminated_by)
+                && is_optional_symbol_valid(graph, *lines_terminated_by)
+                && is_optional_symbol_valid(graph, *null_defined_as)
         }
         None => true,
     }
 }
 
-pub(crate) fn bucket_by_ok(graph: &PlanGraph, bucket_by: &Option<BucketBy>) -> bool {
+pub(crate) fn is_bucket_by_valid(graph: &PlanGraph, bucket_by: &Option<BucketBy>) -> bool {
     match bucket_by {
-        Some(b) => syms_ok(graph, b.bucket_column_names.as_slice()),
+        Some(b) => are_symbols_valid(graph, b.bucket_column_names.as_slice()),
         None => true,
     }
 }
 
-fn all_table_constraints_ok(graph: &PlanGraph, constraints: &[TableConstraint]) -> bool {
+fn are_table_constraints_valid(graph: &PlanGraph, constraints: &[TableConstraint]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < constraints.len() && valid {
         valid = match &constraints[i] {
             TableConstraint::Unique { name, columns }
             | TableConstraint::PrimaryKey { name, columns } => {
-                opt_sym_ok(graph, *name) && syms_ok(graph, columns.as_slice())
+                is_optional_symbol_valid(graph, *name)
+                    && are_symbols_valid(graph, columns.as_slice())
             }
         };
         i += 1;
@@ -257,13 +268,13 @@ fn all_table_constraints_ok(graph: &PlanGraph, constraints: &[TableConstraint]) 
     valid
 }
 
-fn all_partition_cols_ok(graph: &PlanGraph, parts: &[PartitionColumn]) -> bool {
+fn are_partition_columns_valid(graph: &PlanGraph, parts: &[PartitionColumn]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < parts.len() && valid {
         valid = match &parts[i] {
-            PartitionColumn::Transform(t) => partition_transform_ok(graph, t),
-            PartitionColumn::Definition(c) => table_col_def_ok(graph, c),
+            PartitionColumn::Transform(t) => is_partition_transform_valid(graph, t),
+            PartitionColumn::Definition(c) => is_table_column_definition_valid(graph, c),
         };
         i += 1;
     }

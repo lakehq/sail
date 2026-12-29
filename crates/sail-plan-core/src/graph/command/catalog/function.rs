@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::graph::PlanGraph;
-use crate::graph::command::{ObjectName, dt_ok, name_ok, opt_name_ok, opt_sym_ok, sym_ok};
+use crate::graph::command::{
+    ObjectName, is_data_type_valid, is_name_valid, is_optional_name_valid,
+    is_optional_symbol_valid, is_symbol_valid,
+};
 use crate::graph::id::{DataTypeId, SymbolId};
 
 #[derive(Clone)]
@@ -73,39 +76,41 @@ pub struct DropFunction {
 
 impl ShowFunctions {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl ListFunctions {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl GetFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.function)
+        is_name_valid(graph, &self.function)
     }
 }
 
 impl FunctionExists {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.function)
+        is_name_valid(graph, &self.function)
     }
 }
 
 impl DescribeFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.function)
+        is_name_valid(graph, &self.function)
     }
 }
 
 impl RegisterFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.name)
+        is_symbol_valid(graph, self.name)
             && match self.output_type {
-                Some(dt) => dt_ok(graph, dt),
+                Some(dt) => is_data_type_valid(graph, dt),
                 None => true,
             }
     }
@@ -113,9 +118,9 @@ impl RegisterFunction {
 
 impl RegisterTableFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.name)
+        is_symbol_valid(graph, self.name)
             && match self.output_type {
-                Some(dt) => dt_ok(graph, dt),
+                Some(dt) => is_data_type_valid(graph, dt),
                 None => true,
             }
     }
@@ -123,12 +128,12 @@ impl RegisterTableFunction {
 
 impl RefreshFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.function)
+        is_name_valid(graph, &self.function)
     }
 }
 
 impl DropFunction {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.function)
+        is_name_valid(graph, &self.function)
     }
 }

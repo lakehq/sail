@@ -7,7 +7,7 @@ use arrow::datatypes::Field;
 use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::SessionState;
-use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::expressions;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_common::{Column, ScalarValue};
@@ -18,12 +18,14 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::lakesource::{LakeSource, PhysicalMergeRequest};
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::utils::datetime::resolve_spark_timezone;
 use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
 
 use crate::config::ServicePlanConfig;
 use crate::error::PlanServiceResult;
+use crate::execute::optimize_required_physical_plan;
 
 pub(crate) struct PhysicalMergeBuilder {
     pub config: ServicePlanConfig,
@@ -67,7 +69,7 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             .zip(self.source_column_aliases.iter())
             .map(|((idx, field), (_, alias))| {
                 ProjectionExpr::new(
-                    Arc::new(PhysicalColumn::new(field.name(), idx)),
+                    Arc::new(expressions::Column::new(field.name(), idx)),
                     alias.clone(),
                 )
             })
@@ -85,10 +87,7 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             write_fields: self.write_fields.clone(),
             case_sensitive: self.config.case_sensitive,
             session_timezone: Arc::from(
-                sail_common_datafusion::utils::datetime::resolve_spark_timezone(
-                    &self.config.session_timezone,
-                )
-                .as_ref(),
+                resolve_spark_timezone(&self.config.session_timezone).as_ref(),
             ),
             source_column_aliases: self.source_column_aliases.clone(),
             on_condition: self.on_condition.clone(),
@@ -103,7 +102,7 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             check_constraint_exprs: self.check_constraint_exprs.clone(),
         };
         let plan = self.lake_source.plan_physical_merge(state, request).await?;
-        Ok(crate::execute::optimize_required_physical_plan(
+        Ok(optimize_required_physical_plan(
             plan,
             state.config_options().as_ref(),
         )?)

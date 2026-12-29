@@ -17,11 +17,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::SessionContext;
 use datafusion_common::DataFusionError;
-use sail_catalog::command::{CatalogCommand as HostCatalogCommand, ConvertTarget};
+use datafusion_common::tree_node::TreeNodeRecursion;
+use sail_catalog::command::{self, ConvertTarget};
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{AlterTableOptions, DropTableOptions};
 use sail_common::table::ColumnChange;
 use sail_common_datafusion::catalog::TableKind;
+use sail_common_datafusion::catalog::display::{PropertyRedaction, is_user_table_property};
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
@@ -35,6 +38,7 @@ use sail_plan_core::graph::{
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
+use crate::compile::scalar_value_to_graph_expr;
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -45,10 +49,12 @@ use crate::services::command::write::partition::decode_partition_items;
 use crate::services::command::write::target::{
     infer_lake_path_metadata_with_ctx, resolve_write_lakehouse_table,
 };
+use crate::services::command::write::{lake_source_for_format, lake_write_capabilities};
 use crate::services::command::{
-    column_path_parts, make_schema_desc, name_parts, noop_prepare_response, opt_name_parts,
-    sym_opt, sym_str,
+    build_schema_description, column_path_parts, name_parts, noop_prepare_response,
+    optional_name_parts, optional_symbol_string, symbol_string,
 };
+use crate::services::function::{ConstantEvalOutcome, evaluate_constant_expression};
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
@@ -65,89 +71,89 @@ pub(crate) async fn resolve(
         CatalogCommand::ShowTables(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ShowTables {
-                    database: opt_name_parts(graph, c.database.as_ref())?,
-                    pattern: sym_opt(graph, c.pattern)?,
+                command::CatalogCommand::ShowTables {
+                    database: optional_name_parts(graph, c.database.as_ref())?,
+                    pattern: optional_symbol_string(graph, c.pattern)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::ShowTableExtended(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ShowTableExtended {
+                command::CatalogCommand::ShowTableExtended {
                     redaction: config.property_redaction.clone(),
-                    database: opt_name_parts(graph, c.database.as_ref())?,
-                    pattern: sym_str(graph, c.pattern)?,
+                    database: optional_name_parts(graph, c.database.as_ref())?,
+                    pattern: symbol_string(graph, c.pattern)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::ListTables(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ListTables {
-                    database: opt_name_parts(graph, c.database.as_ref())?,
-                    pattern: sym_opt(graph, c.pattern)?,
+                command::CatalogCommand::ListTables {
+                    database: optional_name_parts(graph, c.database.as_ref())?,
+                    pattern: optional_symbol_string(graph, c.pattern)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::GetTable(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::GetTable {
+                command::CatalogCommand::GetTable {
                     table: name_parts(graph, &c.table)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::TableExists(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::TableExists {
+                command::CatalogCommand::TableExists {
                     table: name_parts(graph, &c.table)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::ListColumns(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ListColumns {
+                command::CatalogCommand::ListColumns {
                     table: name_parts(graph, &c.table)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::ShowPartitions(c) => {
             let table_parts = name_parts(graph, &c.table)?;
             let part_cols: Vec<(String, bool)> = c
                 .partition
                 .iter()
-                .map(|item| Ok((sym_str(graph, item.column)?, item.value.is_some())))
+                .map(|item| Ok((symbol_string(graph, item.column)?, item.value.is_some())))
                 .collect::<PlanServiceResult<Vec<_>>>()?;
             let (_, part_schema) =
                 validate_show_partitions_target(context, config, &table_parts, &part_cols).await?;
-            make_schema_desc(&part_schema, None, CommandEffects::read_only(), false)
+            build_schema_description(&part_schema, None, CommandEffects::read_only(), false)
         }
         CatalogCommand::ShowTableProperties(c) => {
             let schema = Arc::new(arrow_schema::Schema::new(vec![
@@ -157,19 +163,19 @@ pub(crate) async fn resolve(
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(ShowTablePropertiesBuilder {
                 context: context.clone(),
                 table: name_parts(graph, &c.table)?,
-                property: sym_opt(graph, c.property)?,
+                property: optional_symbol_string(graph, c.property)?,
                 case_sensitive: config.case_sensitive,
                 property_redaction: config.property_redaction.clone(),
                 schema: Arc::clone(&schema),
             });
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, CommandEffects::read_only(), req)
+            build_schema_description(&schema, None, CommandEffects::read_only(), req)
         }
         CatalogCommand::ShowCreateTable(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ShowCreateTable {
+                command::CatalogCommand::ShowCreateTable {
                     case_sensitive: config.case_sensitive,
                     redaction: config.property_redaction.clone(),
                     table: name_parts(graph, &c.table)?,
@@ -179,7 +185,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::DescribeTable(c) => describe::resolve(op, graph, site, scope_id, c),
         CatalogCommand::DescribeQuery(_) => Err(PlanServiceError::Unsupported(
@@ -188,9 +194,8 @@ pub(crate) async fn resolve(
         CatalogCommand::CreateTable(c) => create::resolve(op, graph, site, scope_id, c).await,
         CatalogCommand::CloneTable(c) => clone::resolve(op, graph, c),
         CatalogCommand::ConvertTable(c) => {
-            let target_format = sym_str(graph, c.target_format)?;
-            let target_lake =
-                crate::services::command::write::lake_source_for_format(context, &target_format);
+            let target_format = symbol_string(graph, c.target_format)?;
+            let target_lake = lake_source_for_format(context, &target_format);
             if !target_lake
                 .as_ref()
                 .is_some_and(|src| src.write_capabilities().convert_to_format)
@@ -213,7 +218,7 @@ pub(crate) async fn resolve(
             };
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ConvertToDelta {
+                command::CatalogCommand::ConvertToDelta {
                     target,
                     collect_stats: c.collect_stats,
                     partition_by: part_cols,
@@ -222,7 +227,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::DropTable(c) => {
             let table_parts = name_parts(graph, &c.table)?;
@@ -234,16 +239,14 @@ pub(crate) async fn resolve(
                         } => CommandEffects::catalog_and_data(),
                         _ => CommandEffects::catalog_only(),
                     },
-                    Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {
-                        CommandEffects::catalog_only()
-                    }
+                    Err(CatalogError::NotFound(_, _)) => CommandEffects::catalog_only(),
                     Err(err) => return Err(err.into()),
                 },
                 None => CommandEffects::catalog_only(),
             };
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::DropTable {
+                command::CatalogCommand::DropTable {
                     table: table_parts,
                     options: DropTableOptions {
                         if_exists: c.if_exists,
@@ -255,14 +258,14 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::AlterTable(c) => {
             alter::resolve(op, graph, origins, site, scope_id, c).await
         }
         CatalogCommand::CommentOnTable(c) => {
             let table_parts = name_parts(graph, &c.table)?;
-            let value_str = sym_opt(graph, c.value)?;
+            let value_str = optional_symbol_string(graph, c.value)?;
             let manager = context.extension::<CatalogManager>()?;
             let status = manager.get_table_or_view(&table_parts).await?;
             if !matches!(status.kind, TableKind::Table { .. }) {
@@ -282,7 +285,7 @@ pub(crate) async fn resolve(
             };
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::AlterTable {
+                command::CatalogCommand::AlterTable {
                     table: table_parts,
                     if_exists: false,
                     options,
@@ -291,7 +294,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::CommentOnColumn(c) => {
             let mut table_parts = column_path_parts(graph, &c.column)?;
@@ -312,13 +315,13 @@ pub(crate) async fn resolve(
             let options = AlterTableOptions::AlterColumns {
                 changes: vec![ColumnChange::Comment {
                     path: col_path,
-                    comment: sym_opt(graph, c.value)?,
+                    comment: optional_symbol_string(graph, c.value)?,
                 }],
                 case_sensitive: config.case_sensitive,
             };
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::AlterTable {
+                command::CatalogCommand::AlterTable {
                     table: table_parts,
                     if_exists: false,
                     options,
@@ -327,7 +330,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         _ => Err(PlanServiceError::InvalidInput(
             "unexpected catalog command in table service".to_string(),
@@ -356,13 +359,14 @@ pub(crate) async fn analyze_show_partitions(
     };
     let mut exec_inputs = Vec::new();
     cmd.push_executable_relations(&mut exec_inputs);
-    let Some(&rel_id) = exec_inputs.first() else {
+    let Some(&relation_id) = exec_inputs.first() else {
         return Ok(ExternalCommandAnalysis::done());
     };
-    let Some(rel_schema) = graph.relation_schema(rel_id) else {
+    let Some(relation_schema) = graph.relation_schema(relation_id) else {
         return Ok(ExternalCommandAnalysis::done());
     };
-    let arrow_schema = relation_schema_to_arrow(graph.symbols(), graph.data_types(), rel_schema)?;
+    let arrow_schema =
+        relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
     let mut out = ExternalCommandAnalysis::done();
     let portable = schema_from_arrow(&mut out.symbols, &mut out.data_types, &arrow_schema)?;
     out.schema = Some(portable);
@@ -390,7 +394,7 @@ async fn validate_show_partitions_target(
     let is_path_table = matches!(
         table_parts,
         [fmt, path]
-            if crate::services::command::write::lake_write_capabilities(context, fmt)
+            if lake_write_capabilities(context, fmt)
                 .partition_writes
                 && (std::path::Path::new(path).is_absolute() || path.contains("://"))
     );
@@ -440,8 +444,7 @@ async fn validate_show_partitions_target(
                 let mut schema = Arc::new(arrow_schema::Schema::new(
                     columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
                 ));
-                if crate::services::command::write::lake_write_capabilities(context, &fmt)
-                    .partition_writes
+                if lake_write_capabilities(context, &fmt).partition_writes
                     && let Some(loc) = location
                 {
                     let lakehouse_table =
@@ -477,8 +480,7 @@ async fn validate_show_partitions_target(
             }
         }
     };
-    if !crate::services::command::write::lake_write_capabilities(context, &format).partition_writes
-    {
+    if !lake_write_capabilities(context, &format).partition_writes {
         return Err(PlanServiceError::Unsupported(
             "SHOW PARTITIONS requires a Delta table".to_string(),
         ));
@@ -562,7 +564,7 @@ async fn build_show_partitions_query_graph(
         .map(|p| q.intern_symbol(p))
         .collect::<Result<Vec<_>, _>>()
         .map_err(PlanBackendError::from)?;
-    let mut cur_rel = q
+    let mut current_relation = q
         .add_relation_detached(Relation::new(
             RelationKind::Scan(Scan {
                 site: scan_site,
@@ -598,19 +600,19 @@ async fn build_show_partitions_query_graph(
                 "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{col_name}`"
             ))
         })?;
-        let scalar = match crate::services::function::evaluate_constant_expression(
+        let scalar = match evaluate_constant_expression(
             source_graph,
             val_expr_id,
             op.kernels.as_ref(),
             &op.registry,
         ) {
-            crate::services::function::ConstantEvalOutcome::Value(s) => s,
-            crate::services::function::ConstantEvalOutcome::NotFoldable => {
+            ConstantEvalOutcome::Value(s) => s,
+            ConstantEvalOutcome::NotFoldable => {
                 return Err(PlanServiceError::InvalidInput(format!(
                     "SHOW PARTITIONS requires a foldable constant value for partition column `{col_name}`"
                 )));
             }
-            crate::services::function::ConstantEvalOutcome::Error(err) => return Err(err),
+            ConstantEvalOutcome::Error(err) => return Err(err),
         };
         let col_sym = q
             .intern_symbol(matched_part)
@@ -627,7 +629,7 @@ async fn build_show_partitions_query_graph(
                 Origin::none(),
             ))
             .map_err(PlanBackendError::from)?;
-        let lit_expr = crate::compile::scalar_value_to_graph_expr(&mut q, &scalar)?;
+        let lit_expr = scalar_value_to_graph_expr(&mut q, &scalar)?;
         let eq_expr = q
             .add_expression(Expression::new(
                 ExpressionKind::Binary {
@@ -654,10 +656,10 @@ async fn build_show_partitions_query_graph(
         };
     }
     if let Some(predicate) = combined_pred {
-        cur_rel = q
+        current_relation = q
             .add_relation_detached(Relation::new(
                 RelationKind::Filter(sail_plan_core::graph::Filter {
-                    input: cur_rel,
+                    input: current_relation,
                     predicate,
                 }),
                 Origin::none(),
@@ -686,25 +688,25 @@ async fn build_show_partitions_query_graph(
             metadata: None,
         });
     }
-    cur_rel = q
+    current_relation = q
         .add_relation_detached(Relation::new(
             RelationKind::Project(sail_plan_core::graph::Project {
-                input: cur_rel,
+                input: current_relation,
                 items: proj_items,
             }),
             Origin::none(),
         ))
         .map_err(PlanBackendError::from)?;
-    cur_rel = q
+    current_relation = q
         .add_relation_detached(Relation::new(
             RelationKind::Distinct(sail_plan_core::graph::Distinct {
-                input: cur_rel,
+                input: current_relation,
                 on_exprs: None,
             }),
             Origin::none(),
         ))
         .map_err(PlanBackendError::from)?;
-    q.set_relation_root(cur_rel)
+    q.set_relation_root(current_relation)
         .map_err(PlanBackendError::from)?;
     Ok(q)
 }
@@ -732,7 +734,7 @@ struct ShowTablePropertiesBuilder {
     table: Vec<String>,
     property: Option<String>,
     case_sensitive: bool,
-    property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
+    property_redaction: PropertyRedaction,
     schema: Arc<arrow_schema::Schema>,
 }
 
@@ -763,7 +765,7 @@ struct ShowTablePropertiesExec {
     table: Vec<String>,
     property: Option<String>,
     case_sensitive: bool,
-    property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
+    property_redaction: PropertyRedaction,
     schema: Arc<arrow_schema::Schema>,
     plan_properties: Arc<PlanProperties>,
 }
@@ -783,7 +785,7 @@ impl ShowTablePropertiesExec {
         table: Vec<String>,
         property: Option<String>,
         case_sensitive: bool,
-        property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
+        property_redaction: PropertyRedaction,
         schema: Arc<arrow_schema::Schema>,
     ) -> Self {
         let plan_properties = Arc::new(PlanProperties::new(
@@ -825,13 +827,9 @@ impl ExecutionPlan for ShowTablePropertiesExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
+    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -933,9 +931,7 @@ impl ExecutionPlan for ShowTablePropertiesExec {
             };
             let mut props: std::collections::BTreeMap<String, String> = raw_props
                 .into_iter()
-                .filter(|(k, _)| {
-                    sail_common_datafusion::catalog::display::is_user_table_property(k)
-                })
+                .filter(|(k, _)| is_user_table_property(k))
                 .collect();
             let redactor = property_redaction
                 .compile()

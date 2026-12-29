@@ -9,7 +9,7 @@ use sail_plan_core::graph::{
 };
 
 /// Returns true when any expression currently in `graph` is `ExpressionKind::DefaultColumnValue`.
-pub fn graph_has_default_column_value(graph: &PlanGraph) -> bool {
+pub fn has_default_column_value(graph: &PlanGraph) -> bool {
     let expressions = graph.expressions();
     let mut i = 0usize;
     while i < expressions.len() {
@@ -31,9 +31,12 @@ fn insert_input_relation(graph: &PlanGraph, command_id: CommandId) -> Option<Rel
     }
 }
 
-#[expect(clippy::manual_map)]
-fn clone_relation_kind(graph: &PlanGraph, rel_id: RelationId) -> Option<RelationKind> {
-    match graph.relation(rel_id) {
+#[expect(
+    clippy::manual_map,
+    reason = "explicit match avoids closures for Lean extraction"
+)]
+fn clone_relation_kind(graph: &PlanGraph, relation_id: RelationId) -> Option<RelationKind> {
+    match graph.relation(relation_id) {
         Some(r) => Some(r.kind.clone()),
         None => None,
     }
@@ -48,51 +51,53 @@ pub fn apply_insert_default_fragments(
     slot_defaults: &[Option<ExpressionFragment>],
 ) -> PlanResult<()> {
     match insert_input_relation(graph, command_id) {
-        Some(start_rel) => apply_insert_defaults_worklist(graph, start_rel, slot_defaults),
+        Some(start_relation) => {
+            apply_insert_defaults_worklist(graph, start_relation, slot_defaults)
+        }
         None => Ok(()),
     }
 }
 
 fn apply_insert_defaults_worklist(
     graph: &mut PlanGraph,
-    start_rel: RelationId,
+    start_relation: RelationId,
     slot_defaults: &[Option<ExpressionFragment>],
 ) -> PlanResult<()> {
-    let mut stack = vec![start_rel];
+    let mut stack = vec![start_relation];
     let mut visited = vec![false; graph.relations().len()];
-    while let Some(rel_id) = stack.pop() {
-        let idx = rel_id.0 as usize;
+    while let Some(relation_id) = stack.pop() {
+        let idx = relation_id.0 as usize;
         if idx < visited.len() && !visited[idx] {
             visited[idx] = true;
-            apply_insert_defaults_one(graph, rel_id, slot_defaults, &mut stack)?;
+            apply_insert_defaults_to_relation(graph, relation_id, slot_defaults, &mut stack)?;
         }
     }
     Ok(())
 }
 
-fn apply_insert_defaults_one(
+fn apply_insert_defaults_to_relation(
     graph: &mut PlanGraph,
-    rel_id: RelationId,
+    relation_id: RelationId,
     slot_defaults: &[Option<ExpressionFragment>],
     stack: &mut alloc::vec::Vec<RelationId>,
 ) -> PlanResult<()> {
-    let Some(kind) = clone_relation_kind(graph, rel_id) else {
+    let Some(kind) = clone_relation_kind(graph, relation_id) else {
         return Ok(());
     };
     match kind {
         RelationKind::Values(mut values) => {
             let modified =
                 rewrite_values_defaults(graph, values.rows.as_mut_slice(), slot_defaults)?;
-            if modified && let Some(rel) = graph.relation_mut(rel_id) {
-                rel.kind = RelationKind::Values(values);
+            if modified && let Some(relation) = graph.relation_mut(relation_id) {
+                relation.kind = RelationKind::Values(values);
             }
         }
         RelationKind::Project(mut project) => {
             let modified =
                 rewrite_project_defaults(graph, project.items.as_mut_slice(), slot_defaults)?;
             let next_input = project.input;
-            if modified && let Some(rel) = graph.relation_mut(rel_id) {
-                rel.kind = RelationKind::Project(project);
+            if modified && let Some(relation) = graph.relation_mut(relation_id) {
+                relation.kind = RelationKind::Project(project);
             }
             stack.push(next_input);
         }
@@ -118,8 +123,8 @@ fn rewrite_values_row_defaults(
     let mut slot_i = 0usize;
     while slot_i < row.len() {
         let expr_id = row[slot_i];
-        if expr_contains_default(graph, expr_id) {
-            if !expr_is_standalone_default(graph, expr_id) {
+        if has_default_expression(graph, expr_id) {
+            if !is_standalone_default_expression(graph, expr_id) {
                 let origin = match graph.expression(expr_id) {
                     Some(e) => e.origin,
                     None => Origin::none(),
@@ -161,8 +166,8 @@ fn rewrite_project_defaults(
     while slot_i < items.len() {
         if let SelectItem::Expression { expression, .. } = &mut items[slot_i] {
             let expr_id = *expression;
-            if expr_contains_default(graph, expr_id) {
-                if !expr_is_standalone_default(graph, expr_id) {
+            if has_default_expression(graph, expr_id) {
+                if !is_standalone_default_expression(graph, expr_id) {
                     let origin = match graph.expression(expr_id) {
                         Some(e) => e.origin,
                         None => Origin::none(),
@@ -200,7 +205,7 @@ fn import_slot_default(
     ))
 }
 
-fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
+fn has_default_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut found = false;
     let mut stack = vec![root];
     let mut visited = vec![false; graph.expressions().len()];
@@ -220,7 +225,7 @@ fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
     found
 }
 
-fn expr_is_standalone_default(graph: &PlanGraph, mut cur: ExpressionId) -> bool {
+fn is_standalone_default_expression(graph: &PlanGraph, mut cur: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     let mut done = false;
     let mut result = false;
@@ -283,14 +288,14 @@ fn max_values_row_len(rows: &[alloc::vec::Vec<ExpressionId>]) -> usize {
 
 fn visit_slot_count_rel(
     graph: &PlanGraph,
-    rel_id: RelationId,
+    relation_id: RelationId,
     stack: &mut alloc::vec::Vec<RelationId>,
     max_slots: usize,
 ) -> usize {
-    let Some(rel) = graph.relation(rel_id) else {
+    let Some(relation) = graph.relation(relation_id) else {
         return max_slots;
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Values(values) => {
             let row_max = max_values_row_len(values.rows.as_slice());
             if row_max > max_slots {
@@ -330,15 +335,15 @@ fn visit_slot_count_rel(
 }
 
 /// Returns the maximum slot count across `Values` and `Project` nodes inside an `Insert` input.
-pub fn insert_default_slot_count(graph: &PlanGraph, start_rel: RelationId) -> usize {
+pub fn insert_default_slot_count(graph: &PlanGraph, start_relation: RelationId) -> usize {
     let mut max_slots = 0usize;
-    let mut stack = vec![start_rel];
+    let mut stack = vec![start_relation];
     let mut visited = vec![false; graph.relations().len()];
-    while let Some(rel_id) = stack.pop() {
-        let idx = rel_id.0 as usize;
+    while let Some(relation_id) = stack.pop() {
+        let idx = relation_id.0 as usize;
         if idx < visited.len() && !visited[idx] {
             visited[idx] = true;
-            max_slots = visit_slot_count_rel(graph, rel_id, &mut stack, max_slots);
+            max_slots = visit_slot_count_rel(graph, relation_id, &mut stack, max_slots);
         }
     }
     max_slots

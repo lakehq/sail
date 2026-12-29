@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
-use crate::graph::command::{ColumnPath, column_path_ok, expr_ok, map_expr};
+use crate::graph::command::{
+    ColumnPath, is_column_path_valid, is_expression_valid, map_expression,
+};
 use crate::graph::id::ExpressionId;
 use crate::graph::origin::Origin;
 
@@ -26,22 +28,22 @@ pub(crate) fn remap_assignments(
     while i < assignments.len() {
         out.push(Assignment {
             column: assignments[i].column.clone(),
-            value: map_expr(expression_map, assignments[i].value, origin)?,
+            value: map_expression(expression_map, assignments[i].value, origin)?,
         });
         i += 1;
     }
     Ok(out)
 }
 
-pub(crate) fn assignment_ok(graph: &PlanGraph, assignment: &Assignment) -> bool {
-    column_path_ok(graph, &assignment.column) && expr_ok(graph, assignment.value)
+pub(crate) fn is_assignment_valid(graph: &PlanGraph, assignment: &Assignment) -> bool {
+    is_column_path_valid(graph, &assignment.column) && is_expression_valid(graph, assignment.value)
 }
 
-pub(crate) fn all_assignments_ok(graph: &PlanGraph, assignments: &[Assignment]) -> bool {
+pub(crate) fn are_assignments_valid(graph: &PlanGraph, assignments: &[Assignment]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < assignments.len() && valid {
-        valid = assignment_ok(graph, &assignments[i]);
+        valid = is_assignment_valid(graph, &assignments[i]);
         i += 1;
     }
     valid

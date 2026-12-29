@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::command::Command;
+use crate::graph::command::{Command, CommandKind};
 use crate::graph::context::PlanContext;
 use crate::graph::data_type::{DataType, Field, RelationSchema};
 use crate::graph::deferred::Deferred;
@@ -16,7 +16,9 @@ use crate::graph::id::{
     SymbolId, ValueId,
 };
 use crate::graph::origin::Origin;
-use crate::graph::relation::{Empty, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax};
+use crate::graph::relation::{
+    Empty, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax, TaskPlacement,
+};
 use crate::graph::resources::{FunctionDefinition, PlanResources, SourceDefinition};
 use crate::graph::symbol::SymbolTable;
 use crate::graph::value::{Value, ValueStore};
@@ -262,36 +264,32 @@ impl PlanGraph {
     }
 
     /// Returns the resolved root execution placement for this graph.
-    /// Relations default to `TaskPlacement::Worker`; commands use their planned placement.
-    pub fn root_placement(&self) -> crate::graph::TaskPlacement {
+    /// Relations default to `TaskPlacement::Worker`. Commands use their planned placement.
+    pub fn root_placement(&self) -> TaskPlacement {
         match self.root {
-            PlanRoot::Relation(_) => crate::graph::TaskPlacement::Worker,
+            PlanRoot::Relation(_) => TaskPlacement::Worker,
             PlanRoot::Command(command_id) => match self.command(command_id) {
                 Some(command) => match command.placement {
-                    crate::graph::Deferred::Ready(placement) => placement,
-                    crate::graph::Deferred::Pending(_) => match &command.kind {
-                        crate::graph::CommandKind::Explain(_) | crate::graph::CommandKind::Noop => {
-                            crate::graph::TaskPlacement::Driver
-                        }
-                        crate::graph::CommandKind::Display(_) => {
-                            crate::graph::TaskPlacement::Worker
-                        }
-                        crate::graph::CommandKind::Catalog(_)
-                        | crate::graph::CommandKind::Write(_)
-                        | crate::graph::CommandKind::Maintenance(_)
-                        | crate::graph::CommandKind::Cache(_)
-                        | crate::graph::CommandKind::Session(_)
-                        | crate::graph::CommandKind::Procedure(_)
-                        | crate::graph::CommandKind::Streaming(_) => {
+                    Deferred::Ready(placement) => placement,
+                    Deferred::Pending(_) => match &command.kind {
+                        CommandKind::Explain(_) | CommandKind::Noop => TaskPlacement::Driver,
+                        CommandKind::Display(_) => TaskPlacement::Worker,
+                        CommandKind::Catalog(_)
+                        | CommandKind::Write(_)
+                        | CommandKind::Maintenance(_)
+                        | CommandKind::Cache(_)
+                        | CommandKind::Session(_)
+                        | CommandKind::Procedure(_)
+                        | CommandKind::Streaming(_) => {
                             if command.requires_driver_handle {
-                                crate::graph::TaskPlacement::Driver
+                                TaskPlacement::Driver
                             } else {
-                                crate::graph::TaskPlacement::Worker
+                                TaskPlacement::Worker
                             }
                         }
                     },
                 },
-                None => crate::graph::TaskPlacement::Worker,
+                None => TaskPlacement::Worker,
             },
         }
     }

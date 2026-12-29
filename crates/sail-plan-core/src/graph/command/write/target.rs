@@ -3,9 +3,11 @@
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::definition::{
-    TableFileFormat, TableRowFormat, file_format_ok, row_format_ok,
+    TableFileFormat, TableRowFormat, is_file_format_valid, is_row_format_valid,
 };
-use crate::graph::command::{ObjectName, map_rel, name_ok, opt_sym_ok, rel_ok};
+use crate::graph::command::{
+    ObjectName, is_name_valid, is_optional_symbol_valid, is_relation_valid, map_relation,
+};
 use crate::graph::id::{RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -23,10 +25,10 @@ pub struct PathTarget {
 
 impl PathTarget {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_sym_ok(graph, self.location)
-            && opt_sym_ok(graph, self.provider)
-            && file_format_ok(graph, &self.file_format)
-            && row_format_ok(graph, &self.row_format)
+        is_optional_symbol_valid(graph, self.location)
+            && is_optional_symbol_valid(graph, self.provider)
+            && is_file_format_valid(graph, &self.file_format)
+            && is_row_format_valid(graph, &self.row_format)
     }
 }
 
@@ -39,7 +41,7 @@ pub struct SinkTarget {
 
 impl SinkTarget {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_sym_ok(graph, self.provider)
+        is_optional_symbol_valid(graph, self.provider)
     }
 }
 
@@ -55,7 +57,7 @@ pub enum WriteTarget {
 impl WriteTarget {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
-            WriteTarget::Table(name) => name_ok(graph, name),
+            WriteTarget::Table(name) => is_name_valid(graph, name),
             WriteTarget::Path(path) => path.is_valid(graph),
             WriteTarget::Sink(sink) => sink.is_valid(graph),
         }
@@ -80,11 +82,13 @@ impl TargetRelation {
         Ok(Self {
             name: self.name.clone(),
             alias: self.alias,
-            relation: map_rel(relation_map, self.relation, origin)?,
+            relation: map_relation(relation_map, self.relation, origin)?,
         })
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.name) && opt_sym_ok(graph, self.alias) && rel_ok(graph, self.relation)
+        is_name_valid(graph, &self.name)
+            && is_optional_symbol_valid(graph, self.alias)
+            && is_relation_valid(graph, self.relation)
     }
 }

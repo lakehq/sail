@@ -65,7 +65,7 @@ impl SqlFrontend for SpecSqlFrontend {
             &spec_expr,
             None,
         )?;
-        if crate::services::command::write::expr_has_subquery(&graph, expr_id) {
+        if crate::services::command::write::has_expression_subquery(&graph, expr_id) {
             return Err(PlanServiceError::InvalidInput(
                 "Subquery expression is not supported in this context".to_string(),
             ));
@@ -93,7 +93,7 @@ impl SqlFrontend for SpecSqlFrontend {
             &spec_expr,
             None,
         )?;
-        if crate::services::command::write::expr_has_subquery(&graph, expr_id) {
+        if crate::services::command::write::has_expression_subquery(&graph, expr_id) {
             return Err(PlanServiceError::InvalidInput(
                 "Subqueries are not supported in REPLACE ON condition".to_string(),
             ));

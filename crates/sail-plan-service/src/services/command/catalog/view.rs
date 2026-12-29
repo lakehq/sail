@@ -12,7 +12,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::SessionContext;
 use datafusion_common::DataFusionError;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use datafusion_common::tree_node::TreeNodeRecursion;
+use sail_catalog::command;
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
@@ -20,6 +22,7 @@ use sail_catalog::provider::{
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_catalog::utils::quote_name_if_needed;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableKind, TemporaryViewPlan, TemporaryViewSource,
     UnifiedViewCapturedSource,
@@ -30,21 +33,28 @@ use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescri
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::PinnedPlanBuilder;
+use sail_plan_core::error::PlanError;
 use sail_plan_core::graph::{
-    AlterViewOp, CatalogCommand, CommandEffects, CreateTemporaryView, CreateView, Deferred,
-    ExpressionId, ExpressionKind, Origin, PlanGraph, PlanRoot, Relation, RelationId, RelationKind,
-    SelectItem, SiteId, SnapshotSelector, SourceSyntax, ViewColumnDef,
+    AlterViewOperation, CatalogCommand, ColumnReference, CommandEffects, CreateTemporaryView,
+    CreateView, Deferred, ExpressionId, ExpressionKind, Metadata, MetadataEntry, Origin, PlanGraph,
+    PlanRoot, Relation, RelationId, RelationKind, SelectItem, SiteId, SnapshotSelector,
+    SourceSyntax, UnresolvedColumn, ViewColumnDefinition,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::operation::{PendingTempViewCapture, PlanningOperation, parse_multipart_identifier};
+use crate::operation::{
+    CatalogLookupState, PendingTempViewCapture, PlanningOperation, StoredUnifiedView,
+    parse_multipart_identifier,
+};
 use crate::services::command::catalog::catalog_builder;
+use crate::services::command::write::lake_source_for_format;
 use crate::services::command::{
-    bool_result_schema, cmd_options, make_schema_desc, name_parts, noop_prepare_response,
-    opt_name_parts, sym_opt, sym_str, sym_vec,
+    bool_result_schema, build_schema_description, command_options, name_parts,
+    noop_prepare_response, optional_name_parts, optional_symbol_string, symbol_string,
+    symbol_strings,
 };
 
 pub(crate) async fn resolve(
@@ -60,26 +70,27 @@ pub(crate) async fn resolve(
         CatalogCommand::ListViews(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::ListViews {
-                    database: opt_name_parts(graph, c.database.as_ref())?,
-                    pattern: sym_opt(graph, c.pattern)?,
+                command::CatalogCommand::ListViews {
+                    database: optional_name_parts(graph, c.database.as_ref())?,
+                    pattern: optional_symbol_string(graph, c.pattern)?,
                 },
                 CommandEffects::read_only(),
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::CreateView(_) => {
             let schema = bool_result_schema();
-            let mut desc = make_schema_desc(&schema, None, CommandEffects::catalog_only(), true)?;
+            let mut desc =
+                build_schema_description(&schema, None, CommandEffects::catalog_only(), true)?;
             desc.executable_inputs = Some(Vec::new());
             Ok(desc)
         }
         CatalogCommand::DropView(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::DropView {
+                command::CatalogCommand::DropView {
                     view: name_parts(graph, &c.view)?,
                     options: DropViewOptions {
                         if_exists: c.if_exists,
@@ -89,13 +100,13 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         CatalogCommand::AlterView(c) => match &c.operation {
-            AlterViewOp::RenameView { name } => {
+            AlterViewOperation::RenameView { name } => {
                 let (schema, effects, builder) = catalog_builder(
                     context,
-                    HostCatalogCommand::RenameView {
+                    command::CatalogCommand::RenameView {
                         view: name_parts(graph, &c.view)?,
                         destination: name_parts(graph, name)?,
                         if_exists: c.if_exists,
@@ -105,9 +116,9 @@ pub(crate) async fn resolve(
                 )?;
                 let req = builder.requires_driver_handle();
                 op.registry.register_site_builder(scope_id, site, builder);
-                make_schema_desc(&schema, None, effects, req)
+                build_schema_description(&schema, None, effects, req)
             }
-            AlterViewOp::Unknown => Err(PlanServiceError::Unsupported(
+            AlterViewOperation::Unknown => Err(PlanServiceError::Unsupported(
                 "ALTER VIEW is not yet supported in unified planner".to_string(),
             )),
         },
@@ -155,15 +166,16 @@ pub(crate) async fn resolve(
                 },
             );
             let schema = bool_result_schema();
-            let mut desc = make_schema_desc(&schema, None, CommandEffects::session_only(), true)?;
+            let mut desc =
+                build_schema_description(&schema, None, CommandEffects::session_only(), true)?;
             desc.executable_inputs = Some(Vec::new());
             Ok(desc)
         }
         CatalogCommand::DropTemporaryView(c) => {
             let (schema, effects, builder) = catalog_builder(
                 context,
-                HostCatalogCommand::DropTemporaryView {
-                    view: sym_str(graph, c.view)?,
+                command::CatalogCommand::DropTemporaryView {
+                    view: symbol_string(graph, c.view)?,
                     is_global: c.is_global,
                     options: DropTemporaryViewOptions {
                         if_exists: c.if_exists,
@@ -173,7 +185,7 @@ pub(crate) async fn resolve(
             )?;
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc(&schema, None, effects, req)
+            build_schema_description(&schema, None, effects, req)
         }
         _ => Err(PlanServiceError::InvalidInput(
             "unexpected catalog command in view service".to_string(),
@@ -186,10 +198,10 @@ pub(crate) fn analyze_create_view(
     c: &CreateView,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
     if let Some(cols) = c.columns.as_ref() {
-        let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+        let relation_schema = graph.relation_schema(c.input).ok_or_else(|| {
             PlanServiceError::InvalidInput("CREATE VIEW query schema not ready".to_string())
         })?;
-        let field_count = rel_schema.attributes.len();
+        let field_count = relation_schema.attributes.len();
         if cols.len() != field_count {
             return Err(PlanServiceError::InvalidInput(format!(
                 "CREATE VIEW column list has {} columns, but the query produces {} columns",
@@ -206,12 +218,12 @@ pub(crate) fn analyze_create_temporary_view(
     c: &CreateTemporaryView,
 ) -> PlanServiceResult<ExternalCommandAnalysis> {
     if let Some(cols) = c.columns.as_ref() {
-        let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+        let relation_schema = graph.relation_schema(c.input).ok_or_else(|| {
             PlanServiceError::InvalidInput(
                 "CREATE TEMPORARY VIEW query schema not ready".to_string(),
             )
         })?;
-        let field_count = rel_schema.attributes.len();
+        let field_count = relation_schema.attributes.len();
         if cols.len() != field_count {
             return Err(PlanServiceError::Unsupported(format!(
                 "temporary view column count ({}) does not match input schema ({})",
@@ -230,10 +242,11 @@ pub(crate) fn prepare_create_view(
     scope_id: u32,
     c: &CreateView,
 ) -> PlanServiceResult<CommandPrepareResponse> {
-    let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+    let relation_schema = graph.relation_schema(c.input).ok_or_else(|| {
         PlanServiceError::InvalidInput("CREATE VIEW query schema not ready".to_string())
     })?;
-    let arrow_schema = relation_schema_to_arrow(graph.symbols(), graph.data_types(), rel_schema)?;
+    let arrow_schema =
+        relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
     let view_cols = if let Some(cols) = c.columns.as_ref() {
         let field_count = arrow_schema.fields().len();
         if cols.len() != field_count {
@@ -247,10 +260,10 @@ pub(crate) fn prepare_create_view(
             .zip(arrow_schema.fields().iter())
             .map(|(col, field)| {
                 Ok(CreateViewColumnOptions {
-                    name: sym_str(graph, col.name)?,
+                    name: symbol_string(graph, col.name)?,
                     data_type: field.data_type().clone(),
                     nullable: field.is_nullable(),
-                    comment: sym_opt(graph, col.comment)?,
+                    comment: optional_symbol_string(graph, col.comment)?,
                 })
             })
             .collect::<PlanServiceResult<Vec<_>>>()?
@@ -268,7 +281,7 @@ pub(crate) fn prepare_create_view(
     };
     let (_, _, builder) = catalog_builder(
         &op.context,
-        HostCatalogCommand::CreateView {
+        command::CatalogCommand::CreateView {
             view: name_parts(graph, &c.view)?,
             options: CreateViewOptions {
                 resolution_context: op
@@ -276,12 +289,12 @@ pub(crate) fn prepare_create_view(
                     .extension::<CatalogManager>()
                     .ok()
                     .and_then(|manager| manager.view_resolution_context().ok()),
-                definition: sym_str(graph, c.definition_sql)?,
+                definition: symbol_string(graph, c.definition_sql)?,
                 columns: view_cols,
                 if_not_exists: c.if_not_exists,
                 replace: c.replace,
-                comment: sym_opt(graph, c.comment)?,
-                properties: cmd_options(graph, &c.properties)?,
+                comment: optional_symbol_string(graph, c.comment)?,
+                properties: command_options(graph, &c.properties)?,
             },
         },
         CommandEffects::catalog_only(),
@@ -297,13 +310,13 @@ pub(crate) fn prepare_create_temp_view(
     scope_id: u32,
     c: &CreateTemporaryView,
 ) -> PlanServiceResult<CommandPrepareResponse> {
-    let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+    let relation_schema = graph.relation_schema(c.input).ok_or_else(|| {
         PlanServiceError::InvalidInput("CREATE TEMPORARY VIEW query schema not ready".to_string())
     })?;
     let orig_schema = Arc::new(relation_schema_to_arrow(
         graph.symbols(),
         graph.data_types(),
-        rel_schema,
+        relation_schema,
     )?);
     let capture = op
         .catalog_state
@@ -319,23 +332,23 @@ pub(crate) fn prepare_create_temp_view(
         .as_ref()
         .map(|cols| {
             cols.iter()
-                .map(|col: &ViewColumnDef| {
+                .map(|col: &ViewColumnDefinition| {
                     Ok(PlannedViewColumn {
-                        name: sym_str(graph, col.name)?,
-                        comment: sym_opt(graph, col.comment)?,
+                        name: symbol_string(graph, col.name)?,
+                        comment: optional_symbol_string(graph, col.comment)?,
                     })
                 })
                 .collect::<PlanServiceResult<Vec<_>>>()
         })
         .transpose()?;
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTempViewBuilder {
-        view_name: sym_str(graph, c.view)?,
+        view_name: symbol_string(graph, c.view)?,
         is_global: c.is_global,
         columns: view_columns,
         if_not_exists: c.if_not_exists,
         replace: c.replace,
-        comment: sym_opt(graph, c.comment)?,
-        properties: cmd_options(graph, &c.properties)?,
+        comment: optional_symbol_string(graph, c.comment)?,
+        properties: command_options(graph, &c.properties)?,
         orig_schema,
         stored_view: capture.stored_view,
         captured_sources: capture.captured_sources,
@@ -521,7 +534,7 @@ async fn capture_live_lake_path_source(
     })
 }
 
-fn looks_like_url_str(path: &str) -> bool {
+fn is_url_like(path: &str) -> bool {
     path.split_once("://").is_some_and(|(scheme, _)| {
         scheme.len() > 1
             && scheme
@@ -542,7 +555,7 @@ async fn prepare_temp_view_graph(
     input: RelationId,
     is_global: bool,
     captured: &mut Vec<UnifiedViewCapturedSource>,
-) -> PlanServiceResult<crate::operation::StoredUnifiedView> {
+) -> PlanServiceResult<StoredUnifiedView> {
     use sail_plan_analyzer::analysis::{
         ExternalViewDescription, ImportResolvedSources, ResolvedSourceEntry, ResolvedSourcePayload,
     };
@@ -571,22 +584,22 @@ async fn prepare_temp_view_graph(
     let mut graph = source_graph
         .extract_relation_subgraph(input)
         .map_err(PlanBackendError::from)?;
-    let mut view_catalog = crate::operation::CatalogLookupState::new();
+    let mut view_catalog = CatalogLookupState::new();
     let initial_resources = op.catalog_state.export_captured_resources_for_graph(&graph);
     view_catalog.import_captured_resources_into_graph(0, &initial_resources, &mut graph)?;
 
     let mut sampled_inputs = std::collections::HashSet::new();
-    for rel in graph.relations() {
-        if let RelationKind::Sample(sample) = &rel.kind {
+    for relation in graph.relations() {
+        if let RelationKind::Sample(sample) = &relation.kind {
             sampled_inputs.insert(sample.input);
         }
     }
 
     let mut view_entries: Vec<ResolvedSourceEntry> = Vec::new();
-    let rel_count = graph.relations().len();
-    for idx in 0..rel_count {
-        let rel_id = RelationId(idx as u32);
-        let scan_snapshot = match graph.relation(rel_id).map(|r| &r.kind) {
+    let relation_count = graph.relations().len();
+    for idx in 0..relation_count {
+        let relation_id = RelationId(idx as u32);
+        let scan_snapshot = match graph.relation(relation_id).map(|r| &r.kind) {
             Some(RelationKind::Scan(scan)) => match &scan.source {
                 Deferred::Pending(syntax) => {
                     Some((scan.site, scan.snapshot.clone(), syntax.clone()))
@@ -615,7 +628,7 @@ async fn prepare_temp_view_graph(
                     })
                     .collect();
                 let is_latest = matches!(snapshot, Deferred::Pending(SnapshotSelector::Latest));
-                let is_sampled = sampled_inputs.contains(&rel_id);
+                let is_sampled = sampled_inputs.contains(&relation_id);
 
                 if is_latest
                     && !is_sampled
@@ -641,7 +654,7 @@ async fn prepare_temp_view_graph(
                                 },
                             ..
                         } => definition
-                            .downcast_ref::<crate::operation::StoredUnifiedView>()
+                            .downcast_ref::<StoredUnifiedView>()
                             .cloned()
                             .map(|v| (v, captured_sources)),
                         _ => None,
@@ -681,7 +694,7 @@ async fn prepare_temp_view_graph(
                             .intern_symbol(leaf)
                             .map_err(PlanBackendError::from)?;
                         view_entries.push(ResolvedSourceEntry {
-                            relation: Some(rel_id),
+                            relation: Some(relation_id),
                             command: None,
                             site,
                             payload: ResolvedSourcePayload::View(ExternalViewDescription {
@@ -719,10 +732,10 @@ async fn prepare_temp_view_graph(
                     let table_exists = match manager.get_table_or_view(&parts).await {
                         Ok(_) => true,
                         Err(
-                            sail_catalog::error::CatalogError::NotFound(_, _)
-                            | sail_catalog::error::CatalogError::NotSupported(_)
-                            | sail_catalog::error::CatalogError::InvalidNamespace(_)
-                            | sail_catalog::error::CatalogError::InvalidArgument(_),
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_),
                         ) => false,
                         Err(err) => return Err(err.into()),
                     };
@@ -735,8 +748,8 @@ async fn prepare_temp_view_graph(
                                 .map(|p| graph.intern_symbol(p))
                                 .collect::<Result<Vec<_>, _>>()
                                 .map_err(PlanBackendError::from)?;
-                            if let Some(rel) = graph.relation_mut(rel_id)
-                                && let RelationKind::Scan(ref mut scan) = rel.kind
+                            if let Some(relation) = graph.relation_mut(relation_id)
+                                && let RelationKind::Scan(ref mut scan) = relation.kind
                                 && let Deferred::Pending(SourceSyntax::NamedTable {
                                     ref mut name,
                                     ..
@@ -788,20 +801,20 @@ async fn prepare_temp_view_graph(
                 {
                     paths.push(p.clone());
                 }
-                if crate::services::command::write::lake_source_for_format(&op.context, &format)
+                if lake_source_for_format(&op.context, &format)
                     .is_some_and(|source| source.resolves_single_path_as_table())
                     && let [path] = paths.as_slice()
                     && !path.contains(['/', '\\'])
-                    && !looks_like_url_str(path)
+                    && !is_url_like(path)
                     && let Ok(name_parts) = parse_multipart_identifier(path)
                 {
                     let table_exists = match manager.get_table_or_view(&name_parts).await {
                         Ok(_) => true,
                         Err(
-                            sail_catalog::error::CatalogError::NotFound(_, _)
-                            | sail_catalog::error::CatalogError::NotSupported(_)
-                            | sail_catalog::error::CatalogError::InvalidNamespace(_)
-                            | sail_catalog::error::CatalogError::InvalidArgument(_),
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_),
                         ) => false,
                         Err(err) => return Err(err.into()),
                     };
@@ -812,7 +825,7 @@ async fn prepare_temp_view_graph(
                         if name_parts.len() <= 2 {
                             let qualified = fqn
                                 .iter()
-                                .map(|part| sail_catalog::utils::quote_name_if_needed(part))
+                                .map(|part| quote_name_if_needed(part))
                                 .collect::<Vec<_>>()
                                 .join(".");
                             remaining_opts.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
@@ -827,10 +840,10 @@ async fn prepare_temp_view_graph(
                                         value: graph.intern_symbol(v)?,
                                     })
                                 })
-                                .collect::<Result<Vec<_>, sail_plan_core::error::PlanError>>()
+                                .collect::<Result<Vec<_>, PlanError>>()
                                 .map_err(PlanBackendError::from)?;
-                            if let Some(rel) = graph.relation_mut(rel_id)
-                                && let RelationKind::Scan(ref mut scan) = rel.kind
+                            if let Some(relation) = graph.relation_mut(relation_id)
+                                && let RelationKind::Scan(ref mut scan) = relation.kind
                                 && let Deferred::Pending(SourceSyntax::DataSource {
                                     ref mut paths,
                                     ref mut options,
@@ -891,7 +904,7 @@ async fn prepare_temp_view_graph(
         graph
     };
     let resources = view_catalog.export_captured_resources_for_graph(&graph);
-    Ok(crate::operation::StoredUnifiedView {
+    Ok(StoredUnifiedView {
         graph: Arc::new(graph),
         resources,
         origins: origins.clone(),
@@ -906,7 +919,7 @@ async fn try_prepare_wrapped_temp_view_graph(
     input: RelationId,
     is_global: bool,
     captured: &mut Vec<UnifiedViewCapturedSource>,
-) -> PlanServiceResult<Option<crate::operation::StoredUnifiedView>> {
+) -> PlanServiceResult<Option<StoredUnifiedView>> {
     use sail_plan_core::graph::SubqueryAlias;
 
     let (scan_rel_id, project_items) = match source_graph.relation(input).map(|r| &r.kind) {
@@ -914,7 +927,7 @@ async fn try_prepare_wrapped_temp_view_graph(
         Some(RelationKind::Project(project)) => {
             let all_simple = project.items.iter().all(|item| match item {
                 SelectItem::Expression { expression, .. } => {
-                    !graph_expr_has_subquery_simple(source_graph, *expression)
+                    !has_simple_graph_expression_subquery(source_graph, *expression)
                 }
                 _ => false,
             });
@@ -943,7 +956,7 @@ async fn try_prepare_wrapped_temp_view_graph(
     if !options.is_empty() {
         return Ok(None);
     }
-    let parts = sym_vec(source_graph, name)?;
+    let parts = symbol_strings(source_graph, name)?;
     let Ok(Some(status)) = manager.find_temporary_view(&parts).await else {
         return Ok(None);
     };
@@ -966,7 +979,7 @@ async fn try_prepare_wrapped_temp_view_graph(
                 },
             ..
         } => definition
-            .downcast_ref::<crate::operation::StoredUnifiedView>()
+            .downcast_ref::<StoredUnifiedView>()
             .cloned()
             .map(|v| (v, captured_sources)),
         _ => None,
@@ -985,7 +998,7 @@ async fn try_prepare_wrapped_temp_view_graph(
         captured.push(src);
     }
 
-    let mut view_catalog = crate::operation::CatalogLookupState::new();
+    let mut view_catalog = CatalogLookupState::new();
     let mut final_graph = (*inner_view.graph).clone();
     view_catalog.import_captured_resources_into_graph(
         0,
@@ -1029,14 +1042,14 @@ async fn try_prepare_wrapped_temp_view_graph(
                 return Ok(None);
             };
             expr_roots.push(*expression);
-            let alias_str = alias.map(|s| sym_str(source_graph, s)).transpose()?;
+            let alias_str = alias.map(|s| symbol_string(source_graph, s)).transpose()?;
             let meta_pairs: Option<Vec<(String, String)>> = match metadata {
                 Some(m) => {
                     let mut pairs = Vec::with_capacity(m.entries.len());
                     for entry in &m.entries {
                         pairs.push((
-                            sym_str(source_graph, entry.key)?,
-                            sym_str(source_graph, entry.value)?,
+                            symbol_string(source_graph, entry.key)?,
+                            symbol_string(source_graph, entry.value)?,
                         ));
                     }
                     Some(pairs)
@@ -1071,7 +1084,7 @@ async fn try_prepare_wrapped_temp_view_graph(
                 Some(pairs) => {
                     let mut entries = Vec::with_capacity(pairs.len());
                     for (k, v) in pairs {
-                        entries.push(sail_plan_core::graph::MetadataEntry {
+                        entries.push(MetadataEntry {
                             key: final_graph
                                 .intern_symbol(&k)
                                 .map_err(PlanBackendError::from)?,
@@ -1080,7 +1093,7 @@ async fn try_prepare_wrapped_temp_view_graph(
                                 .map_err(PlanBackendError::from)?,
                         });
                     }
-                    Some(sail_plan_core::graph::Metadata { entries })
+                    Some(Metadata { entries })
                 }
                 None => None,
             };
@@ -1109,14 +1122,14 @@ async fn try_prepare_wrapped_temp_view_graph(
     }
 
     let resources = view_catalog.export_captured_resources_for_graph(&final_graph);
-    Ok(Some(crate::operation::StoredUnifiedView {
+    Ok(Some(StoredUnifiedView {
         graph: Arc::new(final_graph),
         resources,
         origins: origins.clone(),
     }))
 }
 
-fn graph_expr_has_subquery_simple(graph: &PlanGraph, root: ExpressionId) -> bool {
+fn has_simple_graph_expression_subquery(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -1137,7 +1150,7 @@ fn graph_expr_has_subquery_simple(graph: &PlanGraph, root: ExpressionId) -> bool
     false
 }
 
-fn graph_may_change_output_columns(graph: &sail_plan_core::graph::PlanGraph) -> bool {
+fn has_output_column_change(graph: &sail_plan_core::graph::PlanGraph) -> bool {
     use sail_plan_core::graph::{
         ExpressionKind, PlanRoot, RelationKind, SelectItem, SurfaceRelationOp,
     };
@@ -1152,10 +1165,10 @@ fn graph_may_change_output_columns(graph: &sail_plan_core::graph::PlanGraph) -> 
             return false;
         }
         visited[idx] = true;
-        let Some(rel) = graph.relation(cur) else {
+        let Some(relation) = graph.relation(cur) else {
             return false;
         };
-        match &rel.kind {
+        match &relation.kind {
             RelationKind::Scan(_) => return true,
             RelationKind::Project(project) => {
                 return project.items.iter().any(|item| match item {
@@ -1208,7 +1221,7 @@ struct CreateTempViewBuilder {
     comment: Option<String>,
     properties: Vec<(String, String)>,
     orig_schema: Arc<arrow_schema::Schema>,
-    stored_view: crate::operation::StoredUnifiedView,
+    stored_view: StoredUnifiedView,
     captured_sources: Vec<UnifiedViewCapturedSource>,
     source: Option<TemporaryViewSource>,
 }
@@ -1255,28 +1268,26 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
         };
         let stored_view = if !orig_schema.fields().is_empty()
             && has_unique_case_insensitive_fields(orig_schema.as_ref())
-            && (graph_may_change_output_columns(&self.stored_view.graph)
+            && (has_output_column_change(&self.stored_view.graph)
                 || !self.captured_sources.is_empty()
                 || self.columns.is_some())
         {
             let mut graph = (*self.stored_view.graph).clone();
-            if let sail_plan_core::graph::PlanRoot::Relation(root_rel) = graph.root() {
+            if let sail_plan_core::graph::PlanRoot::Relation(root_relation) = graph.root() {
                 let mut items = Vec::with_capacity(orig_schema.fields().len());
                 for (orig_f, out_f) in orig_schema.fields().iter().zip(schema.fields().iter()) {
                     let orig_sym = graph.intern_symbol(orig_f.name())?;
                     let out_sym = graph.intern_symbol(out_f.name())?;
                     let col_expr = graph.add_expression(sail_plan_core::graph::Expression::new(
-                        sail_plan_core::graph::ExpressionKind::Column(
-                            sail_plan_core::graph::ColumnReference::Unresolved(
-                                sail_plan_core::graph::UnresolvedColumn {
-                                    qualifier: Vec::new(),
-                                    name: orig_sym,
-                                    plan_id: None,
-                                    is_metadata_column: false,
-                                    resolved_index: None,
-                                },
-                            ),
-                        ),
+                        sail_plan_core::graph::ExpressionKind::Column(ColumnReference::Unresolved(
+                            UnresolvedColumn {
+                                qualifier: Vec::new(),
+                                name: orig_sym,
+                                plan_id: None,
+                                is_metadata_column: false,
+                                resolved_index: None,
+                            },
+                        )),
                         sail_plan_core::graph::Origin::none(),
                     ))?;
                     let metadata = if out_f.metadata().is_empty() {
@@ -1284,12 +1295,12 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                     } else {
                         let mut entries = Vec::with_capacity(out_f.metadata().len());
                         for (k, v) in out_f.metadata() {
-                            entries.push(sail_plan_core::graph::MetadataEntry {
+                            entries.push(MetadataEntry {
                                 key: graph.intern_symbol(k)?,
                                 value: graph.intern_symbol(v)?,
                             });
                         }
-                        Some(sail_plan_core::graph::Metadata { entries })
+                        Some(Metadata { entries })
                     };
                     items.push(sail_plan_core::graph::SelectItem::Expression {
                         expression: col_expr,
@@ -1299,7 +1310,7 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                 }
                 let proj_id = graph.add_relation_detached(sail_plan_core::graph::Relation::new(
                     sail_plan_core::graph::RelationKind::Project(sail_plan_core::graph::Project {
-                        input: root_rel,
+                        input: root_relation,
                         items,
                     }),
                     sail_plan_core::graph::Origin::none(),
@@ -1307,7 +1318,7 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                 graph.set_relation_root(proj_id)?;
                 graph = graph.compact()?;
             }
-            crate::operation::StoredUnifiedView {
+            StoredUnifiedView {
                 graph: Arc::new(graph),
                 resources: self.stored_view.resources.clone(),
                 origins: self.stored_view.origins.clone(),
@@ -1358,7 +1369,10 @@ impl std::fmt::Debug for CreateUnifiedTempViewExec {
 }
 
 impl CreateUnifiedTempViewExec {
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs the temporary view execution node from its planned fields"
+    )]
     fn new(
         view_name: String,
         is_global: bool,
@@ -1422,13 +1436,9 @@ impl ExecutionPlan for CreateUnifiedTempViewExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
+    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(

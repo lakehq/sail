@@ -7,7 +7,7 @@ use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::create::CreateTableMode;
 use crate::graph::command::catalog::table::definition::TableDefinition;
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
-use crate::graph::command::{ObjectName, expr_ok, map_expr, name_ok};
+use crate::graph::command::{ObjectName, is_expression_valid, is_name_valid, map_expression};
 use crate::graph::id::ExpressionId;
 use crate::graph::origin::Origin;
 
@@ -61,10 +61,10 @@ impl CloneTable {
     ) -> PlanResult<Self> {
         let temporal = match self.temporal {
             Some(TableTemporal::Version { value }) => Some(TableTemporal::Version {
-                value: map_expr(expression_map, value, origin)?,
+                value: map_expression(expression_map, value, origin)?,
             }),
             Some(TableTemporal::Timestamp { value }) => Some(TableTemporal::Timestamp {
-                value: map_expr(expression_map, value, origin)?,
+                value: map_expression(expression_map, value, origin)?,
             }),
             None => None,
         };
@@ -80,12 +80,12 @@ impl CloneTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         let temp_ok = match self.temporal {
             Some(TableTemporal::Version { value }) | Some(TableTemporal::Timestamp { value }) => {
-                expr_ok(graph, value)
+                is_expression_valid(graph, value)
             }
             None => true,
         };
-        name_ok(graph, &self.table)
-            && name_ok(graph, &self.source)
+        is_name_valid(graph, &self.table)
+            && is_name_valid(graph, &self.source)
             && temp_ok
             && self.definition.is_valid(graph)
     }

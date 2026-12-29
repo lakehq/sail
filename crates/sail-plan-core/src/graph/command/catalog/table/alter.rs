@@ -5,13 +5,14 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::catalog::table::definition::{
-    PartitionTransform, partition_transform_ok,
+    PartitionTransform, is_partition_transform_valid,
 };
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
 use crate::graph::command::{
-    ColumnPath, CommandOption, CommandSortOrder, ObjectName, all_column_paths_ok,
-    all_command_sort_orders_ok, column_path_ok, dt_ok, expr_ok, map_expr, name_ok, opt_sym_ok,
-    options_ok, sym_ok, syms_ok,
+    ColumnPath, CommandOption, CommandSortOrder, ObjectName, are_column_paths_valid,
+    are_command_sort_orders_valid, are_options_valid, are_symbols_valid, is_column_path_valid,
+    is_data_type_valid, is_expression_valid, is_name_valid, is_optional_symbol_valid,
+    is_symbol_valid, map_expression,
 };
 use crate::graph::id::{DataTypeId, ExpressionId, SymbolId};
 use crate::graph::metadata::Metadata;
@@ -35,10 +36,10 @@ pub enum SnapshotReferenceCreateMode {
     Replace,
 }
 
-/// Snapshot reference mutation for `AlterTableOp::AlterSnapshotReference`.
+/// Snapshot reference mutation for `AlterTableOperation::AlterSnapshotReference`.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum SnapshotReferenceOp {
+pub enum SnapshotReferenceOperation {
     Create {
         name: SymbolId,
         reference_type: SnapshotReferenceType,
@@ -63,7 +64,7 @@ pub enum ColumnPosition {
     After(SymbolId),
 }
 
-/// Column schema mutation inside `AlterTableOp::ReplaceColumns` or `AlterColumns`.
+/// Column schema mutation inside `AlterTableOperation::ReplaceColumns` or `AlterColumns`.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ColumnChange {
@@ -110,9 +111,9 @@ pub enum ColumnChange {
 /// `ALTER TABLE` operation variants.
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum AlterTableOp {
+pub enum AlterTableOperation {
     AlterSnapshotReference {
-        operation: SnapshotReferenceOp,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<ColumnPath>,
@@ -177,12 +178,12 @@ pub enum AlterTableOp {
 pub struct AlterTable {
     pub table: ObjectName,
     pub if_exists: bool,
-    pub operation: AlterTableOp,
+    pub operation: AlterTableOperation,
 }
 
 impl AlterTable {
     pub fn push_scoped_expressions(&self, out: &mut Vec<ScopedExpression>) {
-        if let AlterTableOp::AddCheckConstraint { expression, .. } = &self.operation {
+        if let AlterTableOperation::AddCheckConstraint { expression, .. } = &self.operation {
             let slot = out.len() as u32;
             out.push(ScopedExpression {
                 expression: *expression,
@@ -194,7 +195,7 @@ impl AlterTable {
     }
 
     pub fn push_all_expressions(&self, out: &mut Vec<ExpressionId>) {
-        if let AlterTableOp::AddCheckConstraint { expression, .. } = &self.operation {
+        if let AlterTableOperation::AddCheckConstraint { expression, .. } = &self.operation {
             out.push(*expression);
         }
     }
@@ -205,31 +206,31 @@ impl AlterTable {
         origin: Origin,
     ) -> PlanResult<Self> {
         let operation = match &self.operation {
-            AlterTableOp::AddCheckConstraint {
+            AlterTableOperation::AddCheckConstraint {
                 name,
                 expression,
                 source,
-            } => AlterTableOp::AddCheckConstraint {
+            } => AlterTableOperation::AddCheckConstraint {
                 name: *name,
-                expression: map_expr(expression_map, *expression, origin)?,
+                expression: map_expression(expression_map, *expression, origin)?,
                 source: *source,
             },
-            AlterTableOp::AlterSnapshotReference { .. }
-            | AlterTableOp::AlterIdentifierFields { .. }
-            | AlterTableOp::AlterPartitionSpec { .. }
-            | AlterTableOp::SetWriteOrder { .. }
-            | AlterTableOp::SetLocation { .. }
-            | AlterTableOp::RenameTable { .. }
-            | AlterTableOp::Unknown
-            | AlterTableOp::ReplaceColumns { .. }
-            | AlterTableOp::AlterColumns { .. }
-            | AlterTableOp::SetTableProperties { .. }
-            | AlterTableOp::UnsetTableProperties { .. }
-            | AlterTableOp::AlterColumnType { .. }
-            | AlterTableOp::AlterColumnDefault { .. }
-            | AlterTableOp::SyncIdentity { .. }
-            | AlterTableOp::DropCheckConstraint { .. }
-            | AlterTableOp::ClusterBy { .. } => self.operation.clone(),
+            AlterTableOperation::AlterSnapshotReference { .. }
+            | AlterTableOperation::AlterIdentifierFields { .. }
+            | AlterTableOperation::AlterPartitionSpec { .. }
+            | AlterTableOperation::SetWriteOrder { .. }
+            | AlterTableOperation::SetLocation { .. }
+            | AlterTableOperation::RenameTable { .. }
+            | AlterTableOperation::Unknown
+            | AlterTableOperation::ReplaceColumns { .. }
+            | AlterTableOperation::AlterColumns { .. }
+            | AlterTableOperation::SetTableProperties { .. }
+            | AlterTableOperation::UnsetTableProperties { .. }
+            | AlterTableOperation::AlterColumnType { .. }
+            | AlterTableOperation::AlterColumnDefault { .. }
+            | AlterTableOperation::SyncIdentity { .. }
+            | AlterTableOperation::DropCheckConstraint { .. }
+            | AlterTableOperation::ClusterBy { .. } => self.operation.clone(),
         };
         Ok(Self {
             table: self.table.clone(),
@@ -239,18 +240,18 @@ impl AlterTable {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table) && alter_table_op_ok(graph, &self.operation)
+        is_name_valid(graph, &self.table) && is_alter_table_operation_valid(graph, &self.operation)
     }
 }
 
-fn column_position_ok(graph: &PlanGraph, pos: &ColumnPosition) -> bool {
+fn is_column_position_valid(graph: &PlanGraph, pos: &ColumnPosition) -> bool {
     match pos {
         ColumnPosition::First => true,
-        ColumnPosition::After(sym) => sym_ok(graph, *sym),
+        ColumnPosition::After(sym) => is_symbol_valid(graph, *sym),
     }
 }
 
-fn column_change_ok(graph: &PlanGraph, change: &ColumnChange) -> bool {
+fn is_column_change_valid(graph: &PlanGraph, change: &ColumnChange) -> bool {
     match change {
         ColumnChange::Add {
             path,
@@ -261,114 +262,130 @@ fn column_change_ok(graph: &PlanGraph, change: &ColumnChange) -> bool {
             position,
             ..
         } => {
-            column_path_ok(graph, path)
-                && dt_ok(graph, *data_type)
+            is_column_path_valid(graph, path)
+                && is_data_type_valid(graph, *data_type)
                 && graph.is_valid_metadata(metadata)
-                && opt_sym_ok(graph, *comment)
-                && opt_sym_ok(graph, *default_sql)
+                && is_optional_symbol_valid(graph, *comment)
+                && is_optional_symbol_valid(graph, *default_sql)
                 && match position {
-                    Some(p) => column_position_ok(graph, p),
+                    Some(p) => is_column_position_valid(graph, p),
                     None => true,
                 }
         }
         ColumnChange::Rename { path, new_name } => {
-            column_path_ok(graph, path) && sym_ok(graph, *new_name)
+            is_column_path_valid(graph, path) && is_symbol_valid(graph, *new_name)
         }
         ColumnChange::UpdateType {
             path,
             data_type,
             metadata,
         } => {
-            column_path_ok(graph, path)
-                && dt_ok(graph, *data_type)
+            is_column_path_valid(graph, path)
+                && is_data_type_valid(graph, *data_type)
                 && graph.is_valid_metadata(metadata)
         }
         ColumnChange::UpdateComment { path, comment } => {
-            column_path_ok(graph, path) && opt_sym_ok(graph, *comment)
+            is_column_path_valid(graph, path) && is_optional_symbol_valid(graph, *comment)
         }
         ColumnChange::UpdateNullability { path, .. } | ColumnChange::Drop { path, .. } => {
-            column_path_ok(graph, path)
+            is_column_path_valid(graph, path)
         }
         ColumnChange::UpdatePosition { path, position } => {
-            column_path_ok(graph, path) && column_position_ok(graph, position)
+            is_column_path_valid(graph, path) && is_column_position_valid(graph, position)
         }
         ColumnChange::UpdateDefault { path, default_sql } => {
-            column_path_ok(graph, path) && opt_sym_ok(graph, *default_sql)
+            is_column_path_valid(graph, path) && is_optional_symbol_valid(graph, *default_sql)
         }
     }
 }
 
-fn all_column_changes_ok(graph: &PlanGraph, changes: &[ColumnChange]) -> bool {
+fn are_column_changes_valid(graph: &PlanGraph, changes: &[ColumnChange]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < changes.len() && valid {
-        valid = column_change_ok(graph, &changes[i]);
+        valid = is_column_change_valid(graph, &changes[i]);
         i += 1;
     }
     valid
 }
 
-fn alter_partition_spec_ok(
+fn is_alter_partition_spec_valid(
     graph: &PlanGraph,
     add: &Option<(PartitionTransform, Option<SymbolId>)>,
     drop: &Option<PartitionTransform>,
 ) -> bool {
     let add_ok = match add {
-        Some(pair) => partition_transform_ok(graph, &pair.0) && opt_sym_ok(graph, pair.1),
+        Some(pair) => {
+            is_partition_transform_valid(graph, &pair.0) && is_optional_symbol_valid(graph, pair.1)
+        }
         None => true,
     };
     let drop_ok = match drop {
-        Some(t) => partition_transform_ok(graph, t),
+        Some(t) => is_partition_transform_valid(graph, t),
         None => true,
     };
     add_ok && drop_ok
 }
 
-fn alter_table_op_ok(graph: &PlanGraph, op: &AlterTableOp) -> bool {
+fn is_alter_table_operation_valid(graph: &PlanGraph, op: &AlterTableOperation) -> bool {
     match op {
-        AlterTableOp::AlterSnapshotReference { operation } => match operation {
-            SnapshotReferenceOp::Create { name, .. } | SnapshotReferenceOp::Drop { name, .. } => {
-                sym_ok(graph, *name)
-            }
+        AlterTableOperation::AlterSnapshotReference { operation } => match operation {
+            SnapshotReferenceOperation::Create { name, .. }
+            | SnapshotReferenceOperation::Drop { name, .. } => is_symbol_valid(graph, *name),
         },
-        AlterTableOp::AlterIdentifierFields { names, .. } => {
-            all_column_paths_ok(graph, names.as_slice())
+        AlterTableOperation::AlterIdentifierFields { names, .. } => {
+            are_column_paths_valid(graph, names.as_slice())
         }
-        AlterTableOp::AlterPartitionSpec { add, drop } => alter_partition_spec_ok(graph, add, drop),
-        AlterTableOp::SetWriteOrder {
+        AlterTableOperation::AlterPartitionSpec { add, drop } => {
+            is_alter_partition_spec_valid(graph, add, drop)
+        }
+        AlterTableOperation::SetWriteOrder {
             order,
             distribution,
         } => {
-            all_command_sort_orders_ok(graph, order.as_slice()) && opt_sym_ok(graph, *distribution)
+            are_command_sort_orders_valid(graph, order.as_slice())
+                && is_optional_symbol_valid(graph, *distribution)
         }
-        AlterTableOp::SetLocation { location } => sym_ok(graph, *location),
-        AlterTableOp::RenameTable { name } => name_ok(graph, name),
-        AlterTableOp::SyncIdentity { name } => column_path_ok(graph, name),
-        AlterTableOp::Unknown => true,
-        AlterTableOp::ReplaceColumns { columns } => {
-            all_column_changes_ok(graph, columns.as_slice())
+        AlterTableOperation::SetLocation { location } => is_symbol_valid(graph, *location),
+        AlterTableOperation::RenameTable { name } => is_name_valid(graph, name),
+        AlterTableOperation::SyncIdentity { name } => is_column_path_valid(graph, name),
+        AlterTableOperation::Unknown => true,
+        AlterTableOperation::ReplaceColumns { columns } => {
+            are_column_changes_valid(graph, columns.as_slice())
         }
-        AlterTableOp::AlterColumns { changes } => all_column_changes_ok(graph, changes.as_slice()),
-        AlterTableOp::SetTableProperties { properties } => options_ok(graph, properties.as_slice()),
-        AlterTableOp::UnsetTableProperties { keys, .. } => syms_ok(graph, keys.as_slice()),
-        AlterTableOp::AlterColumnType {
+        AlterTableOperation::AlterColumns { changes } => {
+            are_column_changes_valid(graph, changes.as_slice())
+        }
+        AlterTableOperation::SetTableProperties { properties } => {
+            are_options_valid(graph, properties.as_slice())
+        }
+        AlterTableOperation::UnsetTableProperties { keys, .. } => {
+            are_symbols_valid(graph, keys.as_slice())
+        }
+        AlterTableOperation::AlterColumnType {
             name,
             data_type,
             metadata,
         } => {
-            column_path_ok(graph, name)
-                && dt_ok(graph, *data_type)
+            is_column_path_valid(graph, name)
+                && is_data_type_valid(graph, *data_type)
                 && graph.is_valid_metadata(metadata)
         }
-        AlterTableOp::AlterColumnDefault { name, default_sql } => {
-            column_path_ok(graph, name) && opt_sym_ok(graph, *default_sql)
+        AlterTableOperation::AlterColumnDefault { name, default_sql } => {
+            is_column_path_valid(graph, name) && is_optional_symbol_valid(graph, *default_sql)
         }
-        AlterTableOp::DropCheckConstraint { name, .. } => sym_ok(graph, *name),
-        AlterTableOp::AddCheckConstraint {
+        AlterTableOperation::DropCheckConstraint { name, .. } => is_symbol_valid(graph, *name),
+        AlterTableOperation::AddCheckConstraint {
             name,
             expression,
             source,
-        } => sym_ok(graph, *name) && expr_ok(graph, *expression) && opt_sym_ok(graph, *source),
-        AlterTableOp::ClusterBy { columns } => all_column_paths_ok(graph, columns.as_slice()),
+        } => {
+            is_symbol_valid(graph, *name)
+                && is_expression_valid(graph, *expression)
+                && is_optional_symbol_valid(graph, *source)
+        }
+        AlterTableOperation::ClusterBy { columns } => {
+            are_column_paths_valid(graph, columns.as_slice())
+        }
     }
 }

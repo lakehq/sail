@@ -12,17 +12,17 @@ use sail_plan_core::graph::{
 };
 pub use sail_plan_core::rewrite::CommandExprRewriter;
 
-pub use self::catalog::table::is_skipped_if_exists_check_constraint;
-pub use self::catalog::view::scan_allows_temp_view_schema_stub;
-pub use self::scope::{
+pub use crate::analysis::command::catalog::table::is_skipped_if_exists_check_constraint;
+pub use crate::analysis::command::catalog::view::is_temp_view_schema_stub_allowed;
+pub use crate::analysis::command::scope::{
     combine_relation_schemas, command_primary_input, resolve_expression_scope_schema,
 };
-pub use self::write::assignment::is_unshadowed_default_keyword;
-pub use self::write::insert::{
-    apply_insert_default_fragments, graph_has_default_column_value, insert_default_slot_count,
+pub use crate::analysis::command::write::assignment::is_unshadowed_default_keyword;
+pub use crate::analysis::command::write::insert::{
+    apply_insert_default_fragments, has_default_column_value, insert_default_slot_count,
 };
-pub use self::write::merge::validate_merge_clause_order;
-pub use self::write::write_requires_target_before_scans;
+pub use crate::analysis::command::write::is_target_required_before_scans;
+pub use crate::analysis::command::write::merge::validate_merge_clause_order;
 
 /// Pushes the analyzer-scoped root expressions of `command`, respecting conditional skip guards.
 pub fn push_analyzed_command_expressions(command: &Command, out: &mut Vec<ExpressionId>) {
@@ -61,13 +61,13 @@ pub fn reachable_commands_with_expressions(graph: &PlanGraph) -> Vec<CommandId> 
 
 /// Returns true when any reachable command requires its host target metadata before dependent
 /// scan relations can be collected.
-pub fn any_reachable_command_requires_target_before_scans(graph: &PlanGraph) -> bool {
+pub fn has_command_requiring_target_before_scans(graph: &PlanGraph) -> bool {
     let reachable = graph.reachable_commands();
     let mut i = 0usize;
     while i < graph.commands().len() {
         if i < reachable.len()
             && reachable[i]
-            && write_requires_target_before_scans(graph, &graph.commands()[i])
+            && is_target_required_before_scans(graph, &graph.commands()[i])
         {
             return true;
         }
@@ -190,7 +190,7 @@ fn mark_failed_dynamic_expressions(command: &mut Command, failed_active_offsets:
             command.dynamic_expressions[i].status,
             DynamicExpressionStatus::Failed
         ) {
-            if slice_contains_usize(failed_active_offsets, active_offset) {
+            if has_index(failed_active_offsets, active_offset) {
                 command.dynamic_expressions[i].status = DynamicExpressionStatus::Failed;
             }
             active_offset += 1;
@@ -199,7 +199,7 @@ fn mark_failed_dynamic_expressions(command: &mut Command, failed_active_offsets:
     }
 }
 
-fn slice_contains_usize(values: &[usize], needle: usize) -> bool {
+fn has_index(values: &[usize], needle: usize) -> bool {
     let mut i = 0usize;
     while i < values.len() {
         if values[i] == needle {

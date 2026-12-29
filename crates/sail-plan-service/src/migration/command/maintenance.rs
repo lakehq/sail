@@ -71,7 +71,7 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::AnalyzeTables { from, no_scan } => {
                 let origin = self.origins.record("AnalyzeTables", plan_id);
-                let from = self.intern_opt_name(from.as_ref())?;
+                let from = self.intern_optional_name(from.as_ref())?;
                 self.set_root_site_command(
                     CommandKind::Maintenance(MaintenanceCommand::AnalyzeTables(AnalyzeTables {
                         from,

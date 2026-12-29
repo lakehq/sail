@@ -15,60 +15,68 @@ pub mod write;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub use self::cache::{CacheCommand, CacheTable, IsCached, StorageLevel, UncacheTable};
-pub use self::catalog::CatalogCommand;
-pub use self::catalog::function::{
+use crate::error::{PlanError, PlanResult};
+use crate::graph::PlanGraph;
+pub use crate::graph::command::cache::{
+    CacheCommand, CacheTable, IsCached, StorageLevel, UncacheTable,
+};
+pub use crate::graph::command::catalog::CatalogCommand;
+pub use crate::graph::command::catalog::function::{
     DescribeFunction, DropFunction, FunctionExists, GetFunction, ListFunctions, RefreshFunction,
     RegisterFunction, RegisterTableFunction, ShowFunctions,
 };
-pub use self::catalog::namespace::{
-    AlterDatabase, AlterDatabaseOp, CommentOnCatalog, CommentOnDatabase, CreateCatalog,
+pub use crate::graph::command::catalog::namespace::{
+    AlterDatabase, AlterDatabaseOperation, CommentOnCatalog, CommentOnDatabase, CreateCatalog,
     CreateDatabase, DatabaseExists, DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase,
     ListCatalogs, ListDatabases,
 };
-pub use self::catalog::table::alter::{
-    AlterTable, AlterTableOp, ColumnChange, ColumnPosition, SnapshotReferenceCreateMode,
-    SnapshotReferenceOp, SnapshotReferenceType,
+pub use crate::graph::command::catalog::table::alter::{
+    AlterTable, AlterTableOperation, ColumnChange, ColumnPosition, SnapshotReferenceCreateMode,
+    SnapshotReferenceOperation, SnapshotReferenceType,
 };
-pub use self::catalog::table::clone::{CloneTable, TableTemporal};
-pub use self::catalog::table::create::{CreateTable, CreateTableMode, TableContents, TableLike};
-pub use self::catalog::table::definition::{
-    BucketBy, PartitionColumn, PartitionTransform, TableColumnDef, TableColumnIdentity,
+pub use crate::graph::command::catalog::table::clone::{CloneTable, TableTemporal};
+pub use crate::graph::command::catalog::table::create::{
+    CreateTable, CreateTableMode, TableContents, TableLike,
+};
+pub use crate::graph::command::catalog::table::definition::{
+    BucketBy, PartitionColumn, PartitionTransform, TableColumnDefinition, TableColumnIdentity,
     TableConstraint, TableDefinition, TableFileFormat, TableRowFormat,
 };
-pub use self::catalog::table::{
+pub use crate::graph::command::catalog::table::{
     CommentOnColumn, CommentOnTable, ConvertTable, DescribeQuery, DescribeTable, DropTable,
     GetTable, ListColumns, ListTables, ShowCreateTable, ShowPartitions, ShowTableExtended,
     ShowTableProperties, ShowTables, TableExists,
 };
-pub use self::catalog::view::{
-    AlterView, AlterViewOp, CreateTemporaryView, CreateView, DropTemporaryView, DropView,
-    ListViews, ViewColumnDef,
+pub use crate::graph::command::catalog::view::{
+    AlterView, AlterViewOperation, CreateTemporaryView, CreateView, DropTemporaryView, DropView,
+    ListViews, ViewColumnDefinition,
 };
-pub use self::display::{DisplayCommand, HtmlString, ShowString};
-pub use self::effect::CommandEffects;
-pub use self::explain::{Explain, ExplainMode};
-pub use self::maintenance::{
+pub use crate::graph::command::display::{DisplayCommand, HtmlString, ShowString};
+pub use crate::graph::command::effect::CommandEffects;
+pub use crate::graph::command::explain::{Explain, ExplainMode};
+pub use crate::graph::command::maintenance::{
     AnalyzeTable, AnalyzeTables, MaintenanceCommand, RecoverPartitions, RefreshByPath, RefreshTable,
 };
-pub use self::procedure::{CallProcedure, CallTableProcedure, ProcedureCommand, ProcedureTarget};
-pub use self::scope::{
+pub use crate::graph::command::procedure::{
+    CallProcedure, CallTableProcedure, ProcedureCommand, ProcedureTarget,
+};
+pub use crate::graph::command::scope::{
     DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, ExpressionScope,
     ExpressionUseContext, SchemaBinding, ScopeInput, ScopedExpression,
 };
-pub use self::session::{
+pub use crate::graph::command::session::{
     Checkpoint, ResetVariable, SessionCommand, SetCurrentCatalog, SetCurrentDatabase,
     SetCurrentNamespace, SetVariable,
 };
-pub use self::streaming::{OutputMode, StartStream, StreamingCommand, StreamingSink};
-pub use self::write::{
+pub use crate::graph::command::streaming::{
+    OutputMode, StartStream, StreamingCommand, StreamingSink,
+};
+pub use crate::graph::command::write::{
     Assignment, ColumnMapping, Delete, Insert, InsertMode, Load, Merge, MergeActionKind,
     MergeClause, MergeClauseKind, PartitionItem, PartitionSpec, PathTarget, ReplaceOn,
     ReplaceUsing, ReplaceWhere, SinkTarget, TargetRelation, Truncate, Update, WriteCommand,
     WriteExistencePolicy, WriteInput, WriteOptions, WriteSaveMode, WriteTarget,
 };
-use crate::error::{PlanError, PlanResult};
-use crate::graph::PlanGraph;
 use crate::graph::data_type::Schema;
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{CommandId, DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
@@ -318,7 +326,10 @@ impl Command {
                 }
                 CatalogCommand::ShowPartitions(_) => true,
                 CatalogCommand::AlterTable(cmd) => {
-                    matches!(cmd.operation, AlterTableOp::AddCheckConstraint { .. })
+                    matches!(
+                        cmd.operation,
+                        AlterTableOperation::AddCheckConstraint { .. }
+                    )
                 }
                 CatalogCommand::CloneTable(cmd) => cmd.temporal.is_some(),
                 CatalogCommand::CreateView(cmd) => cmd.columns.is_some(),
@@ -409,7 +420,7 @@ impl Command {
         if let Deferred::Ready(inputs) = &self.executable_inputs {
             let mut j = 0usize;
             while j < inputs.len() {
-                if !rel_id_in_slice(out.as_slice(), inputs[j]) {
+                if !has_relation_id(out.as_slice(), inputs[j]) {
                     out.push(inputs[j]);
                 }
                 j += 1;
@@ -602,11 +613,11 @@ impl Command {
             Deferred::Pending(()) => true,
         };
         let exec_ok = match &self.executable_inputs {
-            Deferred::Ready(inputs) => all_rels_ok(graph, inputs.as_slice()),
+            Deferred::Ready(inputs) => are_relations_valid(graph, inputs.as_slice()),
             Deferred::Pending(()) => true,
         };
-        let bindings_ok = all_schema_bindings_ok(graph, self.schema_bindings.as_slice());
-        let dynamic_ok = all_dynamic_expressions_ok(
+        let bindings_ok = are_schema_bindings_valid(graph, self.schema_bindings.as_slice());
+        let dynamic_ok = are_dynamic_expressions_valid(
             graph,
             self.dynamic_expressions.as_slice(),
             self.schema_bindings.len(),
@@ -890,7 +901,7 @@ pub(crate) fn map_cmd(
     }
 }
 
-pub(crate) fn map_rel(
+pub(crate) fn map_relation(
     relation_map: Option<&[Option<RelationId>]>,
     id: RelationId,
     origin: Origin,
@@ -901,18 +912,18 @@ pub(crate) fn map_rel(
     }
 }
 
-pub(crate) fn map_opt_rel(
+pub(crate) fn map_optional_relation(
     relation_map: Option<&[Option<RelationId>]>,
     id: Option<RelationId>,
     origin: Origin,
 ) -> PlanResult<Option<RelationId>> {
     match id {
-        Some(rel) => Ok(Some(map_rel(relation_map, rel, origin)?)),
+        Some(relation) => Ok(Some(map_relation(relation_map, relation, origin)?)),
         None => Ok(None),
     }
 }
 
-pub(crate) fn map_expr(
+pub(crate) fn map_expression(
     expression_map: Option<&[Option<ExpressionId>]>,
     id: ExpressionId,
     origin: Origin,
@@ -923,18 +934,18 @@ pub(crate) fn map_expr(
     }
 }
 
-pub(crate) fn map_opt_expr(
+pub(crate) fn map_optional_expression(
     expression_map: Option<&[Option<ExpressionId>]>,
     id: Option<ExpressionId>,
     origin: Origin,
 ) -> PlanResult<Option<ExpressionId>> {
     match id {
-        Some(expr) => Ok(Some(map_expr(expression_map, expr, origin)?)),
+        Some(expr) => Ok(Some(map_expression(expression_map, expr, origin)?)),
         None => Ok(None),
     }
 }
 
-pub(crate) fn remap_expr_list(
+pub(crate) fn remap_expressions(
     exprs: &[ExpressionId],
     expression_map: Option<&[Option<ExpressionId>]>,
     origin: Origin,
@@ -942,13 +953,13 @@ pub(crate) fn remap_expr_list(
     let mut out = Vec::with_capacity(exprs.len());
     let mut i = 0usize;
     while i < exprs.len() {
-        out.push(map_expr(expression_map, exprs[i], origin)?);
+        out.push(map_expression(expression_map, exprs[i], origin)?);
         i += 1;
     }
     Ok(out)
 }
 
-pub(crate) fn remap_named_expr_list(
+pub(crate) fn remap_named_expressions(
     exprs: &[(SymbolId, ExpressionId)],
     expression_map: Option<&[Option<ExpressionId>]>,
     origin: Origin,
@@ -957,7 +968,7 @@ pub(crate) fn remap_named_expr_list(
     let mut i = 0usize;
     while i < exprs.len() {
         let (name, expr) = exprs[i];
-        out.push((name, map_expr(expression_map, expr, origin)?));
+        out.push((name, map_expression(expression_map, expr, origin)?));
         i += 1;
     }
     Ok(out)
@@ -970,11 +981,11 @@ fn remap_deferred_relations(
 ) -> PlanResult<Deferred<Vec<RelationId>>> {
     match inputs {
         Deferred::Pending(()) => Ok(Deferred::pending()),
-        Deferred::Ready(rels) => {
-            let mut out = Vec::with_capacity(rels.len());
+        Deferred::Ready(relations) => {
+            let mut out = Vec::with_capacity(relations.len());
             let mut i = 0usize;
-            while i < rels.len() {
-                out.push(map_rel(relation_map, rels[i], origin)?);
+            while i < relations.len() {
+                out.push(map_relation(relation_map, relations[i], origin)?);
                 i += 1;
             }
             Ok(Deferred::Ready(out))
@@ -987,18 +998,18 @@ fn push_scope_relation_inputs(inputs: &[ScopeInput], out: &mut Vec<RelationId>) 
     while j < inputs.len() {
         let input = inputs[j];
         match input {
-            ScopeInput::Relation(rel_id) => out.push(rel_id),
+            ScopeInput::Relation(relation_id) => out.push(relation_id),
             ScopeInput::Schema { .. } => {}
         }
         j += 1;
     }
 }
 
-fn all_rels_ok(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
+fn are_relations_valid(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
     let mut ok = true;
     let mut i = 0usize;
     while i < inputs.len() {
-        if !rel_ok(graph, inputs[i]) {
+        if !is_relation_valid(graph, inputs[i]) {
             ok = false;
         }
         i += 1;
@@ -1006,17 +1017,17 @@ fn all_rels_ok(graph: &PlanGraph, inputs: &[RelationId]) -> bool {
     ok
 }
 
-fn schema_binding_ok(graph: &PlanGraph, binding: &SchemaBinding) -> bool {
+fn is_schema_binding_valid(graph: &PlanGraph, binding: &SchemaBinding) -> bool {
     let schema_ok = graph.is_valid_relation_schema(&binding.schema);
-    let qual_ok = opt_sym_ok(graph, binding.qualifier);
+    let qual_ok = is_optional_symbol_valid(graph, binding.qualifier);
     schema_ok && qual_ok
 }
 
-fn all_schema_bindings_ok(graph: &PlanGraph, bindings: &[SchemaBinding]) -> bool {
+fn are_schema_bindings_valid(graph: &PlanGraph, bindings: &[SchemaBinding]) -> bool {
     let mut ok = true;
     let mut bi = 0usize;
     while bi < bindings.len() {
-        if !schema_binding_ok(graph, &bindings[bi]) {
+        if !is_schema_binding_valid(graph, &bindings[bi]) {
             ok = false;
         }
         bi += 1;
@@ -1024,7 +1035,7 @@ fn all_schema_bindings_ok(graph: &PlanGraph, bindings: &[SchemaBinding]) -> bool
     ok
 }
 
-fn all_scope_inputs_ok(
+fn are_scope_inputs_valid(
     graph: &PlanGraph,
     inputs: &[ScopeInput],
     schema_binding_len: usize,
@@ -1034,9 +1045,9 @@ fn all_scope_inputs_ok(
     while si < inputs.len() {
         let input = inputs[si];
         let item_ok = match input {
-            ScopeInput::Relation(rel_id) => rel_ok(graph, rel_id),
+            ScopeInput::Relation(relation_id) => is_relation_valid(graph, relation_id),
             ScopeInput::Schema { index, alias } => {
-                (index as usize) < schema_binding_len && opt_sym_ok(graph, alias)
+                (index as usize) < schema_binding_len && is_optional_symbol_valid(graph, alias)
             }
         };
         if !item_ok {
@@ -1047,18 +1058,18 @@ fn all_scope_inputs_ok(
     ok
 }
 
-fn dynamic_expression_ok(
+fn is_dynamic_expression_valid(
     graph: &PlanGraph,
     dyn_expr: &DynamicExpression,
     schema_binding_len: usize,
 ) -> bool {
-    let e_ok = expr_ok(graph, dyn_expr.expression);
-    let l_ok = opt_sym_ok(graph, dyn_expr.label);
-    let s_ok = all_scope_inputs_ok(graph, dyn_expr.scope.inputs.as_slice(), schema_binding_len);
+    let e_ok = is_expression_valid(graph, dyn_expr.expression);
+    let l_ok = is_optional_symbol_valid(graph, dyn_expr.label);
+    let s_ok = are_scope_inputs_valid(graph, dyn_expr.scope.inputs.as_slice(), schema_binding_len);
     e_ok && l_ok && s_ok
 }
 
-fn all_dynamic_expressions_ok(
+fn are_dynamic_expressions_valid(
     graph: &PlanGraph,
     items: &[DynamicExpression],
     schema_binding_len: usize,
@@ -1066,7 +1077,7 @@ fn all_dynamic_expressions_ok(
     let mut ok = true;
     let mut di = 0usize;
     while di < items.len() {
-        if !dynamic_expression_ok(graph, &items[di], schema_binding_len) {
+        if !is_dynamic_expression_valid(graph, &items[di], schema_binding_len) {
             ok = false;
         }
         di += 1;
@@ -1084,8 +1095,8 @@ fn remap_scope_inputs(
     while j < inputs.len() {
         let input = inputs[j];
         let mapped = match input {
-            ScopeInput::Relation(rel_id) => {
-                ScopeInput::Relation(map_rel(relation_map, rel_id, origin)?)
+            ScopeInput::Relation(relation_id) => {
+                ScopeInput::Relation(map_relation(relation_map, relation_id, origin)?)
             }
             ScopeInput::Schema { index, alias } => ScopeInput::Schema { index, alias },
         };
@@ -1107,7 +1118,7 @@ fn remap_dynamic_expressions(
         let item = &items[i];
         let mapped_inputs = remap_scope_inputs(item.scope.inputs.as_slice(), relation_map, origin)?;
         out.push(DynamicExpression {
-            expression: map_expr(expression_map, item.expression, origin)?,
+            expression: map_expression(expression_map, item.expression, origin)?,
             role: item.role,
             label: item.label,
             scope: ExpressionScope {
@@ -1121,129 +1132,129 @@ fn remap_dynamic_expressions(
     Ok(out)
 }
 
-pub(crate) fn sym_ok(graph: &PlanGraph, id: SymbolId) -> bool {
+pub(crate) fn is_symbol_valid(graph: &PlanGraph, id: SymbolId) -> bool {
     graph.symbols().contains(id)
 }
 
-pub(crate) fn opt_sym_ok(graph: &PlanGraph, id: Option<SymbolId>) -> bool {
+pub(crate) fn is_optional_symbol_valid(graph: &PlanGraph, id: Option<SymbolId>) -> bool {
     match id {
-        Some(s) => sym_ok(graph, s),
+        Some(s) => is_symbol_valid(graph, s),
         None => true,
     }
 }
 
-pub(crate) fn syms_ok(graph: &PlanGraph, ids: &[SymbolId]) -> bool {
+pub(crate) fn are_symbols_valid(graph: &PlanGraph, ids: &[SymbolId]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < ids.len() && valid {
-        valid = sym_ok(graph, ids[i]);
+        valid = is_symbol_valid(graph, ids[i]);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn name_ok(graph: &PlanGraph, name: &ObjectName) -> bool {
-    !name.0.is_empty() && syms_ok(graph, name.0.as_slice())
+pub(crate) fn is_name_valid(graph: &PlanGraph, name: &ObjectName) -> bool {
+    !name.0.is_empty() && are_symbols_valid(graph, name.0.as_slice())
 }
 
-pub(crate) fn opt_name_ok(graph: &PlanGraph, name: &Option<ObjectName>) -> bool {
+pub(crate) fn is_optional_name_valid(graph: &PlanGraph, name: &Option<ObjectName>) -> bool {
     match name {
-        Some(n) => name_ok(graph, n),
+        Some(n) => is_name_valid(graph, n),
         None => true,
     }
 }
 
-pub(crate) fn column_path_ok(graph: &PlanGraph, path: &ColumnPath) -> bool {
-    !path.0.is_empty() && syms_ok(graph, path.0.as_slice())
+pub(crate) fn is_column_path_valid(graph: &PlanGraph, path: &ColumnPath) -> bool {
+    !path.0.is_empty() && are_symbols_valid(graph, path.0.as_slice())
 }
 
-pub(crate) fn opt_column_path_ok(graph: &PlanGraph, path: &Option<ColumnPath>) -> bool {
+pub(crate) fn is_optional_column_path_valid(graph: &PlanGraph, path: &Option<ColumnPath>) -> bool {
     match path {
-        Some(p) => column_path_ok(graph, p),
+        Some(p) => is_column_path_valid(graph, p),
         None => true,
     }
 }
 
-pub(crate) fn all_column_paths_ok(graph: &PlanGraph, paths: &[ColumnPath]) -> bool {
+pub(crate) fn are_column_paths_valid(graph: &PlanGraph, paths: &[ColumnPath]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < paths.len() && valid {
-        valid = column_path_ok(graph, &paths[i]);
+        valid = is_column_path_valid(graph, &paths[i]);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn rel_ok(graph: &PlanGraph, id: RelationId) -> bool {
+pub(crate) fn is_relation_valid(graph: &PlanGraph, id: RelationId) -> bool {
     (id.0 as usize) < graph.relations().len()
 }
 
-pub(crate) fn opt_rel_ok(graph: &PlanGraph, id: Option<RelationId>) -> bool {
+pub(crate) fn is_optional_relation_valid(graph: &PlanGraph, id: Option<RelationId>) -> bool {
     match id {
-        Some(r) => rel_ok(graph, r),
+        Some(r) => is_relation_valid(graph, r),
         None => true,
     }
 }
 
-pub(crate) fn expr_ok(graph: &PlanGraph, id: ExpressionId) -> bool {
+pub(crate) fn is_expression_valid(graph: &PlanGraph, id: ExpressionId) -> bool {
     (id.0 as usize) < graph.expressions().len()
 }
 
-pub(crate) fn opt_expr_ok(graph: &PlanGraph, id: Option<ExpressionId>) -> bool {
+pub(crate) fn is_optional_expression_valid(graph: &PlanGraph, id: Option<ExpressionId>) -> bool {
     match id {
-        Some(e) => expr_ok(graph, e),
+        Some(e) => is_expression_valid(graph, e),
         None => true,
     }
 }
 
-pub(crate) fn dt_ok(graph: &PlanGraph, id: DataTypeId) -> bool {
+pub(crate) fn is_data_type_valid(graph: &PlanGraph, id: DataTypeId) -> bool {
     (id.0 as usize) < graph.data_types().len()
 }
 
-pub(crate) fn options_ok(graph: &PlanGraph, options: &[CommandOption]) -> bool {
+pub(crate) fn are_options_valid(graph: &PlanGraph, options: &[CommandOption]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < options.len() && valid {
-        valid = sym_ok(graph, options[i].key) && sym_ok(graph, options[i].value);
+        valid = is_symbol_valid(graph, options[i].key) && is_symbol_valid(graph, options[i].value);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn all_write_sorts_ok(graph: &PlanGraph, sorts: &[WriteSortColumn]) -> bool {
+pub(crate) fn are_write_sorts_valid(graph: &PlanGraph, sorts: &[WriteSortColumn]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < sorts.len() && valid {
-        valid = column_path_ok(graph, &sorts[i].column);
+        valid = is_column_path_valid(graph, &sorts[i].column);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn all_command_sort_orders_ok(graph: &PlanGraph, order: &[CommandSortOrder]) -> bool {
+pub(crate) fn are_command_sort_orders_valid(graph: &PlanGraph, order: &[CommandSortOrder]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < order.len() && valid {
-        valid = catalog::table::definition::partition_transform_ok(graph, &order[i].field);
+        valid = catalog::table::definition::is_partition_transform_valid(graph, &order[i].field);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn all_exprs_ok(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
+pub(crate) fn are_expressions_valid(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < exprs.len() && valid {
-        valid = expr_ok(graph, exprs[i]);
+        valid = is_expression_valid(graph, exprs[i]);
         i += 1;
     }
     valid
 }
 
-pub(crate) fn rel_id_in_slice(rels: &[RelationId], needle: RelationId) -> bool {
+pub(crate) fn has_relation_id(relations: &[RelationId], needle: RelationId) -> bool {
     let mut i = 0usize;
-    while i < rels.len() {
-        if rels[i] == needle {
+    while i < relations.len() {
+        if relations[i] == needle {
             return true;
         }
         i += 1;
@@ -1251,12 +1262,15 @@ pub(crate) fn rel_id_in_slice(rels: &[RelationId], needle: RelationId) -> bool {
     false
 }
 
-pub(crate) fn all_named_exprs_ok(graph: &PlanGraph, exprs: &[(SymbolId, ExpressionId)]) -> bool {
+pub(crate) fn are_named_expressions_valid(
+    graph: &PlanGraph,
+    exprs: &[(SymbolId, ExpressionId)],
+) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < exprs.len() && valid {
         let (name, expr) = exprs[i];
-        valid = sym_ok(graph, name) && expr_ok(graph, expr);
+        valid = is_symbol_valid(graph, name) && is_expression_valid(graph, expr);
         i += 1;
     }
     valid

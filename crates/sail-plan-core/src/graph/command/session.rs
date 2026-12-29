@@ -5,7 +5,10 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::{ObjectName, map_rel, name_ok, opt_sym_ok, rel_ok, sym_ok};
+use crate::graph::command::{
+    ObjectName, is_name_valid, is_optional_symbol_valid, is_relation_valid, is_symbol_valid,
+    map_relation,
+};
 use crate::graph::id::{RelationId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -91,7 +94,7 @@ impl SessionCommand {
         match self {
             SessionCommand::Checkpoint(cmd) => Ok(SessionCommand::Checkpoint(Checkpoint {
                 relation_id: cmd.relation_id,
-                input: map_rel(relation_map, cmd.input, origin)?,
+                input: map_relation(relation_map, cmd.input, origin)?,
             })),
             SessionCommand::CurrentCatalog
             | SessionCommand::CurrentDatabase
@@ -106,15 +109,15 @@ impl SessionCommand {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             SessionCommand::CurrentCatalog | SessionCommand::CurrentDatabase => true,
-            SessionCommand::SetCurrentCatalog(cmd) => sym_ok(graph, cmd.catalog),
-            SessionCommand::SetCurrentDatabase(cmd) => name_ok(graph, &cmd.database),
-            SessionCommand::SetCurrentNamespace(cmd) => name_ok(graph, &cmd.name),
+            SessionCommand::SetCurrentCatalog(cmd) => is_symbol_valid(graph, cmd.catalog),
+            SessionCommand::SetCurrentDatabase(cmd) => is_name_valid(graph, &cmd.database),
+            SessionCommand::SetCurrentNamespace(cmd) => is_name_valid(graph, &cmd.name),
             SessionCommand::SetVariable(cmd) => {
-                sym_ok(graph, cmd.variable) && sym_ok(graph, cmd.value)
+                is_symbol_valid(graph, cmd.variable) && is_symbol_valid(graph, cmd.value)
             }
-            SessionCommand::ResetVariable(cmd) => opt_sym_ok(graph, cmd.variable),
+            SessionCommand::ResetVariable(cmd) => is_optional_symbol_valid(graph, cmd.variable),
             SessionCommand::Checkpoint(cmd) => {
-                sym_ok(graph, cmd.relation_id) && rel_ok(graph, cmd.input)
+                is_symbol_valid(graph, cmd.relation_id) && is_relation_valid(graph, cmd.input)
             }
         }
     }

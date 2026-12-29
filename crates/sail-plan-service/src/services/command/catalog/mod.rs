@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
 use sail_common_datafusion::catalog::ManagedLocationReservation;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
@@ -219,7 +219,7 @@ pub(crate) async fn prepare(
 
 pub(crate) fn catalog_builder(
     context: &SessionContext,
-    command: HostCatalogCommand,
+    command: command::CatalogCommand,
     effects: CommandEffects,
 ) -> PlanServiceResult<(
     Arc<arrow_schema::Schema>,
@@ -231,7 +231,7 @@ pub(crate) fn catalog_builder(
 
 pub(crate) fn catalog_builder_with_reservation(
     context: &SessionContext,
-    command: HostCatalogCommand,
+    command: command::CatalogCommand,
     effects: CommandEffects,
     reservation: Option<ManagedLocationReservation>,
 ) -> PlanServiceResult<(
@@ -249,7 +249,7 @@ pub(crate) fn catalog_builder_with_reservation(
 }
 
 struct StaticCatalogCommandBuilder {
-    command: HostCatalogCommand,
+    command: command::CatalogCommand,
     schema: Arc<arrow_schema::Schema>,
     reservation: Option<ManagedLocationReservation>,
 }

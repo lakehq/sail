@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::effect::CommandEffects;
-use crate::graph::command::{ObjectName, map_opt_rel, name_ok, opt_rel_ok};
+use crate::graph::command::{
+    ObjectName, is_name_valid, is_optional_relation_valid, map_optional_relation,
+};
 use crate::graph::id::RelationId;
 use crate::graph::origin::Origin;
 
@@ -80,7 +82,7 @@ impl CacheCommand {
                 table: cmd.table.clone(),
                 lazy: cmd.lazy,
                 storage_level: cmd.storage_level,
-                query: map_opt_rel(relation_map, cmd.query, origin)?,
+                query: map_optional_relation(relation_map, cmd.query, origin)?,
             })),
             CacheCommand::IsCached(_) | CacheCommand::Uncache(_) | CacheCommand::Clear => {
                 Ok(self.clone())
@@ -90,9 +92,11 @@ impl CacheCommand {
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
-            CacheCommand::IsCached(cmd) => name_ok(graph, &cmd.table),
-            CacheCommand::Cache(cmd) => name_ok(graph, &cmd.table) && opt_rel_ok(graph, cmd.query),
-            CacheCommand::Uncache(cmd) => name_ok(graph, &cmd.table),
+            CacheCommand::IsCached(cmd) => is_name_valid(graph, &cmd.table),
+            CacheCommand::Cache(cmd) => {
+                is_name_valid(graph, &cmd.table) && is_optional_relation_valid(graph, cmd.query)
+            }
+            CacheCommand::Uncache(cmd) => is_name_valid(graph, &cmd.table),
             CacheCommand::Clear => true,
         }
     }

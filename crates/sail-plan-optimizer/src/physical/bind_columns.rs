@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, AggregateOutputSlot, AggregateSlotMapping, AlterTableOp, CatalogCommand,
+    Aggregate, AggregateOutputSlot, AggregateSlotMapping, AlterTableOperation, CatalogCommand,
     ColumnReference, Command, CommandId, CommandKind, Deferred, Distinct, ExchangeDistribution,
     ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, ExpressionScope, Filter,
     FunctionKind, Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition,
@@ -87,7 +87,7 @@ fn is_skipped_if_exists_check_constraint(command: &sail_plan_core::graph::Comman
     matches!(
         &command.kind,
         CommandKind::Catalog(CatalogCommand::AlterTable(alter))
-            if alter.if_exists && matches!(alter.operation, AlterTableOp::AddCheckConstraint { .. })
+            if alter.if_exists && matches!(alter.operation, AlterTableOperation::AddCheckConstraint { .. })
     ) && command.schema_bindings.is_empty()
 }
 

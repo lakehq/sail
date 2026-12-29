@@ -7,26 +7,26 @@ pub mod view;
 
 use alloc::vec::Vec;
 
-pub use self::function::{
+use crate::error::PlanResult;
+use crate::graph::PlanGraph;
+pub use crate::graph::command::catalog::function::{
     DescribeFunction, DropFunction, FunctionExists, GetFunction, ListFunctions, RefreshFunction,
     RegisterFunction, RegisterTableFunction, ShowFunctions,
 };
-pub use self::namespace::{
+pub use crate::graph::command::catalog::namespace::{
     AlterDatabase, CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase,
     DatabaseExists, DescribeCatalog, DescribeDatabase, DropDatabase, GetDatabase, ListCatalogs,
     ListDatabases,
 };
-pub use self::table::{
+use crate::graph::command::catalog::table::TableTemporal;
+pub use crate::graph::command::catalog::table::{
     AlterTable, CloneTable, CommentOnColumn, CommentOnTable, ConvertTable, CreateTable,
     DescribeQuery, DescribeTable, DropTable, GetTable, ListColumns, ListTables, ShowCreateTable,
     ShowPartitions, ShowTableExtended, ShowTableProperties, ShowTables, TableExists,
 };
-pub use self::view::{
+pub use crate::graph::command::catalog::view::{
     AlterView, CreateTemporaryView, CreateView, DropTemporaryView, DropView, ListViews,
 };
-use crate::error::PlanResult;
-use crate::graph::PlanGraph;
-use crate::graph::command::catalog::table::TableTemporal;
 use crate::graph::command::effect::CommandEffects;
 use crate::graph::command::scope::ScopedExpression;
 use crate::graph::id::{ExpressionId, RelationId};
@@ -322,8 +322,9 @@ impl CatalogCommand {
                 }
             }
             CatalogCommand::AlterTable(cmd) => {
-                if let table::alter::AlterTableOp::AddCheckConstraint { expression, .. } =
-                    &mut cmd.operation
+                if let table::alter::AlterTableOperation::AddCheckConstraint {
+                    expression, ..
+                } = &mut cmd.operation
                 {
                     if *cursor < replacements.len() {
                         *expression = replacements[*cursor];

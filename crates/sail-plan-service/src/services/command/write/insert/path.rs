@@ -12,7 +12,6 @@ use sail_common_datafusion::catalog::TableColumnStatus;
 use sail_common_datafusion::datasource::SinkMode;
 
 use crate::config::ServicePlanConfig;
-use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::constraint::enforce_delta_write_constraints;
 use crate::services::command::write::input::{
     align_delta_save_as_table_input, prepare_delta_selective_overwrite_input,
@@ -23,6 +22,7 @@ use crate::services::command::write::insert::sink::{
     parse_cluster_by_identifiers,
 };
 use crate::services::command::write::target::infer_lake_path_metadata;
+use crate::services::command::write::{PreAnalyzedWriteMetadata, lake_write_capabilities};
 
 pub(crate) fn align_delta_path_input_case_insensitive(
     input: Arc<dyn ExecutionPlan>,
@@ -97,7 +97,7 @@ pub(crate) async fn execute_path_write(
         || pre_analyzed.replace_where.is_some()
         || pre_analyzed.replace_on.is_some()
         || pre_analyzed.replace_using.is_some();
-    let caps = crate::services::command::write::lake_write_capabilities(context, &plan.format);
+    let caps = lake_write_capabilities(context, &plan.format);
     let should_infer = (caps.replace_on || caps.replace_using || caps.in_place_table_replace)
         && if !plan.is_sink {
             has_selective_overwrite

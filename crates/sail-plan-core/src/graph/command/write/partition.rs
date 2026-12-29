@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
-use crate::graph::command::{map_opt_expr, opt_expr_ok, sym_ok};
+use crate::graph::command::{
+    is_optional_expression_valid, is_symbol_valid, map_optional_expression,
+};
 use crate::graph::id::{ExpressionId, SymbolId};
 use crate::graph::origin::Origin;
 
@@ -42,7 +44,7 @@ impl PartitionSpec {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        partition_items_ok(graph, self.items.as_slice())
+        are_partition_items_valid(graph, self.items.as_slice())
     }
 }
 
@@ -93,18 +95,19 @@ pub(crate) fn map_partition_items(
     while i < items.len() {
         out.push(PartitionItem {
             column: items[i].column,
-            value: map_opt_expr(expression_map, items[i].value, origin)?,
+            value: map_optional_expression(expression_map, items[i].value, origin)?,
         });
         i += 1;
     }
     Ok(out)
 }
 
-pub(crate) fn partition_items_ok(graph: &PlanGraph, items: &[PartitionItem]) -> bool {
+pub(crate) fn are_partition_items_valid(graph: &PlanGraph, items: &[PartitionItem]) -> bool {
     let mut valid = true;
     let mut i = 0usize;
     while i < items.len() && valid {
-        valid = sym_ok(graph, items[i].column) && opt_expr_ok(graph, items[i].value);
+        valid = is_symbol_valid(graph, items[i].column)
+            && is_optional_expression_valid(graph, items[i].value);
         i += 1;
     }
     valid

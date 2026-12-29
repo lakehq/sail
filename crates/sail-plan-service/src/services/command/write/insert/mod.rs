@@ -11,22 +11,24 @@ use std::sync::Arc;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 pub(crate) use normalize::find_option_ci;
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::table::SaveMode;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::{LakeWriteRequirementsRequest, WriteOutputKind};
 use sail_plan_analyzer::analysis::{
     CommandResolutionAction, ExternalCommandAnalysis, ExternalInsertMode, ExternalSchemaBinding,
-    ExternalSchemaDescription, graph_has_default_column_value,
+    ExternalSchemaDescription, has_default_column_value,
 };
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_from_arrow};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
-    ColumnMapping, CommandEffects, CommandId, CommandResultContract, Deferred, Insert, InsertMode,
-    PlanGraph, RelationId, RelationKind, SiteId, SourceSyntax, WriteExistencePolicy, WriteSaveMode,
-    WriteTarget,
+    ColumnMapping, CommandEffects, CommandId, CommandResultContract, CreateTableMode, Deferred,
+    Insert, InsertMode, PlanGraph, RelationId, RelationKind, SiteId, SourceSyntax,
+    WriteExistencePolicy, WriteSaveMode, WriteTarget,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 pub(crate) use sink::{
@@ -56,14 +58,21 @@ use crate::services::command::write::partition::{
     resolve_insert_partition_clause, validate_insert_partition_literals,
 };
 use crate::services::command::write::target::{
-    WritableTargetLookup, infer_lake_path_metadata, infer_lake_path_metadata_with_ctx,
-    lookup_writable_table_or_lake_relation, merge_refreshed_target_columns,
+    WritableTargetLookup, find_writable_table_or_lake_relation, infer_lake_path_metadata,
+    infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
     resolve_write_lakehouse_table,
 };
-use crate::services::command::write::{PreAnalyzedWriteMetadata, expr_has_subquery};
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, has_expression_subquery, is_lakehouse_format, lake_source_for_format,
+    lake_write_capabilities,
+};
 use crate::services::command::{
-    cmd_options, make_schema_desc_with_contract, name_parts, noop_prepare_response, sym_opt,
-    sym_vec,
+    build_schema_description_with_contract, command_options, name_parts, noop_prepare_response,
+    optional_symbol_string, symbol_strings,
+};
+use crate::services::replace_matching::{
+    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
+    prepare_replace_matching_input,
 };
 
 fn write_save_mode_to_save_mode(mode: WriteSaveMode) -> SaveMode {
@@ -144,7 +153,7 @@ async fn resolve_insert_target_meta(
     let mut unwritable_reason = None;
     let mut not_found_error = None;
     if let Ok(manager) = context.extension::<CatalogManager>() {
-        match lookup_writable_table_or_lake_relation(
+        match find_writable_table_or_lake_relation(
             context,
             manager.as_ref(),
             table_parts,
@@ -323,7 +332,7 @@ pub(crate) async fn resolve(
                     "missing location for INSERT OVERWRITE DIRECTORY".to_string(),
                 ));
             }
-            make_schema_desc_with_contract(
+            build_schema_description_with_contract(
                 &schema,
                 Some(CommandResultContract::empty()),
                 None,
@@ -348,12 +357,12 @@ async fn resolve_path_or_sink_insert(
     cmd: &Insert,
     output_schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    let options = cmd_options(graph, &cmd.input.options.options)?;
-    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let options = command_options(graph, &cmd.input.options.options)?;
+    let clustering_columns = symbol_strings(graph, &cmd.input.options.clustering_columns)?;
     let _ = parse_cluster_by_identifiers(&clustering_columns)?;
     let (path, provider_sym, is_sink) = match &cmd.target {
         WriteTarget::Path(p) => (
-            sym_opt(graph, p.location)?.unwrap_or_default(),
+            optional_symbol_string(graph, p.location)?.unwrap_or_default(),
             p.provider.or(cmd.input.options.provider),
             false,
         ),
@@ -365,7 +374,7 @@ async fn resolve_path_or_sink_insert(
         }
         WriteTarget::Table(_) => unreachable!(),
     };
-    let format = sym_opt(graph, provider_sym)?
+    let format = optional_symbol_string(graph, provider_sym)?
         .unwrap_or_else(|| op.config.default_table_file_format.clone())
         .to_ascii_lowercase();
     let save_mode = match (&cmd.mode, cmd.existence) {
@@ -379,7 +388,7 @@ async fn resolve_path_or_sink_insert(
     let is_overwrite = matches!(base_sink_mode, SinkMode::Overwrite);
     let overwrite_schema = find_option_ci(&options, &["overwriteSchema", "overwrite_schema"])
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let caps = crate::services::command::write::lake_write_capabilities(&op.context, &format);
+    let caps = lake_write_capabilities(&op.context, &format);
     let has_selective = has_replace_matching_options(&options)
         || find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some();
     let should_infer = (caps.replace_on || caps.replace_using || caps.in_place_table_replace)
@@ -424,7 +433,7 @@ async fn resolve_path_or_sink_insert(
     let merge_schema = find_option_ci(&options, &["mergeSchema", "merge_schema"])
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
-    let mut desc = make_schema_desc_with_contract(
+    let mut desc = build_schema_description_with_contract(
         output_schema,
         Some(CommandResultContract::empty()),
         target_schema.as_deref(),
@@ -471,8 +480,7 @@ async fn resolve_path_or_sink_insert(
     }
 
     let mut deferred_check_constraints = Vec::new();
-    let lake_source_opt =
-        crate::services::command::write::lake_source_for_format(&op.context, &format);
+    let lake_source_opt = lake_source_for_format(&op.context, &format);
     if let Some(ref ts) = target_schema
         && !overwrite_schema
         && let Some(ref lake_source) = lake_source_opt
@@ -500,11 +508,11 @@ async fn resolve_path_or_sink_insert(
         let req = lake_source
             .write_requirements(
                 &op.context.state(),
-                sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                LakeWriteRequirementsRequest {
                     table_properties: live_props,
                     write_options: options.clone(),
                     schema: Arc::new(arrow_schema::Schema::empty()),
-                    kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                    kind: WriteOutputKind::Insert,
                     is_replace: false,
                 },
             )
@@ -540,10 +548,10 @@ async fn resolve_table_insert(
     table_parts: &[String],
     output_schema: &Arc<arrow_schema::Schema>,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    let options = cmd_options(graph, &cmd.input.options.options)?;
-    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let options = command_options(graph, &cmd.input.options.options)?;
+    let clustering_columns = symbol_strings(graph, &cmd.input.options.clustering_columns)?;
     let _ = parse_cluster_by_identifiers(&clustering_columns)?;
-    let requested_format = sym_opt(graph, cmd.input.options.provider)?;
+    let requested_format = optional_symbol_string(graph, cmd.input.options.provider)?;
     let mut qualified_parts = table_parts.to_vec();
     let mut table_action = CommandResolutionAction::Keep;
     let mut effects = CommandEffects::data_only();
@@ -579,13 +587,13 @@ async fn resolve_table_insert(
                 }
                 match manager.get_table(&qualified_parts).await {
                     Ok(status) => Some(status),
-                    Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+                    Err(CatalogError::NotFound(_, _)) => None,
                     Err(err) => return Err(err.into()),
                 }
             };
             if matches!(save_mode, Some(WriteSaveMode::IgnoreIfExists)) && existing_table.is_some()
             {
-                let mut desc = make_schema_desc_with_contract(
+                let mut desc = build_schema_description_with_contract(
                     output_schema,
                     Some(CommandResultContract::empty()),
                     None,
@@ -607,10 +615,7 @@ async fn resolve_table_insert(
                     else {
                         return false;
                     };
-                    let caps = crate::services::command::write::lake_write_capabilities(
-                        &op.context,
-                        existing_fmt,
-                    );
+                    let caps = lake_write_capabilities(&op.context, existing_fmt);
                     caps.in_place_table_replace
                         && requested_format
                             .as_deref()
@@ -625,8 +630,7 @@ async fn resolve_table_insert(
                     .as_deref()
                     .unwrap_or(&op.config.default_table_file_format)
                     .to_ascii_lowercase();
-                let fmt_caps =
-                    crate::services::command::write::lake_write_capabilities(&op.context, &fmt);
+                let fmt_caps = lake_write_capabilities(&op.context, &fmt);
                 if (fmt_caps.replace_on || fmt_caps.replace_using)
                     && has_replace_matching_options(&options)
                 {
@@ -636,16 +640,14 @@ async fn resolve_table_insert(
                     ));
                 }
                 let create_mode = match save_mode.unwrap_or(WriteSaveMode::ErrorIfExists) {
-                    WriteSaveMode::Overwrite => {
-                        sail_plan_core::graph::CreateTableMode::CreateOrReplace
-                    }
+                    WriteSaveMode::Overwrite => CreateTableMode::CreateOrReplace,
                     WriteSaveMode::IgnoreIfExists | WriteSaveMode::Append => {
-                        sail_plan_core::graph::CreateTableMode::CreateIfNotExists
+                        CreateTableMode::CreateIfNotExists
                     }
-                    WriteSaveMode::ErrorIfExists => sail_plan_core::graph::CreateTableMode::Create,
+                    WriteSaveMode::ErrorIfExists => CreateTableMode::Create,
                 };
                 let explicit_path = find_option_ci(&options, &["path"]).map(str::to_string);
-                let mut desc = make_schema_desc_with_contract(
+                let mut desc = build_schema_description_with_contract(
                     output_schema,
                     Some(CommandResultContract::empty()),
                     None,
@@ -724,8 +726,7 @@ async fn resolve_table_insert(
             return Err(PlanServiceError::InvalidInput(err_msg.to_string()));
         }
     }
-    let caps =
-        crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
+    let caps = lake_write_capabilities(&op.context, &target_meta.format);
     if target_meta.has_existing_target || is_format_path {
         validate_write_options_before_create(
             &op.context,
@@ -738,13 +739,13 @@ async fn resolve_table_insert(
         )?;
     }
 
-    let insert_defaults = if cmd.is_sql_insert && graph_has_default_column_value(graph) {
+    let insert_defaults = if cmd.is_sql_insert && has_default_column_value(graph) {
         compute_insert_default_fragments(op, graph, &qualified_parts, cmd).await?
     } else {
         None
     };
 
-    let mut desc = make_schema_desc_with_contract(
+    let mut desc = build_schema_description_with_contract(
         output_schema,
         Some(CommandResultContract::empty()),
         target_meta.schema.as_deref(),
@@ -776,7 +777,7 @@ async fn resolve_table_insert(
     if cmd.is_sql_insert {
         match &cmd.mode {
             InsertMode::ReplaceOn(replace) => {
-                if expr_has_subquery(graph, replace.condition) {
+                if has_expression_subquery(graph, replace.condition) {
                     return Err(PlanServiceError::InvalidInput(
                         "REPLACE ON does not support aggregates, windows or subqueries in its condition"
                             .to_string(),
@@ -795,7 +796,7 @@ async fn resolve_table_insert(
                         "REPLACE USING requires a Delta table".to_string(),
                     ));
                 }
-                replace_using_columns = Some(sym_vec(graph, &replace.columns)?);
+                replace_using_columns = Some(symbol_strings(graph, &replace.columns)?);
             }
             InsertMode::ReplaceWhere(_) => {}
             InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
@@ -865,8 +866,7 @@ async fn resolve_table_insert(
                 save_mode: Some(WriteSaveMode::Overwrite)
             }
         );
-    let lake_source_opt =
-        crate::services::command::write::lake_source_for_format(&op.context, &target_meta.format);
+    let lake_source_opt = lake_source_for_format(&op.context, &target_meta.format);
     if let Some(ref ts) = target_meta.schema
         && !skip_checks_for_overwrite_schema
     {
@@ -895,11 +895,11 @@ async fn resolve_table_insert(
         let req = lake_source
             .write_requirements(
                 &op.context.state(),
-                sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                LakeWriteRequirementsRequest {
                     table_properties: target_meta.live_properties.clone(),
                     write_options: options.clone(),
                     schema: Arc::new(arrow_schema::Schema::empty()),
-                    kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                    kind: WriteOutputKind::Insert,
                     is_replace: false,
                 },
             )
@@ -1020,7 +1020,7 @@ pub(crate) async fn analyze(
                 )?),
                 None => Arc::clone(&raw_input_schema),
             };
-            let target_alias = sym_opt(graph, replace.target_alias)?;
+            let target_alias = optional_symbol_string(graph, replace.target_alias)?;
             let source_alias = op
                 .catalog_state
                 .command_source_alias(SiteId(site))
@@ -1035,7 +1035,7 @@ pub(crate) async fn analyze(
                 source_alias.as_deref(),
                 op.config.case_sensitive,
             )?;
-            let cond_source_sym = match sym_opt(graph, replace.condition_source)? {
+            let cond_source_sym = match optional_symbol_string(graph, replace.condition_source)? {
                 Some(s) => Some(
                     analysis
                         .symbols
@@ -1098,7 +1098,7 @@ pub(crate) async fn analyze(
 
     match &cmd.mode {
         InsertMode::ReplaceWhere(replace) => {
-            let cond_src = sym_opt(graph, replace.condition_source)?;
+            let cond_src = optional_symbol_string(graph, replace.condition_source)?;
             let built = build_analyzed_replace_where(
                 op,
                 graph,
@@ -1115,7 +1115,7 @@ pub(crate) async fn analyze(
             } else {
                 !matches!(cmd.input.mapping, ColumnMapping::ByPosition)
             };
-            let cond_src = sym_opt(graph, replace.condition_source)?;
+            let cond_src = optional_symbol_string(graph, replace.condition_source)?;
             let analyzed_ro = build_analyzed_replace_on(
                 op,
                 graph,
@@ -1130,7 +1130,7 @@ pub(crate) async fn analyze(
             pre.replace_on = Some(analyzed_ro);
         }
         InsertMode::ReplaceUsing(replace) => {
-            pre.replace_using = Some(sym_vec(graph, &replace.columns)?);
+            pre.replace_using = Some(symbol_strings(graph, &replace.columns)?);
         }
         InsertMode::Append | InsertMode::Overwrite | InsertMode::OverwritePartitions => {}
     }
@@ -1153,7 +1153,7 @@ fn build_sql_planned_insert_mode(
             ColumnMapping::ByPosition => PlannedInsertMode::InsertByPosition { overwrite: false },
             ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: false },
             ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
-                columns: sym_vec(graph, cols)?,
+                columns: symbol_strings(graph, cols)?,
                 overwrite: false,
             },
         },
@@ -1161,7 +1161,7 @@ fn build_sql_planned_insert_mode(
             ColumnMapping::ByPosition => PlannedInsertMode::InsertByPosition { overwrite: true },
             ColumnMapping::ByName => PlannedInsertMode::InsertByName { overwrite: true },
             ColumnMapping::ByColumns(cols) => PlannedInsertMode::InsertByColumns {
-                columns: sym_vec(graph, cols)?,
+                columns: symbol_strings(graph, cols)?,
                 overwrite: true,
             },
         },
@@ -1170,7 +1170,7 @@ fn build_sql_planned_insert_mode(
             by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
         },
         InsertMode::ReplaceUsing(replace) => PlannedInsertMode::ReplaceUsing {
-            columns: sym_vec(graph, &replace.columns)?,
+            columns: symbol_strings(graph, &replace.columns)?,
             by_name: matches!(cmd.input.mapping, ColumnMapping::ByName),
         },
     })
@@ -1190,7 +1190,7 @@ fn validate_insert_table_semantics(
     let config = &op.config;
     let state = context.state();
     let format = &pre.target_format;
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, format);
+    let format_caps = lake_write_capabilities(context, format);
     let dummy_input: Arc<dyn ExecutionPlan> =
         Arc::new(EmptyExec::new(Arc::clone(raw_input_schema)));
 
@@ -1216,31 +1216,30 @@ fn validate_insert_table_semantics(
             &pre.target_partition_by,
             is_listing_table,
         )?;
-        let (input, effective_cols) = if let PlannedInsertMode::ReplaceUsing { columns, by_name } =
-            &mode
-        {
-            if !format_caps.replace_using {
-                return Err(PlanServiceError::InvalidInput(
-                    "REPLACE USING requires a Delta table".to_string(),
-                ));
-            }
-            let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
-                session_ctx: context,
-                state: &state,
-                config,
-                format,
-                target_columns: &pre.target_columns,
-                table_properties: &pre.target_properties,
-                partition_by: &pre.target_partition_by,
-                columns,
-                by_name: *by_name,
-                sql_insert: true,
-                merge_schema: false,
+        let (input, effective_cols) =
+            if let PlannedInsertMode::ReplaceUsing { columns, by_name } = &mode {
+                if !format_caps.replace_using {
+                    return Err(PlanServiceError::InvalidInput(
+                        "REPLACE USING requires a Delta table".to_string(),
+                    ));
+                }
+                let rm_ctx = ReplaceMatchingContext {
+                    session_ctx: context,
+                    state: &state,
+                    config,
+                    format,
+                    target_columns: &pre.target_columns,
+                    table_properties: &pre.target_properties,
+                    partition_by: &pre.target_partition_by,
+                    columns,
+                    by_name: *by_name,
+                    sql_insert: true,
+                    merge_schema: false,
+                };
+                prepare_replace_matching_input(&rm_ctx, dummy_input)?
+            } else {
+                (dummy_input, pre.target_columns.clone())
             };
-            crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, dummy_input)?
-        } else {
-            (dummy_input, pre.target_columns.clone())
-        };
         let extra_tail = pre
             .replace_on
             .as_ref()
@@ -1265,7 +1264,7 @@ fn validate_insert_table_semantics(
             by_name: true,
         } = &mode
         {
-            let _ = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+            let _ = capture_replace_using_source_keys_aligned(
                 columns,
                 raw_input_schema.as_ref(),
                 aligned.schema().as_ref(),
@@ -1275,7 +1274,7 @@ fn validate_insert_table_semantics(
         return Ok(());
     }
 
-    let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
+    let clustering_columns = symbol_strings(graph, &cmd.input.options.clustering_columns)?;
     let has_selective = pre.has_selective_overwrite
         || pre.replace_where.is_some()
         || pre.replace_on.is_some()
@@ -1297,7 +1296,7 @@ fn validate_insert_table_semantics(
             );
             let (pre_input, effective_cols) =
                 if let SinkMode::OverwriteUsing { columns, .. } = &effective_sink_mode {
-                    let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                    let rm_ctx = ReplaceMatchingContext {
                         session_ctx: context,
                         state: &state,
                         config,
@@ -1310,10 +1309,7 @@ fn validate_insert_table_semantics(
                         sql_insert: false,
                         merge_schema: pre.merge_schema,
                     };
-                    crate::services::replace_matching::prepare_replace_matching_input(
-                        &rm_ctx,
-                        dummy_input,
-                    )?
+                    prepare_replace_matching_input(&rm_ctx, dummy_input)?
                 } else {
                     (dummy_input, pre.target_columns.clone())
                 };
@@ -1333,13 +1329,12 @@ fn validate_insert_table_semantics(
                 ..
             } = &effective_sink_mode
             {
-                let _ =
-                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
-                        columns,
-                        raw_input_schema.as_ref(),
-                        aligned.schema().as_ref(),
-                        *case_sensitive,
-                    )?;
+                let _ = capture_replace_using_source_keys_aligned(
+                    columns,
+                    raw_input_schema.as_ref(),
+                    aligned.schema().as_ref(),
+                    *case_sensitive,
+                )?;
             }
         } else if matches!(save_mode, Some(WriteSaveMode::Append))
             && format_caps.staged_table_replace
@@ -1391,7 +1386,7 @@ fn validate_insert_table_semantics(
         config.case_sensitive,
     );
     let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
-        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+        let rm_ctx = ReplaceMatchingContext {
             session_ctx: context,
             state: &state,
             config,
@@ -1404,7 +1399,7 @@ fn validate_insert_table_semantics(
             sql_insert: false,
             merge_schema: pre.merge_schema,
         };
-        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, dummy_input)?
+        prepare_replace_matching_input(&rm_ctx, dummy_input)?
     } else {
         (dummy_input, pre.target_columns.clone())
     };
@@ -1437,7 +1432,7 @@ fn validate_insert_table_semantics(
             &replace_on_originals,
             pre,
         )?;
-    } else if crate::services::command::write::is_lakehouse_format(context, format) {
+    } else if is_lakehouse_format(context, format) {
         let _ = align_input_to_table_columns(
             context,
             config,
@@ -1502,7 +1497,7 @@ pub(crate) async fn prepare(
 
     let plan = match &cmd.target {
         WriteTarget::Path(path_target) if path_target.is_directory_insert => {
-            let Some(location) = sym_opt(graph, path_target.location)? else {
+            let Some(location) = optional_symbol_string(graph, path_target.location)? else {
                 return Err(PlanServiceError::InvalidInput(
                     "missing location for INSERT OVERWRITE DIRECTORY".to_string(),
                 ));
@@ -1517,7 +1512,7 @@ pub(crate) async fn prepare(
                 is_sink: false,
                 format,
                 base_sink_mode: SinkMode::Overwrite,
-                options: cmd_options(graph, &cmd.input.options.options)?,
+                options: command_options(graph, &cmd.input.options.options)?,
                 partition_by: Vec::new(),
                 clustering_columns: Vec::new(),
                 sql_insert: true,
@@ -1525,7 +1520,7 @@ pub(crate) async fn prepare(
             })
         }
         WriteTarget::Path(path_target) => {
-            let location = sym_opt(graph, path_target.location)?.unwrap_or_default();
+            let location = optional_symbol_string(graph, path_target.location)?.unwrap_or_default();
             let save_mode = match (&cmd.mode, cmd.existence) {
                 (_, WriteExistencePolicy::Default) => None,
                 (_, WriteExistencePolicy::ErrorIfExists) => Some(SaveMode::ErrorIfExists),
@@ -1533,9 +1528,10 @@ pub(crate) async fn prepare(
                 (InsertMode::Overwrite, _) => Some(SaveMode::Overwrite),
                 _ => Some(SaveMode::Append),
             };
-            let format = sym_opt(graph, path_target.provider.or(cmd.input.options.provider))?
-                .unwrap_or_else(|| op.config.default_table_file_format.clone())
-                .to_ascii_lowercase();
+            let format =
+                optional_symbol_string(graph, path_target.provider.or(cmd.input.options.provider))?
+                    .unwrap_or_else(|| op.config.default_table_file_format.clone())
+                    .to_ascii_lowercase();
             let partition_by = cmd
                 .input
                 .options
@@ -1548,15 +1544,15 @@ pub(crate) async fn prepare(
                 is_sink: false,
                 format,
                 base_sink_mode: save_mode_to_sink_mode(save_mode.as_ref()),
-                options: cmd_options(graph, &cmd.input.options.options)?,
+                options: command_options(graph, &cmd.input.options.options)?,
                 partition_by,
-                clustering_columns: sym_vec(graph, &cmd.input.options.clustering_columns)?,
+                clustering_columns: symbol_strings(graph, &cmd.input.options.clustering_columns)?,
                 sql_insert: false,
                 is_directory_insert: false,
             })
         }
         WriteTarget::Sink(sink_target) => {
-            let options = cmd_options(graph, &cmd.input.options.options)?;
+            let options = command_options(graph, &cmd.input.options.options)?;
             let path = find_option_ci(&options, &["path", "location"])
                 .map(str::to_string)
                 .unwrap_or_default();
@@ -1567,9 +1563,10 @@ pub(crate) async fn prepare(
                 (InsertMode::Overwrite, _) => Some(SaveMode::Overwrite),
                 _ => Some(SaveMode::Append),
             };
-            let format = sym_opt(graph, sink_target.provider.or(cmd.input.options.provider))?
-                .unwrap_or_else(|| op.config.default_table_file_format.clone())
-                .to_ascii_lowercase();
+            let format =
+                optional_symbol_string(graph, sink_target.provider.or(cmd.input.options.provider))?
+                    .unwrap_or_else(|| op.config.default_table_file_format.clone())
+                    .to_ascii_lowercase();
             let partition_by = cmd
                 .input
                 .options
@@ -1584,7 +1581,7 @@ pub(crate) async fn prepare(
                 base_sink_mode: save_mode_to_sink_mode(save_mode.as_ref()),
                 options,
                 partition_by,
-                clustering_columns: sym_vec(graph, &cmd.input.options.clustering_columns)?,
+                clustering_columns: symbol_strings(graph, &cmd.input.options.clustering_columns)?,
                 sql_insert: false,
                 is_directory_insert: false,
             })
@@ -1613,9 +1610,9 @@ pub(crate) async fn prepare(
                 .iter()
                 .map(|t| convert_partition_transform(graph, t))
                 .collect::<PlanServiceResult<Vec<_>>>()?;
-            let clustering_columns = sym_vec(graph, &cmd.input.options.clustering_columns)?;
-            let options = cmd_options(graph, &cmd.input.options.options)?;
-            let table_properties = cmd_options(graph, &cmd.input.options.table_properties)?;
+            let clustering_columns = symbol_strings(graph, &cmd.input.options.clustering_columns)?;
+            let options = command_options(graph, &cmd.input.options.options)?;
+            let table_properties = command_options(graph, &cmd.input.options.table_properties)?;
 
             match cmd.existence {
                 WriteExistencePolicy::TableSave { save_mode } => {

@@ -7,15 +7,18 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, ScalarValue};
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::table::SaveMode;
-use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::{
+    CatalogPartitionField, TableColumnStatus, TableKind, identity_partition_fields,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_data_source::listing::partition_write::format_partition_scalar_value;
 
 use crate::config::ServicePlanConfig;
-use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::constraint::enforce_delta_write_constraints;
 use crate::services::command::write::input::{
     align_delta_save_as_table_input, align_input_to_table_columns,
@@ -36,6 +39,13 @@ use crate::services::command::write::partition::{
 use crate::services::command::write::target::{
     infer_lake_path_metadata, infer_lake_path_metadata_with_ctx, merge_refreshed_target_columns,
     resolve_writable_table_or_lake_relation, resolve_write_lakehouse_table,
+};
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, is_lakehouse_format, lake_write_capabilities,
+};
+use crate::services::replace_matching::{
+    ReplaceMatchingContext, capture_replace_using_source_keys_aligned,
+    prepare_replace_matching_input,
 };
 
 /// Executes a data write targeting an existing catalog table, temporary view source, or
@@ -124,8 +134,7 @@ async fn execute_sql_insert_table(
             let raw_input_schema = input.schema();
             let inferred =
                 infer_lake_path_metadata(context, state, config, &format, path_part).await;
-            let format_caps =
-                crate::services::command::write::lake_write_capabilities(context, &format);
+            let format_caps = lake_write_capabilities(context, &format);
             let pre_replace_on = if matches!(&mode, PlannedInsertMode::ReplaceOn { .. }) {
                 if !format_caps.replace_on {
                     return Err(DataFusionError::Plan(
@@ -137,12 +146,10 @@ async fn execute_sql_insert_table(
                 })?;
                 Some((
                     SinkMode::OverwriteOn {
-                        condition: Box::new(
-                            sail_common_datafusion::logical_expr::ExprWithSource::new(
-                                ro.expr.clone(),
-                                ro.source.clone(),
-                            ),
-                        ),
+                        condition: Box::new(ExprWithSource::new(
+                            ro.expr.clone(),
+                            ro.source.clone(),
+                        )),
                         case_sensitive: config.case_sensitive,
                         predicate_columns: ro.originals.len(),
                     },
@@ -169,7 +176,7 @@ async fn execute_sql_insert_table(
                     let (input, target_columns) = if format_caps.replace_using
                         && let PlannedInsertMode::ReplaceUsing { columns, by_name } = &mode
                     {
-                        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                        let rm_ctx = ReplaceMatchingContext {
                             session_ctx: context,
                             state,
                             config,
@@ -182,9 +189,7 @@ async fn execute_sql_insert_table(
                             sql_insert: true,
                             merge_schema: false,
                         };
-                        crate::services::replace_matching::prepare_replace_matching_input(
-                            &rm_ctx, input,
-                        )?
+                        prepare_replace_matching_input(&rm_ctx, input)?
                     } else {
                         (input, target_columns)
                     };
@@ -223,7 +228,7 @@ async fn execute_sql_insert_table(
                     ));
                 }
                 let source_keys = if *by_name {
-                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                    capture_replace_using_source_keys_aligned(
                         columns,
                         raw_input_schema.as_ref(),
                         aligned_input.schema().as_ref(),
@@ -415,13 +420,12 @@ async fn execute_sql_insert_table(
             })
             .collect();
         if partition_by.is_empty() && !inferred_parts.is_empty() {
-            partition_by =
-                sail_common_datafusion::catalog::identity_partition_fields(&inferred_parts);
+            partition_by = identity_partition_fields(&inferred_parts);
         }
     }
 
     let raw_input_schema = input.schema();
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let format_caps = lake_write_capabilities(context, &format);
     let pre_replace_on = if matches!(&mode, PlannedInsertMode::ReplaceOn { .. }) {
         if !format_caps.replace_on {
             return Err(DataFusionError::Plan(
@@ -433,10 +437,7 @@ async fn execute_sql_insert_table(
         })?;
         Some((
             SinkMode::OverwriteOn {
-                condition: Box::new(sail_common_datafusion::logical_expr::ExprWithSource::new(
-                    ro.expr.clone(),
-                    ro.source.clone(),
-                )),
+                condition: Box::new(ExprWithSource::new(ro.expr.clone(), ro.source.clone())),
                 case_sensitive: config.case_sensitive,
                 predicate_columns: ro.originals.len(),
             },
@@ -466,7 +467,7 @@ async fn execute_sql_insert_table(
     let (input, target_columns) = if format_caps.replace_using
         && let PlannedInsertMode::ReplaceUsing { columns, by_name } = &mode
     {
-        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+        let rm_ctx = ReplaceMatchingContext {
             session_ctx: context,
             state,
             config,
@@ -479,7 +480,7 @@ async fn execute_sql_insert_table(
             sql_insert: true,
             merge_schema: false,
         };
-        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
+        prepare_replace_matching_input(&rm_ctx, input)?
     } else {
         (input, target_columns)
     };
@@ -506,7 +507,7 @@ async fn execute_sql_insert_table(
             ));
         }
         let source_keys = if *by_name {
-            crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+            capture_replace_using_source_keys_aligned(
                 columns,
                 raw_input_schema.as_ref(),
                 aligned_input.schema().as_ref(),
@@ -709,11 +710,11 @@ async fn execute_positional_insert_table(
         config.case_sensitive,
     );
     let merge_schema = pre_analyzed.merge_schema;
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let format_caps = lake_write_capabilities(context, &format);
     let (input, target_columns) = if format_caps.replace_using
         && let SinkMode::OverwriteUsing { columns, .. } = &sink_mode
     {
-        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+        let rm_ctx = ReplaceMatchingContext {
             session_ctx: context,
             state,
             config,
@@ -726,7 +727,7 @@ async fn execute_positional_insert_table(
             sql_insert: false,
             merge_schema,
         };
-        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
+        prepare_replace_matching_input(&rm_ctx, input)?
     } else {
         (input, target_columns)
     };
@@ -909,7 +910,7 @@ async fn execute_name_aligned_table_write(
     let empty_parts = ResolvedInsertPartitions {
         static_values: Vec::new(),
     };
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let format_caps = lake_write_capabilities(context, &format);
     let in_place_merge_schema = format_caps.in_place_table_replace && pre_analyzed.merge_schema;
     let (aligned, identity_to_track) = if in_place_merge_schema {
         align_delta_save_as_table_input(
@@ -922,7 +923,7 @@ async fn execute_name_aligned_table_write(
             &replace_on_originals,
             pre_analyzed,
         )?
-    } else if crate::services::command::write::is_lakehouse_format(context, &format) {
+    } else if is_lakehouse_format(context, &format) {
         align_input_to_table_columns(
             context,
             config,
@@ -1037,7 +1038,7 @@ async fn execute_existing_table_save(
     let manager = task_ctx.extension::<CatalogManager>()?;
     let existing_table = match manager.get_table(&table_parts).await {
         Ok(status) => Some(status),
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+        Err(CatalogError::NotFound(_, _)) => None,
         Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };
     if matches!(save_mode, Some(SaveMode::IgnoreIfExists)) && existing_table.is_some() {
@@ -1065,9 +1066,8 @@ async fn execute_existing_table_save(
         ));
     };
 
-    let existing_fmt_lower = existing_fmt.to_ascii_lowercase();
-    let existing_caps =
-        crate::services::command::write::lake_write_capabilities(context, &existing_fmt_lower);
+    let existing_format_lowercase = existing_fmt.to_ascii_lowercase();
+    let existing_caps = lake_write_capabilities(context, &existing_format_lowercase);
     let lakehouse_table = resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1077,7 +1077,7 @@ async fn execute_existing_table_save(
             context,
             state,
             config,
-            &existing_fmt_lower,
+            &existing_format_lowercase,
             existing_props,
             &plan.options,
             false,
@@ -1088,7 +1088,7 @@ async fn execute_existing_table_save(
                     context,
                     state,
                     config,
-                    &existing_fmt_lower,
+                    &existing_format_lowercase,
                     existing_loc,
                     lakehouse_table.clone(),
                     existing_props,
@@ -1139,26 +1139,25 @@ async fn execute_existing_table_save(
         let (aligned_input, identity_to_track) = if overwrite_schema && !has_selective_overwrite {
             (input, Vec::new())
         } else {
-            let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } =
-                &effective_sink_mode
-            {
-                let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
-                    session_ctx: context,
-                    state,
-                    config,
-                    format: &existing_fmt_lower,
-                    target_columns: &live_cols,
-                    table_properties: &live_props,
-                    partition_by: &live_parts,
-                    columns,
-                    by_name: true,
-                    sql_insert: false,
-                    merge_schema,
+            let (pre_input, effective_cols) =
+                if let SinkMode::OverwriteUsing { columns, .. } = &effective_sink_mode {
+                    let rm_ctx = ReplaceMatchingContext {
+                        session_ctx: context,
+                        state,
+                        config,
+                        format: &existing_format_lowercase,
+                        target_columns: &live_cols,
+                        table_properties: &live_props,
+                        partition_by: &live_parts,
+                        columns,
+                        by_name: true,
+                        sql_insert: false,
+                        merge_schema,
+                    };
+                    prepare_replace_matching_input(&rm_ctx, input)?
+                } else {
+                    (input, live_cols)
                 };
-                crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
-            } else {
-                (input, live_cols)
-            };
             let (aligned, tracked) = align_delta_save_as_table_input(
                 context,
                 config,
@@ -1175,13 +1174,12 @@ async fn execute_existing_table_save(
                 source_keys,
             } = &mut effective_sink_mode
             {
-                *source_keys =
-                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
-                        columns,
-                        raw_input_schema.as_ref(),
-                        aligned.schema().as_ref(),
-                        *case_sensitive,
-                    )?;
+                *source_keys = capture_replace_using_source_keys_aligned(
+                    columns,
+                    raw_input_schema.as_ref(),
+                    aligned.schema().as_ref(),
+                    *case_sensitive,
+                )?;
             }
             (aligned, tracked)
         };
@@ -1195,7 +1193,7 @@ async fn execute_existing_table_save(
             config,
             state,
             aligned_input,
-            &existing_fmt_lower,
+            &existing_format_lowercase,
             existing_loc,
             &effective_sink_mode,
             existing_props,
@@ -1210,7 +1208,7 @@ async fn execute_existing_table_save(
             state,
             config,
             aligned_input,
-            existing_fmt_lower,
+            existing_format_lowercase,
             existing_loc.clone(),
             effective_sink_mode,
             existing_props.clone(),
@@ -1231,7 +1229,7 @@ async fn execute_existing_table_save(
         context,
         state,
         config,
-        &existing_fmt_lower,
+        &existing_format_lowercase,
         existing_props,
         &plan.options,
         false,
@@ -1246,7 +1244,7 @@ async fn execute_existing_table_save(
             context,
             state,
             config,
-            &existing_fmt_lower,
+            &existing_format_lowercase,
             existing_loc,
             lakehouse_table.clone(),
             existing_props,
@@ -1271,7 +1269,7 @@ async fn execute_existing_table_save(
             &target_cols,
             &PlannedInsertMode::InsertByName { overwrite: false },
             &empty_parts,
-            &existing_fmt_lower,
+            &existing_format_lowercase,
             config.case_sensitive,
             config.ansi_mode,
             &config.session_timezone,
@@ -1298,7 +1296,7 @@ async fn execute_existing_table_save(
         config,
         state,
         input,
-        &existing_fmt_lower,
+        &existing_format_lowercase,
         existing_loc,
         &effective_sink_mode,
         existing_props,
@@ -1313,7 +1311,7 @@ async fn execute_existing_table_save(
         state,
         config,
         input,
-        existing_fmt_lower,
+        existing_format_lowercase,
         existing_loc.clone(),
         effective_sink_mode,
         existing_props.clone(),
@@ -1326,7 +1324,10 @@ async fn execute_existing_table_save(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "format-path table writes take session, input, target, and write layout parameters"
+)]
 async fn execute_format_path_table_write(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -1341,7 +1342,7 @@ async fn execute_format_path_table_write(
     pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let raw_input_schema = input.schema();
-    let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let format_caps = lake_write_capabilities(context, &format);
     let has_selective_overwrite = pre_analyzed.has_selective_overwrite
         || pre_analyzed.replace_where.is_some()
         || pre_analyzed.replace_on.is_some()
@@ -1361,116 +1362,113 @@ async fn execute_format_path_table_write(
         config.case_sensitive,
     );
     let merge_schema = pre_analyzed.merge_schema;
-    let (aligned_input, effective_part_by, table_props, identity_to_track) = if is_insert
-        && let Some((target_columns, part_by, props)) = inferred
-    {
-        let (pre_input, effective_cols) =
-            if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
-                let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
-                    session_ctx: context,
-                    state,
-                    config,
-                    format: &format,
-                    target_columns: &target_columns,
-                    table_properties: &props,
-                    partition_by: &part_by,
-                    columns,
-                    by_name: false,
-                    sql_insert: false,
-                    merge_schema,
+    let (aligned_input, effective_part_by, table_props, identity_to_track) =
+        if is_insert && let Some((target_columns, part_by, props)) = inferred {
+            let (pre_input, effective_cols) =
+                if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
+                    let rm_ctx = ReplaceMatchingContext {
+                        session_ctx: context,
+                        state,
+                        config,
+                        format: &format,
+                        target_columns: &target_columns,
+                        table_properties: &props,
+                        partition_by: &part_by,
+                        columns,
+                        by_name: false,
+                        sql_insert: false,
+                        merge_schema,
+                    };
+                    prepare_replace_matching_input(&rm_ctx, input)?
+                } else {
+                    (input, target_columns)
                 };
-                crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
-            } else {
-                (input, target_columns)
+            let empty_parts = ResolvedInsertPartitions {
+                static_values: Vec::new(),
             };
-        let empty_parts = ResolvedInsertPartitions {
-            static_values: Vec::new(),
-        };
-        let (aligned, tracked) = align_input_to_table_columns(
-            context,
-            config,
-            pre_input,
-            &effective_cols,
-            &PlannedInsertMode::InsertByPosition { overwrite: false },
-            &empty_parts,
-            &format,
-            config.case_sensitive,
-            config.ansi_mode,
-            &config.session_timezone,
-            &replace_on_originals,
-            pre_analyzed,
-        )?;
-        (
-            aligned,
-            if partition_by.is_empty() {
-                part_by
-            } else {
-                partition_by
-            },
-            props,
-            tracked,
-        )
-    } else if let Some((target_columns, part_by, props)) = inferred {
-        if matches!(
-            sink_mode,
-            SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
-        ) {
-            let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } =
-                &sink_mode
-            {
-                let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
-                    session_ctx: context,
-                    state,
-                    config,
-                    format: &format,
-                    target_columns: &target_columns,
-                    table_properties: &props,
-                    partition_by: &part_by,
-                    columns,
-                    by_name: true,
-                    sql_insert: false,
-                    merge_schema,
-                };
-                crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
-            } else {
-                (input, target_columns)
-            };
-            let (aligned, tracked) = align_delta_save_as_table_input(
+            let (aligned, tracked) = align_input_to_table_columns(
                 context,
                 config,
                 pre_input,
                 &effective_cols,
-                merge_schema,
-                true,
+                &PlannedInsertMode::InsertByPosition { overwrite: false },
+                &empty_parts,
+                &format,
+                config.case_sensitive,
+                config.ansi_mode,
+                &config.session_timezone,
                 &replace_on_originals,
                 pre_analyzed,
             )?;
-            if let SinkMode::OverwriteUsing {
-                columns,
-                case_sensitive,
-                source_keys,
-            } = &mut sink_mode
-            {
-                *source_keys =
-                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+            (
+                aligned,
+                if partition_by.is_empty() {
+                    part_by
+                } else {
+                    partition_by
+                },
+                props,
+                tracked,
+            )
+        } else if let Some((target_columns, part_by, props)) = inferred {
+            if matches!(
+                sink_mode,
+                SinkMode::OverwriteOn { .. } | SinkMode::OverwriteUsing { .. }
+            ) {
+                let (pre_input, effective_cols) =
+                    if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
+                        let rm_ctx = ReplaceMatchingContext {
+                            session_ctx: context,
+                            state,
+                            config,
+                            format: &format,
+                            target_columns: &target_columns,
+                            table_properties: &props,
+                            partition_by: &part_by,
+                            columns,
+                            by_name: true,
+                            sql_insert: false,
+                            merge_schema,
+                        };
+                        prepare_replace_matching_input(&rm_ctx, input)?
+                    } else {
+                        (input, target_columns)
+                    };
+                let (aligned, tracked) = align_delta_save_as_table_input(
+                    context,
+                    config,
+                    pre_input,
+                    &effective_cols,
+                    merge_schema,
+                    true,
+                    &replace_on_originals,
+                    pre_analyzed,
+                )?;
+                if let SinkMode::OverwriteUsing {
+                    columns,
+                    case_sensitive,
+                    source_keys,
+                } = &mut sink_mode
+                {
+                    *source_keys = capture_replace_using_source_keys_aligned(
                         columns,
                         raw_input_schema.as_ref(),
                         aligned.schema().as_ref(),
                         *case_sensitive,
                     )?;
+                }
+                (aligned, part_by, props, tracked)
+            } else {
+                let aligned = align_delta_path_input_case_insensitive(
+                    input,
+                    &target_columns,
+                    &replace_on_originals,
+                )?;
+                (aligned, partition_by, Vec::new(), Vec::new())
             }
-            (aligned, part_by, props, tracked)
         } else {
-            let aligned = align_delta_path_input_case_insensitive(
-                input,
-                &target_columns,
-                &replace_on_originals,
-            )?;
-            (aligned, partition_by, Vec::new(), Vec::new())
-        }
-    } else {
-        (input, partition_by, Vec::new(), Vec::new())
-    };
+            (input, partition_by, Vec::new(), Vec::new())
+        };
     let aligned_input = enforce_delta_write_constraints(
         context,
         config,

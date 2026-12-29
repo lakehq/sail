@@ -11,8 +11,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
+use datafusion_common::tree_node::TreeNodeRecursion;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_physical_plan::remote_checkpoint::{
     RemoteCheckpointCommitExec, RemoteCheckpointWriteExec, checkpoint_storage_schema,
@@ -25,7 +26,9 @@ use sail_plan_core::graph::{CommandEffects, PlanGraph, SessionCommand};
 use crate::error::PlanServiceResult;
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
-use crate::services::command::{make_schema_desc, name_parts, sym_opt, sym_str};
+use crate::services::command::{
+    build_schema_description, name_parts, optional_symbol_string, symbol_string,
+};
 
 pub(crate) fn resolve(
     op: &mut PlanningOperation,
@@ -38,31 +41,31 @@ pub(crate) fn resolve(
     let (arrow_schema, effects, builder) = match cmd {
         SessionCommand::CurrentCatalog => catalog_builder(
             context,
-            HostCatalogCommand::CurrentCatalog,
+            command::CatalogCommand::CurrentCatalog,
             CommandEffects::read_only(),
         )?,
         SessionCommand::SetCurrentCatalog(c) => catalog_builder(
             context,
-            HostCatalogCommand::SetCurrentCatalog {
-                catalog: sym_str(graph, c.catalog)?,
+            command::CatalogCommand::SetCurrentCatalog {
+                catalog: symbol_string(graph, c.catalog)?,
             },
             CommandEffects::session_only(),
         )?,
         SessionCommand::CurrentDatabase => catalog_builder(
             context,
-            HostCatalogCommand::CurrentDatabase,
+            command::CatalogCommand::CurrentDatabase,
             CommandEffects::read_only(),
         )?,
         SessionCommand::SetCurrentDatabase(c) => catalog_builder(
             context,
-            HostCatalogCommand::SetCurrentDatabase {
+            command::CatalogCommand::SetCurrentDatabase {
                 database: name_parts(graph, &c.database)?,
             },
             CommandEffects::session_only(),
         )?,
         SessionCommand::SetCurrentNamespace(c) => catalog_builder(
             context,
-            HostCatalogCommand::SetCurrentNamespace {
+            command::CatalogCommand::SetCurrentNamespace {
                 name: name_parts(graph, &c.name)?,
             },
             CommandEffects::session_only(),
@@ -70,15 +73,15 @@ pub(crate) fn resolve(
         SessionCommand::SetVariable(c) => {
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
-                variable: sym_str(graph, c.variable)?,
-                value: Some(sym_str(graph, c.value)?),
+                variable: symbol_string(graph, c.variable)?,
+                value: Some(symbol_string(graph, c.value)?),
             });
             (schema, CommandEffects::session_only(), builder)
         }
         SessionCommand::ResetVariable(c) => {
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(SetVariableBuilder {
-                variable: sym_opt(graph, c.variable)?.unwrap_or_default(),
+                variable: optional_symbol_string(graph, c.variable)?.unwrap_or_default(),
                 value: None,
             });
             (schema, CommandEffects::session_only(), builder)
@@ -86,14 +89,14 @@ pub(crate) fn resolve(
         SessionCommand::Checkpoint(c) => {
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(RemoteCheckpointBuilder {
-                relation_id: sym_str(graph, c.relation_id)?,
+                relation_id: symbol_string(graph, c.relation_id)?,
             });
             (schema, CommandEffects::session_only(), builder)
         }
     };
     let requires_driver_handle = builder.requires_driver_handle();
     op.registry.register_site_builder(scope_id, site, builder);
-    make_schema_desc(&arrow_schema, None, effects, requires_driver_handle)
+    build_schema_description(&arrow_schema, None, effects, requires_driver_handle)
 }
 
 struct RemoteCheckpointBuilder {
@@ -216,13 +219,9 @@ impl ExecutionPlan for SetVariableExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
+    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(

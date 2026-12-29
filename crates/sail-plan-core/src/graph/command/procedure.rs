@@ -6,8 +6,8 @@ use crate::error::PlanResult;
 use crate::graph::PlanGraph;
 use crate::graph::command::scope::{ExpressionScope, ExpressionUseContext, ScopedExpression};
 use crate::graph::command::{
-    ObjectName, all_exprs_ok, all_named_exprs_ok, name_ok, remap_expr_list, remap_named_expr_list,
-    sym_ok,
+    ObjectName, are_expressions_valid, are_named_expressions_valid, is_name_valid, is_symbol_valid,
+    remap_expressions, remap_named_expressions,
 };
 use crate::graph::id::{ExpressionId, SymbolId};
 use crate::graph::origin::Origin;
@@ -146,9 +146,13 @@ impl ProcedureCommand {
     ) -> PlanResult<Self> {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
-                let arguments = remap_expr_list(cmd.arguments.as_slice(), expression_map, origin)?;
-                let named_arguments =
-                    remap_named_expr_list(cmd.named_arguments.as_slice(), expression_map, origin)?;
+                let arguments =
+                    remap_expressions(cmd.arguments.as_slice(), expression_map, origin)?;
+                let named_arguments = remap_named_expressions(
+                    cmd.named_arguments.as_slice(),
+                    expression_map,
+                    origin,
+                )?;
                 Ok(ProcedureCommand::CallProcedure(CallProcedure {
                     procedure: cmd.procedure.clone(),
                     arguments,
@@ -157,7 +161,7 @@ impl ProcedureCommand {
             }
             ProcedureCommand::CallTableProcedure(cmd) => {
                 let arguments =
-                    remap_named_expr_list(cmd.arguments.as_slice(), expression_map, origin)?;
+                    remap_named_expressions(cmd.arguments.as_slice(), expression_map, origin)?;
                 Ok(ProcedureCommand::CallTableProcedure(CallTableProcedure {
                     format: cmd.format,
                     procedure: cmd.procedure,
@@ -171,19 +175,19 @@ impl ProcedureCommand {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
         match self {
             ProcedureCommand::CallProcedure(cmd) => {
-                name_ok(graph, &cmd.procedure)
-                    && all_exprs_ok(graph, cmd.arguments.as_slice())
-                    && all_named_exprs_ok(graph, cmd.named_arguments.as_slice())
+                is_name_valid(graph, &cmd.procedure)
+                    && are_expressions_valid(graph, cmd.arguments.as_slice())
+                    && are_named_expressions_valid(graph, cmd.named_arguments.as_slice())
             }
             ProcedureCommand::CallTableProcedure(cmd) => {
                 let target_ok = match &cmd.target {
-                    ProcedureTarget::Table(t) => name_ok(graph, t),
-                    ProcedureTarget::Path(p) => sym_ok(graph, *p),
+                    ProcedureTarget::Table(t) => is_name_valid(graph, t),
+                    ProcedureTarget::Path(p) => is_symbol_valid(graph, *p),
                 };
-                sym_ok(graph, cmd.format)
-                    && sym_ok(graph, cmd.procedure)
+                is_symbol_valid(graph, cmd.format)
+                    && is_symbol_valid(graph, cmd.procedure)
                     && target_ok
-                    && all_named_exprs_ok(graph, cmd.arguments.as_slice())
+                    && are_named_expressions_valid(graph, cmd.arguments.as_slice())
             }
         }
     }

@@ -2,27 +2,27 @@
 
 use sail_common::spec;
 use sail_plan_core::graph::{
-    AlterDatabase, AlterDatabaseOp, AlterTable, AlterTableOp, AlterView, AlterViewOp, BucketBy,
-    CatalogCommand, CloneTable, ColumnChange, ColumnMapping, ColumnPath, ColumnPosition,
-    CommandKind, CommandSortOrder, CommentOnCatalog, CommentOnColumn, CommentOnDatabase,
-    CommentOnTable, ConvertTable, CreateCatalog, CreateDatabase, CreateTable, CreateTableMode,
-    CreateTemporaryView, CreateView, DatabaseExists, DescribeCatalog, DescribeDatabase,
-    DescribeFunction, DescribeQuery, DescribeTable, DropDatabase, DropFunction, DropTable,
-    DropTemporaryView, DropView, FunctionExists, GetDatabase, GetFunction, GetTable, ListCatalogs,
-    ListColumns, ListDatabases, ListFunctions, ListTables, ListViews, PartitionColumn,
-    PartitionTransform, RefreshFunction, RegisterFunction, RegisterTableFunction, ShowCreateTable,
-    ShowFunctions, ShowPartitions, ShowTableExtended, ShowTableProperties, ShowTables,
-    SnapshotReferenceCreateMode, SnapshotReferenceOp, SnapshotReferenceType, SymbolId,
-    TableColumnDef, TableColumnIdentity, TableConstraint, TableContents, TableDefinition,
-    TableExists, TableFileFormat, TableLike, TableRowFormat, TableTemporal, ViewColumnDef,
-    WriteInput, WriteOptions, WriteSortColumn,
+    AlterDatabase, AlterDatabaseOperation, AlterTable, AlterTableOperation, AlterView,
+    AlterViewOperation, BucketBy, CatalogCommand, CloneTable, ColumnChange, ColumnMapping,
+    ColumnPath, ColumnPosition, CommandKind, CommandSortOrder, CommentOnCatalog, CommentOnColumn,
+    CommentOnDatabase, CommentOnTable, ConvertTable, CreateCatalog, CreateDatabase, CreateTable,
+    CreateTableMode, CreateTemporaryView, CreateView, DatabaseExists, DescribeCatalog,
+    DescribeDatabase, DescribeFunction, DescribeQuery, DescribeTable, DropDatabase, DropFunction,
+    DropTable, DropTemporaryView, DropView, FunctionExists, GetDatabase, GetFunction, GetTable,
+    ListCatalogs, ListColumns, ListDatabases, ListFunctions, ListTables, ListViews,
+    PartitionColumn, PartitionTransform, RefreshFunction, RegisterFunction, RegisterTableFunction,
+    ShowCreateTable, ShowFunctions, ShowPartitions, ShowTableExtended, ShowTableProperties,
+    ShowTables, SnapshotReferenceCreateMode, SnapshotReferenceOperation, SnapshotReferenceType,
+    SymbolId, TableColumnDefinition, TableColumnIdentity, TableConstraint, TableContents,
+    TableDefinition, TableExists, TableFileFormat, TableLike, TableRowFormat, TableTemporal,
+    ViewColumnDefinition, WriteInput, WriteOptions, WriteSortColumn,
 };
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::{
     SpecTranslator, convert_host_inline_udf, convert_host_table_udf,
 };
-use crate::operation::HostFunctionRegistration;
+use crate::operation::{HostFunctionRegistration, HostUdfKind};
 
 impl SpecTranslator<'_> {
     pub(super) fn translate_partition_transform(
@@ -134,19 +134,19 @@ impl SpecTranslator<'_> {
     pub(super) fn translate_table_column_def(
         &mut self,
         col: &spec::TableColumnDefinition,
-    ) -> PlanServiceResult<TableColumnDef> {
+    ) -> PlanServiceResult<TableColumnDefinition> {
         let name = self.intern(&col.name)?;
         let (data_type, metadata) =
             self.resolve_spec_field_type_and_meta(&col.name, &col.data_type, col.nullable, &[])?;
-        let comment = self.intern_opt_str(col.comment.as_deref())?;
-        let default_sql = self.intern_opt_str(col.default.as_deref())?;
-        let generated_always_as = self.intern_opt_str(col.generated_always_as.as_deref())?;
+        let comment = self.intern_optional_str(col.comment.as_deref())?;
+        let default_sql = self.intern_optional_str(col.default.as_deref())?;
+        let generated_always_as = self.intern_optional_str(col.generated_always_as.as_deref())?;
         let identity = col.identity.as_ref().map(|id| TableColumnIdentity {
             start: id.start,
             step: id.step,
             allow_explicit_insert: id.allow_explicit_insert,
         });
-        Ok(TableColumnDef {
+        Ok(TableColumnDefinition {
             name,
             data_type,
             metadata,
@@ -223,13 +223,14 @@ impl SpecTranslator<'_> {
                 lines_terminated_by,
                 null_defined_as,
             }) => Ok(Some(TableRowFormat::Delimited {
-                fields_terminated_by: self.intern_opt_str(fields_terminated_by.as_deref())?,
-                fields_escaped_by: self.intern_opt_str(fields_escaped_by.as_deref())?,
+                fields_terminated_by: self.intern_optional_str(fields_terminated_by.as_deref())?,
+                fields_escaped_by: self.intern_optional_str(fields_escaped_by.as_deref())?,
                 collection_items_terminated_by: self
-                    .intern_opt_str(collection_items_terminated_by.as_deref())?,
-                map_keys_terminated_by: self.intern_opt_str(map_keys_terminated_by.as_deref())?,
-                lines_terminated_by: self.intern_opt_str(lines_terminated_by.as_deref())?,
-                null_defined_as: self.intern_opt_str(null_defined_as.as_deref())?,
+                    .intern_optional_str(collection_items_terminated_by.as_deref())?,
+                map_keys_terminated_by: self
+                    .intern_optional_str(map_keys_terminated_by.as_deref())?,
+                lines_terminated_by: self.intern_optional_str(lines_terminated_by.as_deref())?,
+                null_defined_as: self.intern_optional_str(null_defined_as.as_deref())?,
             })),
             None => Ok(None),
         }
@@ -260,7 +261,7 @@ impl SpecTranslator<'_> {
         for col in &def.columns {
             columns.push(self.translate_table_column_def(col)?);
         }
-        let comment = self.intern_opt_str(def.comment.as_deref())?;
+        let comment = self.intern_optional_str(def.comment.as_deref())?;
         let mut constraints = Vec::with_capacity(def.constraints.len());
         for c in &def.constraints {
             match c {
@@ -270,7 +271,7 @@ impl SpecTranslator<'_> {
                         cols.push(self.intern(col.as_ref())?);
                     }
                     constraints.push(TableConstraint::Unique {
-                        name: self.intern_opt_str(name.as_ref().map(AsRef::as_ref))?,
+                        name: self.intern_optional_str(name.as_ref().map(AsRef::as_ref))?,
                         columns: cols,
                     });
                 }
@@ -280,13 +281,13 @@ impl SpecTranslator<'_> {
                         cols.push(self.intern(col.as_ref())?);
                     }
                     constraints.push(TableConstraint::PrimaryKey {
-                        name: self.intern_opt_str(name.as_ref().map(AsRef::as_ref))?,
+                        name: self.intern_optional_str(name.as_ref().map(AsRef::as_ref))?,
                         columns: cols,
                     });
                 }
             }
         }
-        let location = self.intern_opt_str(def.location.as_deref())?;
+        let location = self.intern_optional_str(def.location.as_deref())?;
         let file_format = self.translate_table_file_format(def.file_format.as_ref())?;
         let row_format = self.translate_table_row_format(def.row_format.as_ref())?;
         let mut partition_by = Vec::with_capacity(def.partition_by.len());
@@ -346,15 +347,15 @@ impl SpecTranslator<'_> {
     fn translate_view_columns(
         &mut self,
         cols: Option<&[spec::ViewColumnDefinition]>,
-    ) -> PlanServiceResult<Option<Vec<ViewColumnDef>>> {
+    ) -> PlanServiceResult<Option<Vec<ViewColumnDefinition>>> {
         let Some(cols) = cols else {
             return Ok(None);
         };
         let mut out = Vec::with_capacity(cols.len());
         for col in cols {
-            out.push(ViewColumnDef {
+            out.push(ViewColumnDefinition {
                 name: self.intern(&col.name)?,
-                comment: self.intern_opt_str(col.comment.as_deref())?,
+                comment: self.intern_optional_str(col.comment.as_deref())?,
             });
         }
         Ok(Some(out))
@@ -411,8 +412,8 @@ impl SpecTranslator<'_> {
                     data_type: dt_id,
                     metadata: meta,
                     nullable: *nullable,
-                    comment: self.intern_opt_str(comment.as_deref())?,
-                    default_sql: self.intern_opt_str(default.as_deref())?,
+                    comment: self.intern_optional_str(comment.as_deref())?,
+                    default_sql: self.intern_optional_str(default.as_deref())?,
                     position: pos,
                 })
             }
@@ -422,7 +423,7 @@ impl SpecTranslator<'_> {
             }),
             spec::ColumnChange::Comment { path, comment } => Ok(ColumnChange::UpdateComment {
                 path: intern_path(self, path)?,
-                comment: self.intern_opt_str(comment.as_deref())?,
+                comment: self.intern_optional_str(comment.as_deref())?,
             }),
             spec::ColumnChange::Nullability { path, nullable } => {
                 Ok(ColumnChange::UpdateNullability {
@@ -448,7 +449,7 @@ impl SpecTranslator<'_> {
         &mut self,
         op: &spec::AlterTableOperation,
         plan_id: Option<i64>,
-    ) -> PlanServiceResult<AlterTableOp> {
+    ) -> PlanServiceResult<AlterTableOperation> {
         match op {
             spec::AlterTableOperation::AlterSnapshotReference { operation } => {
                 let mapped = match operation {
@@ -460,7 +461,7 @@ impl SpecTranslator<'_> {
                         max_ref_age_ms,
                         min_snapshots_to_keep,
                         max_snapshot_age_ms,
-                    } => SnapshotReferenceOp::Create {
+                    } => SnapshotReferenceOperation::Create {
                         name: self.intern(name)?,
                         reference_type: match kind {
                             spec::SnapshotReferenceType::Branch => SnapshotReferenceType::Branch,
@@ -489,7 +490,7 @@ impl SpecTranslator<'_> {
                         name,
                         kind,
                         if_exists,
-                    } => SnapshotReferenceOp::Drop {
+                    } => SnapshotReferenceOperation::Drop {
                         name: self.intern(name)?,
                         reference_type: match kind {
                             spec::SnapshotReferenceType::Branch => SnapshotReferenceType::Branch,
@@ -498,14 +499,14 @@ impl SpecTranslator<'_> {
                         if_exists: *if_exists,
                     },
                 };
-                Ok(AlterTableOp::AlterSnapshotReference { operation: mapped })
+                Ok(AlterTableOperation::AlterSnapshotReference { operation: mapped })
             }
             spec::AlterTableOperation::AlterIdentifierFields { names, drop } => {
                 let mut mapped = Vec::with_capacity(names.len());
                 for n in names {
                     mapped.push(ColumnPath::new(self.intern_object_name(n)?));
                 }
-                Ok(AlterTableOp::AlterIdentifierFields {
+                Ok(AlterTableOperation::AlterIdentifierFields {
                     names: mapped,
                     drop: *drop,
                 })
@@ -514,7 +515,7 @@ impl SpecTranslator<'_> {
                 let mapped_add = match add {
                     Some((expr, name)) => Some((
                         self.translate_partition_transform(expr)?,
-                        self.intern_opt_str(name.as_deref())?,
+                        self.intern_optional_str(name.as_deref())?,
                     )),
                     None => None,
                 };
@@ -522,7 +523,7 @@ impl SpecTranslator<'_> {
                     .as_ref()
                     .map(|e| self.translate_partition_transform(e))
                     .transpose()?;
-                Ok(AlterTableOp::AlterPartitionSpec {
+                Ok(AlterTableOperation::AlterPartitionSpec {
                     add: mapped_add,
                     drop: mapped_drop,
                 })
@@ -546,34 +547,38 @@ impl SpecTranslator<'_> {
                         nulls_first,
                     });
                 }
-                Ok(AlterTableOp::SetWriteOrder {
+                Ok(AlterTableOperation::SetWriteOrder {
                     order: items,
-                    distribution: self.intern_opt_str(distribution.as_deref())?,
+                    distribution: self.intern_optional_str(distribution.as_deref())?,
                 })
             }
-            spec::AlterTableOperation::SetLocation { location } => Ok(AlterTableOp::SetLocation {
-                location: self.intern(location)?,
-            }),
-            spec::AlterTableOperation::RenameTable { name } => Ok(AlterTableOp::RenameTable {
-                name: self.intern_name(name)?,
-            }),
-            spec::AlterTableOperation::Unknown => Ok(AlterTableOp::Unknown),
+            spec::AlterTableOperation::SetLocation { location } => {
+                Ok(AlterTableOperation::SetLocation {
+                    location: self.intern(location)?,
+                })
+            }
+            spec::AlterTableOperation::RenameTable { name } => {
+                Ok(AlterTableOperation::RenameTable {
+                    name: self.intern_name(name)?,
+                })
+            }
+            spec::AlterTableOperation::Unknown => Ok(AlterTableOperation::Unknown),
             spec::AlterTableOperation::ReplaceColumns { columns } => {
                 let mut out = Vec::with_capacity(columns.len());
                 for c in columns {
                     out.push(self.translate_column_change(c)?);
                 }
-                Ok(AlterTableOp::ReplaceColumns { columns: out })
+                Ok(AlterTableOperation::ReplaceColumns { columns: out })
             }
             spec::AlterTableOperation::AlterColumns { changes } => {
                 let mut out = Vec::with_capacity(changes.len());
                 for c in changes {
                     out.push(self.translate_column_change(c)?);
                 }
-                Ok(AlterTableOp::AlterColumns { changes: out })
+                Ok(AlterTableOperation::AlterColumns { changes: out })
             }
             spec::AlterTableOperation::SetTableProperties { properties } => {
-                Ok(AlterTableOp::SetTableProperties {
+                Ok(AlterTableOperation::SetTableProperties {
                     properties: self.intern_command_options(properties)?,
                 })
             }
@@ -582,7 +587,7 @@ impl SpecTranslator<'_> {
                 for k in keys {
                     out.push(self.intern(k)?);
                 }
-                Ok(AlterTableOp::UnsetTableProperties {
+                Ok(AlterTableOperation::UnsetTableProperties {
                     keys: out,
                     if_exists: *if_exists,
                 })
@@ -591,31 +596,33 @@ impl SpecTranslator<'_> {
                 let col_name = name.parts().last().map(AsRef::as_ref).unwrap_or("");
                 let (dt_id, meta) =
                     self.resolve_spec_field_type_and_meta(col_name, data_type, true, &[])?;
-                Ok(AlterTableOp::AlterColumnType {
+                Ok(AlterTableOperation::AlterColumnType {
                     name: ColumnPath::new(self.intern_object_name(name)?),
                     data_type: dt_id,
                     metadata: meta,
                 })
             }
             spec::AlterTableOperation::AlterColumnDefault { name, default } => {
-                Ok(AlterTableOp::AlterColumnDefault {
+                Ok(AlterTableOperation::AlterColumnDefault {
                     name: ColumnPath::new(self.intern_object_name(name)?),
-                    default_sql: self.intern_opt_str(default.as_deref())?,
+                    default_sql: self.intern_optional_str(default.as_deref())?,
                 })
             }
-            spec::AlterTableOperation::SyncIdentity { name } => Ok(AlterTableOp::SyncIdentity {
-                name: ColumnPath::new(self.intern_object_name(name)?),
-            }),
+            spec::AlterTableOperation::SyncIdentity { name } => {
+                Ok(AlterTableOperation::SyncIdentity {
+                    name: ColumnPath::new(self.intern_object_name(name)?),
+                })
+            }
             spec::AlterTableOperation::DropCheckConstraint { name, if_exists } => {
-                Ok(AlterTableOp::DropCheckConstraint {
+                Ok(AlterTableOperation::DropCheckConstraint {
                     name: self.intern(name.as_ref())?,
                     if_exists: *if_exists,
                 })
             }
             spec::AlterTableOperation::AddCheckConstraint { name, expression } => {
                 let expr_id = self.translate_expression(&expression.expr, plan_id)?;
-                let source = self.intern_opt_str(expression.source.as_deref())?;
-                Ok(AlterTableOp::AddCheckConstraint {
+                let source = self.intern_optional_str(expression.source.as_deref())?;
+                Ok(AlterTableOperation::AddCheckConstraint {
                     name: self.intern(name.as_ref())?,
                     expression: expr_id,
                     source,
@@ -626,7 +633,7 @@ impl SpecTranslator<'_> {
                 for col in columns {
                     out.push(ColumnPath::new(self.intern_object_name(col)?));
                 }
-                Ok(AlterTableOp::ClusterBy { columns: out })
+                Ok(AlterTableOperation::ClusterBy { columns: out })
             }
         }
     }
@@ -640,7 +647,7 @@ impl SpecTranslator<'_> {
             // --- Catalogs & Databases ---
             spec::CommandNode::ListCatalogs { pattern } => {
                 let origin = self.origins.record("ListCatalogs", plan_id);
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ListCatalogs(ListCatalogs { pattern })),
                     origin,
@@ -675,7 +682,7 @@ impl SpecTranslator<'_> {
             spec::CommandNode::CommentOnCatalog { catalog, value } => {
                 let origin = self.origins.record("CommentOnCatalog", plan_id);
                 let catalog = self.intern_name(catalog)?;
-                let value = self.intern_opt_str(value.as_deref())?;
+                let value = self.intern_optional_str(value.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CommentOnCatalog(CommentOnCatalog {
                         catalog,
@@ -686,8 +693,8 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ListDatabases { qualifier, pattern } => {
                 let origin = self.origins.record("ListDatabases", plan_id);
-                let qualifier = self.intern_opt_name(qualifier.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let qualifier = self.intern_optional_name(qualifier.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ListDatabases(ListDatabases {
                         qualifier,
@@ -720,8 +727,8 @@ impl SpecTranslator<'_> {
             } => {
                 let origin = self.origins.record("CreateDatabase", plan_id);
                 let database = self.intern_name(database)?;
-                let comment = self.intern_opt_str(definition.comment.as_deref())?;
-                let location = self.intern_opt_str(definition.location.as_deref())?;
+                let comment = self.intern_optional_str(definition.comment.as_deref())?;
+                let location = self.intern_optional_str(definition.location.as_deref())?;
                 let properties = self.intern_command_options(&definition.properties)?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CreateDatabase(CreateDatabase {
@@ -742,7 +749,7 @@ impl SpecTranslator<'_> {
                 let database = self.intern_name(database)?;
                 let operation = match operation {
                     spec::AlterDatabaseOperation::SetProperties { properties } => {
-                        AlterDatabaseOp::SetProperties {
+                        AlterDatabaseOperation::SetProperties {
                             properties: self.intern_command_options(properties)?,
                         }
                     }
@@ -751,13 +758,13 @@ impl SpecTranslator<'_> {
                         for key in keys {
                             mapped.push(self.intern(key)?);
                         }
-                        AlterDatabaseOp::UnsetProperties {
+                        AlterDatabaseOperation::UnsetProperties {
                             keys: mapped,
                             if_exists: *if_exists,
                         }
                     }
                     spec::AlterDatabaseOperation::SetLocation { location } => {
-                        AlterDatabaseOp::SetLocation {
+                        AlterDatabaseOperation::SetLocation {
                             location: self.intern(location)?,
                         }
                     }
@@ -800,7 +807,7 @@ impl SpecTranslator<'_> {
             spec::CommandNode::CommentOnDatabase { database, value } => {
                 let origin = self.origins.record("CommentOnDatabase", plan_id);
                 let database = self.intern_name(database)?;
-                let value = self.intern_opt_str(value.as_deref())?;
+                let value = self.intern_optional_str(value.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CommentOnDatabase(CommentOnDatabase {
                         database,
@@ -813,8 +820,8 @@ impl SpecTranslator<'_> {
             // --- Tables ---
             spec::CommandNode::ShowTables { database, pattern } => {
                 let origin = self.origins.record("ShowTables", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ShowTables(ShowTables {
                         database,
@@ -825,7 +832,7 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ShowTableExtended { database, pattern } => {
                 let origin = self.origins.record("ShowTableExtended", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
                 let pattern = self.intern(pattern)?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ShowTableExtended(ShowTableExtended {
@@ -837,8 +844,8 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ListTables { database, pattern } => {
                 let origin = self.origins.record("ListTables", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ListTables(ListTables {
                         database,
@@ -886,7 +893,7 @@ impl SpecTranslator<'_> {
             spec::CommandNode::ShowTableProperties { table, property } => {
                 let origin = self.origins.record("ShowTableProperties", plan_id);
                 let table = self.intern_name(table)?;
-                let property = self.intern_opt_str(property.as_deref())?;
+                let property = self.intern_optional_str(property.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ShowTableProperties(
                         ShowTableProperties { table, property },
@@ -1090,7 +1097,7 @@ impl SpecTranslator<'_> {
             spec::CommandNode::CommentOnTable { table, value } => {
                 let origin = self.origins.record("CommentOnTable", plan_id);
                 let table = self.intern_name(table)?;
-                let value = self.intern_opt_str(value.as_deref())?;
+                let value = self.intern_optional_str(value.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CommentOnTable(CommentOnTable {
                         table,
@@ -1102,7 +1109,7 @@ impl SpecTranslator<'_> {
             spec::CommandNode::CommentOnColumn { column, value } => {
                 let origin = self.origins.record("CommentOnColumn", plan_id);
                 let column = ColumnPath::new(self.intern_object_name(column)?);
-                let value = self.intern_opt_str(value.as_deref())?;
+                let value = self.intern_optional_str(value.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CommentOnColumn(CommentOnColumn {
                         column,
@@ -1115,8 +1122,8 @@ impl SpecTranslator<'_> {
             // --- Views ---
             spec::CommandNode::ListViews { database, pattern } => {
                 let origin = self.origins.record("ListViews", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ListViews(ListViews {
                         database,
@@ -1131,7 +1138,7 @@ impl SpecTranslator<'_> {
                 let definition_sql = self.intern(&definition.definition)?;
                 let input = self.translate_query(&definition.input)?;
                 let columns = self.translate_view_columns(definition.columns.as_deref())?;
-                let comment = self.intern_opt_str(definition.comment.as_deref())?;
+                let comment = self.intern_optional_str(definition.comment.as_deref())?;
                 let properties = self.intern_command_options(&definition.properties)?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CreateView(CreateView {
@@ -1166,10 +1173,12 @@ impl SpecTranslator<'_> {
                 let origin = self.origins.record("AlterView", plan_id);
                 let view = self.intern_name(view)?;
                 let operation = match operation {
-                    spec::AlterViewOperation::RenameView { name } => AlterViewOp::RenameView {
-                        name: self.intern_name(name)?,
-                    },
-                    spec::AlterViewOperation::Unknown => AlterViewOp::Unknown,
+                    spec::AlterViewOperation::RenameView { name } => {
+                        AlterViewOperation::RenameView {
+                            name: self.intern_name(name)?,
+                        }
+                    }
+                    spec::AlterViewOperation::Unknown => AlterViewOperation::Unknown,
                 };
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::AlterView(AlterView {
@@ -1189,7 +1198,7 @@ impl SpecTranslator<'_> {
                 let view = self.intern(view.as_ref())?;
                 let input = self.translate_query(&definition.input)?;
                 let columns = self.translate_view_columns(definition.columns.as_deref())?;
-                let comment = self.intern_opt_str(definition.comment.as_deref())?;
+                let comment = self.intern_optional_str(definition.comment.as_deref())?;
                 let properties = self.intern_command_options(&definition.properties)?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::CreateTemporaryView(
@@ -1232,8 +1241,8 @@ impl SpecTranslator<'_> {
                 show_system_functions,
             } => {
                 let origin = self.origins.record("ShowFunctions", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ShowFunctions(ShowFunctions {
                         database,
@@ -1246,8 +1255,8 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ListFunctions { database, pattern } => {
                 let origin = self.origins.record("ListFunctions", plan_id);
-                let database = self.intern_opt_name(database.as_ref())?;
-                let pattern = self.intern_opt_str(pattern.as_deref())?;
+                let database = self.intern_optional_name(database.as_ref())?;
+                let pattern = self.intern_optional_str(pattern.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Catalog(CatalogCommand::ListFunctions(ListFunctions {
                         database,
@@ -1290,10 +1299,10 @@ impl SpecTranslator<'_> {
                 let name = self.intern(udf.function_name.as_ref())?;
                 let host_udf = convert_host_inline_udf(udf, self.graph.context())?;
                 let output_type = match &host_udf.kind {
-                    crate::operation::HostUdfKind::Python { output_type, .. } => {
+                    HostUdfKind::Python { output_type, .. } => {
                         Some(self.add_arrow_data_type(output_type)?)
                     }
-                    crate::operation::HostUdfKind::Unsupported { .. } => None,
+                    HostUdfKind::Unsupported { .. } => None,
                 };
                 let handle = self
                     .catalog_state

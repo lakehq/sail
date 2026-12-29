@@ -825,7 +825,7 @@ fn decode_command_analysis_responses(
     Ok(entries)
 }
 
-fn any_command_analysis_needs_reanalysis(entries: &[CommandAnalysisEntry]) -> bool {
+fn has_pending_command_reanalysis(entries: &[CommandAnalysisEntry]) -> bool {
     let mut i = 0usize;
     while i < entries.len() {
         if entries[i].analysis.needs_reanalysis {
@@ -1091,7 +1091,7 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
         }
         EngineStage::WaitCommandAnalysis { plan, waits } => {
             let entries = decode_command_analysis_responses(waits, batch)?;
-            let needs_reanalysis = any_command_analysis_needs_reanalysis(entries.as_slice());
+            let needs_reanalysis = has_pending_command_reanalysis(entries.as_slice());
             if needs_reanalysis {
                 let max_round = max_command_analysis_round(plan.graph(), entries.as_slice());
                 if max_round >= 4 {

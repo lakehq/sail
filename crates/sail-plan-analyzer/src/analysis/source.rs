@@ -37,9 +37,9 @@ use sail_plan_core::rewrite::{
 use sail_plan_macro::rule;
 
 use crate::analysis::command::{
-    CommandExprRewriter, any_reachable_command_requires_target_before_scans,
-    reachable_commands_with_expressions, rewrite_command_expressions,
-    scan_allows_temp_view_schema_stub,
+    CommandExprRewriter, has_command_requiring_target_before_scans,
+    is_temp_view_schema_stub_allowed, reachable_commands_with_expressions,
+    rewrite_command_expressions,
 };
 use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
@@ -402,7 +402,7 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
             origin: Origin::none(),
         });
     }
-    let defer_scans = any_reachable_command_requires_target_before_scans(graph);
+    let defer_scans = has_command_requiring_target_before_scans(graph);
     let mut pending = Vec::new();
     let reachable_commands = graph.reachable_commands();
     for (i, command) in graph.commands().iter().enumerate() {
@@ -446,7 +446,7 @@ fn pending_source_from_relation(
                 Deferred::Pending(selector) => selector.clone(),
                 Deferred::Ready(_) => SnapshotSelector::Latest,
             };
-            let use_temp_view_schema_stub = scan_allows_temp_view_schema_stub(graph, scan.site);
+            let use_temp_view_schema_stub = is_temp_view_schema_stub_allowed(graph, scan.site);
             Some(PendingSourceItem::Scan {
                 relation: id,
                 site: scan.site,

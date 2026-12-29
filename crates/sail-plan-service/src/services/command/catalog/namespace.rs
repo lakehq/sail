@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
 use sail_catalog::provider::{AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions};
 use sail_plan_analyzer::analysis::ExternalSchemaDescription;
-use sail_plan_core::graph::{AlterDatabaseOp, CatalogCommand, CommandEffects, PlanGraph};
+use sail_plan_core::graph::{AlterDatabaseOperation, CatalogCommand, CommandEffects, PlanGraph};
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::{
-    cmd_options, make_schema_desc, name_parts, opt_name_parts, sym_opt, sym_str, sym_vec,
+    build_schema_description, command_options, name_parts, optional_name_parts,
+    optional_symbol_string, symbol_string, symbol_strings,
 };
 
 pub(crate) fn resolve(
@@ -23,8 +24,8 @@ pub(crate) fn resolve(
     let (schema, effects, builder) = match cmd {
         CatalogCommand::ListCatalogs(c) => catalog_builder(
             context,
-            HostCatalogCommand::ListCatalogs {
-                pattern: sym_opt(graph, c.pattern)?,
+            command::CatalogCommand::ListCatalogs {
+                pattern: optional_symbol_string(graph, c.pattern)?,
             },
             CommandEffects::read_only(),
         )?,
@@ -45,59 +46,61 @@ pub(crate) fn resolve(
         }
         CatalogCommand::ListDatabases(c) => catalog_builder(
             context,
-            HostCatalogCommand::ListDatabases {
-                qualifier: opt_name_parts(graph, c.qualifier.as_ref())?,
-                pattern: sym_opt(graph, c.pattern)?,
+            command::CatalogCommand::ListDatabases {
+                qualifier: optional_name_parts(graph, c.qualifier.as_ref())?,
+                pattern: optional_symbol_string(graph, c.pattern)?,
             },
             CommandEffects::read_only(),
         )?,
         CatalogCommand::GetDatabase(c) => catalog_builder(
             context,
-            HostCatalogCommand::GetDatabase {
+            command::CatalogCommand::GetDatabase {
                 database: name_parts(graph, &c.database)?,
             },
             CommandEffects::read_only(),
         )?,
         CatalogCommand::DatabaseExists(c) => catalog_builder(
             context,
-            HostCatalogCommand::DatabaseExists {
+            command::CatalogCommand::DatabaseExists {
                 database: name_parts(graph, &c.database)?,
             },
             CommandEffects::read_only(),
         )?,
         CatalogCommand::CreateDatabase(c) => catalog_builder(
             context,
-            HostCatalogCommand::CreateDatabase {
+            command::CatalogCommand::CreateDatabase {
                 database: name_parts(graph, &c.database)?,
                 options: CreateDatabaseOptions {
-                    comment: sym_opt(graph, c.comment)?,
-                    location: sym_opt(graph, c.location)?,
+                    comment: optional_symbol_string(graph, c.comment)?,
+                    location: optional_symbol_string(graph, c.location)?,
                     if_not_exists: c.if_not_exists,
-                    properties: cmd_options(graph, &c.properties)?,
+                    properties: command_options(graph, &c.properties)?,
                 },
             },
             CommandEffects::catalog_only(),
         )?,
         CatalogCommand::AlterDatabase(c) => {
             let options = match &c.operation {
-                AlterDatabaseOp::SetProperties { properties } => {
+                AlterDatabaseOperation::SetProperties { properties } => {
                     AlterDatabaseOptions::SetProperties {
-                        properties: cmd_options(graph, properties)?,
+                        properties: command_options(graph, properties)?,
                     }
                 }
-                AlterDatabaseOp::UnsetProperties { keys, if_exists } => {
+                AlterDatabaseOperation::UnsetProperties { keys, if_exists } => {
                     AlterDatabaseOptions::UnsetProperties {
-                        keys: sym_vec(graph, keys)?,
+                        keys: symbol_strings(graph, keys)?,
                         if_exists: *if_exists,
                     }
                 }
-                AlterDatabaseOp::SetLocation { location } => AlterDatabaseOptions::SetLocation {
-                    location: sym_str(graph, *location)?,
-                },
+                AlterDatabaseOperation::SetLocation { location } => {
+                    AlterDatabaseOptions::SetLocation {
+                        location: symbol_string(graph, *location)?,
+                    }
+                }
             };
             catalog_builder(
                 context,
-                HostCatalogCommand::AlterDatabase {
+                command::CatalogCommand::AlterDatabase {
                     database: name_parts(graph, &c.database)?,
                     options,
                 },
@@ -106,7 +109,7 @@ pub(crate) fn resolve(
         }
         CatalogCommand::DropDatabase(c) => catalog_builder(
             context,
-            HostCatalogCommand::DropDatabase {
+            command::CatalogCommand::DropDatabase {
                 database: name_parts(graph, &c.database)?,
                 options: DropDatabaseOptions {
                     if_exists: c.if_exists,
@@ -117,7 +120,7 @@ pub(crate) fn resolve(
         )?,
         CatalogCommand::DescribeDatabase(c) => catalog_builder(
             context,
-            HostCatalogCommand::DescribeDatabase {
+            command::CatalogCommand::DescribeDatabase {
                 database: name_parts(graph, &c.database)?,
                 extended: c.extended,
             },
@@ -136,5 +139,5 @@ pub(crate) fn resolve(
     };
     let req = builder.requires_driver_handle();
     op.registry.register_site_builder(scope_id, site, builder);
-    make_schema_desc(&schema, None, effects, req)
+    build_schema_description(&schema, None, effects, req)
 }

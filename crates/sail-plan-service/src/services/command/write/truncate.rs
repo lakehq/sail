@@ -5,10 +5,14 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use async_trait::async_trait;
 use datafusion::execution::SessionState;
+use datafusion::functions::core::get_field;
 use datafusion::physical_plan::ExecutionPlan;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use datafusion::physical_plan::empty::EmptyExec;
+use sail_catalog::command;
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::TableKind;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::catalog::{PartitionTransform, TableKind, identity_partition_fields};
 use sail_common_datafusion::datasource::{DataSourceRegistry, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
@@ -22,6 +26,7 @@ use sail_plan_core::graph::{CommandEffects, ExpressionId, PlanGraph, Truncate};
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::execute::optimize_required_physical_plan;
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::write::delete::PhysicalDeleteBuilder;
@@ -30,7 +35,7 @@ use crate::services::command::write::partition::{
     resolve_truncate_partition_scalar,
 };
 use crate::services::command::write::target::resolve_row_level_target;
-use crate::services::command::{make_schema_desc, name_parts, noop_prepare_response};
+use crate::services::command::{build_schema_description, name_parts, noop_prepare_response};
 
 pub(crate) async fn resolve(
     op: &mut PlanningOperation,
@@ -64,9 +69,9 @@ pub(crate) async fn resolve(
             }
         },
         Err(
-            sail_catalog::error::CatalogError::NotFound(_, _)
-            | sail_catalog::error::CatalogError::NotSupported(_)
-            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_),
         ) => matches!(
             table_parts.as_slice(),
             [fmt, _] if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
@@ -76,14 +81,14 @@ pub(crate) async fn resolve(
     let schema = if is_lake {
         Arc::new(arrow_schema::Schema::empty())
     } else {
-        HostCatalogCommand::TruncateTable {
+        command::CatalogCommand::TruncateTable {
             table: table_parts,
             partition: Vec::new(),
             case_sensitive: config.case_sensitive,
         }
         .schema(context)?
     };
-    let mut desc = make_schema_desc(&schema, None, CommandEffects::data_only(), !is_lake)?;
+    let mut desc = build_schema_description(&schema, None, CommandEffects::data_only(), !is_lake)?;
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
 }
@@ -140,7 +145,7 @@ async fn build_truncate_builder(
                     };
                     catalog_builder(
                         context,
-                        HostCatalogCommand::TruncateTable {
+                        command::CatalogCommand::TruncateTable {
                             table: table_parts,
                             partition: partition_specs,
                             case_sensitive: config.case_sensitive,
@@ -157,13 +162,13 @@ async fn build_truncate_builder(
             }
         },
         Err(
-            sail_catalog::error::CatalogError::NotFound(_, _)
-            | sail_catalog::error::CatalogError::NotSupported(_)
-            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_),
         ) if path_is_lake => {
             resolve_truncate_lake_table(op, graph, &table_parts, &part_items).await?
         }
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {
+        Err(CatalogError::NotFound(_, _)) => {
             let partition_specs = part_items
                 .iter()
                 .map(|(col, expr_opt)| {
@@ -173,7 +178,7 @@ async fn build_truncate_builder(
                 .collect();
             catalog_builder(
                 context,
-                HostCatalogCommand::TruncateTable {
+                command::CatalogCommand::TruncateTable {
                     table: table_parts,
                     partition: partition_specs,
                     case_sensitive: config.case_sensitive,
@@ -234,7 +239,7 @@ pub(crate) async fn resolve_truncate_lake_table(
     }
     let table_name = resolved.target.table_name.join(".");
     let partition_by = if resolved.lake_source.write_capabilities().partition_writes {
-        sail_common_datafusion::catalog::identity_partition_fields(&resolved.target.partition_by)
+        identity_partition_fields(&resolved.target.partition_by)
     } else {
         let metadata = resolved
             .lake_source
@@ -262,9 +267,7 @@ pub(crate) async fn resolve_truncate_lake_table(
         )));
     }
     let matches_col = |left: &str, right: &str| {
-        left == right
-            || (!config.case_sensitive
-                && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
+        left == right || (!config.case_sensitive && spark_case_insensitive_name_eq(left, right))
     };
     let mut seen = std::collections::HashSet::new();
     let mut predicates: Vec<datafusion_expr::Expr> = Vec::with_capacity(partition.len());
@@ -290,7 +293,7 @@ pub(crate) async fn resolve_truncate_lake_table(
         }
         if !matches!(
             part_field.transform.unwrap_or_default(),
-            sail_common_datafusion::catalog::PartitionTransform::Identity
+            PartitionTransform::Identity
         ) {
             return Err(PlanServiceError::Unsupported(format!(
                 "TRUNCATE TABLE PARTITION is only supported on identity partition columns, but `{}` uses transform {:?}",
@@ -346,9 +349,7 @@ fn resolve_lakehouse_truncate_partition_column(
     case_sensitive: bool,
 ) -> PlanServiceResult<(datafusion_expr::Expr, Arc<arrow_schema::Field>)> {
     let matches_col = |left: &str, right: &str| {
-        left == right
-            || (!case_sensitive
-                && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
+        left == right || (!case_sensitive && spark_case_insensitive_name_eq(left, right))
     };
     let mut top_matches = schema
         .fields()
@@ -412,8 +413,7 @@ fn resolve_lakehouse_truncate_partition_column(
                 "ambiguous partition column `{column_name}`"
             )));
         }
-        expr = datafusion::functions::core::get_field()
-            .call(vec![expr, datafusion_expr::lit(child.name().clone())]);
+        expr = get_field().call(vec![expr, datafusion_expr::lit(child.name().clone())]);
         current_field = Arc::clone(child);
     }
     Ok((expr, current_field))
@@ -435,16 +435,14 @@ impl PinnedPlanBuilder for PhysicalTruncateBuilder {
             .lake_source
             .plan_physical_truncate(state, self.request.clone())
             .await?;
-        let plan =
-            crate::execute::optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        let plan = optimize_required_physical_plan(plan, state.config_options().as_ref())?;
         Ok(wrap_empty_barrier(plan))
     }
 }
 
 pub(crate) fn wrap_empty_barrier(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let empty: Arc<dyn ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-        Arc::new(arrow_schema::Schema::empty()),
-    ));
+    let empty: Arc<dyn ExecutionPlan> =
+        Arc::new(EmptyExec::new(Arc::new(arrow_schema::Schema::empty())));
     Arc::new(sail_physical_plan::barrier::BarrierExec::new(
         vec![plan],
         empty,

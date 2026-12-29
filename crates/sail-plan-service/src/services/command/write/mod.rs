@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus};
-use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaCheckConstraintExpr};
+use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaCheckConstraintExpr, SinkMode};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeCheckConstraint, LakeSource, LakeWriteCapabilities, WriteOutputKind,
@@ -43,7 +43,7 @@ pub(crate) struct PreAnalyzedWriteMetadata {
     pub replace_where: Option<(datafusion_expr::Expr, Option<String>)>,
     pub replace_on: Option<PreAnalyzedReplaceOn>,
     pub replace_using: Option<Vec<String>>,
-    pub normalized_overwrite_mode: Option<sail_common_datafusion::datasource::SinkMode>,
+    pub normalized_overwrite_mode: Option<SinkMode>,
     pub partition_columns: Vec<String>,
     pub deferred_replace_where_target_alias: Option<String>,
     pub deferred_check_constraints: Vec<LakeCheckConstraint>,
@@ -161,14 +161,14 @@ pub(crate) async fn prepare(
     }
 }
 
-pub(crate) fn expr_is_volatile(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+pub(crate) fn is_expression_volatile(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
     graph
         .expression(expr_id)
         .and_then(|expr| expr.properties.as_ready())
         .is_some_and(|props| props.volatile)
 }
 
-pub(crate) fn expr_has_subquery(graph: &PlanGraph, root: ExpressionId) -> bool {
+pub(crate) fn has_expression_subquery(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -189,13 +189,13 @@ pub(crate) fn expr_has_subquery(graph: &PlanGraph, root: ExpressionId) -> bool {
     false
 }
 
-pub(crate) fn expr_is_default(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+pub(crate) fn is_default_expression(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
     graph
         .expression(expr_id)
         .is_some_and(|e| matches!(e.kind, ExpressionKind::DefaultColumnValue))
 }
 
-pub(crate) fn expr_contains_default(graph: &PlanGraph, root: ExpressionId) -> bool {
+pub(crate) fn has_default_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut visited = vec![false; graph.expressions().len()];
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -246,7 +246,10 @@ impl MergeScopeKind {
 
 /// Test helper driving `compile::analyze_expressions` with schema-only bindings.
 #[cfg(test)]
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched merge expression analysis takes operation, fragment, scopes, and alias metadata"
+)]
 pub(crate) async fn analyze_scoped_merge_expr_batch(
     op: &mut PlanningOperation,
     fragment: &sail_plan_core::graph::ExpressionFragment,

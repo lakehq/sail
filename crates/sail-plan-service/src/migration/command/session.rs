@@ -74,7 +74,7 @@ impl SpecTranslator<'_> {
             }
             spec::CommandNode::ResetVariable { variable } => {
                 let origin = self.origins.record("ResetVariable", plan_id);
-                let variable = self.intern_opt_str(variable.as_deref())?;
+                let variable = self.intern_optional_str(variable.as_deref())?;
                 self.set_root_site_command(
                     CommandKind::Session(SessionCommand::ResetVariable(ResetVariable { variable })),
                     origin,

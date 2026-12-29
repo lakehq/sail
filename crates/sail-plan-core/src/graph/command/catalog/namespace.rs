@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 
 use crate::graph::PlanGraph;
 use crate::graph::command::{
-    CommandOption, ObjectName, name_ok, opt_name_ok, opt_sym_ok, options_ok, sym_ok,
+    CommandOption, ObjectName, are_options_valid, is_name_valid, is_optional_name_valid,
+    is_optional_symbol_valid, is_symbol_valid,
 };
 use crate::graph::id::SymbolId;
 
@@ -66,7 +67,7 @@ pub struct CreateDatabase {
 
 #[derive(Clone)]
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
-pub enum AlterDatabaseOp {
+pub enum AlterDatabaseOperation {
     SetProperties {
         properties: Vec<CommandOption>,
     },
@@ -83,7 +84,7 @@ pub enum AlterDatabaseOp {
 #[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct AlterDatabase {
     pub database: ObjectName,
-    pub operation: AlterDatabaseOp,
+    pub operation: AlterDatabaseOperation,
 }
 
 #[derive(Clone)]
@@ -110,94 +111,95 @@ pub struct CommentOnDatabase {
 
 impl ListCatalogs {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_sym_ok(graph, self.pattern)
+        is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl CreateCatalog {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        sym_ok(graph, self.catalog) && options_ok(graph, self.options.as_slice())
+        is_symbol_valid(graph, self.catalog) && are_options_valid(graph, self.options.as_slice())
     }
 }
 
 impl DescribeCatalog {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.catalog)
+        is_name_valid(graph, &self.catalog)
     }
 }
 
 impl CommentOnCatalog {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.catalog) && opt_sym_ok(graph, self.value)
+        is_name_valid(graph, &self.catalog) && is_optional_symbol_valid(graph, self.value)
     }
 }
 
 impl ListDatabases {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.qualifier) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.qualifier)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl GetDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database)
+        is_name_valid(graph, &self.database)
     }
 }
 
 impl DatabaseExists {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database)
+        is_name_valid(graph, &self.database)
     }
 }
 
 impl CreateDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database)
-            && opt_sym_ok(graph, self.comment)
-            && opt_sym_ok(graph, self.location)
-            && options_ok(graph, self.properties.as_slice())
+        is_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.comment)
+            && is_optional_symbol_valid(graph, self.location)
+            && are_options_valid(graph, self.properties.as_slice())
     }
 }
 
 impl AlterDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        if !name_ok(graph, &self.database) {
+        if !is_name_valid(graph, &self.database) {
             return false;
         }
         match &self.operation {
-            AlterDatabaseOp::SetProperties { properties } => {
-                options_ok(graph, properties.as_slice())
+            AlterDatabaseOperation::SetProperties { properties } => {
+                are_options_valid(graph, properties.as_slice())
             }
-            AlterDatabaseOp::UnsetProperties { keys, .. } => {
+            AlterDatabaseOperation::UnsetProperties { keys, .. } => {
                 let mut valid = true;
                 let mut i = 0usize;
                 while i < keys.len() {
-                    if !sym_ok(graph, keys[i]) {
+                    if !is_symbol_valid(graph, keys[i]) {
                         valid = false;
                     }
                     i += 1;
                 }
                 valid
             }
-            AlterDatabaseOp::SetLocation { location } => sym_ok(graph, *location),
+            AlterDatabaseOperation::SetLocation { location } => is_symbol_valid(graph, *location),
         }
     }
 }
 
 impl DropDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database)
+        is_name_valid(graph, &self.database)
     }
 }
 
 impl DescribeDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database)
+        is_name_valid(graph, &self.database)
     }
 }
 
 impl CommentOnDatabase {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.database) && opt_sym_ok(graph, self.value)
+        is_name_valid(graph, &self.database) && is_optional_symbol_valid(graph, self.value)
     }
 }

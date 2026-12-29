@@ -42,14 +42,14 @@ use sail_plan_backend::arrow::{schema_from_arrow, schema_to_arrow};
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    AlterView, AlterViewOp, AnalyzeTable, AnalyzeTables, Assignment, BinaryOperator, CacheCommand,
-    CacheTable, CallArgument, CallProcedure, CallTableProcedure, CaseExpression, CatalogCommand,
-    Checkpoint, ColumnMapping, ColumnPath, ColumnReference, Command, CommandEffects, CommandKind,
-    CommentOnCatalog, CommentOnDatabase, CreateCatalog, CreateDatabase, CreateTable,
-    CreateTableMode as GraphCreateTableMode, CreateTemporaryView, DataType as GraphDataType,
-    DataTypeId, Deferred, Delete, DescribeCatalog, DescribeQuery, DisplayCommand,
-    DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Explain, ExplainMode,
-    Expression, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext,
+    AlterView, AlterViewOperation, AnalyzeTable, AnalyzeTables, Assignment, BinaryOperator,
+    CacheCommand, CacheTable, CallArgument, CallProcedure, CallTableProcedure, CaseExpression,
+    CatalogCommand, Checkpoint, ColumnMapping, ColumnPath, ColumnReference, Command,
+    CommandEffects, CommandKind, CommentOnCatalog, CommentOnDatabase, CreateCatalog,
+    CreateDatabase, CreateTable, CreateTableMode as GraphCreateTableMode, CreateTemporaryView,
+    DataType as GraphDataType, DataTypeId, Deferred, Delete, DescribeCatalog, DescribeQuery,
+    DisplayCommand, DynamicExpression, DynamicExpressionRole, DynamicExpressionStatus, Explain,
+    ExplainMode, Expression, ExpressionId, ExpressionKind, ExpressionScope, ExpressionUseContext,
     Field as GraphField, Filter, Insert, InsertMode, IsCached, Join, JoinCriteriaSyntax, JoinKind,
     ListCatalogs, Load, MaintenanceCommand, Merge, MergeActionKind, MergeClause, MergeClauseKind,
     Metadata, ObjectName, Origin, PartitionItem, PartitionSpec, PathTarget, PivotSyntax,
@@ -57,7 +57,7 @@ use sail_plan_core::graph::{
     RecoverPartitions, RefreshByPath, RefreshFunction, RefreshTable, Relation, RelationId,
     RelationKind, ReplaceWhere, Scan, ScopeInput, SelectItem, SessionCommand, SetCurrentDatabase,
     ShowPartitions, ShowString, SiteId, SnapshotSelector, SourceSyntax, SubqueryAlias,
-    SurfaceRelationOp, SymbolTable, TableColumnDef, TableContents, TableDefinition,
+    SurfaceRelationOp, SymbolTable, TableColumnDefinition, TableContents, TableDefinition,
     TableFileFormat, TargetRelation, TaskPlacement, TypedValue, UncacheTable, UnresolvedColumn,
     Update, Value, ValueStore, WriteCommand, WriteExistencePolicy, WriteInput, WriteOptions,
     WriteTarget,
@@ -967,7 +967,7 @@ fn build_create_table_graph(
     let loc_sym = pe(graph.intern_symbol(loc))?;
     let def = TableDefinition {
         external: true,
-        columns: vec![TableColumnDef {
+        columns: vec![TableColumnDefinition {
             name: id_sym,
             data_type: int_ty,
             metadata: Metadata::empty(),
@@ -4566,7 +4566,7 @@ async fn handle_exhaustion_and_all_unsupported_command_dispositions() -> TestRes
                 Ok(CommandKind::Catalog(CatalogCommand::AlterView(AlterView {
                     view: ObjectName::new(vec![s]),
                     if_exists: false,
-                    operation: AlterViewOp::Unknown,
+                    operation: AlterViewOperation::Unknown,
                 })))
             }),
         ),
@@ -7363,7 +7363,7 @@ async fn command_architecture_scheduled_normalization_and_rewrites()
     )))?;
     pe(g_explain.set_command_root(explain_cmd))?;
     assert!(
-        sail_plan_analyzer::analysis::command::scan_allows_temp_view_schema_stub(
+        sail_plan_analyzer::analysis::command::is_temp_view_schema_stub_allowed(
             &g_explain, scan_site
         ),
         "EXPLAIN CREATE TEMPORARY VIEW must allow schema-only temp-view stub lookup"

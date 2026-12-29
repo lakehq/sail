@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column as DfColumn, DFSchema, DataFusionError, TableReference};
-use datafusion_expr::{Expr as DfExpr, ExprSchemable, Operator};
+use datafusion_common::{Column, DFSchema, DataFusionError, TableReference};
+use datafusion_expr::{Expr, ExprSchemable, Operator};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::SinkMode;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_plan_analyzer::analysis::{ExternalInsertMode, combine_relation_schemas};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
@@ -22,7 +23,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::write::partition::ResolvedInsertPartitions;
 use crate::services::command::write::{
-    PreAnalyzedReplaceOn, PreAnalyzedWriteMetadata, expr_is_volatile,
+    PreAnalyzedReplaceOn, PreAnalyzedWriteMetadata, is_expression_volatile,
 };
 
 pub(crate) fn find_option_ci<'a>(
@@ -276,7 +277,7 @@ pub(crate) fn normalize_insert_options(
 }
 
 fn is_orderable_arrow_field(field: &arrow_schema::Field) -> bool {
-    if sail_common_datafusion::variant::is_variant_storage_field(field) {
+    if is_variant_storage_field(field) {
         return false;
     }
     is_orderable_arrow_type(field.data_type())
@@ -299,7 +300,7 @@ fn is_orderable_arrow_type(data_type: &arrow_schema::DataType) -> bool {
     }
 }
 
-fn replace_on_names_eq(left: &str, right: &str, case_sensitive: bool) -> bool {
+fn are_replace_on_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         left == right
     } else {
@@ -320,7 +321,7 @@ fn validate_nested_field_access(
         arrow_schema::DataType::Struct(children) => {
             let mut matches = children
                 .iter()
-                .filter(|child| replace_on_names_eq(child.name(), rest[0], case_sensitive));
+                .filter(|child| are_replace_on_names_equal(child.name(), rest[0], case_sensitive));
             let Some(child) = matches.next() else {
                 return Err(PlanServiceError::InvalidInput(format!(
                     "cannot resolve attribute {full_name:?}"
@@ -378,14 +379,16 @@ impl ReplaceOnScope<'_> {
         if parts.len() >= 2
             && self
                 .target_alias
-                .is_some_and(|a| replace_on_names_eq(parts[0], a, self.case_sensitive))
+                .is_some_and(|a| are_replace_on_names_equal(parts[0], a, self.case_sensitive))
         {
-            let mut matched_fields = self
-                .target_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[1], self.case_sensitive));
+            let mut matched_fields =
+                self.target_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        are_replace_on_names_equal(f.name(), parts[1], self.case_sensitive)
+                    });
             if let Some((idx, field)) = matched_fields.next() {
                 if matched_fields.next().is_some() {
                     return Err(PlanServiceError::InvalidInput(format!(
@@ -406,12 +409,14 @@ impl ReplaceOnScope<'_> {
             }
         }
         if !parts.is_empty() {
-            let mut matched_fields = self
-                .target_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[0], self.case_sensitive));
+            let mut matched_fields =
+                self.target_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        are_replace_on_names_equal(f.name(), parts[0], self.case_sensitive)
+                    });
             if let Some((idx, field)) = matched_fields.next() {
                 if matched_fields.next().is_some() {
                     return Err(PlanServiceError::InvalidInput(format!(
@@ -447,14 +452,16 @@ impl ReplaceOnScope<'_> {
         if parts.len() >= 2
             && self
                 .source_alias
-                .is_some_and(|a| replace_on_names_eq(parts[0], a, self.case_sensitive))
+                .is_some_and(|a| are_replace_on_names_equal(parts[0], a, self.case_sensitive))
         {
-            let mut matched_fields = self
-                .raw_input_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[1], self.case_sensitive));
+            let mut matched_fields =
+                self.raw_input_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        are_replace_on_names_equal(f.name(), parts[1], self.case_sensitive)
+                    });
             if let Some((idx, field)) = matched_fields.next() {
                 if matched_fields.next().is_some() {
                     return Err(PlanServiceError::InvalidInput(format!(
@@ -475,12 +482,14 @@ impl ReplaceOnScope<'_> {
             }
         }
         if !parts.is_empty() {
-            let mut matched_fields = self
-                .raw_input_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[0], self.case_sensitive));
+            let mut matched_fields =
+                self.raw_input_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        are_replace_on_names_equal(f.name(), parts[0], self.case_sensitive)
+                    });
             if let Some((idx, field)) = matched_fields.next() {
                 if matched_fields.next().is_some() {
                     return Err(PlanServiceError::InvalidInput(format!(
@@ -560,7 +569,7 @@ fn disambiguate_replace_on_expr(
             if let Some(first) = parts.first()
                 && lambda_vars
                     .iter()
-                    .any(|v| replace_on_names_eq(v, first.as_str(), scope.case_sensitive))
+                    .any(|v| are_replace_on_names_equal(v, first.as_str(), scope.case_sensitive))
             {
                 return Ok(expr_id);
             }
@@ -723,7 +732,10 @@ pub(crate) fn disambiguate_replace_on_condition(
 
 /// Builds and validates the DataFusion `REPLACE ON` predicate from the already-analyzed
 /// `InsertMode::ReplaceOn` condition inside the authoritative `PlanGraph`.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "building analyzed REPLACE ON requires target, input, and binding contexts"
+)]
 pub(crate) fn build_analyzed_replace_on(
     op: &PlanningOperation,
     graph: &PlanGraph,
@@ -735,7 +747,7 @@ pub(crate) fn build_analyzed_replace_on(
     raw_input_schema: &Arc<arrow_schema::Schema>,
     by_name: bool,
 ) -> PlanServiceResult<PreAnalyzedReplaceOn> {
-    if expr_is_volatile(graph, expr_id) {
+    if is_expression_volatile(graph, expr_id) {
         return Err(PlanServiceError::InvalidInput(
             "[INVALID_NON_DETERMINISTIC_EXPRESSIONS] REPLACE ON requires a deterministic condition"
                 .to_string(),
@@ -802,9 +814,12 @@ pub(crate) fn build_analyzed_replace_on(
         PlanServiceError::Unsupported("failed to build analyzed REPLACE ON expression".to_string())
     })?;
 
-    #[expect(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "Expr::Wildcard is deprecated in DataFusion but must still be rejected"
+    )]
     if resolved
-        .exists(|node| Ok(matches!(node, DfExpr::Wildcard { .. })))
+        .exists(|node| Ok(matches!(node, Expr::Wildcard { .. })))
         .map_err(|e| PlanServiceError::Backend(PlanBackendError::DataFusion(e)))?
     {
         return Err(PlanServiceError::InvalidInput(
@@ -821,12 +836,12 @@ pub(crate) fn build_analyzed_replace_on(
         .exists(|node| {
             Ok(matches!(
                 node,
-                DfExpr::AggregateFunction(_)
-                    | DfExpr::WindowFunction(_)
-                    | DfExpr::Exists(_)
-                    | DfExpr::InSubquery(_)
-                    | DfExpr::SetComparison(_)
-                    | DfExpr::ScalarSubquery(_)
+                Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::Exists(_)
+                    | Expr::InSubquery(_)
+                    | Expr::SetComparison(_)
+                    | Expr::ScalarSubquery(_)
             ))
         })
         .map_err(|e| PlanServiceError::Backend(PlanBackendError::DataFusion(e)))?
@@ -860,8 +875,8 @@ pub(crate) fn build_analyzed_replace_on(
     };
     let resolved = resolved
         .transform_up(|node| {
-            let is_cmp = matches!(&node, DfExpr::BinaryExpr(b) if is_cmp_op(b.op))
-                || matches!(node, DfExpr::InList(_) | DfExpr::Between(_));
+            let is_cmp = matches!(&node, Expr::BinaryExpr(b) if is_cmp_op(b.op))
+                || matches!(node, Expr::InList(_) | Expr::Between(_));
             if !is_cmp {
                 return Ok(Transformed::no(node));
             }
@@ -893,14 +908,14 @@ pub(crate) fn build_analyzed_replace_on(
 
     let rewritten = resolved
         .transform_up(|node| match node {
-            DfExpr::Column(col) => {
+            Expr::Column(col) => {
                 if let Some(idx) = source_aliases.iter().position(|alias| alias == &col.name) {
-                    Ok(Transformed::yes(DfExpr::Column(DfColumn::new(
+                    Ok(Transformed::yes(Expr::Column(Column::new(
                         Some(TableReference::bare("source")),
                         source_target_names[idx].clone(),
                     ))))
                 } else {
-                    Ok(Transformed::yes(DfExpr::Column(DfColumn::new(
+                    Ok(Transformed::yes(Expr::Column(Column::new(
                         Some(TableReference::bare("target")),
                         col.name,
                     ))))
@@ -913,7 +928,7 @@ pub(crate) fn build_analyzed_replace_on(
 
     let refs = rewritten.column_refs();
     originals.retain(|(_, name)| {
-        refs.contains(&DfColumn::new(
+        refs.contains(&Column::new(
             Some(TableReference::bare("source")),
             name.as_str(),
         ))
@@ -936,7 +951,7 @@ pub(crate) fn build_analyzed_replace_where(
     target_arrow: &Arc<arrow_schema::Schema>,
     label: &str,
 ) -> PlanServiceResult<datafusion_expr::Expr> {
-    if expr_is_volatile(graph, expr_id) {
+    if is_expression_volatile(graph, expr_id) {
         return Err(PlanServiceError::Backend(PlanBackendError::DataFusion(
             DataFusionError::Plan(format!(
                 "Non-deterministic expressions are not allowed in {label} conditions"

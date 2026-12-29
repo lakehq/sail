@@ -15,18 +15,27 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use datafusion_common::DataFusionError;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use futures::TryStreamExt;
-use sail_catalog::command::CatalogCommand as HostCatalogCommand;
+use sail_catalog::command;
+use sail_catalog::command::resolve_table_like_source;
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{CreateTableColumnOptions, CreateTableOptions};
+use sail_catalog::provider::{CreateTableColumnOptions, CreateTableOptions, Namespace};
+use sail_catalog::utils::{normalize_local_table_dir, resolve_local_table_dir};
 use sail_common::table::{CreateTableMode, has_path_or_location};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CatalogTableColumnIdentity, ManagedLocationReservation, TableKind,
 };
-use sail_common_datafusion::datasource::{DataSourceRegistry, SinkMode, TableDefinitionReplace};
+use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, DeltaConstraintViolation, SinkMode, TableDefinitionReplace,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::lakesource::{LakeSourceCreateTableColumn, WriteOutputKind};
+use sail_common_datafusion::lakesource::{
+    LakeSourceCreateTableColumn, LakeWriteRequirementsRequest, WriteOutputKind,
+};
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::parse_absolute_directory_url;
 use sail_plan_analyzer::analysis::{
@@ -39,9 +48,9 @@ use sail_plan_backend::kernel::build_datafusion_expression_for_schema;
 use sail_plan_backend::registry::PinnedPlanBuilder;
 use sail_plan_core::graph::{
     CommandEffects, CommandId, CommandResultContract, CreateTable,
-    CreateTableMode as GraphCreateTableMode, DynamicExpressionRole, ExpressionScope,
-    ExpressionUseContext, InsertMode, PartitionColumn, PlanGraph, TableColumnDef, TableContents,
-    TableDefinition, TableFileFormat, WriteExistencePolicy,
+    CreateTableMode as GraphCreateTableMode, DynamicExpressionRole, ExpressionFragment,
+    ExpressionScope, ExpressionUseContext, InsertMode, PartitionColumn, PlanGraph,
+    TableColumnDefinition, TableContents, TableDefinition, TableFileFormat, WriteExistencePolicy,
 };
 use sail_plan_engine::runtime::CommandPrepareResponse;
 
@@ -49,17 +58,24 @@ use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder_with_reservation;
-use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::constraint::{
-    validate_check_graph_expr, validate_resolved_delta_check_df_expr,
+    validate_check_graph_expr, validate_resolved_delta_check_expression,
 };
+use crate::services::command::write::insert::normalize::has_replace_matching_options;
+use crate::services::command::write::insert::sink::normalize_cluster_by_paths;
 use crate::services::command::write::insert::{
     DeferredWriteBuilder, PreparedTablePublication, PreparedWritePlan,
+    build_streaming_writer_metadata_only, filter_create_table_properties,
+    validate_write_options_before_create,
 };
 use crate::services::command::write::partition::convert_partition_transform;
+use crate::services::command::write::{
+    PreAnalyzedWriteMetadata, is_expression_volatile, is_lakehouse_format, lake_source_for_format,
+    lake_write_capabilities,
+};
 use crate::services::command::{
-    bool_result_schema, cmd_options, column_path_parts, make_schema_desc_with_contract, name_parts,
-    noop_prepare_response, sym_opt, sym_str,
+    bool_result_schema, build_schema_description_with_contract, column_path_parts, command_options,
+    name_parts, noop_prepare_response, optional_symbol_string, symbol_string,
 };
 
 #[derive(Debug, Clone)]
@@ -97,10 +113,10 @@ pub(crate) fn convert_table_file_format(
 ) -> PlanServiceResult<String> {
     match format {
         Some(TableFileFormat::General { format }) => {
-            Ok(sym_str(graph, *format)?.to_ascii_lowercase())
+            Ok(symbol_string(graph, *format)?.to_ascii_lowercase())
         }
         Some(TableFileFormat::Table { output_format, .. }) => {
-            Ok(sym_str(graph, *output_format)?.to_ascii_lowercase())
+            Ok(symbol_string(graph, *output_format)?.to_ascii_lowercase())
         }
         None => Ok(default_format.to_ascii_lowercase()),
     }
@@ -108,9 +124,9 @@ pub(crate) fn convert_table_file_format(
 
 pub(crate) fn convert_table_column(
     graph: &PlanGraph,
-    col: &TableColumnDef,
+    col: &TableColumnDefinition,
 ) -> PlanServiceResult<CreateTableColumnOptions> {
-    let name = sym_str(graph, col.name)?;
+    let name = symbol_string(graph, col.name)?;
     let data_type = data_type_to_arrow(graph.symbols(), graph.data_types(), col.data_type)?;
     let arrow_meta = metadata_to_arrow(graph.symbols(), &col.metadata)?;
     let metadata: std::collections::BTreeMap<String, String> = arrow_meta.into_iter().collect();
@@ -125,16 +141,16 @@ pub(crate) fn convert_table_column(
         name,
         data_type,
         nullable: col.nullable,
-        comment: sym_opt(graph, col.comment)?,
-        default: sym_opt(graph, col.default_sql)?,
-        generated_always_as: sym_opt(graph, col.generated_always_as)?,
+        comment: optional_symbol_string(graph, col.comment)?,
+        default: optional_symbol_string(graph, col.default_sql)?,
+        generated_always_as: optional_symbol_string(graph, col.generated_always_as)?,
         identity,
     })
 }
 
 pub(crate) fn convert_table_columns(
     graph: &PlanGraph,
-    columns: &[TableColumnDef],
+    columns: &[TableColumnDefinition],
 ) -> PlanServiceResult<Vec<CreateTableColumnOptions>> {
     columns
         .iter()
@@ -191,9 +207,9 @@ pub(crate) fn convert_table_definition(
         external: def.external,
         columns,
         extra_partition_columns: extra_part_cols,
-        comment: sym_opt(graph, def.comment)?,
+        comment: optional_symbol_string(graph, def.comment)?,
         has_constraints: !def.constraints.is_empty(),
-        location: sym_opt(graph, def.location)?,
+        location: optional_symbol_string(graph, def.location)?,
         file_format: explicit_format,
         has_row_format: def.row_format.is_some(),
         partition_by,
@@ -201,8 +217,8 @@ pub(crate) fn convert_table_definition(
         has_bucket_by: def.bucket_by.is_some(),
         cluster_by,
         mode: convert_create_table_mode(mode),
-        options: cmd_options(graph, &def.options)?,
-        properties: cmd_options(graph, &def.properties)?,
+        options: command_options(graph, &def.options)?,
+        properties: command_options(graph, &def.properties)?,
     })
 }
 
@@ -250,7 +266,7 @@ pub(crate) async fn resolve(
             let source_parts = name_parts(graph, &like.source)?;
             let manager = op.context.extension::<CatalogManager>()?;
             let registry = op.context.extension::<DataSourceRegistry>()?;
-            let source_kind = sail_catalog::command::resolve_table_like_source(
+            let source_kind = resolve_table_like_source(
                 op.context.state().task_ctx().as_ref(),
                 manager.as_ref(),
                 &source_parts,
@@ -285,12 +301,7 @@ pub(crate) async fn resolve(
                             .to_string(),
                     ));
                 }
-                if !crate::services::command::write::lake_write_capabilities(
-                    &op.context,
-                    &effective_format,
-                )
-                .in_place_table_replace
-                {
+                if !lake_write_capabilities(&op.context, &effective_format).in_place_table_replace {
                     return Err(PlanServiceError::InvalidInput(format!(
                         "Path-based Delta table requires USING DELTA, got `{effective_format}`"
                     )));
@@ -312,7 +323,7 @@ pub(crate) async fn resolve(
             });
             let req = builder.requires_driver_handle();
             op.registry.register_site_builder(scope_id, site, builder);
-            make_schema_desc_with_contract(
+            build_schema_description_with_contract(
                 &schema,
                 Some(CommandResultContract::status_bool(true)),
                 None,
@@ -341,7 +352,7 @@ pub(crate) async fn resolve(
                         }
                     };
                     let schema = Arc::new(arrow_schema::Schema::empty());
-                    let mut desc = make_schema_desc_with_contract(
+                    let mut desc = build_schema_description_with_contract(
                         &schema,
                         Some(CommandResultContract::empty()),
                         None,
@@ -391,12 +402,9 @@ pub(crate) async fn resolve(
                 .file_format
                 .clone()
                 .unwrap_or_else(|| op.config.default_table_file_format.to_ascii_lowercase());
-            let format_caps =
-                crate::services::command::write::lake_write_capabilities(&op.context, &format);
+            let format_caps = lake_write_capabilities(&op.context, &format);
             if (format_caps.replace_on || format_caps.replace_using)
-                && crate::services::command::write::insert::normalize::has_replace_matching_options(
-                    &planned_def.options,
-                )
+                && has_replace_matching_options(&planned_def.options)
             {
                 return Err(PlanServiceError::InvalidInput(
                     "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
@@ -411,21 +419,18 @@ pub(crate) async fn resolve(
                     "CLUSTER BY is only supported for Delta Lake tables".to_string(),
                 ));
             }
-            let _ = crate::services::command::write::insert::sink::normalize_cluster_by_paths(
-                planned_def.cluster_by.clone(),
-            )?;
+            let _ = normalize_cluster_by_paths(planned_def.cluster_by.clone())?;
             let mut check_options = planned_def.options.clone();
             if planned_def.location.is_some() {
                 check_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
             }
-            let check_properties =
-                crate::services::command::write::insert::filter_create_table_properties(
-                    &op.context,
-                    &format,
-                    planned_def.properties.clone(),
-                    &check_options,
-                );
-            crate::services::command::write::insert::validate_write_options_before_create(
+            let check_properties = filter_create_table_properties(
+                &op.context,
+                &format,
+                planned_def.properties.clone(),
+                &check_options,
+            );
+            validate_write_options_before_create(
                 &op.context,
                 &op.context.state(),
                 &op.config,
@@ -449,7 +454,7 @@ pub(crate) async fn resolve(
             } else {
                 CommandResultContract::affected_rows()
             };
-            make_schema_desc_with_contract(
+            build_schema_description_with_contract(
                 &schema,
                 Some(result),
                 None,
@@ -538,60 +543,50 @@ async fn resolve_empty_create_table(
         .collect();
     let manager = context.extension::<CatalogManager>()?;
     let mut pending_check_schema: Option<Arc<arrow_schema::Schema>> = None;
-    let mut pending_check_frags: Vec<(String, String, sail_plan_core::graph::ExpressionFragment)> =
-        Vec::new();
-    let caps = crate::services::command::write::lake_write_capabilities(&context, &format);
+    let mut pending_check_frags: Vec<(String, String, ExpressionFragment)> = Vec::new();
+    let caps = lake_write_capabilities(&context, &format);
     if caps.check_constraints && !columns.is_empty() {
         let skip_if_exists = if planned_def.mode == CreateTableMode::CreateIfNotExists {
             match manager.get_table(table_parts).await {
                 Ok(_) => true,
-                Err(
-                    sail_catalog::error::CatalogError::NotFound(_, _)
-                    | sail_catalog::error::CatalogError::InvalidNamespace(_),
-                ) => false,
+                Err(CatalogError::NotFound(_, _) | CatalogError::InvalidNamespace(_)) => false,
                 Err(err) => return Err(err.into()),
             }
         } else {
             false
         };
-        let check_constraints: Vec<_> = if let Some(lake_source) =
-            crate::services::command::write::lake_source_for_format(&context, &format)
-        {
-            lake_source
-                .write_requirements(
-                    &context.state(),
-                    sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
-                        table_properties: properties.clone(),
-                        write_options: planned_def.options.clone(),
-                        schema: Arc::new(arrow_schema::Schema::new(
-                            columns
-                                .iter()
-                                .map(|c| {
-                                    arrow_schema::Field::new(
-                                        c.name.clone(),
-                                        c.data_type.clone(),
-                                        c.nullable,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                        kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
-                        is_replace: planned_def.mode.is_replace(),
-                    },
-                )
-                .await?
-                .check_constraints
-                .into_iter()
-                .filter(|c| {
-                    matches!(
-                        c.violation,
-                        sail_common_datafusion::datasource::DeltaConstraintViolation::Check
+        let check_constraints: Vec<_> =
+            if let Some(lake_source) = lake_source_for_format(&context, &format) {
+                lake_source
+                    .write_requirements(
+                        &context.state(),
+                        LakeWriteRequirementsRequest {
+                            table_properties: properties.clone(),
+                            write_options: planned_def.options.clone(),
+                            schema: Arc::new(arrow_schema::Schema::new(
+                                columns
+                                    .iter()
+                                    .map(|c| {
+                                        arrow_schema::Field::new(
+                                            c.name.clone(),
+                                            c.data_type.clone(),
+                                            c.nullable,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )),
+                            kind: WriteOutputKind::Insert,
+                            is_replace: planned_def.mode.is_replace(),
+                        },
                     )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                    .await?
+                    .check_constraints
+                    .into_iter()
+                    .filter(|c| matches!(c.violation, DeltaConstraintViolation::Check))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if !skip_if_exists && !check_constraints.is_empty() {
             let check_schema = Arc::new(arrow_schema::Schema::new(
                 columns
@@ -659,7 +654,7 @@ async fn resolve_empty_create_table(
             )));
         }
         let schema = Arc::new(arrow_schema::Schema::empty());
-        make_schema_desc_with_contract(
+        build_schema_description_with_contract(
             &schema,
             Some(CommandResultContract::empty()),
             pending_check_schema.as_deref(),
@@ -667,7 +662,7 @@ async fn resolve_empty_create_table(
             false,
         )?
     } else {
-        let schema = HostCatalogCommand::CreateTable {
+        let schema = command::CatalogCommand::CreateTable {
             table: table_parts.to_vec(),
             options: CreateTableOptions {
                 columns: Vec::new(),
@@ -686,7 +681,7 @@ async fn resolve_empty_create_table(
             },
         }
         .schema(&context)?;
-        make_schema_desc_with_contract(
+        build_schema_description_with_contract(
             &schema,
             Some(CommandResultContract::status_bool(true)),
             pending_check_schema.as_deref(),
@@ -745,7 +740,7 @@ pub(crate) async fn analyze(
             .and_then(|s| graph.symbols().get(s))
             .unwrap_or("");
         let (name, source) = label.split_once('\0').unwrap_or((label, ""));
-        if crate::services::command::write::expr_is_volatile(graph, dyn_expr.expression) {
+        if is_expression_volatile(graph, dyn_expr.expression) {
             return Err(PlanServiceError::InvalidInput(format!(
                 "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
             )));
@@ -768,7 +763,7 @@ pub(crate) async fn analyze(
                 "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
             )));
         }
-        validate_resolved_delta_check_df_expr(name, source, &df_expr, &arrow_schema)?;
+        validate_resolved_delta_check_expression(name, source, &df_expr, &arrow_schema)?;
     }
     Ok(ExternalCommandAnalysis::done())
 }
@@ -859,7 +854,7 @@ pub(crate) async fn prepare(
                     || has_path_or_location(planned_def.location.as_deref(), &planned_def.options);
                 let (_, _, builder) = catalog_builder_with_reservation(
                     context,
-                    HostCatalogCommand::CreateTable {
+                    command::CatalogCommand::CreateTable {
                         table: table_parts,
                         options: CreateTableOptions {
                             columns,
@@ -945,7 +940,7 @@ async fn resolve_create_or_replace_location_with_reservation(
     if is_replace {
         let existing = match manager.get_table(table).await {
             Ok(status) => Some(status),
-            Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+            Err(CatalogError::NotFound(_, _)) => None,
             Err(err) => return Err(err.into()),
         };
         if let Some(loc) = explicit_location {
@@ -986,9 +981,7 @@ fn same_write_location(
     if left == right {
         return Ok(true);
     }
-    if crate::services::command::write::lake_write_capabilities(context, format)
-        .requires_absolute_location_url
-    {
+    if lake_write_capabilities(context, format).requires_absolute_location_url {
         let left_url = parse_absolute_directory_url(left).ok_or_else(|| {
             PlanServiceError::InvalidInput(format!(
                 "Iceberg table location must be an absolute path or URL: {left}"
@@ -1060,7 +1053,7 @@ async fn resolve_default_table_location_with_reservation(
     let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)? else {
         return Ok((normalize_table_location_url(&raw_location)?, None));
     };
-    let namespace: sail_catalog::provider::Namespace = database.database.try_into()?;
+    let namespace: Namespace = database.database.try_into()?;
     match provider.get_table(&namespace, last.as_str()).await {
         Ok(existing) => {
             let loc = match existing.kind {
@@ -1073,15 +1066,12 @@ async fn resolve_default_table_location_with_reservation(
             };
             return Ok((loc, None));
         }
-        Err(sail_catalog::error::CatalogError::NotFound(
-            sail_catalog::error::CatalogObject::Table,
-            _,
-        )) => {}
+        Err(CatalogError::NotFound(CatalogObject::Table, _)) => {}
         Err(err) => return Err(err.into()),
     }
     let normalized_location = normalize_table_location_url(&raw_location)?;
-    let dir = sail_catalog::utils::resolve_local_table_dir(&normalized_location, "CREATE TABLE")?
-        .map(sail_catalog::utils::normalize_local_table_dir);
+    let dir = resolve_local_table_dir(&normalized_location, "CREATE TABLE")?
+        .map(normalize_local_table_dir);
     let occupied = match dir.as_deref() {
         Some(dir) => occupied_table_directory(dir)
             .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
@@ -1226,13 +1216,9 @@ impl ExecutionPlan for CreateTableLikeExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
+    ) -> datafusion_common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -1283,7 +1269,7 @@ impl ExecutionPlan for CreateTableLikeExec {
 
             let manager = context.extension::<CatalogManager>()?;
             let registry = context.extension::<DataSourceRegistry>()?;
-            let source_kind = sail_catalog::command::resolve_table_like_source(
+            let source_kind = resolve_table_like_source(
                 context.as_ref(),
                 manager.as_ref(),
                 &source,
@@ -1339,18 +1325,12 @@ impl ExecutionPlan for CreateTableLikeExec {
                     comment: source_comment,
                     ..
                 } => {
-                    let target_lake = crate::services::command::write::lake_source_for_format(
-                        &session_ctx,
-                        &format,
-                    );
+                    let target_lake = lake_source_for_format(&session_ctx, &format);
                     if target_lake
                         .as_ref()
                         .is_some_and(|src| src.inherits_table_like_properties())
                         && (source_format.eq_ignore_ascii_case(&format)
-                            || !crate::services::command::write::is_lakehouse_format(
-                                &session_ctx,
-                                &source_format,
-                            ))
+                            || !is_lakehouse_format(&session_ctx, &source_format))
                     {
                         comment = comment.or(source_comment);
                         inherited_properties = source_properties;
@@ -1421,9 +1401,7 @@ impl ExecutionPlan for CreateTableLikeExec {
                             .to_string(),
                     ));
                 }
-                if !crate::services::command::write::lake_write_capabilities(&session_ctx, &format)
-                    .in_place_table_replace
-                {
+                if !lake_write_capabilities(&session_ctx, &format).in_place_table_replace {
                     return Err(DataFusionError::Plan(format!(
                         "Path-based Delta table requires USING DELTA, got `{format}`"
                     )));
@@ -1483,14 +1461,13 @@ impl ExecutionPlan for CreateTableLikeExec {
                     .map(|(k, v)| (format!("option.{k}"), v)),
             );
 
-            let is_lakehouse =
-                crate::services::command::write::is_lakehouse_format(&session_ctx, &format);
+            let is_lakehouse = is_lakehouse_format(&session_ctx, &format);
             let (target_sort_by, target_bucket_by) = if is_lakehouse {
                 (Vec::new(), None)
             } else {
                 (source_sort_by, source_bucket_by)
             };
-            let cmd = HostCatalogCommand::CreateTable {
+            let cmd = command::CatalogCommand::CreateTable {
                 table,
                 options: CreateTableOptions {
                     columns,
@@ -1562,8 +1539,7 @@ impl PinnedPlanBuilder for CreatePathTableBuilder {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let mut features =
-                    sail_common_datafusion::column_features::ColumnFeaturesBuilder::new();
+                let mut features = ColumnFeaturesBuilder::new();
                 if let Some(default) = &col.default {
                     features = features.with_current_default(default);
                 }
@@ -1607,7 +1583,7 @@ impl PinnedPlanBuilder for CreatePathTableBuilder {
         {
             properties.push(("comment".to_string(), comment.clone()));
         }
-        let writer = crate::services::command::write::insert::build_streaming_writer_metadata_only(
+        let writer = build_streaming_writer_metadata_only(
             &self.context,
             state,
             &self.config,

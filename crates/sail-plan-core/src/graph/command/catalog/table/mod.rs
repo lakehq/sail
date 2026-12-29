@@ -7,19 +7,23 @@ pub mod definition;
 
 use alloc::vec::Vec;
 
-pub use self::alter::AlterTable;
-pub use self::clone::{CloneTable, TableTemporal};
-pub use self::create::CreateTable;
 use crate::error::PlanResult;
 use crate::graph::PlanGraph;
-use crate::graph::command::catalog::table::definition::{TableColumnDef, all_table_cols_ok};
+pub use crate::graph::command::catalog::table::alter::AlterTable;
+pub use crate::graph::command::catalog::table::clone::{CloneTable, TableTemporal};
+pub use crate::graph::command::catalog::table::create::CreateTable;
+use crate::graph::command::catalog::table::definition::{
+    TableColumnDefinition, are_table_columns_valid,
+};
 use crate::graph::command::scope::ScopedExpression;
 use crate::graph::command::write::partition::{
-    PartitionItem, map_partition_items, partition_items_ok, push_partition_scoped_expressions,
+    PartitionItem, are_partition_items_valid, map_partition_items,
+    push_partition_scoped_expressions,
 };
 use crate::graph::command::{
-    ColumnPath, ObjectName, column_path_ok, map_rel, name_ok, opt_column_path_ok, opt_name_ok,
-    opt_sym_ok, rel_ok, sym_ok,
+    ColumnPath, ObjectName, is_column_path_valid, is_name_valid, is_optional_column_path_valid,
+    is_optional_name_valid, is_optional_symbol_valid, is_relation_valid, is_symbol_valid,
+    map_relation,
 };
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
@@ -106,7 +110,7 @@ pub struct ConvertTable {
     pub table: ObjectName,
     pub target_format: SymbolId,
     pub collect_stats: bool,
-    pub partition_by: Vec<TableColumnDef>,
+    pub partition_by: Vec<TableColumnDefinition>,
 }
 
 #[derive(Clone)]
@@ -133,37 +137,39 @@ pub struct CommentOnColumn {
 
 impl ShowTables {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl ShowTableExtended {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database) && is_symbol_valid(graph, self.pattern)
     }
 }
 
 impl ListTables {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        opt_name_ok(graph, &self.database) && opt_sym_ok(graph, self.pattern)
+        is_optional_name_valid(graph, &self.database)
+            && is_optional_symbol_valid(graph, self.pattern)
     }
 }
 
 impl GetTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
+        is_name_valid(graph, &self.table)
     }
 }
 
 impl TableExists {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
+        is_name_valid(graph, &self.table)
     }
 }
 
 impl ListColumns {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
+        is_name_valid(graph, &self.table)
     }
 }
 
@@ -194,19 +200,20 @@ impl ShowPartitions {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table) && partition_items_ok(graph, self.partition.as_slice())
+        is_name_valid(graph, &self.table)
+            && are_partition_items_valid(graph, self.partition.as_slice())
     }
 }
 
 impl ShowTableProperties {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table) && opt_sym_ok(graph, self.property)
+        is_name_valid(graph, &self.table) && is_optional_symbol_valid(graph, self.property)
     }
 }
 
 impl ShowCreateTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
+        is_name_valid(graph, &self.table)
     }
 }
 
@@ -239,9 +246,9 @@ impl DescribeTable {
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
-            && partition_items_ok(graph, self.partition.as_slice())
-            && opt_column_path_ok(graph, &self.column)
+        is_name_valid(graph, &self.table)
+            && are_partition_items_valid(graph, self.partition.as_slice())
+            && is_optional_column_path_valid(graph, &self.column)
     }
 }
 
@@ -252,37 +259,37 @@ impl DescribeQuery {
         origin: Origin,
     ) -> PlanResult<Self> {
         Ok(Self {
-            query: map_rel(relation_map, self.query, origin)?,
+            query: map_relation(relation_map, self.query, origin)?,
         })
     }
 
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        rel_ok(graph, self.query)
+        is_relation_valid(graph, self.query)
     }
 }
 
 impl ConvertTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
-            && sym_ok(graph, self.target_format)
-            && all_table_cols_ok(graph, self.partition_by.as_slice())
+        is_name_valid(graph, &self.table)
+            && is_symbol_valid(graph, self.target_format)
+            && are_table_columns_valid(graph, self.partition_by.as_slice())
     }
 }
 
 impl DropTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table)
+        is_name_valid(graph, &self.table)
     }
 }
 
 impl CommentOnTable {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        name_ok(graph, &self.table) && opt_sym_ok(graph, self.value)
+        is_name_valid(graph, &self.table) && is_optional_symbol_valid(graph, self.value)
     }
 }
 
 impl CommentOnColumn {
     pub fn is_valid(&self, graph: &PlanGraph) -> bool {
-        column_path_ok(graph, &self.column) && opt_sym_ok(graph, self.value)
+        is_column_path_valid(graph, &self.column) && is_optional_symbol_valid(graph, self.value)
     }
 }
