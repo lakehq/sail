@@ -289,7 +289,7 @@ impl DriverActor {
                 Some(tx)
             } else {
                 // Do not hold up the initial sweep. Allow in-flight reports
-                // and writes from a lost worker to arrive before a final pass.
+                // and writes from a lost worker to arrive before another pass.
                 drop(tx);
                 tokio::time::sleep(grace).await;
                 None
@@ -312,7 +312,7 @@ impl DriverActor {
         worker_id: WorkerId,
         drained: Option<oneshot::Sender<()>>,
     ) -> ActorAction {
-        // A failed RPC alone does not establish that a live worker has stopped writing.
+        // Retry a failed close while we can still contact the worker.
         if drained.is_none()
             && self
                 .worker_pool
@@ -329,7 +329,12 @@ impl DriverActor {
             }
             return ActorAction::Continue;
         }
-        for cleanup in self.job_scheduler.worker_writes_finished(job_id, worker_id) {
+        // An inactive worker can still reach storage during a network partition.
+        // Sweep what we can see, but only a drain acknowledgement retires its writers.
+        for cleanup in
+            self.job_scheduler
+                .worker_write_cleanups(job_id, worker_id, drained.is_some())
+        {
             cleanup.schedule();
         }
         if let Some(tx) = drained {
@@ -2011,7 +2016,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn lost_writer_gets_a_final_sweep_without_a_terminal_report()
+    async fn lost_writer_remains_tracked_until_its_terminal_report()
     -> Result<(), Box<dyn std::error::Error>> {
         let (driver, worker_id) = IdleTimerTestDriver::start("lost-writer", 7200).await?;
         let store = CountingListStore::new();
@@ -2025,7 +2030,7 @@ mod tests {
             ObjectPath::from("tbl"),
             write_id,
         ));
-        let job_id = driver
+        let key = driver
             .inspect(move |actor, ctx| {
                 let (job_id, _output) =
                     actor
@@ -2041,9 +2046,10 @@ mod tests {
                 actor.job_scheduler.track_writer(&key, Some(worker_id));
                 actor.handle_probe_lost_worker(ctx, worker_id, tokio::time::Instant::now());
                 actor.handle_clean_up_job(ctx, job_id, JobOutputOutcome::Failed);
-                Ok::<_, crate::error::ExecutionError>(job_id)
+                Ok::<_, crate::error::ExecutionError>(key)
             })
             .await??;
+        let job_id = key.job_id;
         crate::test_utils::yield_tasks().await;
         assert_eq!(store.list_count(), 1);
         let staged = ObjectPath::from(format!("tbl/_staged-{write_id}-late"));
@@ -2054,6 +2060,38 @@ mod tests {
         assert_eq!(store.list_count(), 2);
         assert!(matches!(
             store.head(&staged).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(
+            driver
+                .inspect(move |actor, _| actor
+                    .job_scheduler
+                    .pending_writer_workers(job_id)
+                    .contains(&worker_id))
+                .await?
+        );
+
+        // A partitioned worker can still reach storage after the delayed sweep.
+        let later = ObjectPath::from(format!("tbl/_staged-{write_id}-after-timeout"));
+        store.put(&later, PutPayload::from_static(b"y")).await?;
+        driver
+            .inspect(move |actor, ctx| {
+                actor.handle_update_task(
+                    ctx,
+                    super::TaskStatusUpdate {
+                        key,
+                        status: TaskStatus::Canceled,
+                        message: None,
+                        cause: None,
+                        sequence: Some(42),
+                    },
+                );
+            })
+            .await?;
+        crate::test_utils::yield_tasks().await;
+        assert_eq!(store.list_count(), 3);
+        assert!(matches!(
+            store.head(&later).await,
             Err(object_store::Error::NotFound { .. })
         ));
         assert!(

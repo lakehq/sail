@@ -1060,13 +1060,14 @@ impl JobScheduler {
             return vec![];
         }
         writes.pending.remove(key);
-        self.finish_writer_stages(key.job_id, &[key.stage])
+        self.writer_stage_cleanups(key.job_id, &[key.stage])
     }
 
-    pub fn worker_writes_finished(
+    pub fn worker_write_cleanups(
         &mut self,
         job_id: JobId,
         worker_id: WorkerId,
+        drained: bool,
     ) -> Vec<AbortedWriteCleanup> {
         let Some(writes) = self.aborted_writes.get_mut(&job_id) else {
             return vec![];
@@ -1075,15 +1076,15 @@ impl JobScheduler {
         writes.pending.retain(|key, writer| {
             if writer.worker_id == Some(worker_id) {
                 stages.push(key.stage);
-                false
+                !drained
             } else {
                 true
             }
         });
-        self.finish_writer_stages(job_id, &stages)
+        self.writer_stage_cleanups(job_id, &stages)
     }
 
-    fn finish_writer_stages(
+    fn writer_stage_cleanups(
         &mut self,
         job_id: JobId,
         stages: &[usize],
@@ -2979,13 +2980,13 @@ pub(super) mod tests {
 
         assert!(scheduler.late_abort_cleanups(&lost_writer, None).is_empty());
         let _after_worker_loss = stage_object(failed_id).await?;
-        let final_sweep = scheduler.worker_writes_finished(failed_job, lost);
+        let final_sweep = scheduler.worker_write_cleanups(failed_job, lost, true);
         assert_eq!(final_sweep.len(), 1);
         final_sweep[0].run().await;
         assert_eq!(list_paths().await?, expected_remaining);
         assert!(
             scheduler
-                .worker_writes_finished(failed_job, lost)
+                .worker_write_cleanups(failed_job, lost, true)
                 .is_empty()
         );
         assert_eq!(scheduler.pending_writer_workers(failed_job).len(), 1);
