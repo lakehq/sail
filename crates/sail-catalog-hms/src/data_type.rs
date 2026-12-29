@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use sail_catalog::data_type::hive::CHAR_VARCHAR_TYPE_STRING;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 use serde_json::{Value, json};
@@ -63,12 +64,19 @@ fn spark_struct_json_value_to_fields(value: &Value) -> CatalogResult<Vec<Field>>
                     metadata.insert(key.clone(), value);
                 }
             }
-            Ok(Field::new(
-                name,
-                spark_json_to_arrow_data_type(data_type_value)?,
-                nullable,
-            )
-            .with_metadata(metadata))
+            // Spark accepts native char(n)/varchar(n) as well as strings with width
+            // metadata. A plain string in a data source schema remains unbounded.
+            let data_type = if let Some(raw) = data_type_value.as_str()
+                && (raw.starts_with("char(") || raw.starts_with("varchar("))
+            {
+                metadata
+                    .entry(CHAR_VARCHAR_TYPE_STRING.to_string())
+                    .or_insert_with(|| raw.to_string());
+                hive_type_to_arrow(raw)?
+            } else {
+                spark_json_to_arrow_data_type(data_type_value)?
+            };
+            Ok(Field::new(name, data_type, nullable).with_metadata(metadata))
         })
         .collect()
 }
@@ -95,16 +103,15 @@ const SERIALIZED_COLUMN_FEATURE_KEYS: [ColumnFeatureKey; 6] = [
 ];
 
 fn spark_field_json(field: &Field) -> CatalogResult<Value> {
-    // Serialize the comment and the column features (default values,
-    // generation expressions, identity columns); other metadata keys are
-    // not part of the catalog contract and are omitted. Entries are sorted
-    // for deterministic output.
+    // Keep comments, declared string widths and column features in Spark's
+    // schema. Omit internal pipeline metadata and sort for deterministic output.
     let mut metadata = serde_json::Map::new();
     let mut entries: Vec<_> = field
         .metadata()
         .iter()
         .filter(|(key, _)| {
             *key == "comment"
+                || (*key == CHAR_VARCHAR_TYPE_STRING && field.data_type().is_string())
                 || SERIALIZED_COLUMN_FEATURE_KEYS
                     .iter()
                     .any(|k| k.as_str() == *key)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 
 """
 Save workspace timestamps with Git entry modes and object IDs as JSON Lines.

@@ -545,7 +545,9 @@ def test_detail_resolves_logical_clustering_columns(spark, delta_jvm_spark, tmp_
         spark.sql("DROP TABLE inspection_clustered")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L163-L241
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L163-L241
 @pytest.mark.integration
 def test_inspection_refreshes_external_snapshot(spark, delta_jvm_spark, semantic_table):
     name, path = semantic_table
@@ -566,7 +568,12 @@ def test_inspection_refreshes_external_snapshot(spark, delta_jvm_spark, semantic
     assert spark.table(name).collect() == [Row(id=7, part="external")]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L142-L192
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L142-L192
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
 def test_detail_alias_metadata(spark, semantic_table, populated):
     name, path = semantic_table
@@ -597,7 +604,12 @@ def test_detail_alias_metadata(spark, semantic_table, populated):
         spark.sql(f"DROP TABLE IF EXISTS {alias}").collect()
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaHistorySuite.scala#L252-L290
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaHistorySuite.scala#L252-L290
 @pytest.mark.parametrize("limit", [0, 1, 2, 3, 10])
 def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
     name, path = semantic_table
@@ -622,6 +634,9 @@ def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
             assert result[0].operationParameters["mode"] == "Overwrite"
     assert _tree(path) == before
     assert spark.table(name).collect() == [Row(id=2, part="b")]
+
+
+# SPDX-SnippetEnd
 
 
 def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_path):

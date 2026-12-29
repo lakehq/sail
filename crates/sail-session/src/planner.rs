@@ -1879,10 +1879,14 @@ mod tests {
                 options: vec![],
             },
         )));
-        let (physical, _) =
-            sail_plan::resolve_and_execute_plan(&context, Arc::new(PlanConfig::default()), command)
-                .await
-                .map_err(|error| internal_datafusion_err!("{error}"))?;
+        let physical = sail_plan::resolve_and_execute_plan(
+            &context,
+            Arc::new(PlanConfig::default()),
+            command,
+            None,
+        )
+        .await
+        .map_err(|error| internal_datafusion_err!("{error}"))?;
         let display = displayable(physical.as_ref()).indent(true).to_string();
         collect(physical, context.task_ctx()).await?;
         Ok((display, context))
@@ -2090,10 +2094,14 @@ mod tests {
             },
         ));
 
-        let (physical, _) =
-            sail_plan::resolve_and_execute_plan(&context, Arc::new(PlanConfig::default()), command)
-                .await
-                .map_err(|error| internal_datafusion_err!("{error}"))?;
+        let physical = sail_plan::resolve_and_execute_plan(
+            &context,
+            Arc::new(PlanConfig::default()),
+            command,
+            None,
+        )
+        .await
+        .map_err(|error| internal_datafusion_err!("{error}"))?;
 
         let commit = physical
             .downcast_ref::<RemoteCheckpointCommitExec>()
