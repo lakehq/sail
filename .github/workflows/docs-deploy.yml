@@ -27,19 +27,19 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Configure AWS Credentials
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Download Artifact
+      - name: Download artifact
         uses: actions/download-artifact@v7
         with:
           name: docs-dist-${{ inputs.stage }}-${{ inputs.version }}
           path: docs/.vitepress/dist
 
-      - name: Display Artifact Directory Structure
+      - name: Display artifact directory structure
         run: find . -type f
         working-directory: docs/.vitepress/dist
 
@@ -49,7 +49,7 @@ jobs:
         run: |
           aws s3 sync docs/.vitepress/dist "${S3_URI}" --delete
 
-      - name: Invalidate CloudFront Cache
+      - name: Invalidate CloudFront cache
         env:
           CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AWS_CLOUDFRONT_DISTRIBUTION_ID }}
           CLOUDFRONT_PATH: /sail/${{ inputs.version }}/*
