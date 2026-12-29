@@ -19,13 +19,36 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
+use datafusion_expr::ColumnarValue;
 
+use crate::data_type::normalize_map_entries_nullability;
 use crate::metadata::{
-    SPARK_TIME_PRECISION_METADATA_KEY, field_with_time_precision, time_data_type_for_precision,
-    time_precision_for_data_type,
+    SPARK_TIME_PRECISION_METADATA_KEY, field_with_time_precision,
+    may_contain_nested_field_metadata, time_data_type_for_precision, time_precision_for_data_type,
 };
 use crate::time_truncate::truncate_array_time_to_field;
+
+/// Adapts a [`ColumnarValue`] whose physical storage already matches `target_type` so nested
+/// child [`Field`] definitions (metadata and nullability) match `target_type`.
+pub fn relabel_columnar_to_type(
+    value: ColumnarValue,
+    target_type: &DataType,
+) -> Result<ColumnarValue> {
+    if !may_contain_nested_field_metadata(target_type) || &value.data_type() == target_type {
+        return Ok(value);
+    }
+    match value {
+        ColumnarValue::Array(array) => {
+            cast_array_positionally_recursively(&array, target_type).map(ColumnarValue::Array)
+        }
+        ColumnarValue::Scalar(scalar) => {
+            let array = scalar.to_array_of_size(1)?;
+            let relabeled = cast_array_positionally_recursively(&array, target_type)?;
+            ScalarValue::try_from_array(&relabeled, 0).map(ColumnarValue::Scalar)
+        }
+    }
+}
 
 pub fn cast_record_batch_positionally(
     batch: RecordBatch,
@@ -169,11 +192,10 @@ fn normalize_local_relation_data_type(data_type: &DataType) -> DataType {
                 }
                 other => normalize_local_relation_data_type(other),
             };
-            let normalized_entries = entries
-                .as_ref()
-                .clone()
-                .with_data_type(entries_dt)
-                .with_nullable(false);
+            let normalized_entries = normalize_map_entries_nullability(
+                entries.as_ref().clone().with_data_type(entries_dt),
+                false,
+            );
             DataType::Map(Arc::new(normalized_entries), *sorted)
         }
         DataType::Dictionary(key_type, val_type) => DataType::Dictionary(

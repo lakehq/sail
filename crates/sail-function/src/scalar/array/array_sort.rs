@@ -253,21 +253,21 @@ impl HigherOrderUDFImpl for ArraySort {
         let sorted_list = match list_array.data_type() {
             DataType::List(_) => {
                 let list = list_array.as_list::<i32>();
-                Arc::new(ListArray::try_new(
+                Arc::new(ListArray::new(
                     field,
                     adjust_offsets_for_slice(list),
                     sorted_values,
                     list.nulls().cloned(),
-                )?) as ArrayRef
+                )) as ArrayRef
             }
             DataType::LargeList(_) => {
                 let large_list = list_array.as_list::<i64>();
-                Arc::new(LargeListArray::try_new(
+                Arc::new(LargeListArray::new(
                     field,
                     adjust_offsets_for_slice(large_list),
                     sorted_values,
                     large_list.nulls().cloned(),
-                )?) as ArrayRef
+                ))
             }
             other => return exec_err!("{} expected list, got {other}", self.name()),
         };

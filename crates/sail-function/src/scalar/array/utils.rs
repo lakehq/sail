@@ -82,22 +82,22 @@ pub(crate) fn extract_list_values(
         match return_type {
             DataType::List(field) => {
                 return Ok(ListValuesResult::EarlyReturn(ColumnarValue::Array(
-                    Arc::new(ListArray::try_new(
+                    Arc::new(ListArray::new(
                         Arc::clone(field),
                         OffsetBuffer::new_zeroed(list_array.len()),
                         new_empty_array(field.data_type()),
                         None,
-                    )?),
+                    )),
                 )));
             }
             DataType::LargeList(field) => {
                 return Ok(ListValuesResult::EarlyReturn(ColumnarValue::Array(
-                    Arc::new(LargeListArray::try_new(
+                    Arc::new(LargeListArray::new(
                         Arc::clone(field),
                         OffsetBuffer::new_zeroed(list_array.len()),
                         new_empty_array(field.data_type()),
                         None,
-                    )?),
+                    )),
                 )));
             }
             _ => {}

@@ -6,7 +6,6 @@ use datafusion_common::datatype::FieldExt;
 use datafusion_expr::expr::{Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, ValueOrLambda, expr};
 use sail_common::spec;
-use sail_common_datafusion::metadata::{TYPE_METADATA_KEYS, cast_with_type_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
@@ -206,18 +205,9 @@ impl PlanResolver<'_> {
                     ))
                 }
             })?;
-        let var_expr =
-            expr::Expr::LambdaVariable(LambdaVariable::new(declared.clone(), field.clone()));
-        let var_expr = match field.as_ref() {
-            Some(f)
-                if TYPE_METADATA_KEYS
-                    .iter()
-                    .any(|&key| f.metadata().contains_key(key)) =>
-            {
-                cast_with_type_metadata(var_expr, f.as_ref())
-            }
-            _ => var_expr,
-        };
-        Ok(NamedExpr::new(vec![declared], var_expr))
+        Ok(NamedExpr::new(
+            vec![declared.clone()],
+            expr::Expr::LambdaVariable(LambdaVariable::new(declared, field)),
+        ))
     }
 }

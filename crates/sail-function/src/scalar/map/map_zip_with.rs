@@ -20,9 +20,7 @@ use datafusion_expr::{
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
-use sail_common_datafusion::metadata::{
-    coerced_type_field, field_time_precision, field_with_time_precision, field_with_type_metadata,
-};
+use sail_common_datafusion::metadata::{coerced_type_field, field_with_type_metadata};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
@@ -375,16 +373,12 @@ fn map_type_with_key_type(
     let DataType::Map(entries, _) = data_type else {
         return plan_err!("{name} expected a map argument, got {data_type}");
     };
-    let src_p = field_time_precision(key.as_ref());
-    let mut updated_key = key
-        .as_ref()
-        .clone()
-        .with_data_type(key_type.clone())
-        .with_nullable(false);
-    if let Some(p) = src_p {
-        updated_key = field_with_time_precision(updated_key, p);
-    }
-    let key = Arc::new(updated_key);
+    let key = Arc::new(
+        key.as_ref()
+            .clone()
+            .with_data_type(key_type.clone())
+            .with_nullable(false),
+    );
     let entries = Arc::new(
         entries
             .as_ref()

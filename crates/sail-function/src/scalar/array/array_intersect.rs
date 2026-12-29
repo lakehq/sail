@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
     new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::take;
+use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion_common::cast::{as_large_list_array, as_list_array};
@@ -19,11 +19,7 @@ use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
-use sail_common_datafusion::metadata::{
-    coerced_type_field, data_type_contains_time, merge_compatible_container_fields,
-    merge_compatible_container_types,
-};
+use sail_common_datafusion::metadata::coerced_type_field;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -75,51 +71,26 @@ impl ScalarUDFImpl for ArrayIntersect {
             || arg2.data_type().is_null();
         let return_type = match (arg1.data_type(), arg2.data_type()) {
             (DataType::Null, DataType::Null) => DataType::new_list(DataType::Null, true),
-            (
-                DataType::Null,
-                DataType::List(field)
-                | DataType::ListView(field)
-                | DataType::FixedSizeList(field, _),
-            )
-            | (
-                DataType::List(field)
-                | DataType::ListView(field)
-                | DataType::FixedSizeList(field, _),
-                DataType::Null,
-            ) => {
+            (DataType::Null, DataType::List(field)) | (DataType::List(field), DataType::Null) => {
                 let target =
                     Field::new(field.name(), field.data_type().clone(), field.is_nullable());
                 DataType::List(Arc::new(coerced_type_field(&target, &[field.as_ref()])?))
             }
-            (DataType::Null, DataType::LargeList(field) | DataType::LargeListView(field))
-            | (DataType::LargeList(field) | DataType::LargeListView(field), DataType::Null) => {
+            (DataType::Null, DataType::LargeList(field))
+            | (DataType::LargeList(field), DataType::Null) => {
                 let target =
                     Field::new(field.name(), field.data_type().clone(), field.is_nullable());
                 DataType::LargeList(Arc::new(coerced_type_field(&target, &[field.as_ref()])?))
             }
             (DataType::Null, dt) | (dt, DataType::Null) => dt.clone(),
-            (
-                DataType::List(field1)
-                | DataType::ListView(field1)
-                | DataType::FixedSizeList(field1, _),
-                DataType::List(field2)
-                | DataType::ListView(field2)
-                | DataType::FixedSizeList(field2, _),
-            ) => DataType::List(Arc::new(intersect_element_field(field1, field2)?)),
-            (
-                DataType::LargeList(field1) | DataType::LargeListView(field1),
-                DataType::LargeList(field2)
-                | DataType::LargeListView(field2)
-                | DataType::List(field2)
-                | DataType::ListView(field2)
-                | DataType::FixedSizeList(field2, _),
-            )
-            | (
-                DataType::List(field1)
-                | DataType::ListView(field1)
-                | DataType::FixedSizeList(field1, _),
-                DataType::LargeList(field2) | DataType::LargeListView(field2),
-            ) => DataType::LargeList(Arc::new(intersect_element_field(field1, field2)?)),
+            (DataType::List(field1), DataType::List(field2)) => {
+                DataType::List(Arc::new(intersect_element_field(field1, field2)?))
+            }
+            (DataType::LargeList(field1), DataType::LargeList(field2))
+            | (DataType::List(field1), DataType::LargeList(field2))
+            | (DataType::LargeList(field1), DataType::List(field2)) => {
+                DataType::LargeList(Arc::new(intersect_element_field(field1, field2)?))
+            }
             (dt, _) => dt.clone(),
         };
 
@@ -158,41 +129,27 @@ impl ScalarUDFImpl for ArrayIntersect {
             .collect::<Result<Vec<_>>>()?;
 
         match arg_types.as_slice() {
-            [DataType::List(field), right @ DataType::LargeList(_)] => {
-                Ok(vec![DataType::LargeList(field.clone()), right.clone()])
-            }
-            [left @ DataType::LargeList(_), DataType::List(field)] => {
-                Ok(vec![left.clone(), DataType::LargeList(field.clone())])
-            }
+            [DataType::List(field), DataType::LargeList(_)] => Ok(vec![
+                DataType::LargeList(field.clone()),
+                arg_types[1].clone(),
+            ]),
+            [DataType::LargeList(_), DataType::List(field)] => Ok(vec![
+                arg_types[0].clone(),
+                DataType::LargeList(field.clone()),
+            ]),
             _ => Ok(arg_types),
         }
     }
 }
 
-fn merge_intersect_time_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    if !data_type_contains_time(left) && !data_type_contains_time(right) {
-        return Ok(None);
-    }
-    merge_compatible_container_types(left, right)
-}
-
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
+    let (name, data_type) = if field1.data_type().is_null() {
+        (field2.name(), field2.data_type().clone())
+    } else {
+        (field1.name(), field1.data_type().clone())
+    };
     let contains_null = field1.is_nullable() && field2.is_nullable();
-    if field1.data_type().is_null() {
-        let target = Field::new(field2.name(), field2.data_type().clone(), contains_null);
-        return coerced_type_field(&target, &[field2.as_ref()]);
-    }
-    if field2.data_type().is_null() {
-        let target = Field::new(field1.name(), field1.data_type().clone(), contains_null);
-        return coerced_type_field(&target, &[field1.as_ref()]);
-    }
-    if (data_type_contains_time(field1.data_type()) || data_type_contains_time(field2.data_type()))
-        && let Some(merged) =
-            merge_compatible_container_fields(field1.as_ref(), field2.as_ref(), contains_null)?
-    {
-        return Ok(merged.with_name(field1.name()));
-    }
-    let target = Field::new(field1.name(), field1.data_type().clone(), contains_null);
+    let target = Field::new(name, data_type, contains_null);
     coerced_type_field(&target, &[field1.as_ref(), field2.as_ref()])
 }
 
@@ -254,31 +211,21 @@ fn generic_set_lists<OffsetSize: OffsetSizeTrait>(
         return null_element_intersection::<OffsetSize>(l, r, field);
     }
 
+    if !l.value_type().equals_datatype(&r.value_type()) {
+        return internal_err!("array_intersect is not implemented for '{l:?}' and '{r:?}'");
+    }
+
+    let converter = RowConverter::new(vec![SortField::new(l.value_type())])?;
+
     let l_first = l.offsets()[0].as_usize();
     let l_len = l.offsets()[l.len()].as_usize() - l_first;
-    let l_slice = l.values().slice(l_first, l_len);
+    let rows_l = converter.convert_columns(&[l.values().slice(l_first, l_len)])?;
 
     let r_first = r.offsets()[0].as_usize();
     let r_len = r.offsets()[r.len()].as_usize() - r_first;
-    let r_slice = r.values().slice(r_first, r_len);
+    let rows_r = converter.convert_columns(&[r.values().slice(r_first, r_len)])?;
 
-    let (row_type, l_cmp, r_cmp, l_values) =
-        if &l.value_type() == field.data_type() && &r.value_type() == field.data_type() {
-            (field.data_type().clone(), l_slice.clone(), r_slice, l_slice)
-        } else if merge_intersect_time_types(&l.value_type(), &r.value_type())?.is_some() {
-            let target_dt = field.data_type();
-            let l_casted = cast_array_positionally_recursively(&l_slice, target_dt)?;
-            let r_casted = cast_array_positionally_recursively(&r_slice, target_dt)?;
-            (target_dt.clone(), l_casted.clone(), r_casted, l_casted)
-        } else if l.value_type().equals_datatype(&r.value_type()) {
-            (l.value_type(), l_slice.clone(), r_slice, l_slice)
-        } else {
-            return internal_err!("array_intersect is not implemented for '{l:?}' and '{r:?}'");
-        };
-
-    let converter = RowConverter::new(vec![SortField::new(row_type)])?;
-    let rows_l = converter.convert_columns(&[l_cmp])?;
-    let rows_r = converter.convert_columns(&[r_cmp])?;
+    let l_values = l.values().slice(l_first, l_len);
 
     generic_set_loop::<OffsetSize>(l, r, &rows_l, &rows_r, field, &l_values)
 }
@@ -356,7 +303,7 @@ fn generic_set_loop<OffsetSize: OffsetSizeTrait>(
     let final_values = if final_values.data_type() == field.data_type() {
         final_values
     } else {
-        cast_array_positionally_recursively(&final_values, field.data_type())?
+        cast(&final_values, field.data_type())?
     };
 
     let arr = GenericListArray::<OffsetSize>::try_new(

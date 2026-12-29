@@ -11,7 +11,6 @@ use sail_common::utils::datetime::time_unit_to_multiplier;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
-use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -27,7 +26,7 @@ use sail_function::scalar::datetime::timestamp_cast::{
 };
 use sail_function::scalar::r#struct::struct_rename::{
     StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
-    cast_struct_positionally, preserve_top_level_type_metadata, unique_struct_field_names,
+    cast_struct_positionally, unique_struct_field_names,
 };
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
@@ -453,7 +452,7 @@ impl PlanResolver<'_> {
                 .with_metadata(field_metadata),
             );
             if unique_struct_field_names(current_field.data_type()) != *current_field.data_type() {
-                preserve_top_level_type_metadata(expr, field.metadata())
+                expr
             } else {
                 match expr {
                     expr::Expr::Cast(cast) => {
@@ -531,8 +530,7 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<FloatToDecimal>()
                     || function.func.inner().is::<TimeTruncate>()
-                    || function.func.inner().is::<StructRename>()
-                    || function.func.inner().is::<PreserveTypeMetadataUdf>() =>
+                    || function.func.inner().is::<StructRename>() =>
             {
                 function
                     .args

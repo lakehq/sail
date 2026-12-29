@@ -46,8 +46,7 @@ use sail_common_datafusion::lakesource::{
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, fields_have_same_logical_type,
-    type_metadata,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, fields_have_same_logical_type, type_metadata,
 };
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
@@ -62,7 +61,10 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
-use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
+use sail_function::scalar::r#struct::struct_rename::{
+    cast_struct_for_coercion_to_field, cast_struct_positionally,
+};
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::delta::parse_delta_generation_expr;
@@ -2897,17 +2899,21 @@ impl PlanResolver<'_> {
                     false,
                 )
             }
-            _ => expr.cast_to(data_type, schema)?,
+            _ => expr,
         };
-        let (_, casted_field) = expr.to_field(schema)?;
-        let expr = cast_expr_to_field(expr, casted_field.as_ref(), field);
-        Ok(
-            sail_common_datafusion::time_truncate::truncate_time_expr_if_needed(
-                expr,
-                Some(source_field.as_ref()),
-                field,
-            ),
-        )
+        let (_, current_field) = expr.to_field(schema)?;
+        let coerced = coerce_expr_to_target_field(expr, current_field.as_ref(), field, schema)?;
+        let (_, out_field) = coerced.to_field(schema)?;
+        if out_field.data_type() != field.data_type() {
+            Ok(cast_struct_for_coercion_to_field(
+                coerced,
+                out_field.data_type(),
+                Arc::new(field.clone()),
+                false,
+            ))
+        } else {
+            Ok(coerced)
+        }
     }
 
     fn delta_write_widening(

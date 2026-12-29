@@ -1068,7 +1068,7 @@ impl SparkTimeZone {
     }
 
     #[inline]
-    pub fn utc_to_local_micros(&self, utc_micros: i64) -> Option<i64> {
+    pub(super) fn utc_to_local_micros(&self, utc_micros: i64) -> Option<i64> {
         self.utc_to_local_ticks(utc_micros, TimeUnit::Microsecond)
     }
 

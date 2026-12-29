@@ -23,7 +23,7 @@ use sail_common_datafusion::metadata::{
     widest_interval_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
-use sail_common_datafusion::udf::relabel_columnar_to_type;
+use sail_common_datafusion::array::record_batch::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;

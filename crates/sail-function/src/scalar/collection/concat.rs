@@ -18,12 +18,8 @@ use datafusion_expr::{
     TypeSignature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
-use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::{
-    coerced_type_field, fields_have_same_logical_type, merge_compatible_container_types,
-};
-use sail_common_datafusion::udf::relabel_columnar_to_type;
+use sail_common_datafusion::metadata::coerced_type_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -128,31 +124,17 @@ impl ScalarUDFImpl for Concat {
         // `concat_return_type`. Numeric, timestamp, and other non-string scalars are
         // also excluded so the invoke path can apply Spark-specific coercions
         // (e.g. timestamp formatting via `spark_format_timestamp_str`).
-        let arg_data_type = info.get_data_type(&arg)?;
         if matches!(
-            arg_data_type,
+            info.get_data_type(&arg)?,
             DataType::Utf8
                 | DataType::LargeUtf8
                 | DataType::Utf8View
                 | DataType::Binary
                 | DataType::LargeBinary
                 | DataType::BinaryView
+                | DataType::List(_)
         ) {
             Ok(ExprSimplifyResult::Simplified(arg))
-        } else if matches!(arg_data_type, DataType::List(_)) {
-            use datafusion_expr::ExprSchemable as _;
-            let (_, arg_field) = arg.to_field(info.schema())?;
-            let expected = self.return_field_from_args(ReturnFieldArgs {
-                arg_fields: std::slice::from_ref(&arg_field),
-                scalar_arguments: &[None],
-            })?;
-            if arg_field.metadata().is_empty()
-                && fields_have_same_logical_type(arg_field.as_ref(), expected.as_ref())
-            {
-                Ok(ExprSimplifyResult::Simplified(arg))
-            } else {
-                Ok(ExprSimplifyResult::Original(vec![arg]))
-            }
         } else {
             Ok(ExprSimplifyResult::Original(vec![arg]))
         }
@@ -234,13 +216,8 @@ impl ScalarUDFImpl for Concat {
             ColumnarValue::Scalar(s) => s.to_array()?,
         };
 
-        let casted_concatenated = if return_type.is_nested() {
-            cast_array_positionally_recursively(&concatenated_array, return_type)?
-        } else {
-            cast(&concatenated_array, return_type)?
-        };
         Ok(ColumnarValue::Array(nullif(
-            casted_concatenated.as_ref(),
+            cast(&concatenated_array, return_type)?.as_ref(),
             &null_mask,
         )?))
     }
@@ -388,8 +365,17 @@ fn cast_list_columnar_values(
         .into_iter()
         .map(|value| {
             let value_type = value.data_type();
-            if matches!(value_type, DataType::List(_)) && value_type != *target_type {
-                relabel_columnar_to_type(value, target_type)
+            let needs_cast = matches!(value_type, DataType::List(_)) && value_type != *target_type;
+            if needs_cast {
+                match value {
+                    ColumnarValue::Scalar(scalar) => {
+                        Ok(ColumnarValue::Scalar(scalar.cast_to(target_type)?))
+                    }
+                    ColumnarValue::Array(array) => {
+                        let cast_array = cast(&array, target_type)?;
+                        Ok(ColumnarValue::Array(cast_array))
+                    }
+                }
             } else {
                 Ok(value)
             }
@@ -524,5 +510,27 @@ fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
 }
 
 fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    merge_compatible_container_types(left, right)
+    match (left, right) {
+        (DataType::List(left), DataType::List(right)) => {
+            let Some(data_type) =
+                merge_list_types(left.data_type(), right.data_type())?.or_else(|| {
+                    // Leaf list item types may only differ by field/nullability metadata.
+                    left.data_type()
+                        .equals_datatype(right.data_type())
+                        .then(|| left.data_type().clone())
+                })
+            else {
+                return Ok(None);
+            };
+            let target = Field::new(
+                left.name(),
+                data_type,
+                left.is_nullable() || right.is_nullable(),
+            );
+            let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
+            Ok(Some(DataType::List(Arc::new(merged))))
+        }
+        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
+        _ => Ok(None),
+    }
 }

@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
@@ -13,13 +12,11 @@ use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerce_nested_type,
-    coerced_type_field, data_type_contains_time, field_with_type_metadata,
-    fields_have_same_logical_type, unwrap_time_encodings,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    data_type_contains_time, unwrap_time_encodings,
 };
-use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, comparison_coercion_with_session_timezone, try_type_union_resolution,
+    comparison_coercion, try_type_union_resolution,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
@@ -34,6 +31,7 @@ use sail_logical_optimizer::type_coercion::{
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
+use crate::function::datetime_utils::coerce_time_comparison_operands;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -1033,84 +1031,16 @@ fn coerce_comparison_pair(
     }
 
     if data_type_contains_time(&left_type) || data_type_contains_time(&right_type) {
-        let (_, left_field) = left.to_field(schema.as_ref())?;
-        let (_, right_field) = right.to_field(schema.as_ref())?;
         let tz_label = config.session_timezone_label();
-        if let Some(common_dt) = comparison_coercion_with_session_timezone(
-            &left_type,
-            &right_type,
+        return coerce_time_comparison_operands(
+            left,
+            right,
+            schema.as_ref(),
+            config.ansi_mode,
             Some(tz_label.as_ref()),
-        ) && data_type_contains_time(&common_dt)
-            && can_cast_comparison_type(&left_type, &common_dt)
-            && can_cast_comparison_type(&right_type, &common_dt)
-        {
-            let coerced_target = coerced_type_field(
-                &Field::new("cmp", common_dt, true),
-                &[left_field.as_ref(), right_field.as_ref()],
-            )?;
-            let left = coerce_time_comparison_operand(
-                left,
-                left_field.as_ref(),
-                &coerced_target,
-                schema.as_ref(),
-                config.ansi_mode,
-            )?;
-            let right = coerce_time_comparison_operand(
-                right,
-                right_field.as_ref(),
-                &coerced_target,
-                schema.as_ref(),
-                config.ansi_mode,
-            )?;
-            return Ok((left, right));
-        }
+        );
     }
     Ok((left, right))
-}
-
-fn can_cast_comparison_type(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(fa, fb)| can_cast_comparison_type(fa.data_type(), fb.data_type()))
-        }
-        _ => can_cast_types(from, to),
-    }
-}
-
-fn coerce_time_comparison_operand(
-    operand: expr::Expr,
-    src_field: &Field,
-    target_field: &Field,
-    schema: &DFSchema,
-    ansi_mode: bool,
-) -> DataFusionResult<expr::Expr> {
-    if fields_have_same_logical_type(src_field, target_field) {
-        return Ok(operand);
-    }
-    if !ansi_mode && is_string_type(src_field.data_type()) {
-        let field = Arc::new(field_with_type_metadata("cast", target_field, true));
-        let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(operand), field));
-        return Ok(truncate_time_expr_if_needed(
-            casted,
-            Some(src_field),
-            target_field,
-        ));
-    }
-    let converted = if src_field.data_type() != target_field.data_type() {
-        operand.cast_to(target_field.data_type(), schema)?
-    } else {
-        operand
-    };
-    let (_, converted_field) = converted.to_field(schema)?;
-    let converted = cast_expr_to_field(converted, converted_field.as_ref(), target_field);
-    Ok(truncate_time_expr_if_needed(
-        converted,
-        Some(src_field),
-        target_field,
-    ))
 }
 
 fn coerce_string_to_timestamp(

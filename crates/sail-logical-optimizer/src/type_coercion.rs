@@ -605,7 +605,7 @@ impl<'a> TypeCoercionRewriter<'a> {
                 DataType::Timestamp(_, None),
                 Some(timezone),
             ) => Ok(session_wall_clock(expr, target_type, timezone)),
-            _ => expr.cast_to(target_type, schema),
+            _ => cast_preserving_time_precision(expr, target_type, schema),
         }
     }
 
@@ -832,7 +832,11 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                             "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                         ))?;
                         Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
-                            Box::new(expr.cast_to(&common_type, self.schema)?),
+                            Box::new(cast_preserving_time_precision(
+                                expr,
+                                &common_type,
+                                self.schema,
+                            )?),
                             cast_subquery(new_subquery, &common_type)?,
                             negated,
                         ))))
@@ -874,7 +878,11 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     spans: subquery.spans,
                 };
                 Ok(Transformed::yes(Expr::SetComparison(SetComparison::new(
-                    Box::new(expr.cast_to(&common_type, self.schema)?),
+                    Box::new(cast_preserving_time_precision(
+                        *expr,
+                        &common_type,
+                        self.schema,
+                    )?),
                     cast_subquery(new_subquery, &common_type)?,
                     op,
                     quantifier,
@@ -1033,9 +1041,9 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         )
                     } else {
                         (
-                            expr.cast_to(&coercion_type, self.schema)?,
-                            low.cast_to(&coercion_type, self.schema)?,
-                            high.cast_to(&coercion_type, self.schema)?,
+                            cast_preserving_time_precision(*expr, &coercion_type, self.schema)?,
+                            cast_preserving_time_precision(*low, &coercion_type, self.schema)?,
+                            cast_preserving_time_precision(*high, &coercion_type, self.schema)?,
                         )
                     };
                 Ok(Transformed::yes(Expr::Between(Between::new(
@@ -1108,10 +1116,17 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                                 .collect::<Result<Vec<_>>>()?;
                             (cast_expr, cast_list_expr)
                         } else {
-                            let cast_expr = expr.cast_to(&coerced_type, self.schema)?;
+                            let cast_expr =
+                                cast_preserving_time_precision(*expr, &coerced_type, self.schema)?;
                             let cast_list_expr = list
                                 .into_iter()
-                                .map(|list_expr| list_expr.cast_to(&coerced_type, self.schema))
+                                .map(|list_expr| {
+                                    cast_preserving_time_precision(
+                                        list_expr,
+                                        &coerced_type,
+                                        self.schema,
+                                    )
+                                })
                                 .collect::<Result<Vec<_>>>()?;
                             (cast_expr, cast_list_expr)
                         };
@@ -1547,7 +1562,16 @@ fn cast_preserving_time_precision(
     data_type: &DataType,
     schema: &DFSchema,
 ) -> Result<Expr> {
+    if matches!(expr, Expr::ScalarSubquery(_)) {
+        return expr.cast_to(data_type, schema);
+    }
     let src_field = expr.to_field(schema).ok().map(|(_, f)| f);
+    if src_field
+        .as_ref()
+        .is_some_and(|f| f.data_type() == data_type)
+    {
+        return Ok(expr);
+    }
     let out_nullable = src_field
         .as_ref()
         .is_none_or(|f| cast_output_nullable(f.as_ref(), data_type));
@@ -2246,7 +2270,7 @@ fn coerce_multi_column_in_subquery(
                 .ok_or(plan_datafusion_err!(
                     "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                 ))?;
-        args.push(arg.cast_to(&common_type, schema)?);
+        args.push(cast_preserving_time_precision(arg, &common_type, schema)?);
         common_types.push(common_type);
     }
     Ok((

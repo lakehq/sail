@@ -20,9 +20,10 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     TypeSignature, Volatility, cast, lit, try_cast,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
-use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
+use sail_common_datafusion::data_type::{
+    list_element_field, struct_names_aligned_and_unique, struct_names_same_unique_set,
+    unwrap_dictionary_and_ree,
+};
 
 /// Returns whether two Arrow data types are compatible physical representations of
 /// UTF-8 string or binary data that can be converted without changing logical values.
@@ -441,115 +442,87 @@ fn has_hidden_children(arr: &ArrayRef) -> bool {
     }
 }
 
-/// Returns the element [`FieldRef`] for any Arrow list container variant.
-pub fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
-    match data_type {
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => Some(field),
-        _ => None,
-    }
-}
-
-/// Returns `true` if `from_fields` and `to_fields` share identical field names positionally
-/// and contain no duplicate field names.
-pub fn struct_names_aligned_and_unique(from_fields: &Fields, to_fields: &Fields) -> bool {
-    if from_fields.len() != to_fields.len() {
-        return false;
-    }
-    let mut seen = HashSet::with_capacity(from_fields.len());
-    from_fields
-        .iter()
-        .zip(to_fields.iter())
-        .all(|(f, t)| f.name() == t.name() && seen.insert(f.name().as_str()))
-}
-
-/// Returns `true` iff `from_fields` and `to_fields` both have unique field names and contain the
-/// exact same set of field names (aligned or permuted).
-pub fn struct_names_same_unique_set(from_fields: &Fields, to_fields: &Fields) -> bool {
-    if from_fields.len() != to_fields.len() {
-        return false;
-    }
-    let from_names: HashSet<&str> = from_fields.iter().map(|f| f.name().as_str()).collect();
-    if from_names.len() != from_fields.len() {
-        return false;
-    }
-    let to_names: HashSet<&str> = to_fields.iter().map(|f| f.name().as_str()).collect();
-    to_names.len() == to_fields.len() && from_names == to_names
-}
-
-/// Returns `true` when every `Struct` pair at matching nesting positions has identical,
-/// unique field names (and neither side introduces a `Struct` where the other does not).
-pub fn all_nested_structs_aligned_and_unique(from: &DataType, to: &DataType) -> bool {
+fn all_nested_structs_native_castable(
+    from: &DataType,
+    to: &DataType,
+    allow_reorder_by_name: bool,
+) -> bool {
     match (
         unwrap_dictionary_and_ree(from),
         unwrap_dictionary_and_ree(to),
     ) {
         (DataType::Struct(a), DataType::Struct(b)) => {
-            a.len() == b.len()
-                && struct_names_aligned_and_unique(a, b)
-                && a.iter().zip(b.iter()).all(|(fa, fb)| {
-                    all_nested_structs_aligned_and_unique(fa.data_type(), fb.data_type())
+            if !allow_reorder_by_name || struct_names_aligned_and_unique(a, b) {
+                struct_names_aligned_and_unique(a, b)
+                    && a.iter().zip(b.iter()).all(|(fa, fb)| {
+                        all_nested_structs_native_castable(
+                            fa.data_type(),
+                            fb.data_type(),
+                            allow_reorder_by_name,
+                        )
+                    })
+            } else if struct_names_same_unique_set(a, b) {
+                let b_by_name: BTreeMap<&str, &FieldRef> =
+                    b.iter().map(|f| (f.name().as_str(), f)).collect();
+                a.iter().all(|fa| {
+                    b_by_name.get(fa.name().as_str()).is_some_and(|fb| {
+                        all_nested_structs_native_castable(
+                            fa.data_type(),
+                            fb.data_type(),
+                            allow_reorder_by_name,
+                        )
+                    })
                 })
+            } else {
+                false
+            }
         }
         (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
         (from_list, to_list)
             if let (Some(a), Some(b)) =
                 (list_element_field(from_list), list_element_field(to_list)) =>
         {
-            all_nested_structs_aligned_and_unique(a.data_type(), b.data_type())
+            all_nested_structs_native_castable(a.data_type(), b.data_type(), allow_reorder_by_name)
         }
-        (DataType::Map(a, _), DataType::Map(b, _)) => {
-            all_nested_structs_aligned_and_unique(a.data_type(), b.data_type())
+        (DataType::Map(a, a_sorted), DataType::Map(b, b_sorted)) => {
+            if let (DataType::Struct(akv), DataType::Struct(bkv)) = (a.data_type(), b.data_type())
+                && let ([ak, av], [bk, bv]) = (akv.as_ref(), bkv.as_ref())
+            {
+                a_sorted == b_sorted
+                    && all_nested_structs_native_castable(
+                        ak.data_type(),
+                        bk.data_type(),
+                        allow_reorder_by_name,
+                    )
+                    && all_nested_structs_native_castable(
+                        av.data_type(),
+                        bv.data_type(),
+                        allow_reorder_by_name,
+                    )
+            } else {
+                a_sorted == b_sorted
+                    && all_nested_structs_native_castable(
+                        a.data_type(),
+                        b.data_type(),
+                        allow_reorder_by_name,
+                    )
+            }
         }
         _ => true,
     }
+}
+
+/// Returns `true` when every `Struct` pair at matching nesting positions has identical,
+/// unique field names (and neither side introduces a `Struct` where the other does not).
+pub fn all_nested_structs_aligned_and_unique(from: &DataType, to: &DataType) -> bool {
+    all_nested_structs_native_castable(from, to, false)
 }
 
 /// Returns `true` when Arrow's native name-based `cast` can coerce `from` to `to` directly without
 /// `StructRename` (i.e. every `Struct` pair shares the exact same unique field name set, whether
 /// aligned or reordered).
 pub fn all_nested_structs_coercible_by_name(from: &DataType, to: &DataType) -> bool {
-    match (
-        unwrap_dictionary_and_ree(from),
-        unwrap_dictionary_and_ree(to),
-    ) {
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            if !struct_names_same_unique_set(a, b) {
-                return false;
-            }
-            let b_by_name: BTreeMap<&str, &FieldRef> =
-                b.iter().map(|f| (f.name().as_str(), f)).collect();
-            a.iter().all(|fa| {
-                b_by_name.get(fa.name().as_str()).is_some_and(|fb| {
-                    all_nested_structs_coercible_by_name(fa.data_type(), fb.data_type())
-                })
-            })
-        }
-        (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
-        (from_list, to_list)
-            if let (Some(a), Some(b)) =
-                (list_element_field(from_list), list_element_field(to_list)) =>
-        {
-            all_nested_structs_coercible_by_name(a.data_type(), b.data_type())
-        }
-        (DataType::Map(a, _), DataType::Map(b, _)) => {
-            if let (DataType::Struct(akv), DataType::Struct(bkv)) = (a.data_type(), b.data_type())
-                && let ([ak, av], [bk, bv]) = (akv.as_ref(), bkv.as_ref())
-            {
-                a.name() == b.name()
-                    && ak.name() == bk.name()
-                    && av.name() == bv.name()
-                    && all_nested_structs_coercible_by_name(ak.data_type(), bk.data_type())
-                    && all_nested_structs_coercible_by_name(av.data_type(), bv.data_type())
-            } else {
-                all_nested_structs_coercible_by_name(a.data_type(), b.data_type())
-            }
-        }
-        _ => true,
-    }
+    all_nested_structs_native_castable(from, to, true)
 }
 
 /// Replaces duplicate struct field names at any nesting level with temporary unique positional
@@ -605,94 +578,33 @@ pub fn unique_struct_field_names(data_type: &DataType) -> DataType {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructCastMode {
+    Positional,
+    Coercion,
+}
+
 /// Builds a target type carrying the field names from `to` while retaining the physical leaf
 /// types, container encodings, child nullability, and child metadata from `from`.
 pub fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
-    let rebuild_child = |src: &FieldRef, tgt: &FieldRef| {
-        Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )
-    };
-    match (from, to) {
-        (DataType::Dictionary(k, src_val), DataType::Dictionary(_, tgt_val)) => {
-            DataType::Dictionary(
-                k.clone(),
-                Box::new(build_rename_target_type(src_val, tgt_val)),
-            )
-        }
-        (DataType::Dictionary(k, src_val), tgt) => {
-            DataType::Dictionary(k.clone(), Box::new(build_rename_target_type(src_val, tgt)))
-        }
-        (DataType::RunEndEncoded(re, src_val), DataType::RunEndEncoded(_, tgt_val)) => {
-            DataType::RunEndEncoded(Arc::clone(re), rebuild_child(src_val, tgt_val))
-        }
-        (DataType::RunEndEncoded(re, src_val), tgt) => DataType::RunEndEncoded(
-            Arc::clone(re),
-            Arc::new(
-                src_val
-                    .as_ref()
-                    .clone()
-                    .with_data_type(build_rename_target_type(src_val.data_type(), tgt)),
-            ),
-        ),
-        (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
-            if src_fields.len() == tgt_fields.len() =>
-        {
-            DataType::Struct(
-                src_fields
-                    .iter()
-                    .zip(tgt_fields.iter())
-                    .map(|(src, tgt)| rebuild_child(src, tgt))
-                    .collect(),
-            )
-        }
-        (DataType::List(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
-            DataType::List(rebuild_child(src, tgt))
-        }
-        (DataType::LargeList(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
-            DataType::LargeList(rebuild_child(src, tgt))
-        }
-        (DataType::FixedSizeList(src, sa), to_list)
-            if let Some(tgt) = list_element_field(to_list) =>
-        {
-            DataType::FixedSizeList(rebuild_child(src, tgt), *sa)
-        }
-        (DataType::ListView(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
-            DataType::ListView(rebuild_child(src, tgt))
-        }
-        (DataType::LargeListView(src), to_list) if let Some(tgt) = list_element_field(to_list) => {
-            DataType::LargeListView(rebuild_child(src, tgt))
-        }
-        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => {
-            DataType::Map(rebuild_child(src, tgt), *sorted)
-        }
-        _ => from.clone(),
-    }
+    build_rename_target_type_with_mode(from, to, to, StructCastMode::Positional)
 }
 
-/// Coercion-aware counterpart to [`build_rename_target_type`]: at any `Struct` level where `from`
-/// and `orig_to` share the same unique set of field names (aligned or permuted), preserves `from`'s
-/// field names and order while matching nested children by name so Arrow's subsequent name-based
-/// `cast` reorders fields by name; falls back to positional renaming to `unique_to` at `Struct`
-/// levels with duplicate field names or non-matching name sets.
-pub fn build_coercion_rename_target_type(
+fn build_rename_target_type_with_mode(
     from: &DataType,
     orig_to: &DataType,
     unique_to: &DataType,
+    mode: StructCastMode,
 ) -> DataType {
     let rebuild_child = |src: &FieldRef, orig_tgt: &FieldRef, uniq_tgt: &FieldRef, name: &str| {
         Arc::new(
             Field::new(
                 name,
-                build_coercion_rename_target_type(
+                build_rename_target_type_with_mode(
                     src.data_type(),
                     orig_tgt.data_type(),
                     uniq_tgt.data_type(),
+                    mode,
                 ),
                 src.is_nullable(),
             )
@@ -706,16 +618,17 @@ pub fn build_coercion_rename_target_type(
             DataType::Dictionary(_, uniq_tgt_val),
         ) => DataType::Dictionary(
             k.clone(),
-            Box::new(build_coercion_rename_target_type(
+            Box::new(build_rename_target_type_with_mode(
                 src_val,
                 orig_tgt_val,
                 uniq_tgt_val,
+                mode,
             )),
         ),
         (DataType::Dictionary(k, src_val), orig_tgt, uniq_tgt) => DataType::Dictionary(
             k.clone(),
-            Box::new(build_coercion_rename_target_type(
-                src_val, orig_tgt, uniq_tgt,
+            Box::new(build_rename_target_type_with_mode(
+                src_val, orig_tgt, uniq_tgt, mode,
             )),
         ),
         (
@@ -726,26 +639,27 @@ pub fn build_coercion_rename_target_type(
             Arc::clone(re),
             rebuild_child(src_val, orig_tgt_val, uniq_tgt_val, uniq_tgt_val.name()),
         ),
-        (DataType::RunEndEncoded(re, src_val), orig_tgt, uniq_tgt) => {
-            DataType::RunEndEncoded(
-                Arc::clone(re),
-                Arc::new(src_val.as_ref().clone().with_data_type(
-                    build_coercion_rename_target_type(src_val.data_type(), orig_tgt, uniq_tgt),
-                )),
+        (DataType::RunEndEncoded(re, src_val), orig_tgt, uniq_tgt) => DataType::RunEndEncoded(
+            Arc::clone(re),
+            Arc::new(src_val.as_ref().clone().with_data_type(
+                build_rename_target_type_with_mode(src_val.data_type(), orig_tgt, uniq_tgt, mode),
+            )),
+        ),
+        (src, DataType::Dictionary(_, orig_tgt_val), DataType::Dictionary(_, uniq_tgt_val))
+            if mode == StructCastMode::Coercion =>
+        {
+            build_rename_target_type_with_mode(src, orig_tgt_val, uniq_tgt_val, mode)
+        }
+        (src, DataType::RunEndEncoded(_, orig_tgt_val), DataType::RunEndEncoded(_, uniq_tgt_val))
+            if mode == StructCastMode::Coercion =>
+        {
+            build_rename_target_type_with_mode(
+                src,
+                orig_tgt_val.data_type(),
+                uniq_tgt_val.data_type(),
+                mode,
             )
         }
-        (src, DataType::Dictionary(_, orig_tgt_val), DataType::Dictionary(_, uniq_tgt_val)) => {
-            build_coercion_rename_target_type(src, orig_tgt_val, uniq_tgt_val)
-        }
-        (
-            src,
-            DataType::RunEndEncoded(_, orig_tgt_val),
-            DataType::RunEndEncoded(_, uniq_tgt_val),
-        ) => build_coercion_rename_target_type(
-            src,
-            orig_tgt_val.data_type(),
-            uniq_tgt_val.data_type(),
-        ),
         (
             DataType::Struct(src_fields),
             DataType::Struct(orig_tgt_fields),
@@ -753,7 +667,9 @@ pub fn build_coercion_rename_target_type(
         ) if src_fields.len() == orig_tgt_fields.len()
             && orig_tgt_fields.len() == uniq_tgt_fields.len() =>
         {
-            if struct_names_same_unique_set(src_fields, orig_tgt_fields) {
+            if mode == StructCastMode::Coercion
+                && struct_names_same_unique_set(src_fields, orig_tgt_fields)
+            {
                 let tgt_by_name: BTreeMap<&str, (&FieldRef, &FieldRef)> = orig_tgt_fields
                     .iter()
                     .zip(uniq_tgt_fields.iter())
@@ -859,27 +775,6 @@ fn emit_cast_field(expr: Expr, field: FieldRef, is_try: bool) -> Expr {
     }
 }
 
-/// Attaches top-level logical-type metadata keys from `metadata` via [`PreserveTypeMetadataUdf`]
-/// without invoking Arrow's name-based struct `cast`.
-pub fn preserve_top_level_type_metadata(expr: Expr, metadata: &arrow_schema::Metadata) -> Expr {
-    let top_meta: BTreeMap<String, String> = metadata
-        .iter()
-        .filter(|(k, _)| TYPE_METADATA_KEYS.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if top_meta.is_empty() {
-        expr
-    } else {
-        ScalarUDF::new_from_impl(PreserveTypeMetadataUdf::new(top_meta)).call(vec![expr])
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StructCastMode {
-    Positional,
-    Coercion,
-}
-
 fn cast_struct_with_mode(
     expr: Expr,
     from: &DataType,
@@ -891,8 +786,10 @@ fn cast_struct_with_mode(
     let unique_to = unique_struct_field_names(to);
     let has_duplicate_names = &unique_to != to;
     let renamed_type = match mode {
-        StructCastMode::Positional => build_rename_target_type(from, &unique_to),
-        StructCastMode::Coercion => build_coercion_rename_target_type(from, to, &unique_to),
+        StructCastMode::Positional => {
+            build_rename_target_type_with_mode(from, &unique_to, &unique_to, mode)
+        }
+        StructCastMode::Coercion => build_rename_target_type_with_mode(from, to, &unique_to, mode),
     };
 
     if renamed_type == unique_to {
@@ -902,12 +799,8 @@ fn cast_struct_with_mode(
             expr
         };
         return match target_field {
-            Some(tf) if !tf.metadata().is_empty() => {
-                if has_duplicate_names {
-                    preserve_top_level_type_metadata(renamed, tf.metadata())
-                } else {
-                    emit_cast_field(renamed, Arc::clone(tf), is_try)
-                }
+            Some(tf) if !tf.metadata().is_empty() && !has_duplicate_names => {
+                emit_cast_field(renamed, Arc::clone(tf), is_try)
             }
             _ => renamed,
         };
@@ -932,14 +825,7 @@ fn cast_struct_with_mode(
     };
 
     if has_duplicate_names {
-        let restored =
-            ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted]);
-        match target_field {
-            Some(tf) if !tf.metadata().is_empty() => {
-                preserve_top_level_type_metadata(restored, tf.metadata())
-            }
-            _ => restored,
-        }
+        ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted])
     } else {
         converted
     }
@@ -951,29 +837,6 @@ pub fn cast_struct_positionally(expr: Expr, from: &DataType, to: &DataType, is_t
     cast_struct_with_mode(expr, from, to, None, is_try, StructCastMode::Positional)
 }
 
-/// Casts `expr` from `from` to `target_field` positionally, preserving top-level logical-type
-/// metadata via [`PreserveTypeMetadataUdf`] without re-invoking Arrow's name-based `cast` when
-/// `target_field` contains duplicate struct field names.
-pub fn cast_struct_positionally_to_field(
-    expr: Expr,
-    from: &DataType,
-    target_field: FieldRef,
-    is_try: bool,
-) -> Expr {
-    let to = target_field.data_type();
-    if all_nested_structs_aligned_and_unique(from, to) {
-        return emit_cast_field(expr, target_field, is_try);
-    }
-    cast_struct_with_mode(
-        expr,
-        from,
-        to,
-        Some(&target_field),
-        is_try,
-        StructCastMode::Positional,
-    )
-}
-
 /// Casts `expr` from `from` to `to` for implicit type coercion: reorders unique-field structs
 /// sharing the same field name set by name, while casting duplicate-field or renamed structs
 /// positionally.
@@ -981,7 +844,7 @@ pub fn cast_struct_for_coercion(expr: Expr, from: &DataType, to: &DataType, is_t
     cast_struct_with_mode(expr, from, to, None, is_try, StructCastMode::Coercion)
 }
 
-/// Coercion-aware counterpart to [`cast_struct_positionally_to_field`] that reorders unique-field
+/// Casts `expr` from `from` to `target_field` for implicit type coercion, reordering unique-field
 /// structs sharing the same field name set by name while handling duplicate-field or renamed
 /// structs positionally.
 pub fn cast_struct_for_coercion_to_field(

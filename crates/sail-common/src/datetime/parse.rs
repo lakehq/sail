@@ -82,7 +82,7 @@ impl TimestampParser {
     }
 
     #[inline]
-    pub fn parse_unformatted_with_cache(
+    fn parse_unformatted_with_cache(
         &self,
         value: &str,
         cache: &mut TimestampParseCache,

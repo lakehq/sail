@@ -507,7 +507,7 @@ pub fn civil_to_micros_i128(
 }
 
 #[inline]
-pub fn split_ticks_i128_to_civil(ticks: i128, unit: TimeUnit) -> Option<WideCivilDateTime> {
+pub(super) fn split_ticks_i128_to_civil(ticks: i128, unit: TimeUnit) -> Option<WideCivilDateTime> {
     let day_ticks = i128::from(ticks_per_day(unit));
     let tps = i128::from(ticks_per_second(unit));
     let rem = ticks.rem_euclid(day_ticks);

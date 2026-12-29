@@ -1031,7 +1031,9 @@ fn type_union_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
     {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
@@ -1098,7 +1100,9 @@ fn comparison_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
     {
         // Physical equality does not imply agreement on nested logical types.
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
@@ -1501,7 +1505,7 @@ where
             // 6. Aggregate functions: collecting structs with reordered fields
             //
             // See docs/source/user-guide/sql/struct_coercion.md for detailed examples.
-            if fields_have_same_names(lhs_fields, rhs_fields) {
+            if crate::data_type::struct_names_same_unique_set(lhs_fields, rhs_fields) {
                 return coerce_struct_by_name(lhs_fields, rhs_fields, coerce_fn);
             }
 
@@ -1509,21 +1513,6 @@ where
         }
         _ => None,
     }
-}
-
-/// Return `true` iff `lhs_fields` and `rhs_fields` both have unique field names and contain the
-/// exact same set of field names. Structs with duplicate field names fall back to positional
-/// coercion.
-fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
-    if lhs_fields.len() != rhs_fields.len() {
-        return false;
-    }
-    let lhs_names: HashSet<&str> = lhs_fields.iter().map(|f| f.name().as_str()).collect();
-    if lhs_names.len() != lhs_fields.len() {
-        return false;
-    }
-    let rhs_names: HashSet<&str> = rhs_fields.iter().map(|f| f.name().as_str()).collect();
-    rhs_names.len() == rhs_fields.len() && lhs_names == rhs_names
 }
 
 /// Returns `true` when casting a non-null leaf value from `from` to `to` can yield `NULL`
@@ -1632,25 +1621,38 @@ where
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
-            let mut key_value_type =
-                struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn)?;
-            if let (Struct(lhs_kv), Struct(rhs_kv), Struct(coerced_kv)) = (
-                lhs_field.data_type(),
-                rhs_field.data_type(),
-                &key_value_type,
-            ) && let ([lk, _], [rk, _], [ck, cv]) =
-                (lhs_kv.as_ref(), rhs_kv.as_ref(), coerced_kv.as_ref())
+            let preserve_identical_key = *lhs_ordered
+                || *rhs_ordered
+                || datafusion_common::nested_struct::requires_nested_struct_cast(
+                    lhs_type, rhs_type,
+                );
+            let (key_value_type, key_nullable) = if let (Struct(lhs_kv), Struct(rhs_kv)) =
+                (lhs_field.data_type(), rhs_field.data_type())
+                && let ([lk, lv], [rk, rv]) = (lhs_kv.as_ref(), rhs_kv.as_ref())
             {
                 let key_nullable = lk.is_nullable() || rk.is_nullable();
-                if ck.is_nullable() != key_nullable {
-                    let fixed_key = Arc::new(ck.as_ref().clone().with_nullable(key_nullable));
-                    key_value_type = Struct(vec![fixed_key, Arc::clone(cv)].into());
+                if preserve_identical_key && lk.data_type() == rk.data_type() {
+                    let coerced_val_dt = coerce_fn(lv.data_type(), rv.data_type())?;
+                    let coerced_val = coerce_fields(coerced_val_dt, lv, rv);
+                    let fixed_key = Arc::new(lk.as_ref().clone().with_nullable(key_nullable));
+                    (Struct(vec![fixed_key, coerced_val].into()), key_nullable)
+                } else {
+                    (
+                        coerce_struct_by_position(lhs_kv, rhs_kv, coerce_fn)?,
+                        key_nullable,
+                    )
                 }
-            }
-            Some(Map(
-                Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
-                *lhs_ordered && *rhs_ordered,
-            ))
+            } else {
+                (
+                    struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn)?,
+                    false,
+                )
+            };
+            let entries = crate::data_type::normalize_map_entries_nullability(
+                (**lhs_field).clone().with_data_type(key_value_type),
+                key_nullable,
+            );
+            Some(Map(Arc::new(entries), *lhs_ordered && *rhs_ordered))
         }
         _ => None,
     }
@@ -1903,7 +1905,9 @@ fn string_concat_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<Si
 }
 
 fn array_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+    {
         Some(lhs_type.to_owned())
     } else {
         None

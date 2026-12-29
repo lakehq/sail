@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
@@ -15,6 +15,11 @@ use datafusion_expr::{Cast, Expr};
 pub use sail_common::spec::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common::spec::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SparkIntervalMetadata,
+};
+
+use crate::data_type::{
+    has_aligned_field_names, has_unique_field_names, normalize_map_entries_nullability,
+    struct_fields_by_name,
 };
 
 // SPDX-SnippetBegin
@@ -227,8 +232,12 @@ pub fn data_type_contains_time(data_type: &DataType) -> bool {
     }
 }
 
+fn map_key_must_preserve_encoding(map_dt: &DataType, sorted: bool) -> bool {
+    sorted || datafusion_common::nested_struct::requires_nested_struct_cast(map_dt, map_dt)
+}
+
 /// Returns `true` if `data_type` or any nested descendant contains a `RunEndEncoded`
-/// whose value type is or contains `Time32`/`Time64`.
+/// whose value type is or contains `Time32`/`Time64` in a position that `Expr::Cast` can unpack.
 pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
     match data_type {
         DataType::RunEndEncoded(_, values) => data_type_contains_time(values.data_type()),
@@ -237,8 +246,17 @@ pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => data_type_contains_ree_time(f.data_type()),
+        | DataType::LargeListView(f) => data_type_contains_ree_time(f.data_type()),
+        DataType::Map(entries, sorted) => match entries.data_type() {
+            DataType::Struct(kv)
+                if let [key_field, val_field] = kv.as_ref()
+                    && map_key_must_preserve_encoding(data_type, *sorted) =>
+            {
+                let _ = key_field;
+                data_type_contains_ree_time(val_field.data_type())
+            }
+            other => data_type_contains_ree_time(other),
+        },
         DataType::Struct(fields) => fields
             .iter()
             .any(|f| data_type_contains_ree_time(f.data_type())),
@@ -293,23 +311,24 @@ pub fn unwrap_time_encodings(dt: &DataType) -> DataType {
             DataType::Struct(fields.iter().map(unwrap_field_time_encodings).collect())
         }
         DataType::Map(entries, sorted) => {
+            let preserve_key = map_key_must_preserve_encoding(dt, *sorted);
             let entries_dt = match entries.data_type() {
                 DataType::Struct(kv) if let [key_field, val_field] = kv.as_ref() => {
+                    let new_key = if preserve_key {
+                        Arc::clone(key_field)
+                    } else {
+                        unwrap_field_time_encodings_inner(key_field, false)
+                    };
                     DataType::Struct(
-                        vec![
-                            unwrap_field_time_encodings_inner(key_field, false),
-                            unwrap_field_time_encodings_inner(val_field, true),
-                        ]
-                        .into(),
+                        vec![new_key, unwrap_field_time_encodings_inner(val_field, true)].into(),
                     )
                 }
                 other => unwrap_time_encodings(other),
             };
-            let updated_entries = entries
-                .as_ref()
-                .clone()
-                .with_data_type(entries_dt)
-                .with_nullable(false);
+            let updated_entries = normalize_map_entries_nullability(
+                entries.as_ref().clone().with_data_type(entries_dt),
+                false,
+            );
             DataType::Map(Arc::new(updated_entries), *sorted)
         }
         DataType::Union(fields, mode) => {
@@ -571,47 +590,6 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
         Some(src_field),
         target_field,
     )
-}
-
-fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
-    target_fields.len() == source_fields.len()
-        && target_fields
-            .iter()
-            .zip(source_fields)
-            .all(|(t, s)| t.name() == s.name())
-}
-
-pub(crate) fn has_unique_field_names(fields: &[FieldRef]) -> bool {
-    let mut seen = BTreeSet::new();
-    fields
-        .iter()
-        .all(|field| seen.insert(field.name().as_str()))
-}
-
-/// Builds a name-to-field lookup map when `target_fields` and `source_fields` have the same
-/// length and contain the same unique set of field names in a different order. Returns `None`
-/// when names already align positionally or cannot be uniquely matched by name, signaling
-/// positional lookup.
-pub(crate) fn struct_fields_by_name<'a>(
-    target_fields: &[FieldRef],
-    source_fields: &'a [FieldRef],
-    target_unique_names: bool,
-) -> Option<BTreeMap<&'a str, &'a FieldRef>> {
-    if !target_unique_names
-        || source_fields.len() != target_fields.len()
-        || has_aligned_field_names(target_fields, source_fields)
-    {
-        return None;
-    }
-    let by_name: BTreeMap<&'a str, &'a FieldRef> = source_fields
-        .iter()
-        .map(|field| (field.name().as_str(), field))
-        .collect();
-    (by_name.len() == target_fields.len()
-        && target_fields
-            .iter()
-            .all(|field| by_name.contains_key(field.name().as_str())))
-    .then_some(by_name)
 }
 
 fn mark_variant_storage_type(data_type: &DataType) -> DataType {
@@ -1100,31 +1078,17 @@ pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) ->
             _ => data_type,
         },
         (DataType::Map(f, sorted), DataType::Map(source, _)) => {
-            let mut updated_entries = field(f, source);
-            if updated_entries.is_nullable() {
-                updated_entries = Arc::new(updated_entries.as_ref().clone().with_nullable(false));
-            }
-            if let (DataType::Struct(tgt_kv), DataType::Struct(src_kv), DataType::Struct(new_kv)) = (
-                f.data_type(),
-                source.data_type(),
-                updated_entries.data_type(),
-            ) && let ([tk, _], [sk, _], [nk, nv]) =
-                (tgt_kv.as_ref(), src_kv.as_ref(), new_kv.as_ref())
-            {
-                let key_nullable = tk.is_nullable() || sk.is_nullable();
-                if nk.is_nullable() != key_nullable {
-                    let fixed_key = Arc::new(nk.as_ref().clone().with_nullable(key_nullable));
-                    let fixed_entries_dt = DataType::Struct(vec![fixed_key, Arc::clone(nv)].into());
-                    updated_entries = Arc::new(
-                        updated_entries
-                            .as_ref()
-                            .clone()
-                            .with_data_type(fixed_entries_dt)
-                            .with_nullable(false),
-                    );
+            let key_nullable = match (f.data_type(), source.data_type()) {
+                (DataType::Struct(tkv), DataType::Struct(skv))
+                    if let ([tk, _], [sk, _]) = (tkv.as_ref(), skv.as_ref()) =>
+                {
+                    tk.is_nullable() || sk.is_nullable()
                 }
-            }
-            DataType::Map(updated_entries, *sorted)
+                _ => false,
+            };
+            let updated_entries =
+                normalize_map_entries_nullability(field(f, source).as_ref().clone(), key_nullable);
+            DataType::Map(Arc::new(updated_entries), *sorted)
         }
         (DataType::Union(fields, mode), DataType::Union(source_fields, _)) => {
             let coerced = fields
@@ -1208,224 +1172,6 @@ pub fn coerce_nested_type(
     let source_refs = source_fields.iter().collect::<Vec<_>>();
     let coerced = coerced_type_field(&Field::new("", target, true), &source_refs)?;
     Ok(coerced.data_type().clone())
-}
-
-fn is_non_opaque_merged_container(field: &Field, sources: &[&Field]) -> bool {
-    if field
-        .metadata()
-        .keys()
-        .any(|k| k == EXTENSION_TYPE_NAME_KEY || k == SAIL_SPARK_UDT_METADATA_KEY)
-        || crate::schema::is_opaque_storage_field(field)
-        || sources.iter().any(|s| {
-            s.metadata()
-                .keys()
-                .any(|k| k == EXTENSION_TYPE_NAME_KEY || k == SAIL_SPARK_UDT_METADATA_KEY)
-                || crate::variant::is_variant_storage_field(s)
-        })
-    {
-        return false;
-    }
-    matches!(
-        field.data_type(),
-        DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Struct(_)
-            | DataType::Map(_, _)
-    )
-}
-
-pub fn merge_compatible_container_fields(
-    left: &Field,
-    right: &Field,
-    nullable: bool,
-) -> Result<Option<Field>, DataFusionError> {
-    let Some(data_type) = merge_compatible_container_types(left.data_type(), right.data_type())?
-    else {
-        return Ok(None);
-    };
-    let name = if left.name().is_empty() {
-        right.name()
-    } else {
-        left.name()
-    };
-    let target = Field::new(name, data_type, nullable);
-    if is_non_opaque_merged_container(&target, &[left, right]) {
-        Ok(Some(target))
-    } else {
-        coerced_type_field(&target, &[left, right]).map(Some)
-    }
-}
-
-/// Merges two container or leaf [`DataType`]s that must represent the same logical type up to
-/// nullability, `DataType::Null` children, and `TIME(0..9)` (`Time32`/`Time64`) precision widening,
-/// propagating [`TYPE_METADATA_KEYS`] recursively via [`coerced_type_field`].
-pub fn merge_compatible_container_types(
-    left: &DataType,
-    right: &DataType,
-) -> Result<Option<DataType>, DataFusionError> {
-    if crate::variant::is_marked_variant_storage_type(left)
-        || crate::variant::is_marked_variant_storage_type(right)
-    {
-        return Ok((crate::variant::is_marked_variant_storage_type(left)
-            && crate::variant::is_marked_variant_storage_type(right))
-        .then(|| left.clone()));
-    }
-    if let (DataType::Null, other) | (other, DataType::Null) = (left, right) {
-        let field = Field::new("", other.clone(), true);
-        return Ok(Some(
-            coerced_type_field(&field, &[&field])?.data_type().clone(),
-        ));
-    }
-    if let Some(dt) = crate::type_coercion::binary_type_coercion::time_coercion(
-        crate::data_type::unwrap_dictionary_and_ree(left),
-        crate::data_type::unwrap_dictionary_and_ree(right),
-    ) {
-        return Ok(Some(dt));
-    }
-    match (left, right) {
-        (DataType::List(l), DataType::List(r)) => {
-            Ok(
-                merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                    .map(|f| DataType::List(Arc::new(f))),
-            )
-        }
-        (DataType::LargeList(l), DataType::LargeList(r)) => {
-            Ok(
-                merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                    .map(|f| DataType::LargeList(Arc::new(f))),
-            )
-        }
-        (DataType::FixedSizeList(l, sl), DataType::FixedSizeList(r, sr)) if sl == sr => Ok(
-            merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                .map(|f| DataType::FixedSizeList(Arc::new(f), *sl)),
-        ),
-        (DataType::ListView(l), DataType::ListView(r)) => {
-            Ok(
-                merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                    .map(|f| DataType::ListView(Arc::new(f))),
-            )
-        }
-        (DataType::LargeListView(l), DataType::LargeListView(r)) => Ok(
-            merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                .map(|f| DataType::LargeListView(Arc::new(f))),
-        ),
-        (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => {
-            let mut merged_fields = Vec::with_capacity(lf.len());
-            for (l, r) in lf.iter().zip(rf.iter()) {
-                if !sail_common::utils::string::spark_case_insensitive_name_eq(l.name(), r.name()) {
-                    return Ok(None);
-                }
-                let Some(merged) =
-                    merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
-                else {
-                    return Ok(None);
-                };
-                merged_fields.push(Arc::new(merged));
-            }
-            Ok(Some(DataType::Struct(merged_fields.into())))
-        }
-        (DataType::Map(le, ls), DataType::Map(re, rs)) => {
-            let (DataType::Struct(lkv), DataType::Struct(rkv)) = (le.data_type(), re.data_type())
-            else {
-                return Ok(None);
-            };
-            let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref()) else {
-                return Ok(None);
-            };
-            if lk.data_type().is_null() || rk.data_type().is_null() {
-                return Ok(None);
-            }
-            let Some(key_field) = merge_compatible_container_fields(lk, rk, false)? else {
-                return Ok(None);
-            };
-            let Some(val_field) =
-                merge_compatible_container_fields(lv, rv, lv.is_nullable() || rv.is_nullable())?
-            else {
-                return Ok(None);
-            };
-            let entries_dt =
-                DataType::Struct(vec![Arc::new(key_field), Arc::new(val_field)].into());
-            Ok(Some(DataType::Map(
-                Arc::new(Field::new(le.name(), entries_dt, false)),
-                *ls && *rs,
-            )))
-        }
-        _ if left.equals_datatype(right) => {
-            let field = Field::new("", left.clone(), true);
-            Ok(Some(
-                coerced_type_field(&field, &[&field])?.data_type().clone(),
-            ))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Compares two [`Field`]s for Spark structural logical-type equality (ignoring field names and
-/// nullability while enforcing matching `TIME(p)` precisions, Arrow extension types, and UDTs at
-/// every nesting level).
-pub fn fields_equal_logical_type_structurally(left: &Field, right: &Field) -> bool {
-    if field_time_precision(left) != field_time_precision(right)
-        || left.extension_type_name() != right.extension_type_name()
-        || left.metadata().get(SAIL_SPARK_UDT_METADATA_KEY)
-            != right.metadata().get(SAIL_SPARK_UDT_METADATA_KEY)
-    {
-        return false;
-    }
-    if crate::schema::is_opaque_storage_field(left) || crate::schema::is_opaque_storage_field(right)
-    {
-        return crate::schema::is_opaque_storage_field(left)
-            == crate::schema::is_opaque_storage_field(right)
-            && crate::data_type::equals_structurally_ignore_nullability(
-                left.data_type(),
-                right.data_type(),
-            );
-    }
-    data_types_equal_logical_type_structurally(left.data_type(), right.data_type())
-}
-
-fn data_types_equal_logical_type_structurally(left: &DataType, right: &DataType) -> bool {
-    if crate::variant::is_marked_variant_storage_type(left)
-        || crate::variant::is_marked_variant_storage_type(right)
-    {
-        return crate::variant::is_marked_variant_storage_type(left)
-            && crate::variant::is_marked_variant_storage_type(right);
-    }
-    match (left, right) {
-        (DataType::List(l), DataType::List(r))
-        | (DataType::LargeList(l), DataType::LargeList(r))
-        | (DataType::ListView(l), DataType::ListView(r))
-        | (DataType::LargeListView(l), DataType::LargeListView(r)) => {
-            fields_equal_logical_type_structurally(l, r)
-        }
-        (DataType::FixedSizeList(l, sl), DataType::FixedSizeList(r, sr)) => {
-            sl == sr && fields_equal_logical_type_structurally(l, r)
-        }
-        (DataType::Struct(lf), DataType::Struct(rf)) => {
-            lf.len() == rf.len()
-                && lf
-                    .iter()
-                    .zip(rf.iter())
-                    .all(|(l, r)| fields_equal_logical_type_structurally(l, r))
-        }
-        (DataType::Map(l, _), DataType::Map(r, _)) => fields_equal_logical_type_structurally(l, r),
-        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) => {
-            lk == rk && data_types_equal_logical_type_structurally(lv, rv)
-        }
-        (DataType::RunEndEncoded(lr, lv), DataType::RunEndEncoded(rr, rv)) => {
-            lr.data_type() == rr.data_type() && fields_equal_logical_type_structurally(lv, rv)
-        }
-        (DataType::Union(lf, lm), DataType::Union(rf, rm)) => {
-            lm == rm
-                && lf.len() == rf.len()
-                && lf.iter().zip(rf.iter()).all(|((lid, l), (rid, r))| {
-                    lid == rid && fields_equal_logical_type_structurally(l, r)
-                })
-        }
-        _ => left == right,
-    }
 }
 
 /// The Spark interval metadata of a value that may come from any one of the fields, such as

@@ -5056,47 +5056,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?),
                 )));
             }
-            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
-                inner_name,
-                inner_buf,
-                shape,
-            }) => {
-                use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
-                let inner = self.try_decode_udf(&inner_name, &inner_buf)?;
-                let shape = match r#gen::MetadataPreservingShape::try_from(shape)
-                    .map_err(|_| plan_datafusion_err!("invalid MetadataPreservingShape: {shape}"))?
-                {
-                    r#gen::MetadataPreservingShape::DirectFirst => MetadataShape::DirectFirst,
-                    r#gen::MetadataPreservingShape::ListElemExtract => {
-                        MetadataShape::ListElemExtract
-                    }
-                    r#gen::MetadataPreservingShape::ListPreserveFirst => {
-                        MetadataShape::ListPreserveFirst
-                    }
-                    r#gen::MetadataPreservingShape::ListAppendElem => MetadataShape::ListAppendElem,
-                    r#gen::MetadataPreservingShape::ListPrependElem => {
-                        MetadataShape::ListPrependElem
-                    }
-                    r#gen::MetadataPreservingShape::ListWrapFirstElem => {
-                        MetadataShape::ListWrapFirstElem
-                    }
-                    r#gen::MetadataPreservingShape::ListMergeAll => MetadataShape::ListMergeAll,
-                    r#gen::MetadataPreservingShape::FlattenList => MetadataShape::FlattenList,
-                    r#gen::MetadataPreservingShape::MapKeys => MetadataShape::MapKeys,
-                    r#gen::MetadataPreservingShape::MapValues => MetadataShape::MapValues,
-                    r#gen::MetadataPreservingShape::Unspecified => {
-                        return plan_err!("unspecified MetadataPreservingShape for {inner_name}");
-                    }
-                };
-                return Ok(MetadataPreservingScalarUdf::wrap(inner, shape));
-            }
-            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf { metadata }) => {
-                use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
-                let btree = metadata.into_iter().collect();
-                return Ok(Arc::new(ScalarUDF::new_from_impl(
-                    PreserveTypeMetadataUdf::new(btree),
-                )));
-            }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
@@ -5772,45 +5731,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         {
             UdfKind::TimeTruncate(r#gen::TimeTruncateUdf {
                 target: try_encode_field_ref(func.target())?,
-            })
-        } else if let Some(func) =
-            node.inner()
-                .downcast_ref::<sail_common_datafusion::udf::MetadataPreservingScalarUdf>()
-        {
-            use sail_common_datafusion::udf::MetadataShape;
-            let mut inner_buf = Vec::new();
-            self.try_encode_udf(func.inner_udf(), &mut inner_buf)?;
-            let shape = match func.shape() {
-                MetadataShape::DirectFirst => r#gen::MetadataPreservingShape::DirectFirst,
-                MetadataShape::ListElemExtract => r#gen::MetadataPreservingShape::ListElemExtract,
-                MetadataShape::ListPreserveFirst => {
-                    r#gen::MetadataPreservingShape::ListPreserveFirst
-                }
-                MetadataShape::ListAppendElem => r#gen::MetadataPreservingShape::ListAppendElem,
-                MetadataShape::ListPrependElem => r#gen::MetadataPreservingShape::ListPrependElem,
-                MetadataShape::ListWrapFirstElem => {
-                    r#gen::MetadataPreservingShape::ListWrapFirstElem
-                }
-                MetadataShape::ListMergeAll => r#gen::MetadataPreservingShape::ListMergeAll,
-                MetadataShape::FlattenList => r#gen::MetadataPreservingShape::FlattenList,
-                MetadataShape::MapKeys => r#gen::MetadataPreservingShape::MapKeys,
-                MetadataShape::MapValues => r#gen::MetadataPreservingShape::MapValues,
-            } as i32;
-            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
-                inner_name: func.inner_udf().name().to_string(),
-                inner_buf,
-                shape,
-            })
-        } else if let Some(func) = node
-            .inner()
-            .downcast_ref::<sail_common_datafusion::udf::PreserveTypeMetadataUdf>()
-        {
-            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf {
-                metadata: func
-                    .metadata()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, expr, lit, when};
 use sail_common_datafusion::metadata::{
@@ -8,36 +9,18 @@ use sail_common_datafusion::metadata::{
     fields_have_same_logical_type, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
-use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::str_to_map::StrToMap;
 
-use super::array::{df_array_concat, df_array_has};
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
-
-fn df_map_keys(map: expr::Expr) -> expr::Expr {
-    MetadataPreservingScalarUdf::wrap(
-        datafusion::functions_nested::map_keys::map_keys_udf(),
-        MetadataShape::MapKeys,
-    )
-    .call(vec![map])
-}
-
-fn df_map_values(map: expr::Expr) -> expr::Expr {
-    MetadataPreservingScalarUdf::wrap(
-        datafusion::functions_nested::map_values::map_values_udf(),
-        MetadataShape::MapValues,
-    )
-    .call(vec![map])
-}
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -204,11 +187,16 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (keys, values) = input
         .arguments
         .iter()
-        .map(|map| (df_map_keys(map.clone()), df_map_values(map.clone())))
+        .map(|map| {
+            (
+                expr_fn::map_keys(map.clone()),
+                expr_fn::map_values(map.clone()),
+            )
+        })
         .unzip();
 
-    let keys = df_array_concat(keys);
-    let values = df_array_concat(values);
+    let keys = expr_fn::array_concat(keys);
+    let values = expr_fn::array_concat(values);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -240,12 +228,12 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (map, key) = input.arguments.two()?;
     let (keys, key) = coerce_timestamp_ntz_array_element(
-        df_map_keys(map),
+        expr_fn::map_keys(map),
         key,
         input.function_context.schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    Ok(df_array_has(keys, key))
+    Ok(expr_fn::array_has(keys, key))
 }
 
 fn str_to_map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -274,8 +262,8 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::unary(df_map_keys)),
-        ("map_values", F::unary(df_map_values)),
+        ("map_keys", F::unary(expr_fn::map_keys)),
+        ("map_values", F::unary(expr_fn::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]
 }

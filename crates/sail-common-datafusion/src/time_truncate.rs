@@ -2,7 +2,6 @@
 
 //! Sub-precision value truncation for Spark `TIME(0..9)` across scalar and nested containers.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -20,9 +19,12 @@ use datafusion_expr::{
     Volatility,
 };
 
-use crate::data_type::unwrap_encoded_field;
+use crate::data_type::{
+    has_unique_field_names, list_element_field, normalize_map_entries_nullability,
+    struct_fields_by_name, unwrap_encoded_field,
+};
 use crate::metadata::{
-    SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, field_time_precision,
+    SPARK_TIME_PRECISION_METADATA_KEY, field_time_precision, field_with_type_metadata,
     time_precision_for_data_type,
 };
 
@@ -51,17 +53,6 @@ pub fn time_truncation_scale(field: &Field) -> Option<i64> {
         10_i64.checked_pow(u32::from(unit_p - target_p))
     } else {
         None
-    }
-}
-
-fn list_element_field(data_type: &DataType) -> Option<&Field> {
-    match data_type {
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => Some(field.as_ref()),
-        _ => None,
     }
 }
 
@@ -120,11 +111,7 @@ fn field_needs_time_truncation_inner(
                 _ => None,
             };
             let by_name = src_fields.filter(|_| coercion_mode).and_then(|sf| {
-                crate::metadata::struct_fields_by_name(
-                    target_fields,
-                    sf,
-                    crate::metadata::has_unique_field_names(target_fields),
-                )
+                struct_fields_by_name(target_fields, sf, has_unique_field_names(target_fields))
             });
             target_fields.iter().enumerate().any(|(idx, tf)| {
                 let sf = match (&by_name, src_fields) {
@@ -142,7 +129,7 @@ fn field_needs_time_truncation_inner(
         | DataType::LargeListView(target_item) => {
             let src_item = src_leaf
                 .as_ref()
-                .and_then(|s| list_element_field(s.data_type()));
+                .and_then(|s| list_element_field(s.data_type()).map(AsRef::as_ref));
             field_needs_time_truncation_inner(src_item, target_item.as_ref(), coercion_mode)
         }
         DataType::Map(target_entries, _) => {
@@ -185,19 +172,11 @@ fn field_needs_time_truncation_inner(
     }
 }
 
-fn filter_only_type_metadata(field: &Field) -> HashMap<String, String> {
-    field
-        .metadata()
-        .iter()
-        .filter(|(k, _)| TYPE_METADATA_KEYS.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
 fn merged_child_type(source_dt: Option<&DataType>, target_dt: &DataType) -> DataType {
     if crate::variant::is_marked_variant_storage_type(target_dt) {
         return target_dt.clone();
     }
+    let src_list_elem = || source_dt.and_then(list_element_field).map(AsRef::as_ref);
     match target_dt {
         DataType::Struct(target_fields) => {
             let src_fields = match source_dt {
@@ -216,47 +195,33 @@ fn merged_child_type(source_dt: Option<&DataType>, target_dt: &DataType) -> Data
             )
         }
         DataType::List(target_item) => DataType::List(Arc::new(merged_child_field(
-            source_dt.and_then(list_element_field),
+            src_list_elem(),
             target_item.as_ref(),
         ))),
         DataType::LargeList(target_item) => DataType::LargeList(Arc::new(merged_child_field(
-            source_dt.and_then(list_element_field),
+            src_list_elem(),
             target_item.as_ref(),
         ))),
         DataType::FixedSizeList(target_item, size) => DataType::FixedSizeList(
-            Arc::new(merged_child_field(
-                source_dt.and_then(list_element_field),
-                target_item.as_ref(),
-            )),
+            Arc::new(merged_child_field(src_list_elem(), target_item.as_ref())),
             *size,
         ),
         DataType::ListView(target_item) => DataType::ListView(Arc::new(merged_child_field(
-            source_dt.and_then(list_element_field),
+            src_list_elem(),
             target_item.as_ref(),
         ))),
         DataType::LargeListView(target_item) => DataType::LargeListView(Arc::new(
-            merged_child_field(source_dt.and_then(list_element_field), target_item.as_ref()),
+            merged_child_field(src_list_elem(), target_item.as_ref()),
         )),
         DataType::Map(target_entries, sorted) => {
             let src_entries = match source_dt {
                 Some(DataType::Map(se, _)) => Some(se.as_ref()),
                 _ => None,
             };
-            let mut merged_entries =
-                merged_child_field(src_entries, target_entries.as_ref()).with_nullable(false);
-            let fixed_entries_dt = match merged_entries.data_type() {
-                DataType::Struct(kv)
-                    if let [k, v] = kv.as_ref()
-                        && k.is_nullable() =>
-                {
-                    let non_null_k = Arc::new(k.as_ref().clone().with_nullable(false));
-                    Some(DataType::Struct(vec![non_null_k, Arc::clone(v)].into()))
-                }
-                _ => None,
-            };
-            if let Some(dt) = fixed_entries_dt {
-                merged_entries = merged_entries.with_data_type(dt);
-            }
+            let merged_entries = normalize_map_entries_nullability(
+                merged_child_field(src_entries, target_entries.as_ref()),
+                false,
+            );
             DataType::Map(Arc::new(merged_entries), *sorted)
         }
         DataType::Dictionary(key_type, target_val) => {
@@ -308,13 +273,7 @@ fn merged_child_field(source: Option<&Field>, target: &Field) -> Field {
     } else {
         merged_child_type(source.map(Field::data_type), target.data_type())
     };
-    let metadata = filter_only_type_metadata(target);
-    let field = Field::new(target.name(), data_type, nullable);
-    if metadata.is_empty() {
-        field
-    } else {
-        field.with_metadata(metadata)
-    }
+    field_with_type_metadata(target.name(), target, nullable).with_data_type(data_type)
 }
 
 fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
@@ -323,13 +282,7 @@ fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
     } else {
         merged_child_type(Some(source.data_type()), target.data_type())
     };
-    let metadata = filter_only_type_metadata(target);
-    let field = Field::new(target.name(), data_type, source.is_nullable());
-    if metadata.is_empty() {
-        field
-    } else {
-        field.with_metadata(metadata)
-    }
+    field_with_type_metadata(target.name(), target, source.is_nullable()).with_data_type(data_type)
 }
 
 /// Truncates sub-precision fractional-second digits toward zero on `array` (whose physical shape

@@ -290,6 +290,26 @@ def test_by_name_coercion_for_reordered_unique_field_structs(spark):
         ]
         assert case_rows == [(0, 1, "hello"), (1, 2, "world")]
 
+        coal_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, s.a AS a, s.b AS b
+                FROM (
+                    SELECT
+                        id,
+                        coalesce(
+                            CASE WHEN id = 0 THEN named_struct('a', 1, 'b', 'hello') END,
+                            named_struct('b', 'world', 'a', 2)
+                        ) AS s
+                    FROM VALUES (0), (1) AS t(id)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert coal_rows == [(0, 1, "hello"), (1, 2, "world")]
+
         arr_row = spark.sql(
             """
             SELECT
@@ -351,12 +371,121 @@ def test_by_name_coercion_for_reordered_unique_field_structs(spark):
             "struct<a:timestamp,b:int>",
             "{2024-01-15 01:02:03, 20}",
             1705298523,
-            "struct<b:string,a:timestamp>",
-            "{world, 2024-01-15 01:02:03}",
+            "struct<a:timestamp,b:string>",
+            "{2024-01-15 01:02:03, world}",
             1705298523,
             "array<struct<a:timestamp,b:string>>",
             "[{2024-07-15 12:34:56, hello}, {2024-01-15 01:02:03, world}]",
             1705298523,
         )
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_duplicate_field_struct_nullif_and_comparisons(spark):
+    row = spark.sql(
+        """
+        SELECT
+            CAST(
+                nullif(
+                    CAST(named_struct('x', 1, 'y', 2) AS STRUCT<a: INT, a: INT>),
+                    CAST(named_struct('x', 1L, 'y', 1) AS STRUCT<a: BIGINT, a: INT>)
+                ) AS STRING
+            ) AS nullif_diff,
+            nullif(
+                CAST(named_struct('x', 1, 'y', 2) AS STRUCT<a: INT, a: INT>),
+                CAST(named_struct('x', 1L, 'y', 2) AS STRUCT<a: BIGINT, a: INT>)
+            ) IS NULL AS nullif_same,
+            CAST(named_struct('x', 1, 'y', 2) AS STRUCT<a: INT, a: INT>)
+                = CAST(named_struct('x', 1L, 'y', 1) AS STRUCT<a: BIGINT, a: INT>) AS eq_diff,
+            CAST(named_struct('x', 1, 'y', 2) AS STRUCT<a: INT, a: INT>)
+                IN (CAST(named_struct('x', 1L, 'y', 1) AS STRUCT<a: BIGINT, a: INT>)) AS in_diff,
+            CAST(named_struct('x', 1, 'y', 2) AS STRUCT<a: INT, a: INT>)
+                BETWEEN CAST(named_struct('x', 1L, 'y', 0) AS STRUCT<a: BIGINT, a: INT>)
+                    AND CAST(named_struct('x', 1L, 'y', 1) AS STRUCT<a: BIGINT, a: INT>) AS between_diff
+        """
+    ).first()
+    assert (row.nullif_diff, row.nullif_same, row.eq_diff, row.in_diff, row.between_diff) == (
+        "{1, 2}",
+        True,
+        False,
+        False,
+        False,
+    )
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail by-name struct coercion with nested timestamps, dates, strings, and Parquet UTC structs",
+)
+def test_reordered_nested_struct_temporal_coercion_and_parquet_timezone(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+
+        # 1. 2-level reordered struct unionByName mixing TIMESTAMP and STRING leaf.
+        df1 = spark.sql(
+            "SELECT 1 AS id, named_struct('x', named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 'hello'), 'y', 1) AS s"
+        )
+        df2 = spark.sql(
+            "SELECT 2 AS id, named_struct('y', 2, 'x', named_struct('b', 'world', 'a', '2024-01-15 01:02:03')) AS s"
+        )
+        nested_rows = [
+            tuple(r)
+            for r in df1.unionByName(df2)
+            .selectExpr("id", "unix_seconds(s.x.a) AS epoch", "s.x.b AS b", "s.y AS y")
+            .orderBy("id")
+            .collect()
+        ]
+        assert nested_rows == [
+            (1, 1721061296, "hello", 1),
+            (2, 1705298523, "world", 2),
+        ]
+
+        # 2. CASE WHEN mixing STRUCT<a: TIMESTAMP, b: INT> with STRUCT<b: BIGINT, a: DATE>.
+        case_date_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, typeof(s) AS ty, CAST(s.a AS STRING) AS a_str, s.b AS b
+                FROM (
+                    SELECT
+                        id,
+                        CASE WHEN id = 0
+                            THEN named_struct('a', TIMESTAMP '2024-07-15 12:34:56', 'b', 1)
+                            ELSE named_struct('b', 2L, 'a', DATE '2024-01-15')
+                        END AS s
+                    FROM VALUES (0), (1) AS t(id)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert case_date_rows == [
+            (0, "struct<b:bigint,a:timestamp_ntz>", "2024-07-15 16:34:56", 1),
+            (1, "struct<b:bigint,a:timestamp_ntz>", "2024-01-15 00:00:00", 2),
+        ]
+
+        # 3. Parquet UTC struct combined with reordered TIMESTAMP_NTZ struct under non-UTC session timezones.
+        pq_dir = tmp_path / "pq_utc_struct"
+        spark.sql("SET TIME ZONE 'UTC'").collect()
+        spark.sql("SELECT 1 AS id, named_struct('a', TIMESTAMP '2024-07-15 16:34:56', 'b', 10) AS s").write.parquet(
+            str(pq_dir)
+        )
+        for zone in ["America/New_York", "SystemV/EST5EDT"]:
+            spark.sql(f"SET TIME ZONE '{zone}'").collect()
+            pq_df = spark.read.parquet(str(pq_dir))
+            ntz_df = spark.sql("SELECT 2 AS id, named_struct('b', 20, 'a', TIMESTAMP_NTZ '2024-01-15 01:02:03') AS s")
+            ubn_rows = [
+                tuple(r)
+                for r in pq_df.unionByName(ntz_df)
+                .selectExpr("id", "CAST(s AS STRING) AS s_str", "unix_seconds(s.a) AS epoch")
+                .orderBy("id")
+                .collect()
+            ]
+            assert ubn_rows == [
+                (1, "{2024-07-15 12:34:56, 10}", 1721061296),
+                (2, "{2024-01-15 01:02:03, 20}", 1705298523),
+            ], zone
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)

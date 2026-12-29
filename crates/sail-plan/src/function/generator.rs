@@ -3,7 +3,6 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, ScalarUDF, lit};
-use sail_common_datafusion::metadata::widen_mixed_time_arguments;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
@@ -17,7 +16,7 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ScalarFunctionInput {
         arguments,
-        function_context,
+        function_context: _,
     } = input;
 
     let (n_expr, mut args) = arguments.at_least_one()?;
@@ -52,10 +51,7 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let arrays = (0..num_cols)
         .map(|i| args.iter().skip(i).step_by(num_cols).cloned().collect())
-        .map(|col| {
-            let col = widen_mixed_time_arguments(col, function_context.schema);
-            ScalarUDF::from(ArrayFromValues::new()).call(col)
-        })
+        .map(|col| ScalarUDF::from(ArrayFromValues::new()).call(col))
         .collect::<Vec<_>>();
 
     let zipped = ScalarUDF::from(ArraysZip::new(field_names)).call(arrays);

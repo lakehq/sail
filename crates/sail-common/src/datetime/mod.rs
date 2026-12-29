@@ -16,7 +16,7 @@ const TIME_ZONE_ENV_VAR: &str = "TZ";
 
 /// Returns the current system wall-clock time as UTC microseconds since `1970-01-01T00:00:00Z`.
 #[inline]
-pub fn system_now_utc_micros() -> i64 {
+fn system_now_utc_micros() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
         Err(e) => {
@@ -93,39 +93,4 @@ pub fn get_system_timezone() -> CommonResult<String> {
         return Ok(valid.to_string());
     }
     Ok(fallback_local_offset_timezone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SparkTimeZone, timezone_from_env_var};
-
-    #[test]
-    fn timezone_from_env_var_accepts_zone_names_and_rejects_posix_rules() {
-        for (value, expected) in [
-            ("UTC", Some("UTC")),
-            ("Etc/UTC", Some("Etc/UTC")),
-            ("Z", Some("Z")),
-            ("GMT+0", Some("GMT+0")),
-            ("GMT-0", Some("GMT-0")),
-            ("ROC", Some("GMT+08:00")),
-            (":ROC", Some("GMT+08:00")),
-            ("SystemV/EST5EDT", Some("SystemV/EST5EDT")),
-            ("America/New_York", Some("America/New_York")),
-            ("EST5EDT", Some("EST5EDT")),
-            ("+05:30", Some("+05:30")),
-            (":UTC", Some("UTC")),
-            (":Europe/Moscow", Some("Europe/Moscow")),
-            ("", None),
-            (":", None),
-            ("MSK-3", None),
-            ("Nonsense/Zone", None),
-            ("/usr/share/zoneinfo/UTC", None),
-        ] {
-            let resolved = timezone_from_env_var(value);
-            assert_eq!(resolved, expected, "unexpected time zone for TZ={value:?}");
-            if let Some(id) = resolved {
-                assert!(SparkTimeZone::parse(id).is_ok(), "invalid resolved id {id}");
-            }
-        }
-    }
 }

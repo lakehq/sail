@@ -17,17 +17,18 @@ use datafusion_expr::{
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerce_nested_type,
-    coerced_type_field, overlay_type_metadata,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    overlay_type_metadata,
 };
-use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
+use sail_logical_optimizer::type_coercion::{
+    TypeCoercion, coerce_expr_to_target_field, coerce_union_schema,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
@@ -306,19 +307,12 @@ impl PlanResolver<'_> {
                                 )?
                                 .unwrap_or(value);
                             let (_, source_field) = value.to_field(plan.schema())?;
-                            let value = if source_field.data_type() != target_field.data_type() {
-                                value.cast_to(target_field.data_type(), plan.schema())?
-                            } else {
-                                value
-                            };
-                            let (_, casted_field) = value.to_field(plan.schema())?;
-                            let value =
-                                cast_expr_to_field(value, casted_field.as_ref(), target_field);
-                            let value = truncate_time_expr_if_needed(
+                            let value = coerce_expr_to_target_field(
                                 value,
-                                Some(source_field.as_ref()),
+                                source_field.as_ref(),
                                 target_field,
-                            );
+                                plan.schema(),
+                            )?;
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;

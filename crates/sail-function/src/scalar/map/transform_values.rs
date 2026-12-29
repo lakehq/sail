@@ -147,12 +147,12 @@ impl HigherOrderUDFImpl for TransformValues {
         // Reuse list flattening and capture expansion over the map's entries.
         // DataFusion clears hidden values beneath null lists, but not null maps;
         // clear them here so the lambda never evaluates those entries.
-        let list: ArrayRef = Arc::new(ListArray::try_new(
+        let list: ArrayRef = Arc::new(ListArray::new(
             Arc::clone(input_entries),
             map.offsets().clone(),
             Arc::new(map.entries().clone()),
             map.nulls().cloned(),
-        )?);
+        ));
         let list = if list.null_count() > 0 {
             remove_list_null_values(&list)?
         } else {

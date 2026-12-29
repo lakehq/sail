@@ -210,19 +210,19 @@ impl HigherOrderUDFImpl for ArrayZipWith {
             cast(&output, element_field.data_type())?
         };
         if large_offsets {
-            Ok(ColumnarValue::Array(Arc::new(LargeListArray::try_new(
+            Ok(ColumnarValue::Array(Arc::new(LargeListArray::new(
                 Arc::clone(element_field),
                 offset_buffer::<i64>(&offsets)?,
                 output,
                 nulls,
-            )?)))
+            ))))
         } else {
-            Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(
+            Ok(ColumnarValue::Array(Arc::new(ListArray::new(
                 Arc::clone(element_field),
                 offset_buffer::<i32>(&offsets)?,
                 output,
                 nulls,
-            )?)))
+            ))))
         }
     }
 
