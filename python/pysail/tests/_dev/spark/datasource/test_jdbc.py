@@ -571,7 +571,7 @@ def test_mssql_schema_query_uses_top(monkeypatch, source, expected_query, access
     token_options = object()
 
     def mssql_options(*, access_token):
-        assert access_token == "test-token"
+        assert access_token == "test-token"  # noqa: S105 - dummy token for mocked ConnectorX calls
         return token_options
 
     def read_sql(_conn_str, query, *, return_type, **kwargs):
