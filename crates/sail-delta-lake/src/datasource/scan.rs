@@ -41,7 +41,8 @@ use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
 use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
+    arrow_type_contains_timestamp, canonicalize_float_nan_scalar, has_widened_float_bounds,
+    widen_timestamp_max_scalar,
 };
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
@@ -71,6 +72,18 @@ pub enum TableStatsMode {
     AddsOnly,
     /// Do not compute statistics; return unknown stats.
     Unknown,
+}
+
+impl TableStatsMode {
+    fn needs_footer_ndv(self, num_files: usize, stats: &Statistics) -> bool {
+        // Execution-time Add chunks cannot inform optimizer estimates.
+        matches!(self, Self::Snapshot)
+            && num_files == 1
+            && stats
+                .column_statistics
+                .iter()
+                .any(|col| matches!(col.distinct_count, Precision::Absent))
+    }
 }
 
 pub(crate) fn physical_to_logical_name_map(snapshot: &DeltaSnapshot) -> HashMap<String, String> {
@@ -636,11 +649,9 @@ pub async fn build_file_scan_config(
     )
     .await?;
 
-    let single_file_meta = if files.len() == 1
-        && stats
-            .column_statistics
-            .iter()
-            .any(|col| matches!(col.distinct_count, Precision::Absent))
+    let single_file_meta = if params
+        .table_stats_mode
+        .needs_footer_ndv(files.len(), &stats)
     {
         file_groups
             .iter()
@@ -1111,6 +1122,10 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
             .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
+        if has_widened_float_bounds(field) {
+            min_value = Precision::Absent;
+            max_value = Precision::Absent;
+        }
         let null_count = stats
             .null_count_value(field_name)
             .map(|value| {
@@ -1173,12 +1188,25 @@ mod tests {
     use object_store::path::Path;
 
     use super::{
-        FIELD_ALIASES_METADATA_KEY, add_column_statistics, map_statistics_to_schema,
-        map_statistics_to_schema_with_name_mapping, rewrite_data_file_location,
-        sanitize_statistics_for_schema, stats_for_add, with_physical_name_aliases,
+        FIELD_ALIASES_METADATA_KEY, TableStatsMode, add_column_statistics,
+        map_statistics_to_schema, map_statistics_to_schema_with_name_mapping,
+        rewrite_data_file_location, sanitize_statistics_for_schema, stats_for_add,
+        with_physical_name_aliases,
     };
     use crate::conversion::ScalarConverter;
     use crate::spec::Add;
+
+    #[test]
+    fn only_single_file_planning_needs_footer_ndv() {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+        let mut stats = Statistics::new_unknown(&schema);
+        assert!(TableStatsMode::Snapshot.needs_footer_ndv(1, &stats));
+        assert!(!TableStatsMode::AddsOnly.needs_footer_ndv(1, &stats));
+        assert!(!TableStatsMode::Unknown.needs_footer_ndv(1, &stats));
+        assert!(!TableStatsMode::Snapshot.needs_footer_ndv(2, &stats));
+        stats.column_statistics[0].distinct_count = Precision::Inexact(10);
+        assert!(!TableStatsMode::Snapshot.needs_footer_ndv(1, &stats));
+    }
 
     #[test]
     fn test_scalar_from_json_null_returns_typed_null() {

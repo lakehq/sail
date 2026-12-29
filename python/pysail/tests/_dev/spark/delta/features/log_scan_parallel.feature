@@ -2,7 +2,7 @@
 
 Feature: Delta Lake LogScan Parallelism
 
-  Rule: EXPLAIN shows distributed delta log scan plan before execution
+  Rule: MERGE reuses active files from the target snapshot
     Background:
       Given variable location for temporary directory logscan_parallel
       Given final statement
@@ -22,7 +22,7 @@ Feature: Delta Lake LogScan Parallelism
         USING DELTA LOCATION {{ location.sql }}
         """
 
-      # Create multiple commits so the planner needs to read multiple commit JSON files.
+      # The touched file lookup must cover files from several commits.
       Given statement
         """
         INSERT INTO delta_logscan_parallel SELECT * FROM VALUES (1, 'v1')
@@ -45,7 +45,7 @@ Feature: Delta Lake LogScan Parallelism
         AS src(id, value)
         """
 
-    Scenario: MERGE EXPLAIN includes log scan union and parallel file groups, then MERGE succeeds
+    Scenario: MERGE reuses the target snapshot across multiple commits
       When query
         """
         EXPLAIN

@@ -51,10 +51,9 @@ fn snapshot_add_fields() -> DeltaResult<Vec<Arc<Field>>> {
         .collect()
 }
 
-fn encode_snapshot_add_rows(rows: &[Add]) -> DeltaResult<RecordBatch> {
-    let owned_rows = rows.to_vec();
+pub(crate) fn encode_snapshot_add_rows(rows: &[Add]) -> DeltaResult<RecordBatch> {
     let fields = snapshot_add_fields()?;
-    serde_arrow::to_record_batch(&fields, &owned_rows).map_err(DeltaTableError::generic_err)
+    serde_arrow::to_record_batch(&fields, &rows).map_err(DeltaTableError::generic_err)
 }
 
 pub(crate) fn stats_arrow_schema(

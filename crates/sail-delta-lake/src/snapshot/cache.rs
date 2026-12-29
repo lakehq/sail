@@ -33,6 +33,7 @@ use moka::sync::Cache;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use parquet::file::metadata::ParquetMetaData;
 use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
     try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
@@ -43,13 +44,14 @@ use url::Url;
 
 use crate::conversion::parse_optional_partition_value;
 use crate::datasource::pruning::canonicalize_float_scalar;
-use crate::delta_log::segment_files::list_log_segment_files;
+use crate::delta_log::segment_files::LogSegmentFiles;
 use crate::delta_log::{
     LogStoreRef, complete_checkpoint_file_sets, get_actions, list_delta_log_entries_from,
     parse_checkpoint_version_from_location, parse_commit_version_from_location,
     parse_compacted_json_versions_from_location, read_last_checkpoint_hint_from_store,
 };
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshot, DeltaSnapshotConfig};
+use crate::spec::actions::stats_num_records;
 use crate::spec::fields::{
     DV_FIELD_CARDINALITY, FIELD_NAME_DELETION_VECTOR, FIELD_NAME_PARTITION_VALUES,
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_SIZE, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
@@ -189,7 +191,21 @@ impl DeltaSnapshotCache {
         if let Some(ttl) = ttl.map(Duration::from_secs) {
             summary_builder = summary_builder.time_to_live(ttl);
         }
-        summary_builder = summary_builder.max_capacity(max_entries.unwrap_or(256).min(1024));
+        // Checkpoint versions coexist until eviction. Charge decoded partition keys,
+        // with a minimum weight per entry to also enforce the snapshot count limit.
+        let entries = max_entries.unwrap_or(256).min(1024);
+        let minimum = SUMMARY_CACHE_BYTES / entries.max(1);
+        summary_builder = summary_builder.max_capacity(minimum * entries).weigher(
+            move |_: &CheckpointSummaryCacheKey, summary: &Arc<CheckpointPartitionSummary>| {
+                let mut bytes = size_of_val(summary.as_ref());
+                for row in &summary.partitions {
+                    let keys = ScalarValue::size_of_vec(&row.partition_values)
+                        - size_of_val(&row.partition_values);
+                    bytes = bytes.saturating_add(size_of_val(row)).saturating_add(keys);
+                }
+                u32::try_from(bytes).unwrap_or(u32::MAX).max(minimum as u32)
+            },
+        );
 
         Self {
             cache: builder.build(),
@@ -695,8 +711,30 @@ where
     Ok(snapshot)
 }
 
+const SUMMARY_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SUMMARY_PARTITIONS: usize = 65_536;
 const MAX_SUMMARY_TAIL_COMMITS: usize = 50;
+// Bound the checkpoint projection and the JSON tail separately on the driver.
+// Leave larger inputs to streaming replay and use the existing estimate fallback.
+const MAX_SUMMARY_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn remaining_projection_budget(
+    mut bytes: u64,
+    metadata: &ParquetMetaData,
+    leaves: &[usize],
+) -> Option<u64> {
+    for group in metadata.row_groups() {
+        for &leaf in leaves {
+            let chunk = group.columns().get(leaf)?;
+            // Decoding dictionary-encoded JSON can expand beyond the page sizes.
+            let size = chunk
+                .uncompressed_size()
+                .max(chunk.unencoded_byte_array_data_bytes().unwrap_or(0));
+            bytes = bytes.checked_sub(u64::try_from(size).ok()?)?;
+        }
+    }
+    Some(bytes)
+}
 
 #[derive(Default, Clone, Copy)]
 struct PartitionAcc {
@@ -716,11 +754,14 @@ pub(crate) async fn load_checkpoint_partition_summary<C>(
     ctx: &C,
     log_store: &LogStoreRef,
     snapshot: &DeltaSnapshot,
+    segment: &LogSegmentFiles,
 ) -> Option<Arc<CheckpointPartitionSummary>>
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    if snapshot.load_config().catalog_managed_commits.is_some() {
+    if snapshot.load_config().catalog_managed_commits.is_some()
+        || segment.tail_commit_bytes > MAX_SUMMARY_INPUT_BYTES
+    {
         return None;
     }
     let metadata_size_hint = ctx
@@ -729,9 +770,6 @@ where
         .execution
         .parquet
         .metadata_size_hint;
-    let segment = list_log_segment_files(log_store, snapshot.version(), metadata_size_hint)
-        .await
-        .ok()?;
 
     let checkpoint_version = segment
         .checkpoint_files
@@ -845,6 +883,7 @@ async fn compute_checkpoint_partition_summary(
 
     let mut acc_map: HashMap<Vec<ScalarValue>, PartitionAcc> = HashMap::new();
 
+    let mut remaining = MAX_SUMMARY_INPUT_BYTES;
     for filename in parquet_files {
         let path = delta_log_file_path(&table_root, filename);
         let meta = store.head(&path).await.ok()?;
@@ -908,6 +947,7 @@ async fn compute_checkpoint_partition_summary(
         if leaf_indices.is_empty() {
             continue;
         }
+        remaining = remaining_projection_budget(remaining, builder.metadata(), &leaf_indices)?;
         let mask = ProjectionMask::leaves(schema_descr, leaf_indices);
         let mut stream = builder.with_projection(mask).build().ok()?;
 
@@ -956,12 +996,8 @@ async fn compute_checkpoint_partition_summary(
                     .or_else(|| {
                         stats_json
                             .filter(|arr| !arr.is_null(row))
-                            .and_then(|arr| {
-                                crate::spec::Stats::from_json_opt(Some(arr.value(row)))
-                                    .ok()
-                                    .flatten()
-                            })
-                            .and_then(|s| usize::try_from(s.num_records).ok())
+                            .and_then(|arr| stats_num_records(arr.value(row)).ok().flatten())
+                            .and_then(|count| usize::try_from(count).ok())
                     });
                 let deleted = if dv_struct.is_some_and(|dv| !dv.is_null(row)) {
                     dv_card
@@ -1144,9 +1180,9 @@ async fn overlay_tail_commits_on_summary(
             let removed_rows = remove
                 .stats
                 .as_deref()
-                .and_then(|s| crate::spec::Stats::from_json_opt(Some(s)).ok().flatten())
-                .and_then(|stats| {
-                    let phys = usize::try_from(stats.num_records).ok()?;
+                .and_then(|s| stats_num_records(s).ok().flatten())
+                .and_then(|count| {
+                    let phys = usize::try_from(count).ok()?;
                     let del = remove
                         .deletion_vector
                         .as_ref()
@@ -1281,6 +1317,76 @@ mod tests {
     use super::*;
     use crate::delta_log::{StorageConfig, default_logstore};
     use crate::snapshot::CatalogManagedCommitFile;
+
+    #[test]
+    fn checkpoint_summary_cache_charges_partition_values_and_limits_versions() {
+        let key = |checkpoint_version| CheckpointSummaryCacheKey {
+            scoped_path: "table".into(),
+            table_id: "id".into(),
+            checkpoint_version,
+        };
+        let cache = DeltaSnapshotCache::new(None, Some(2)).checkpoint_summaries;
+        for version in 0..3 {
+            cache.insert(
+                key(version),
+                Arc::new(CheckpointPartitionSummary {
+                    checkpoint_version: version,
+                    partitions: vec![],
+                }),
+            );
+            cache.run_pending_tasks();
+        }
+        assert_eq!(cache.entry_count(), 2);
+        assert!(!cache.contains_key(&key(0)));
+
+        let cache = DeltaSnapshotCache::new(None, Some(1024)).checkpoint_summaries;
+        let bytes = 512 * 1024;
+        cache.insert(
+            key(0),
+            Arc::new(CheckpointPartitionSummary {
+                checkpoint_version: 0,
+                partitions: vec![PartitionRowSummary {
+                    partition_values: vec![ScalarValue::Utf8(Some("x".repeat(bytes)))],
+                    num_files: 1,
+                    num_rows: 1,
+                    total_bytes: 1,
+                }],
+            }),
+        );
+        cache.run_pending_tasks();
+        assert!(cache.weighted_size() > bytes as u64);
+    }
+
+    #[test]
+    fn checkpoint_budget_counts_only_projected_chunks_across_files() -> DeltaResult<()> {
+        use datafusion::arrow::array::{ArrayRef, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+
+        let batch = RecordBatch::try_from_iter([
+            ("size", Arc::new(Int64Array::from(vec![123])) as ArrayRef),
+            ("stats", Arc::new(StringArray::from(vec!["x".repeat(4096)]))),
+        ])?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
+        for _ in 0..2 {
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        let metadata = writer.close()?;
+        let size = metadata
+            .row_groups()
+            .iter()
+            .map(|group| group.column(0).uncompressed_size() as u64)
+            .sum::<u64>();
+        assert_eq!(remaining_projection_budget(size, &metadata, &[0]), Some(0));
+        assert_eq!(remaining_projection_budget(size, &metadata, &[0, 1]), None);
+        let remaining = remaining_projection_budget(size * 2 - 1, &metadata, &[0]);
+        assert_eq!(remaining, Some(size - 1));
+        assert_eq!(
+            remaining.and_then(|n| remaining_projection_budget(n, &metadata, &[0])),
+            None
+        );
+        Ok(())
+    }
 
     fn meta(path: &str, size: u64, secs: i64, nanos: u32, e_tag: Option<&str>) -> ObjectMeta {
         ObjectMeta {

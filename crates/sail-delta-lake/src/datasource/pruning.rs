@@ -18,7 +18,7 @@ use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ToDFSchema};
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::{Expr, ExprSchemable, Operator};
 use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, Literal, NegativeExpr};
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
@@ -755,16 +755,25 @@ struct PreparedEagerPruning {
     synthetic_columns: HashMap<String, SyntheticPruningColumn>,
 }
 
-fn resolve_logical_field_type(schema: &Schema, logical_path: &[String]) -> Option<DataType> {
+pub(super) fn has_widened_float_bounds(field: &Field) -> bool {
+    field.data_type() == &DataType::Float64
+        && field
+            .metadata()
+            .contains_key(crate::spec::ColumnMetadataKey::TypeChanges.as_ref())
+        && crate::spec::StructField::try_from(field)
+            .is_ok_and(|field| crate::spec::statistics::has_widened_float_bounds(&field))
+}
+
+fn resolve_logical_field<'a>(schema: &'a Schema, logical_path: &[String]) -> Option<&'a Field> {
     let (first, rest) = logical_path.split_first()?;
-    let mut dt = schema.field_with_name(first).ok()?.data_type();
+    let mut field = schema.field_with_name(first).ok()?;
     for segment in rest {
-        let DataType::Struct(fields) = dt else {
+        let DataType::Struct(fields) = field.data_type() else {
             return None;
         };
-        dt = fields.find(segment)?.1.data_type();
+        field = fields.find(segment)?.1.as_ref();
     }
-    Some(dt.clone())
+    Some(field)
 }
 
 fn resolve_physical_path(
@@ -821,6 +830,38 @@ fn rewrite_positive_like_and_startswith(expr: Expr) -> Expr {
         Expr::Alias(alias) => rewrite_positive_like_and_startswith(*alias.expr),
         other => other,
     }
+}
+
+fn can_cast_pruning_bounds(source: &DataType, target: &DataType) -> bool {
+    use crate::schema::type_widening::is_supported_type_change;
+    use crate::spec::DataType as DeltaDataType;
+
+    source == target
+        || (source.is_string() && target.is_string())
+        || DeltaDataType::try_from(source)
+            .ok()
+            .zip(DeltaDataType::try_from(target).ok())
+            .is_some_and(|(from, to)| from != to && is_supported_type_change(&from, &to))
+}
+
+/// DataFusion evaluates casts on file and row-group bounds. A wide bound can
+/// overflow a narrowing cast, and INT -> BOOLEAN loses ordering across zero.
+pub(crate) fn predicate_has_unsafe_bound_cast(predicate: &Expr, table_schema: &SchemaRef) -> bool {
+    let schema = std::cell::LazyCell::new(|| Arc::clone(table_schema).to_dfschema().ok());
+    predicate
+        .exists(|expr| {
+            let (child, target) = match expr {
+                Expr::Cast(cast) => (&cast.expr, cast.field.data_type()),
+                Expr::TryCast(cast) => (&cast.expr, cast.field.data_type()),
+                _ => return Ok(false),
+            };
+            Ok(!child.column_refs().is_empty()
+                && !schema
+                    .as_ref()
+                    .and_then(|schema| child.get_type(schema).ok())
+                    .is_some_and(|source| can_cast_pruning_bounds(&source, target)))
+        })
+        .unwrap_or(true)
 }
 
 fn prepare_eager_pruning_expr(
@@ -881,9 +922,10 @@ fn prepare_eager_pruning_expr(
         if let Some(path) =
             crate::physical_plan::planner::metadata_predicate::extract_column_path(&expr)
             && path.len() >= 2
-            && let Some(leaf_type) = resolve_logical_field_type(table_schema, &path)
-            && !matches!(leaf_type, DataType::Struct(_))
+            && let Some(leaf) = resolve_logical_field(table_schema, &path)
+            && !matches!(leaf.data_type(), DataType::Struct(_))
         {
+            let leaf_type = leaf.data_type().clone();
             let name = if let Some(existing) = struct_key_map.get(&path) {
                 existing.clone()
             } else {
@@ -1009,6 +1051,12 @@ impl ExtendedAddPruningStats<'_, '_> {
             data_type,
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView
         ) {
+            return None;
+        }
+        if has_widened_float_bounds(resolve_logical_field(
+            &self.base.table_schema,
+            logical_path,
+        )?) {
             return None;
         }
         let physical_path = resolve_physical_path(
@@ -1316,12 +1364,13 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             .iter()
             .filter_map(|name| {
                 let column = Column::from_name(name.clone());
-                self.field_for(&column).map(|_| {
+                self.field_for(&column).map(|field| {
+                    let bounds = !has_widened_float_bounds(&field);
                     (
                         name.clone(),
                         MaterializedColumnStats {
-                            min_values: self.compute_min_values(&column),
-                            max_values: self.compute_max_values(&column),
+                            min_values: bounds.then(|| self.compute_min_values(&column)).flatten(),
+                            max_values: bounds.then(|| self.compute_max_values(&column)).flatten(),
                             null_counts: self.compute_null_counts(&column),
                         },
                     )

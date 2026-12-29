@@ -211,7 +211,8 @@ def test_optimize_and_reorg_with_and_without_deletion_vectors(spark, tmp_path):
     assert sorted(spark.sql(f"SELECT id FROM {table}").collect()) == [(i,) for i in range(50, 100)]
 
 
-def test_checkpoint_partition_summary_stats_on_replay(spark, tmp_path):
+@pytest.mark.parametrize("stats_as_struct", [False, True], ids=["json", "struct"])
+def test_checkpoint_partition_summary_stats_on_replay(spark, tmp_path, stats_as_struct):
     """Narrow checkpoint partition summary supplies pruned row count & partition NDV on Replay."""
     path = tmp_path / "part_summary"
     with _settings(spark, **{_ALL_FILES: "false"}):
@@ -221,6 +222,8 @@ def test_checkpoint_partition_summary_stats_on_replay(spark, tmp_path):
             .write.format("delta")
             .partitionBy("part")
             .option("delta.checkpointInterval", "2")
+            .option("delta.checkpoint.writeStatsAsStruct", stats_as_struct)
+            .option("delta.checkpoint.writeStatsAsJson", not stats_as_struct)
             .save(str(path))
         )
         (
@@ -326,7 +329,7 @@ def test_like_startswith_nested_struct_and_shredded_variant_pruning(spark, tmp_p
         spark.catalog.dropTempView(view)
 
 
-@pytest.mark.parametrize("operation", ["overwrite", "refresh", "recommit", "partial_remove"])
+@pytest.mark.parametrize("operation", ["overwrite", "refresh", "recommit", "partial_remove", "counted_remove"])
 def test_replay_summary_reconciles_checkpoint_files(spark, tmp_path, operation):
     path = tmp_path / "summary"
     with _settings(spark, **{_ALL_FILES: "false"}):
@@ -359,8 +362,10 @@ def test_replay_summary_reconciles_checkpoint_files(spark, tmp_path, operation):
                 action = {"add": {**add, "dataChange": operation == "recommit", "tags": {"refreshed": "true"}}}
                 expected = [(0,), (2,)]
             else:
-                # An extended Remove can omit stats, leaving the surviving row count unknown.
                 remove = {key: add[key] for key in ("path", "size", "partitionValues", "dataChange")}
+                if operation == "counted_remove":
+                    # Only numRecords is needed, even if a column's null count is unknown.
+                    remove["stats"] = json.dumps({"numRecords": 1, "nullCount": {"id": None}})
                 action = {"remove": {**remove, "extendedFileMetadata": True}}
                 expected = [(0,)]
             (log / f"{3:020}.json").write_text(json.dumps(action) + "\n", encoding="utf-8")
@@ -531,3 +536,69 @@ def test_pinned_replay_view_does_not_reuse_replaced_log(local_replay_spark, tmp_
         assert spark.sql(query).collect() == [(8,)]
     finally:
         spark.catalog.dropTempView("pinned_replay")
+
+
+@pytest.mark.parametrize("cast", ["cast", "try_cast"])
+def test_nested_boolean_cast_keeps_zero_between_nonzero_bounds(spark, tmp_path, cast):
+    path = tmp_path / "nested_cast"
+    (
+        spark.range(-1, 2, numPartitions=1)
+        .selectExpr(
+            "id",
+            "named_struct('f', int(id)) as s",
+            """parse_json(concat('{"k":', cast(id as string), '}')) as v""",
+        )
+        .write.format("delta")
+        .option("delta.enableVariantShredding", "true")
+        .save(str(path))
+    )
+    [add] = [action["add"] for action in _commits(path)[0] if "add" in action]
+    bounds = json.loads(add["stats"])
+    assert bounds["minValues"]["s"]["f"] == -1
+    assert bounds["maxValues"]["s"]["f"] == 1
+    assert "v" in bounds["minValues"]
+    assert "v" in bounds["maxValues"]
+
+    frame = spark.read.format("delta").option("metadataAsDataRead", "false").load(str(path))
+    for field in ("s.f", "variant_get(v, '$.k', 'int')"):
+        assert frame.where(f"{cast}({field} AS BOOLEAN) < true").select("id").collect() == [(0,)]
+
+
+@pytest.mark.parametrize("dv", ["true", "false"])
+def test_delete_like_preserves_stats_parsed_partition(spark, tmp_path, dv):
+    path = str(tmp_path / "delete_partition")
+    table = f"delta.`{escape_sql_identifier(path)}`"
+    (
+        spark.range(4, numPartitions=1)
+        .selectExpr("id", "cast(id as string) as name", "id % 2 as stats_parsed")
+        .write.format("delta")
+        .partitionBy("stats_parsed")
+        .option("delta.enableDeletionVectors", dv)
+        .save(path)
+    )
+    spark.sql(f"DELETE FROM {table} WHERE name LIKE '1%'").collect()
+    assert sorted(spark.sql(f"SELECT id, stats_parsed FROM {table}").collect()) == [(0, 0), (2, 0), (3, 1)]
+    spark.sql(f"DELETE FROM {table} WHERE stats_parsed = 0").collect()
+    assert spark.sql(f"SELECT id, stats_parsed FROM {table}").collect() == [(3, 1)]
+
+
+def test_replay_with_all_files_does_not_cast_deleted_bounds(spark, tmp_path):
+    path = tmp_path / "wide_bounds"
+    with _settings(spark, **{_ALL_FILES: "true"}):
+        (
+            spark.range(-1, 2, numPartitions=1)
+            .selectExpr("id", "if(id < 0, 257, int(id + 2)) AS v")
+            .write.format("delta")
+            .option("delta.enableDeletionVectors", "true")
+            .save(str(path))
+        )
+        spark.sql(f"DELETE FROM delta.`{escape_sql_identifier(str(path))}` WHERE id = -1").collect()
+
+    [add] = json.loads((path / "_delta_log" / f"{1:020}.crc").read_text(encoding="utf-8"))["allFiles"]
+    stats = json.loads(add["stats"])
+    assert stats["tightBounds"] is False
+    assert stats["minValues"]["id"] == -1
+    assert stats["maxValues"]["v"] == 257
+    frame = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path))
+    assert frame.where("cast(v as tinyint) = 2").select("id").collect() == [(0,)]
+    assert frame.where("try_cast(id as boolean) < true").select("id").collect() == [(0,)]

@@ -584,7 +584,12 @@ impl<'s> BaseStatsSelector<'_, 's> {
                         name: physical_name.to_string(),
                         data_type: data_type.clone(),
                         nullable: true,
-                        metadata: HashMap::new(),
+                        // Min/max selection still needs the leaf's widening history.
+                        metadata: if data_type == &DataType::DOUBLE {
+                            field.metadata.clone()
+                        } else {
+                            HashMap::new()
+                        },
                     })
                 }
             };
@@ -745,6 +750,18 @@ fn base_stats_schema(
     }
 }
 
+/// Spark can serialize a FLOAT as 0.1, which widens to 0.10000000149011612
+/// in Parquet. Parsing the JSON as DOUBLE can move either bound inward.
+/// The log does not identify the original type of each file's statistics.
+pub(crate) fn has_widened_float_bounds(field: &StructField) -> bool {
+    field.data_type() == &DataType::DOUBLE
+        && crate::schema::type_widening::type_changes_from_field(field).is_ok_and(|changes| {
+            changes
+                .iter()
+                .any(|change| change.from_type == DataType::FLOAT)
+        })
+}
+
 fn min_max_stats_schema(schema: &StructType, include_variant: bool) -> Option<StructType> {
     let fields: Vec<StructField> = schema
         .fields()
@@ -755,6 +772,7 @@ fn min_max_stats_schema(schema: &StructType, include_variant: bool) -> Option<St
                     DataType::from(inner_schema)
                 }
                 DataType::Variant(_) if include_variant => DataType::STRING,
+                _ if has_widened_float_bounds(field) => return None,
                 other if is_skipping_eligible_datatype(other, false) => other.clone(),
                 _ => return None,
             };

@@ -50,6 +50,25 @@ pub(crate) fn build_metadata_filter(
     logical_schema: &ArrowSchema,
     predicate: Expr,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // DML metadata carries partition values by logical name. A user partition
+    // named stats_parsed must survive Add decoding. Keep exact partition filters
+    // and let the data scan evaluate the remaining predicate.
+    let partitions = snapshot.metadata().partition_columns();
+    let predicate = if partitions
+        .iter()
+        .any(|name| name == FIELD_NAME_STATS_PARSED)
+        && predicate_requires_stats(&predicate, partitions)
+    {
+        conjunction(
+            split_conjunction(&predicate)
+                .into_iter()
+                .filter(|expr| !predicate_requires_stats(expr, partitions))
+                .cloned(),
+        )
+        .unwrap_or_else(literal_true)
+    } else {
+        predicate
+    };
     build_filter(session, input, snapshot, logical_schema, predicate, None)
 }
 

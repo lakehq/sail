@@ -47,7 +47,7 @@ pub use dv_writer_exec::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
 };
 pub use log_replay_exec::{DeltaLogReplayExec, DeltaLogReplayMode};
-pub(crate) use meta_adds::is_reserved_replay_column;
+pub(crate) use meta_adds::{INLINE_ADD_BUDGET, add_payload_fits, is_reserved_replay_column};
 pub use metadata_stats_exec::DeltaMetadataStatsExec;
 pub use path_decode::DeltaDecodePath;
 pub use path_key::DeltaPathKey;

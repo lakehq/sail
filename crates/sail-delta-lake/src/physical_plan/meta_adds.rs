@@ -42,6 +42,34 @@ const RESERVED_META_COLUMNS: [&str; 13] = [
     COL_DELETION_VECTOR,
 ];
 
+// A memory source embeds all partitions in the worker plan. Leave room for
+// IPC framing, other inputs and nested extension nodes in the task RPC.
+pub(crate) const INLINE_ADD_BUDGET: usize =
+    sail_common::config::GRPC_MAX_MESSAGE_LENGTH_DEFAULT / 8;
+
+/// Estimate Add payloads before copying them into in-memory plans.
+pub(crate) fn add_payload_fits(adds: &[Add], mut budget: usize) -> bool {
+    for add in adds {
+        let mut bytes = add.path.len()
+            + add.stats.as_ref().map_or(0, String::len)
+            + add.clustering_provider.as_ref().map_or(0, String::len)
+            + add
+                .deletion_vector
+                .as_ref()
+                .map_or(0, |dv| dv.path_or_inline_dv.len());
+        for (key, value) in add.partition_values.iter().chain(add.tags.iter().flatten()) {
+            bytes += key.len()
+                + value.as_ref().map_or(0, String::len)
+                + size_of::<(String, Option<String>)>();
+        }
+        let Some(remaining) = budget.checked_sub(bytes) else {
+            return false;
+        };
+        budget = remaining;
+    }
+    true
+}
+
 pub(crate) fn is_reserved_replay_column(name: &str) -> bool {
     RESERVED_META_COLUMNS.contains(&name) || super::log_replay_exec::is_internal_replay_column(name)
 }

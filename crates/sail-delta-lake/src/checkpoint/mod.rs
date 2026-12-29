@@ -2482,7 +2482,14 @@ mod tests {
             vec!["part-001.parquet", "part-002.parquet"]
         );
 
-        let segment = list_log_segment_files(&log_store, 2, None).await?;
+        // Only commits after the checkpoint contribute to the planning budget.
+        let tail = serde_json::to_vec(&Action::Add(second_add))?;
+        for version in 2..=3 {
+            let path = Path::from(format!("_delta_log/{version:020}.json"));
+            store.put(&path, tail.clone().into()).await?;
+        }
+        let segment = list_log_segment_files(&log_store, 3, None).await?;
+        assert_eq!(segment.tail_commit_bytes, tail.len() as u64);
         assert_eq!(
             segment.checkpoint_files,
             vec![

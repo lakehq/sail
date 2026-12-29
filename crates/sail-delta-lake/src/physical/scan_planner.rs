@@ -19,8 +19,9 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
 
 use crate::datasource::pruning::{
-    partition_filter_mask, partition_filter_mask_for_indices, prune_adds_by_expr,
-    prune_snapshot_indices_by_expr, select_files_for_limit, select_indices_for_limit,
+    partition_filter_mask, partition_filter_mask_for_indices, predicate_has_unsafe_bound_cast,
+    prune_adds_by_expr, prune_snapshot_indices_by_expr, select_files_for_limit,
+    select_indices_for_limit,
 };
 use crate::datasource::scan::{
     FileScanParams, TableStatsMode, build_file_scan_config, file_scan_projection_for_schema,
@@ -39,9 +40,11 @@ use crate::physical_plan::planner::metadata_predicate::{
 use crate::physical_plan::planner::utils::LogReplayOptions;
 use crate::physical_plan::planner::{DeltaPlannerConfig, PlannerContext};
 use crate::physical_plan::{
-    DeltaDiscoveryExec, DeltaScanByAddsExec, delta_action_schema, encode_actions,
+    DeltaDiscoveryExec, DeltaScanByAddsExec, INLINE_ADD_BUDGET, add_payload_fits,
+    delta_action_schema, encode_actions,
 };
 use crate::schema::get_physical_schema;
+use crate::snapshot::cache::{CheckpointPartitionSummary, load_checkpoint_partition_summary};
 use crate::spec::{Action, Add, ColumnMappingMode, StructType};
 
 #[derive(Debug, Clone)]
@@ -50,6 +53,12 @@ pub(crate) enum DeltaFileSource {
     Eager(Arc<Vec<Add>>),
     /// Active files were intentionally omitted and must be reconstructed from the log at runtime.
     Replay,
+}
+
+fn can_inline_replay_adds(adds: &[Add]) -> bool {
+    INLINE_ADD_BUDGET
+        .checked_sub(size_of_val(adds))
+        .is_some_and(|remaining| add_payload_fits(adds, remaining))
 }
 
 pub(crate) async fn plan_delta_scan(
@@ -78,7 +87,7 @@ pub(crate) async fn plan_delta_scan(
         && snapshot
             .load_validated_checksum(log_store.as_ref())
             .await
-            .is_some_and(|crc| crc.all_files.is_some())
+            .is_some_and(|crc| crc.all_files.as_deref().is_some_and(can_inline_replay_adds))
     {
         let mut full_config = snapshot.load_config().clone();
         full_config.require_files = true;
@@ -93,7 +102,9 @@ pub(crate) async fn plan_delta_scan(
         .await
         .ok()
         .filter(|full| {
-            full.metadata() == snapshot.metadata() && full.protocol() == snapshot.protocol()
+            full.metadata() == snapshot.metadata()
+                && full.protocol() == snapshot.protocol()
+                && can_inline_replay_adds(full.adds())
         })
     } else {
         None
@@ -212,6 +223,9 @@ pub(crate) async fn plan_delta_scan(
             datafusion::logical_expr::TableProviderFilterPushDown::Unsupported => {}
         }
     }
+    // Keep unsafe casts in the residual filter only, including when replay uses pinned files.
+    parquet_pushdown_filters
+        .retain(|filter| !predicate_has_unsafe_bound_cast(filter, &full_logical_schema));
     if kmode != ColumnMappingMode::None {
         // Struct fields in the data files use physical names, so a predicate using a whole
         // struct value cannot be evaluated against the files. Such predicates are still
@@ -477,12 +491,10 @@ pub(crate) async fn plan_delta_scan(
                         .map(|hist| &hist.deleted_record_counts),
                 );
             }
-            let base_statistics = if let Some(summary) =
-                crate::snapshot::cache::load_checkpoint_partition_summary(
-                    &session, log_store, snapshot,
-                )
-                .await
-            {
+            let (find_files, summary) =
+                build_replayed_adds_input(session, source, &config, pruning_expr, include_stats)
+                    .await?;
+            let base_statistics = if let Some(summary) = summary {
                 snapshot
                     .datafusion_table_statistics_from_checkpoint_summary(
                         session,
@@ -504,11 +516,7 @@ pub(crate) async fn plan_delta_scan(
                         statistics
                     }
                 });
-            (
-                build_replayed_adds_input(session, source, &config, pruning_expr, include_stats)
-                    .await?,
-                output_statistics,
-            )
+            (find_files, output_statistics)
         }
     };
 
@@ -572,7 +580,7 @@ pub(crate) async fn plan_delta_metadata_aggregate(
     config.metadata_aggregate = Some(DeltaMetadataAggregateConfig {
         group_columns: source.group_columns.clone(),
     });
-    let find_files = build_replayed_adds_input(
+    let (find_files, _) = build_replayed_adds_input(
         session,
         table,
         &config,
@@ -601,7 +609,10 @@ async fn build_replayed_adds_input(
     config: &DeltaScanConfig,
     pruning_expr: Option<Expr>,
     include_stats_json: bool,
-) -> Result<Arc<dyn ExecutionPlan>> {
+) -> Result<(
+    Arc<dyn ExecutionPlan>,
+    Option<Arc<CheckpointPartitionSummary>>,
+)> {
     let snapshot = source.snapshot();
     let table_url = source.log_store().config().location.clone();
     let partition_columns = snapshot.metadata().partition_columns();
@@ -666,10 +677,19 @@ async fn build_replayed_adds_input(
         partition_columns.clone(),
         false,
     )?);
-    Ok(Arc::new(RepartitionExec::try_new(
+    let find_files = Arc::new(RepartitionExec::try_new(
         find_files,
         Partitioning::RoundRobinBatch(session.config().target_partitions().max(1)),
-    )?))
+    )?);
+    // Use the same listing as replay, including any V2 checkpoint sidecars.
+    let summary = if config.metadata_aggregate.is_none()
+        && let Some(segment) = planner_ctx.get_cached_log_segment_files(snapshot.version())
+    {
+        load_checkpoint_partition_summary(&session, source.log_store(), snapshot, &segment).await
+    } else {
+        None
+    };
+    Ok((find_files, summary))
 }
 
 pub(crate) fn build_eager_adds_input(
@@ -789,6 +809,17 @@ mod tests {
     use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
+
+    #[test]
+    fn wide_adds_stay_on_the_replay_path() {
+        let add = Add {
+            tags: Some([("tag".to_string(), Some("x".repeat(1024)))].into()),
+            ..Default::default()
+        };
+        assert!(can_inline_replay_adds(std::slice::from_ref(&add)));
+        assert!(!add_payload_fits(std::slice::from_ref(&add), 1024));
+        assert!(!add_payload_fits(&[add.clone(), add], 2048));
+    }
 
     #[test]
     fn align_delta_scan_output_reuses_exact_input() -> Result<()> {
