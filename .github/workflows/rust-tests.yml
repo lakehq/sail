@@ -81,6 +81,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-rust-tests.info
+          disable_search: true
           flags: rust-tests
           name: rust-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
@@ -92,6 +93,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-rust-ignored-tests.info
+          disable_search: true
           flags: rust-ignored-tests
           name: rust-ignored-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}

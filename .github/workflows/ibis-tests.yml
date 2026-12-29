@@ -108,6 +108,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-ibis.info
+          disable_search: true
           flags: ibis-tests
           name: ibis-tests
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}

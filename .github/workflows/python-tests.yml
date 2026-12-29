@@ -166,6 +166,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-python-${{ inputs.spark_version }}.info
+          disable_search: true
           flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
           name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ inputs.spark_version }}
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}
