@@ -28,41 +28,41 @@ fn create_regex(regex: Result<Regex, regex::Error>) -> Regex {
 
 lazy_static! {
     static ref INTERVAL_YEAR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<year>\d+)\s*$"));
+        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)\s*$"));
     static ref INTERVAL_YEAR_TO_MONTH_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<year>\d+)-(?P<month>\d+)\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)-(?P<month>[0-9]+)\s*$"
     ));
     static ref INTERVAL_MONTH_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<month>\d+)\s*$"));
+        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<month>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s*$"));
+        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_TO_HOUR_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+)\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s+(?P<hour>[0-9]+)\s*$"
     ));
     static ref INTERVAL_DAY_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+):(?P<minute>\d+)\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s+(?P<hour>[0-9]+):(?P<minute>[0-9]+)\s*$"
     ));
     static ref INTERVAL_DAY_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+):(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s+(?P<hour>[0-9]+):(?P<minute>[0-9]+):(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?\s*$"
     ));
     static ref INTERVAL_HOUR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<hour>\d+)\s*$"));
+        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+)\s*$"));
     static ref INTERVAL_HOUR_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>\d+):(?P<minute>\d+)\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]+)\s*$"
     ));
     static ref INTERVAL_HOUR_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>\d+):(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]+):(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?\s*$"
     ));
     static ref INTERVAL_MINUTE_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<minute>\d+)\s*$"));
+        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+)\s*$"));
     static ref INTERVAL_MINUTE_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+):(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?\s*$"
     ));
     static ref INTERVAL_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"^\s*(?P<sign>[+-]?)(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?\s*$"
     ));
     static ref DECIMAL_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?:(?P<second>\d+)[.]?(?P<fraction>\d+)?|[.](?P<point_fraction>\d+))\s*$"
+        r"^\s*(?P<sign>[+-]?)(?:(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?|[.](?P<point_fraction>[0-9]+))\s*$"
     ));
 }
 

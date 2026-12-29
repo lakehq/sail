@@ -207,3 +207,35 @@ def test_flight_multiple_cursors(flight_connection):
 
     cur1.close()
     cur2.close()
+
+
+def test_flight_rejects_invalid_timezone_without_mutating_session(flight_uri):
+    """Invalid SET timezone statements must fail before mutating shared Flight SQL session state."""
+    with dbapi.connect(flight_uri) as conn1, conn1.cursor() as cur1:
+        try:
+            cur1.execute("SET timezone = 'Asia/Tokyo'")
+            cur1.fetchall()
+            cur1.execute("SELECT current_timezone()")
+            assert cur1.fetchall() == [("Asia/Tokyo",)]
+
+            for bad_stmt in [
+                "SET timezone = 'ROC'",
+                "SET time.zone = '+19:00'",
+                "SET DATAFUSION.EXECUTION.TIME_ZONE = 'Factory'",
+            ]:
+                with pytest.raises(
+                    (adbc_driver_manager.ProgrammingError, adbc_driver_manager.InternalError),
+                    match="INVALID_TIMEZONE",
+                ):
+                    cur1.execute(bad_stmt)
+
+            # Active session setting and subsequent queries across clients must remain healthy.
+            cur1.execute("SELECT current_timezone()")
+            assert cur1.fetchall() == [("Asia/Tokyo",)]
+
+            with dbapi.connect(flight_uri) as conn2, conn2.cursor() as cur2:
+                cur2.execute("SELECT 1 AS x")
+                assert cur2.fetchall() == [(1,)]
+        finally:
+            cur1.execute("RESET timezone")
+            cur1.fetchall()

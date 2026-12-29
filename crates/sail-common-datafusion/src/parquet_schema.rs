@@ -48,6 +48,18 @@ pub fn normalize_parquet_field(field: &Arc<Field>, merge_timezone: Option<&str>)
             DataType::Decimal128(*precision, *scale)
         }
         DataType::Date64 => DataType::Date32,
+        DataType::Time32(unit @ (TimeUnit::Second | TimeUnit::Millisecond)) => {
+            let default_p = match unit {
+                TimeUnit::Second => 0,
+                _ => 3,
+            };
+            let p = crate::metadata::field_time_precision(field.as_ref()).unwrap_or(default_p);
+            let upgraded = field
+                .as_ref()
+                .clone()
+                .with_data_type(crate::metadata::time_data_type_for_precision(p));
+            return Arc::new(crate::metadata::field_with_time_precision(upgraded, p));
+        }
         DataType::UInt8 => DataType::Int16,
         DataType::UInt16 => DataType::Int32,
         DataType::UInt32 => DataType::Int64,

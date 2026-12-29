@@ -969,3 +969,107 @@ Feature: TIME data type support
       Then query result
         | in_t2_t9_eq | in_t2_t9_ne | in_t2_str_trunc | multi_in_eq | multi_in_ne |
         | true        | false       | true            | true        | false       |
+
+  Rule: PIVOT, UNPIVOT, and MAP subscript preserve TIME(0..9) precision and coercion semantics
+
+    @spark-4.1
+    Scenario: UNPIVOT widens mixed TIME(0..9) value columns across microsecond and nanosecond tiers
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_unpivot_test
+        """
+      Given statement
+        """
+        CREATE TABLE time_unpivot_test (
+          id INT,
+          t1 TIME(0),
+          t2 TIME(3),
+          t2_ns TIME(2),
+          t8_ns TIME(8)
+        ) USING parquet
+        """
+      Given statement
+        """
+        INSERT INTO time_unpivot_test VALUES (
+          1,
+          CAST(TIME '12:34:56' AS TIME(0)),
+          CAST(TIME '01:02:03.456' AS TIME(3)),
+          CAST(TIME '12:34:56.78' AS TIME(2)),
+          CAST(TIME '01:02:03.12345678' AS TIME(8))
+        )
+        """
+      When query
+        """
+        SELECT var, typeof(val) AS tp, CAST(val AS STRING) AS vs
+        FROM (SELECT id, t1, t2 FROM time_unpivot_test)
+        UNPIVOT (val FOR var IN (t1, t2))
+        ORDER BY var
+        """
+      Then query result ordered
+        | var | tp      | vs           |
+        | t1  | time(3) | 12:34:56     |
+        | t2  | time(3) | 01:02:03.456 |
+      When query
+        """
+        SELECT var, typeof(val) AS tp, CAST(val AS STRING) AS vs
+        FROM (SELECT id, t2_ns AS t2, t8_ns AS t8 FROM time_unpivot_test)
+        UNPIVOT (val FOR var IN (t2, t8))
+        ORDER BY var
+        """
+      Then query result ordered
+        | var | tp      | vs                |
+        | t2  | time(8) | 12:34:56.78       |
+        | t8  | time(8) | 01:02:03.12345678 |
+
+    @spark-4.1
+    Scenario: PIVOT truncates IN literal values to the pivot TIME(p) column precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT id, c_frac, c_exact
+        FROM (SELECT 1 AS id, CAST(TIME '12:34:56' AS TIME(0)) AS t)
+        PIVOT (COUNT(*) FOR t IN (TIME '12:34:56.789' AS c_frac, TIME '12:34:56' AS c_exact))
+        """
+      Then query result
+        | id | c_frac | c_exact |
+        | 1  | 1      | 1       |
+      When query
+        """
+        SELECT id, c_frac, c_nano
+        FROM (SELECT 1 AS id, CAST(TIME '12:34:56.789' AS TIME(3)) AS t)
+        PIVOT (COUNT(*) FOR t IN (TIME '12:34:56.789456' AS c_frac, TIME '12:34:56.789123456' AS c_nano))
+        """
+      Then query result
+        | id | c_frac | c_nano |
+        | 1  | 1      | 1      |
+
+    @spark-4.1
+    Scenario: Map subscript truncates TIME lookup keys in non-ANSI mode and rejects narrowing in ANSI mode
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          map(CAST(TIME '12:34:56' AS TIME(0)), 'ok')[TIME '12:34:56.789'] AS m0_t3,
+          map(CAST(TIME '12:34:56.123' AS TIME(3)), 'ok')[TIME '12:34:56.123456'] AS m3_t6,
+          map(CAST(TIME '12:34:56.12' AS TIME(2)), 'ok')[CAST(TIME '12:34:56.123456' AS TIME(6))] AS m2_t6,
+          map(CAST(TIME '12:34:56.12' AS TIME(2)), 'ok')[CAST(TIME '12:34:56.12000001' AS TIME(8))] AS m2_t8
+        """
+      Then query result
+        | m0_t3 | m3_t6 | m2_t6 | m2_t8 |
+        | ok    | ok    | ok    | ok    |
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          map(CAST(TIME '12:34:56.12000000' AS TIME(8)), 'ok')[CAST(TIME '12:34:56.12' AS TIME(2))] AS widen_ok
+        """
+      Then query result
+        | widen_ok |
+        | ok       |
+      When query
+        """
+        SELECT map(CAST(TIME '12:34:56.12' AS TIME(2)), 'ok')[CAST(TIME '12:34:56.12000001' AS TIME(8))]
+        """
+      Then query error DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE

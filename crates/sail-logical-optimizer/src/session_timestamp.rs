@@ -20,7 +20,7 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -370,7 +370,7 @@ impl Rewriter<'_> {
         let DataType::Timestamp(value_unit, None) = value.get_type(schema).ok()? else {
             return None;
         };
-        let utc_ticks = self.timestamp_constant_ticks(constant, *unit)?;
+        let utc_ticks = self.timestamp_constant_ticks(constant, *unit, schema)?;
         let cast_tz = if timezone.as_ref() == self.timezone {
             self.spark_tz
         } else {
@@ -405,7 +405,7 @@ impl Rewriter<'_> {
         let Expr::Cast(Cast { expr: value, field }) = cast_expr else {
             return None;
         };
-        if *field.data_type() != DataType::Date32 {
+        if *field.data_type() != DataType::Date32 || is_foldable_constant(value) {
             return None;
         }
         let DataType::Timestamp(unit, Some(label)) = value.get_type(schema).ok()? else {
@@ -414,7 +414,7 @@ impl Rewriter<'_> {
         if !self.is_non_arrow_zone && label.as_ref() == self.timezone {
             return None;
         }
-        let Some(ScalarValue::Date32(Some(days))) = self.constant_value(constant) else {
+        let Some(ScalarValue::Date32(Some(days))) = self.constant_value(constant, schema) else {
             return None;
         };
         let start = self.day_start(days, unit, &label)?;
@@ -470,26 +470,35 @@ impl Rewriter<'_> {
         }))
     }
 
-    /// The value of a constant expression, which the optimizer evaluates like Spark's constant
-    /// folding.
-    fn constant_value(&self, constant: &Expr) -> Option<ScalarValue> {
+    /// The value of a constant expression, rewriting any inner session-timezone casts first before
+    /// folding like Spark's constant folding.
+    fn constant_value(&self, constant: &Expr, schema: &DFSchema) -> Option<ScalarValue> {
         if !is_foldable_constant(constant) {
             return None;
         }
         let constant = match constant {
             Expr::Literal(..) => constant.clone(),
-            _ => self
-                .simplifier
-                .get_or_init(|| {
-                    ExprSimplifier::new(
-                        SimplifyContext::builder()
-                            .with_schema(Arc::new(DFSchema::empty()))
-                            .with_config_options(Arc::new(self.config.clone()))
-                            .build(),
-                    )
-                })
-                .simplify(constant.clone())
-                .ok()?,
+            _ => {
+                let rewritten = constant
+                    .clone()
+                    .transform_down(|expr| self.rewrite(expr, schema))
+                    .ok()?
+                    .data;
+                self.simplifier
+                    .get_or_init(|| {
+                        ExprSimplifier::new(
+                            SimplifyContext::builder()
+                                .with_schema(Arc::new(DFSchema::empty()))
+                                .with_config_options(Arc::new(self.config.clone()))
+                                .with_query_execution_start_time(
+                                    effective_query_start(self.config, None).to_datetime_utc(),
+                                )
+                                .build(),
+                        )
+                    })
+                    .simplify(rewritten)
+                    .ok()?
+            }
         };
         match constant {
             Expr::Literal(value, _) => Some(value),
@@ -499,8 +508,13 @@ impl Rewriter<'_> {
 
     /// The UTC ticks of a TIMESTAMP constant in `unit`, evaluating a constant expression such as
     /// `TIMESTAMP '...' - INTERVAL 1 DAY` like Spark's constant folding.
-    fn timestamp_constant_ticks(&self, constant: &Expr, unit: TimeUnit) -> Option<i64> {
-        let value = self.constant_value(constant)?;
+    fn timestamp_constant_ticks(
+        &self,
+        constant: &Expr,
+        unit: TimeUnit,
+        schema: &DFSchema,
+    ) -> Option<i64> {
+        let value = self.constant_value(constant, schema)?;
         let ticks = match (value, unit) {
             (ScalarValue::TimestampSecond(Some(v), Some(_)), TimeUnit::Second)
             | (ScalarValue::TimestampMillisecond(Some(v), Some(_)), TimeUnit::Millisecond)

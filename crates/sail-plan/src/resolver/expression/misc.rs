@@ -26,6 +26,7 @@ use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_function::scalar::table_input::TableInput;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::coerce_map_lookup_key;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::find_struct_field;
@@ -344,7 +345,18 @@ impl PlanResolver<'_> {
                 .resolve_named_expression(extraction, schema, state)
                 .await?;
 
-            let result_name = format!("{}[{}]", name.one()?, extraction_name.one()?);
+            let key_display = extraction_name.one()?;
+            let result_name = format!("{}[{}]", name.one()?, key_display);
+            let service = self.ctx.extension::<PlanService>()?;
+            let extraction_expr = coerce_map_lookup_key(
+                &data_type,
+                extraction_expr,
+                &result_name,
+                &key_display,
+                schema,
+                &self.config,
+                service.plan_formatter(),
+            )?;
             let result_expr = map_element(expr, extraction_expr);
             return Ok(NamedExpr::new(vec![result_name], result_expr));
         }

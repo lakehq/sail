@@ -1637,3 +1637,164 @@ def test_duplicate_and_reordered_struct_time_coercion_and_insert_parquet(spark):
         ]
     finally:
         spark.sql("DROP TABLE IF EXISTS nested_struct_time_ins")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail multi-file Parquet SampleParquet TIME(0..9) widening and Time32 append compatibility",
+)
+def test_multifile_parquet_time_widening_and_time32_upgrade_append(spark, tmp_path):
+    import shutil
+
+    def make_two_file_dir(name, sql1, sql2):
+        s1 = tmp_path / f"{name}_1"
+        s2 = tmp_path / f"{name}_2"
+        dst = tmp_path / name
+        dst.mkdir()
+        spark.sql(sql1).write.parquet(str(s1))
+        spark.sql(sql2).write.parquet(str(s2))
+        for idx, src in enumerate([s1, s2]):
+            part = next(p for p in src.iterdir() if p.suffix == ".parquet")
+            shutil.copy2(part, dst / f"part-{idx:02d}.parquet")
+        return dst
+
+    # 1. TIME(6) + TIME(2) must widen to TIME(6) without silently truncating File 0's microseconds.
+    d_6_2 = make_two_file_dir(
+        "p6_p2",
+        "SELECT 1 AS id, TIME '12:34:56.123456' AS t, named_struct('x', TIME '01:02:03.654321') AS st",
+        "SELECT 2 AS id, CAST(TIME '12:34:56.12' AS TIME(2)) AS t, named_struct('x', CAST(TIME '01:02:03.65' AS TIME(2))) AS st",
+    )
+    sql_df = spark.sql(f"SELECT * FROM parquet.`{d_6_2}`")  # noqa: S608
+    for df in [spark.read.parquet(str(d_6_2)), sql_df]:
+        rows = [
+            tuple(r)
+            for r in df.selectExpr(
+                "id", "CAST(t AS STRING) AS ts", "typeof(t) AS tp", "CAST(st.x AS STRING) AS sx", "typeof(st) AS stp"
+            )
+            .orderBy("id")
+            .collect()
+        ]
+        assert rows == [
+            (1, "12:34:56.123456", "time(6)", "01:02:03.654321", "struct<x:time(6)>"),
+            (2, "12:34:56.12", "time(6)", "01:02:03.65", "struct<x:time(6)>"),
+        ]
+
+    # 2. TIME(9) + TIME(7) must widen to TIME(9) without silently truncating File 0's nanoseconds.
+    d_9_7 = make_two_file_dir(
+        "p9_p7",
+        "SELECT 1 AS id, TIME '12:34:56.123456789' AS t",
+        "SELECT 2 AS id, CAST(TIME '12:34:56.1234567' AS TIME(7)) AS t",
+    )
+    rows_9_7 = [
+        tuple(r)
+        for r in spark.read.parquet(str(d_9_7))
+        .selectExpr("id", "CAST(t AS STRING) AS ts", "typeof(t) AS tp")
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows_9_7 == [
+        (1, "12:34:56.123456789", "time(9)"),
+        (2, "12:34:56.1234567", "time(9)"),
+    ]
+
+    # 3. TIME(2) + TIME(4) and TIME(2) + TIME(8) widen cleanly on default spark.read.parquet.
+    d_2_4 = make_two_file_dir(
+        "p2_p4",
+        "SELECT 1 AS id, CAST(TIME '12:34:56.12' AS TIME(2)) AS t",
+        "SELECT 2 AS id, CAST(TIME '12:34:56.1234' AS TIME(4)) AS t",
+    )
+    rows_2_4 = [
+        tuple(r)
+        for r in spark.read.parquet(str(d_2_4))
+        .selectExpr("id", "CAST(t AS STRING) AS ts", "typeof(t) AS tp")
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows_2_4 == [
+        (1, "12:34:56.12", "time(4)"),
+        (2, "12:34:56.1234", "time(4)"),
+    ]
+
+    d_2_8 = make_two_file_dir(
+        "p2_p8",
+        "SELECT 1 AS id, CAST(TIME '12:34:56.12' AS TIME(2)) AS t",
+        "SELECT 2 AS id, CAST(TIME '12:34:56.12345678' AS TIME(8)) AS t",
+    )
+    rows_2_8 = [
+        tuple(r)
+        for r in spark.read.parquet(str(d_2_8))
+        .selectExpr("id", "CAST(t AS STRING) AS ts", "typeof(t) AS tp")
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows_2_8 == [
+        (1, "12:34:56.12", "time(8)"),
+        (2, "12:34:56.12345678", "time(8)"),
+    ]
+
+    # 4. Legacy Time32(Millisecond) Parquet file + appended Time64(Microsecond) TIME(3) batch.
+    upgrade_dir = tmp_path / "time32_upgrade"
+    upgrade_dir.mkdir()
+    ms_ticks = (12 * 3_600 + 34 * 60 + 56) * 1_000 + 789
+    pq.write_table(
+        pa.table({"id": pa.array([1], type=pa.int32()), "t3": pa.array([ms_ticks], type=pa.time32("ms"))}),
+        upgrade_dir / "part-00-legacy.parquet",
+    )
+    spark.sql("SELECT 2 AS id, CAST(TIME '04:05:06.123' AS TIME(3)) AS t3").write.mode("append").parquet(
+        str(upgrade_dir)
+    )
+    for reader in [spark.read, spark.read.option("mergeSchema", "true")]:
+        rows_upg = [
+            tuple(r)
+            for r in reader.parquet(str(upgrade_dir))
+            .selectExpr("id", "CAST(t3 AS STRING) AS s3", "typeof(t3) AS tp3")
+            .orderBy("id")
+            .collect()
+        ]
+        assert rows_upg == [
+            (1, "12:34:56.789", "time(3)"),
+            (2, "04:05:06.123", "time(3)"),
+        ]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Covers Sail DataFrame.to(schema) TIME(0..9) widening and narrowing")
+def test_dataframe_to_schema_time_precisions(spark):
+    df_up3 = spark.sql("SELECT CAST(TIME '12:34:56' AS TIME(0)) AS t").to(
+        T.StructType([T.StructField("t", T.TimeType(3), True)])
+    )
+    assert df_up3.select("t").schema.simpleString() == "struct<t:time(3)>"
+    assert [tuple(r) for r in df_up3.selectExpr("typeof(t)", "CAST(t AS STRING)").collect()] == [
+        ("time(3)", "12:34:56")
+    ]
+
+    df_up9 = spark.sql("SELECT CAST(TIME '12:34:56' AS TIME(0)) AS t").to(
+        T.StructType([T.StructField("t", T.TimeType(9), True)])
+    )
+    assert df_up9.select("t").schema.simpleString() == "struct<t:time(9)>"
+    assert [tuple(r) for r in df_up9.selectExpr("typeof(t)", "CAST(t AS STRING)").collect()] == [
+        ("time(9)", "12:34:56")
+    ]
+
+    df_narrow = spark.sql(
+        "SELECT TIME '12:34:56.987654' AS t, named_struct('a', TIME '12:34:56.789', 'b', TIME '01:02:03.987654321') AS s"
+    ).to(
+        T.StructType(
+            [
+                T.StructField("t", T.TimeType(3), True),
+                T.StructField(
+                    "s",
+                    T.StructType(
+                        [
+                            T.StructField("a", T.TimeType(1), True),
+                            T.StructField("b", T.TimeType(7), True),
+                        ]
+                    ),
+                    True,
+                ),
+            ]
+        )
+    )
+    assert [
+        tuple(r)
+        for r in df_narrow.selectExpr("typeof(t)", "CAST(t AS STRING)", "typeof(s)", "CAST(s AS STRING)").collect()
+    ] == [("time(3)", "12:34:56.987", "struct<a:time(1),b:time(7)>", "{12:34:56.7, 01:02:03.9876543}")]

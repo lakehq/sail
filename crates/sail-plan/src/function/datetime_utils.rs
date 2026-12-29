@@ -6,11 +6,14 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUn
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{
-    coerced_type_field, data_type_contains_time, field_with_type_metadata,
-    fields_have_same_logical_type,
+use sail_common_datafusion::data_type::{
+    has_unique_field_names, struct_fields_by_name, unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
+use sail_common_datafusion::metadata::{
+    cast_output_nullable, coerced_type_field, data_type_contains_time, field_time_precision,
+    field_with_type_metadata, fields_have_same_logical_type,
+};
+use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
@@ -20,7 +23,8 @@ use sail_function::scalar::datetime::timestamp_cast::{
 use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
-use crate::error::PlanResult;
+use crate::config::PlanConfig;
+use crate::error::{PlanError, PlanResult};
 use crate::function::common::ScalarFunctionInput;
 
 /// Spark's TIMESTAMP +/- INTERVAL, which adds the months and days of the interval to the
@@ -615,4 +619,129 @@ pub(crate) fn coerce_time_comparison_operands_with_schemas(
     let (left, left_changed) = coerce_side(left, left_field.as_ref(), left_schema)?;
     let (right, right_changed) = coerce_side(right, right_field.as_ref(), right_schema)?;
     Ok((left, right, left_changed, right_changed))
+}
+
+fn field_has_ansi_time_precision_narrowing(from: &Field, to: &Field) -> bool {
+    let from_leaf = unwrap_encoded_field(from);
+    let to_leaf = unwrap_encoded_field(to);
+    if let (Some(fp), Some(tp)) = (
+        field_time_precision(&from_leaf),
+        field_time_precision(&to_leaf),
+    ) {
+        return fp > tp;
+    }
+    if sail_common_datafusion::schema::is_opaque_storage_field(from)
+        || sail_common_datafusion::schema::is_opaque_storage_field(to)
+    {
+        return false;
+    }
+    match (from_leaf.data_type(), to_leaf.data_type()) {
+        (
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f),
+            DataType::List(t)
+            | DataType::LargeList(t)
+            | DataType::FixedSizeList(t, _)
+            | DataType::ListView(t)
+            | DataType::LargeListView(t),
+        ) => field_has_ansi_time_precision_narrowing(f, t),
+        (DataType::Map(fe, _), DataType::Map(te, _)) => {
+            field_has_ansi_time_precision_narrowing(fe, te)
+        }
+        (DataType::Struct(ff), DataType::Struct(tf)) if ff.len() == tf.len() => {
+            if let Some(by_name) = struct_fields_by_name(tf, ff, has_unique_field_names(tf)) {
+                tf.iter().any(|t| {
+                    by_name
+                        .get(t.name().as_str())
+                        .is_some_and(|f| field_has_ansi_time_precision_narrowing(f, t))
+                })
+            } else {
+                ff.iter()
+                    .zip(tf.iter())
+                    .any(|(f, t)| field_has_ansi_time_precision_narrowing(f, t))
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Coerces a map subscript lookup key expression (`m[k]`) to the map's `TIME(p)` key field
+/// following Spark's `GetMapValue` rules: rejects narrowing `TIME(q) -> TIME(p)` (`q > p`) in
+/// ANSI mode with `[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]`, and truncates extra fractional
+/// digits to precision `p` in non-ANSI mode (or when casting from `STRING`).
+pub(crate) fn coerce_map_lookup_key(
+    map_type: &DataType,
+    key_expr: expr::Expr,
+    expr_display: &str,
+    key_display: &str,
+    schema: &DFSchema,
+    config: &PlanConfig,
+    formatter: &dyn PlanFormatter,
+) -> PlanResult<expr::Expr> {
+    let DataType::Map(entries, _) = map_type else {
+        return Ok(key_expr);
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        return Ok(key_expr);
+    };
+    let [map_key_field, _] = kv.as_ref() else {
+        return Ok(key_expr);
+    };
+    let (_, lookup_field) = key_expr.to_field(schema)?;
+    if !data_type_contains_time(map_key_field.data_type())
+        && !data_type_contains_time(lookup_field.data_type())
+    {
+        return Ok(key_expr);
+    }
+    if config.ansi_mode
+        && field_has_ansi_time_precision_narrowing(lookup_field.as_ref(), map_key_field.as_ref())
+    {
+        let req_ty = formatter
+            .field_to_simple_string(map_key_field.as_ref())?
+            .to_ascii_uppercase();
+        let got_ty = formatter
+            .field_to_simple_string(lookup_field.as_ref())?
+            .to_ascii_uppercase();
+        return Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{expr_display}\" due to \
+             data type mismatch: The second parameter requires the \"{req_ty}\" type, however \
+             \"{key_display}\" has the type \"{got_ty}\"."
+        )));
+    }
+    let tz_label = config.session_timezone_label();
+    if !data_type_contains_time(map_key_field.data_type())
+        || comparison_coercion_with_session_timezone(
+            map_key_field.data_type(),
+            lookup_field.data_type(),
+            Some(tz_label.as_ref()),
+        )
+        .is_none()
+        || !can_cast_struct_for_coercion(lookup_field.data_type(), map_key_field.data_type())
+    {
+        return Ok(key_expr);
+    }
+    let nullable = lookup_field.is_nullable()
+        || cast_output_nullable(lookup_field.as_ref(), map_key_field.data_type());
+    let target_key_field = map_key_field.as_ref().clone().with_nullable(nullable);
+    if fields_have_same_logical_type(lookup_field.as_ref(), &target_key_field) {
+        return Ok(key_expr);
+    }
+    if !config.ansi_mode && unwrap_dictionary_and_ree(lookup_field.data_type()).is_string() {
+        let field = Arc::new(field_with_type_metadata("cast", &target_key_field, true));
+        let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(Box::new(key_expr), field));
+        return Ok(truncate_time_expr_for_coercion_if_needed(
+            casted,
+            Some(lookup_field.as_ref()),
+            &target_key_field,
+        ));
+    }
+    Ok(coerce_expr_to_target_field(
+        key_expr,
+        lookup_field.as_ref(),
+        &target_key_field,
+        schema,
+    )?)
 }

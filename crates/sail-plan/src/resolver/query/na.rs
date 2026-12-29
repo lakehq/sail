@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     Expr, ExprSchemable, Filter, LogicalPlan, Projection, TryCast, cast, col, is_false, lit, when,
 };
 use datafusion_functions::expr_fn::isnan;
 use sail_common::spec;
+use sail_common_datafusion::metadata::{field_with_type_metadata, fields_have_same_logical_type};
+use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
@@ -74,10 +76,15 @@ impl PlanResolver<'_> {
                 };
                 let column_expr = col((qualifier, field));
                 let expr = if let Some(value) = value {
-                    let value_type = value.get_type(schema)?;
-                    if self.can_cast_fill_na_types(&value_type, field.data_type()) {
-                        let value =
-                            Expr::TryCast(TryCast::new(Box::new(value), field.data_type().clone()));
+                    let (_, value_field) = value.to_field(schema)?;
+                    if self.can_cast_fill_na_types(value_field.as_ref(), field.as_ref()) {
+                        let target_field =
+                            Arc::new(field_with_type_metadata("cast", field.as_ref(), true));
+                        let value = truncate_time_expr_if_needed(
+                            Expr::TryCast(TryCast::new_from_field(Box::new(value), target_field)),
+                            Some(value_field.as_ref()),
+                            field.as_ref(),
+                        );
                         let is_null_or_nan = column_expr
                             .clone()
                             .is_null()
@@ -99,17 +106,17 @@ impl PlanResolver<'_> {
         )?))
     }
 
-    fn can_cast_fill_na_types(&self, from_type: &DataType, to_type: &DataType) -> bool {
+    fn can_cast_fill_na_types(&self, from_field: &Field, to_field: &Field) -> bool {
         // Spark only supports 4 data types for fill na: bool, long, double, string
-        if from_type == to_type {
+        if fields_have_same_logical_type(from_field, to_field) {
             return true;
         }
-        match (from_type, to_type) {
+        match (from_field.data_type(), to_field.data_type()) {
             (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8) => true,
             (DataType::Null, _) => true,
             (_, DataType::Null) => true,
             // Only care about checking numeric types because we do TryCast.
-            (_, _) => from_type.is_numeric() && to_type.is_numeric(),
+            (from_type, to_type) => from_type.is_numeric() && to_type.is_numeric(),
         }
     }
 

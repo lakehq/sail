@@ -511,3 +511,69 @@ def test_encoded_dictionary_and_ree_timestamp_casts_under_non_arrow_zones(
     assert row.r_ntz_s == expected_ntz
     assert row.d_ltz_s == expected_ltz_epoch
     assert row.r_ltz_s == expected_ltz_epoch
+
+
+@pytest.mark.usefixtures("restore_time_zone")
+def test_unwrap_date_cast_rewrites_foldable_rhs_in_session_timezone(spark, tmp_path):
+    pq_path = tmp_path / "ts_date_unwrap"
+    spark.sql("SET TIME ZONE 'UTC'").collect()
+    spark.sql(
+        """
+        SELECT id, ts FROM VALUES
+          (1, timestamp_seconds(1721001600)),
+          (2, timestamp_seconds(1721073600)),
+          (3, timestamp_seconds(1721091600))
+        AS v(id, ts)
+        """
+    ).write.mode("overwrite").parquet(str(pq_path))
+    df = spark.read.parquet(str(pq_path))
+
+    spark.sql("SET TIME ZONE '+05:30:45'").collect()
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) = CAST(timestamp_seconds(1721073600) AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [2, 3]
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) < CAST(timestamp_seconds(1721073600) AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [1]
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) = TRY_CAST(timestamp_seconds(1721073600) AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [2, 3]
+
+    spark.sql("SET TIME ZONE '-05:30:45'").collect()
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) = CAST(timestamp_seconds(1721091600) AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [2, 3]
+
+    spark.sql("SET TIME ZONE 'SystemV/EST5EDT'").collect()
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) = CAST(TIMESTAMP '2024-07-15 21:00:00' AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [2, 3]
+
+    spark.sql("SET TIME ZONE 'America/New_York'").collect()
+    assert [
+        r.id
+        for r in df.where("CAST(ts AS DATE) = CAST(timestamp_seconds(1721091600) AS DATE)")
+        .select("id")
+        .orderBy("id")
+        .collect()
+    ] == [2, 3]

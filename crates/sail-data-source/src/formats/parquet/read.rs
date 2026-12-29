@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
@@ -35,7 +36,8 @@ use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
 use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::metadata::{
-    field_time_precision, field_with_time_precision, type_metadata, widest_interval_metadata,
+    field_time_precision, field_with_time_precision, time_data_type_for_precision, type_metadata,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::parquet_schema::{
@@ -549,26 +551,30 @@ impl ReadFormat for ParquetReadFormat {
             default_timestamp_ltz: true,
             use_large_var_types: false,
         };
-        let schemas = schemas.into_iter().map(|(_, mut schema)| {
-            let spark_fields = schema
-                .metadata
-                .remove("org.apache.spark.sql.parquet.row.metadata")
-                .and_then(|raw| spark_footer_fields(&raw, &resolver));
-            schema.fields = spark_fields
-                .as_ref()
-                .unwrap_or(&schema.fields)
-                .iter()
-                .map(|field| normalize_parquet_field(field, merge_timezone))
-                .collect();
-            if options.global.skip_metadata {
-                clear_metadata(schema)
-            } else {
-                schema
-            }
-        });
+        let mut schemas = schemas
+            .into_iter()
+            .map(|(_, mut schema)| {
+                let spark_fields = schema
+                    .metadata
+                    .remove("org.apache.spark.sql.parquet.row.metadata")
+                    .and_then(|raw| spark_footer_fields(&raw, &resolver));
+                schema.fields = spark_fields
+                    .as_ref()
+                    .unwrap_or(&schema.fields)
+                    .iter()
+                    .map(|field| normalize_parquet_field(field, merge_timezone))
+                    .collect();
+                if options.global.skip_metadata {
+                    clear_metadata(schema)
+                } else {
+                    schema
+                }
+            })
+            .collect::<Vec<_>>();
         let merged = if merge_schema {
-            merge_parquet_schemas(schemas, self.matching)?
+            merge_parquet_schemas(schemas.into_iter(), self.matching)?
         } else {
+            normalize_widened_time_precisions(&mut schemas);
             Schema::try_merge(schemas)?
         };
 
@@ -950,9 +956,10 @@ fn merge_parquet_field(
     }
     let ty = match (left.data_type(), right.data_type()) {
         (a, b) if a == b => a.clone(),
-        (DataType::Time64(TimeUnit::Microsecond), DataType::Time64(TimeUnit::Nanosecond))
-        | (DataType::Time64(TimeUnit::Nanosecond), DataType::Time64(TimeUnit::Microsecond)) => {
-            DataType::Time64(TimeUnit::Nanosecond)
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
+            let lp = field_time_precision(left).unwrap_or(6);
+            let rp = field_time_precision(right).unwrap_or(6);
+            time_data_type_for_precision(lp.max(rp))
         }
         (DataType::Decimal128(a, s), DataType::Decimal128(b, t)) if s == t => {
             DataType::Decimal128(*a.max(b), *s)
@@ -1036,6 +1043,203 @@ fn normalize_widened_timestamp_timezones<K>(schemas: &mut [(K, Schema)], session
             })
             .collect::<Vec<_>>();
         *schema = Schema::new_with_metadata(fields, metadata);
+    }
+}
+
+enum WidenedTimeTree {
+    Leaf(u8),
+    List(Box<WidenedTimeTree>),
+    Map(Box<WidenedTimeTree>, Box<WidenedTimeTree>),
+    Struct(HashMap<String, WidenedTimeTree>),
+    NonTime,
+}
+
+impl WidenedTimeTree {
+    fn observe_fields(map: &mut HashMap<String, Self>, fields: &Fields) {
+        for field in fields {
+            match map.get_mut(field.name().as_str()) {
+                Some(existing) => existing.observe(field.as_ref()),
+                None => {
+                    map.insert(field.name().clone(), Self::from_field(field.as_ref()));
+                }
+            }
+        }
+    }
+
+    fn from_field(field: &Field) -> Self {
+        if sail_common_datafusion::schema::is_opaque_storage_field(field) {
+            return Self::NonTime;
+        }
+        if let Some(p) = field_time_precision(field) {
+            return Self::Leaf(p);
+        }
+        match field.data_type() {
+            DataType::List(child) => Self::List(Box::new(Self::from_field(child.as_ref()))),
+            DataType::Map(entries, _) => {
+                let DataType::Struct(kv) = entries.data_type() else {
+                    return Self::NonTime;
+                };
+                let [k, v] = kv.as_ref() else {
+                    return Self::NonTime;
+                };
+                Self::Map(
+                    Box::new(Self::from_field(k.as_ref())),
+                    Box::new(Self::from_field(v.as_ref())),
+                )
+            }
+            DataType::Struct(fields) => {
+                let mut map = HashMap::with_capacity(fields.len());
+                Self::observe_fields(&mut map, fields);
+                Self::Struct(map)
+            }
+            _ => Self::NonTime,
+        }
+    }
+
+    fn observe(&mut self, field: &Field) {
+        if sail_common_datafusion::schema::is_opaque_storage_field(field) {
+            *self = Self::NonTime;
+            return;
+        }
+        if let Some(p) = field_time_precision(field) {
+            match self {
+                Self::Leaf(prev) => *prev = (*prev).max(p),
+                _ => *self = Self::NonTime,
+            }
+            return;
+        }
+        match (self, field.data_type()) {
+            (Self::List(inner), DataType::List(child)) => inner.observe(child.as_ref()),
+            (Self::Map(kt, vt), DataType::Map(entries, _)) => {
+                let DataType::Struct(kv) = entries.data_type() else {
+                    kt.set_non_time();
+                    vt.set_non_time();
+                    return;
+                };
+                let [k, v] = kv.as_ref() else {
+                    kt.set_non_time();
+                    vt.set_non_time();
+                    return;
+                };
+                kt.observe(k.as_ref());
+                vt.observe(v.as_ref());
+            }
+            (Self::Struct(map), DataType::Struct(fields)) => {
+                Self::observe_fields(map, fields);
+            }
+            (other, _) => *other = Self::NonTime,
+        }
+    }
+
+    fn set_non_time(&mut self) {
+        *self = Self::NonTime;
+    }
+
+    fn has_time(&self) -> bool {
+        match self {
+            Self::Leaf(_) => true,
+            Self::List(inner) => inner.has_time(),
+            Self::Map(kt, vt) => kt.has_time() || vt.has_time(),
+            Self::Struct(map) => map.values().any(Self::has_time),
+            Self::NonTime => false,
+        }
+    }
+
+    fn apply(&self, field: &FieldRef) -> FieldRef {
+        if sail_common_datafusion::schema::is_opaque_storage_field(field.as_ref()) {
+            return Arc::clone(field);
+        }
+        match self {
+            Self::Leaf(max_p) => {
+                if field_time_precision(field.as_ref()).is_some() {
+                    let widened = field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(time_data_type_for_precision(*max_p));
+                    Arc::new(field_with_time_precision(widened, *max_p))
+                } else {
+                    Arc::clone(field)
+                }
+            }
+            Self::List(inner) => match field.data_type() {
+                DataType::List(child) if inner.has_time() => Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::List(inner.apply(child))),
+                ),
+                _ => Arc::clone(field),
+            },
+            Self::Map(kt, vt) => match field.data_type() {
+                DataType::Map(entries, sorted) if kt.has_time() || vt.has_time() => {
+                    let DataType::Struct(kv) = entries.data_type() else {
+                        return Arc::clone(field);
+                    };
+                    let [k, v] = kv.as_ref() else {
+                        return Arc::clone(field);
+                    };
+                    let new_entries = entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(vec![kt.apply(k), vt.apply(v)].into()));
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Map(Arc::new(new_entries), *sorted)),
+                    )
+                }
+                _ => Arc::clone(field),
+            },
+            Self::Struct(map) => match field.data_type() {
+                DataType::Struct(fields) if self.has_time() => {
+                    let new_fields: Fields = fields
+                        .iter()
+                        .map(|f| match map.get(f.name().as_str()) {
+                            Some(child_tree) => child_tree.apply(f),
+                            None => Arc::clone(f),
+                        })
+                        .collect();
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(new_fields)),
+                    )
+                }
+                _ => Arc::clone(field),
+            },
+            Self::NonTime => Arc::clone(field),
+        }
+    }
+}
+
+/// Widens compatible `TIME(p)` fields across sampled Parquet schemas before [`Schema::try_merge`].
+/// Arrow's [`Field::try_merge`] unions field metadata maps, which would otherwise overwrite
+/// `TIME(6)` / `TIME(9)` (empty metadata) with narrower `TIME(0..5)` / `TIME(7..8)` tags or fail
+/// on distinct `"SPARK::time::precision"` values. Non-time type conflicts are left untouched so
+/// [`Schema::try_merge`] reports its standard type-mismatch error.
+fn normalize_widened_time_precisions(schemas: &mut [Schema]) {
+    if schemas.len() <= 1 {
+        return;
+    }
+    let mut root: HashMap<String, WidenedTimeTree> = HashMap::new();
+    for schema in schemas.iter() {
+        WidenedTimeTree::observe_fields(&mut root, schema.fields());
+    }
+    if !root.values().any(WidenedTimeTree::has_time) {
+        return;
+    }
+    for schema in schemas.iter_mut() {
+        let fields: Fields = schema
+            .fields()
+            .iter()
+            .map(|field| match root.get(field.name().as_str()) {
+                Some(tree) => tree.apply(field),
+                None => Arc::clone(field),
+            })
+            .collect();
+        schema.fields = fields;
     }
 }
 

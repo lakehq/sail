@@ -3,14 +3,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::compute::can_cast_types;
+use arrow::datatypes::Field;
 use datafusion_common::{Column, ScalarValue};
-use datafusion_expr::expr::FieldMetadata;
-use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABLE, cast, col, lit,
-};
+use datafusion_expr::expr::{Cast, FieldMetadata};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABLE, col, lit};
 use indexmap::IndexMap;
 use sail_common::spec;
+use sail_common_datafusion::metadata::{
+    cast_output_nullable, cast_with_type_metadata, fields_have_same_logical_type,
+};
+use sail_common_datafusion::time_truncate::{
+    field_needs_time_truncation, truncate_time_expr_if_needed,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::r#struct::struct_rename::{
+    all_nested_structs_coercible_by_name, can_cast_struct_for_coercion,
+    cast_struct_for_coercion_to_field,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -73,11 +83,56 @@ impl PlanResolver<'_> {
             };
             let (input_qualifier, input_field) = input.schema().qualified_field(input_idx);
             let expr = Expr::Column(Column::from((input_qualifier, input_field)));
-            let expr = if input_field.data_type() == target_field.data_type() {
+            let needs_truncation =
+                field_needs_time_truncation(Some(input_field.as_ref()), target_field.as_ref());
+            let expr = if input_field.data_type() == target_field.data_type()
+                && input_field.metadata() == target_field.metadata()
+                && !needs_truncation
+            {
                 expr
             } else {
-                expr.cast_to(target_field.data_type(), &input.schema())?
-                    .alias_qualified(input_qualifier.cloned(), input_field.name())
+                let out_nullable =
+                    cast_output_nullable(input_field.as_ref(), target_field.data_type())
+                        || target_field.is_nullable();
+                let cast_field = Arc::new(
+                    Field::new("cast", target_field.data_type().clone(), out_nullable)
+                        .with_metadata(target_field.metadata().clone()),
+                );
+                let casted = if !all_nested_structs_coercible_by_name(
+                    input_field.data_type(),
+                    target_field.data_type(),
+                ) && can_cast_struct_for_coercion(
+                    input_field.data_type(),
+                    target_field.data_type(),
+                ) {
+                    cast_struct_for_coercion_to_field(
+                        expr,
+                        input_field.data_type(),
+                        Arc::clone(&cast_field),
+                        false,
+                    )
+                } else if input_field.data_type() != target_field.data_type()
+                    && !can_cast_types(input_field.data_type(), target_field.data_type())
+                {
+                    expr.cast_to(target_field.data_type(), &input.schema())?
+                } else {
+                    Expr::Cast(Cast::new_from_field(
+                        Box::new(expr),
+                        Arc::clone(&cast_field),
+                    ))
+                };
+                let truncated = truncate_time_expr_if_needed(
+                    casted,
+                    Some(input_field.as_ref()),
+                    target_field.as_ref(),
+                );
+                let (_, out_field) = truncated.to_field(&input.schema())?;
+                let synced = if out_field.metadata() != target_field.metadata() {
+                    Expr::Cast(Cast::new_from_field(Box::new(truncated), cast_field))
+                } else {
+                    truncated
+                };
+                synced.alias_qualified(input_qualifier.cloned(), input_field.name())
             };
             projected_exprs.push(expr);
         }
@@ -357,7 +412,7 @@ impl PlanResolver<'_> {
                 let field_info = state.get_field_info(field.name())?;
                 Ok::<_, PlanError>((
                     col((qualifier, field)),
-                    field.data_type(),
+                    Arc::clone(field),
                     field_info.name().to_ascii_lowercase(),
                 ))
             })
@@ -386,21 +441,36 @@ impl PlanResolver<'_> {
 
         let replace_exprs = existing_cols_info
             .into_iter()
-            .map(|(column_expr, column_type, column_name)| {
+            .map(|(column_expr, column_field, column_name)| {
+                let column_type = column_field.data_type();
                 let expr = if cols_to_change.is_empty() || cols_to_change_set.contains(&column_name)
                 {
                     let when_then_expr = replacements
                         .iter()
                         .filter(|(old, _new)| {
-                            old.get_type(schema).is_ok_and(|old_type| {
+                            old.to_field(schema).is_ok_and(|(_, old_field)| {
+                                let old_type = old_field.data_type();
                                 old_type.is_null()
                                     || (old_type.is_numeric() && column_type.is_numeric())
-                                    || (old_type == *column_type)
+                                    || fields_have_same_logical_type(
+                                        old_field.as_ref(),
+                                        column_field.as_ref(),
+                                    )
                             })
                         })
                         .map(|(old, new)| {
-                            let old = cast(old.clone(), column_type.clone());
-                            let new = cast(new.clone(), column_type.clone());
+                            let old_src = old.to_field(schema).ok().map(|(_, f)| f);
+                            let new_src = new.to_field(schema).ok().map(|(_, f)| f);
+                            let old = truncate_time_expr_if_needed(
+                                cast_with_type_metadata(old.clone(), column_field.as_ref()),
+                                old_src.as_deref(),
+                                column_field.as_ref(),
+                            );
+                            let new = truncate_time_expr_if_needed(
+                                cast_with_type_metadata(new.clone(), column_field.as_ref()),
+                                new_src.as_deref(),
+                                column_field.as_ref(),
+                            );
                             (Box::new(column_expr.clone().eq(old)), Box::new(new))
                         })
                         .collect::<Vec<_>>();

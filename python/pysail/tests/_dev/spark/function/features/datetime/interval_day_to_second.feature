@@ -301,3 +301,30 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
       Then query result
         | x                                   |
         | INTERVAL '3 10:00:00' DAY TO SECOND |
+
+    Scenario Outline: rejects non-ASCII Unicode digits in <label>
+      When query
+        """
+        SELECT <expr> AS result
+        """
+      Then query error (?i)(interval|second|literal|SQL parser|INVALID_INTERVAL_FORMAT)
+
+      Examples:
+        | label                           | expr                                       |
+        | point-prefixed Arabic-Indic     | INTERVAL '.123456٧' SECOND                 |
+        | signed plus Arabic-Indic        | INTERVAL '+.123456٧' SECOND                |
+        | signed minus Arabic-Indic       | INTERVAL '-.123456٧' SECOND                |
+        | point-prefixed fullwidth digit  | INTERVAL '.123456７' SECOND                |
+        | integer-prefixed Arabic-Indic   | INTERVAL '1.123456٧' SECOND                |
+        | multi-unit point-prefixed digit | INTERVAL 1 HOUR '.123456٧' SECOND          |
+        | day-to-second Unicode digit     | INTERVAL '0 01:02:03.123456٧' DAY TO SECOND |
+        | cast Unicode digit              | CAST('1.123456٧' AS INTERVAL SECOND)       |
+
+    Scenario: TRY_CAST returns NULL for non-ASCII Unicode digits in INTERVAL SECOND string
+      When query
+        """
+        SELECT TRY_CAST('1.123456٧' AS INTERVAL SECOND) AS result
+        """
+      Then query result
+        | result |
+        | NULL   |
