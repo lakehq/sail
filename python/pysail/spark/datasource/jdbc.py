@@ -97,7 +97,7 @@ def _read_sql(conn_str: str, query: str, access_token: str | None) -> pa.Table:
             return_type="arrow",
             source_options=cx.MsSqlOptions(access_token=access_token),
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - sanitize backend errors to avoid exposing the access token
         # Do not expose the raw token even if a backend includes it in an error.
         raise RuntimeError(str(e).replace(access_token, "<redacted>")) from None
 
@@ -405,9 +405,11 @@ class JdbcDataSource(DataSource):
         conn_str = _jdbc_url_to_dsn(url, user, password)
         access_token = opts.get("accessToken")
         if access_token is not None and (user is not None or password is not None):
-            raise ValueError("Option 'accessToken' cannot be combined with user or password")
+            msg = "Option 'accessToken' cannot be combined with user or password"
+            raise ValueError(msg)
         if access_token is not None and not access_token.strip():
-            raise ValueError("Option 'accessToken' cannot be empty")
+            msg = "Option 'accessToken' cannot be empty"
+            raise ValueError(msg)
 
         # --- partitioning ---
         num_partitions = int(opts.get("numPartitions", "1"))
