@@ -66,8 +66,18 @@ fn is_blocked(plan: &LogicalPlan) -> bool {
 }
 
 fn rewrite_subqueries(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    plan.transform_up(|node| {
-        node.map_expressions(|expr| {
+    plan.transform_up(|node| match node {
+        LogicalPlan::Subquery(mut sq)
+            if (!sq.outer_ref_columns.is_empty() || is_correlated(&sq.subquery))
+                && sq.subquery.exists(|n| Ok(is_blocked(n)))? =>
+        {
+            let subquery = Arc::unwrap_or_clone(mem::take(&mut sq.subquery));
+            Ok(unblock(subquery, false)?.update_data(|subquery| {
+                sq.subquery = Arc::new(subquery);
+                LogicalPlan::Subquery(sq)
+            }))
+        }
+        node => node.map_expressions(|expr| {
             expr.transform_up(|expr| match expr {
                 Expr::ScalarSubquery(mut query) => {
                     let subquery = Arc::unwrap_or_clone(mem::take(&mut query.subquery));
@@ -92,7 +102,7 @@ fn rewrite_subqueries(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 }
                 expr => Ok(Transformed::no(expr)),
             })
-        })
+        }),
     })
 }
 

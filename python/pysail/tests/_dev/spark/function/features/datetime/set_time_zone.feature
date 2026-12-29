@@ -1556,3 +1556,250 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | id | sum_submin |
         | 1  | 10         |
         | 2  | NULL       |
+
+    @spark-4.1
+    Scenario: Correlated non-UTC temporal cast subqueries decorrelate with correlated HAVING, seeded rand, and nested subqueries
+      Given variable loc_tz_adv_o for temporary directory tz_corr_adv_outer
+      Given variable loc_tz_adv_i for temporary directory tz_corr_adv_inner
+      Given variable loc_tz_adv_a for temporary directory tz_corr_adv_allow
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_corr_adv_outer
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_corr_adv_inner
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_corr_adv_allow
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE tz_corr_adv_outer (oid INT, d DATE, b INT)
+        USING parquet LOCATION {{ loc_tz_adv_o.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE tz_corr_adv_inner (iid INT, ts TIMESTAMP, v INT)
+        USING parquet LOCATION {{ loc_tz_adv_i.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE tz_corr_adv_allow (iid INT, k INT)
+        USING parquet LOCATION {{ loc_tz_adv_a.sql }}
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      Given statement
+        """
+        INSERT INTO tz_corr_adv_outer VALUES
+          (1, DATE '2020-05-01', 5),
+          (2, DATE '2020-05-02', 5)
+        """
+      Given statement
+        """
+        INSERT INTO tz_corr_adv_inner VALUES
+          (1, TIMESTAMP '2020-05-01 23:30:00', 10)
+        """
+      Given statement
+        """
+        INSERT INTO tz_corr_adv_allow VALUES (1, 1)
+        """
+      When query
+        """
+        SELECT
+          o.oid,
+          (
+            SELECT SUM(i.v)
+            FROM tz_corr_adv_inner i
+            WHERE CAST(i.ts AS DATE) = o.d
+            HAVING SUM(i.v) > o.b
+          ) AS sq_having,
+          (
+            SELECT SUM(i.v)
+            FROM tz_corr_adv_inner i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY CAST(i.ts AS DATE)
+            HAVING SUM(i.v) > o.b
+          ) AS sq_gb_having,
+          (
+            SELECT COUNT(r)
+            FROM (
+              SELECT i.ts, rand(42) AS r
+              FROM tz_corr_adv_inner i
+              WHERE CAST(i.ts AS DATE) = o.d
+            ) s
+          ) AS sq_rand_cnt,
+          lat.lat_having
+        FROM tz_corr_adv_outer o
+        LEFT JOIN LATERAL (
+          SELECT SUM(i.v) AS lat_having
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+          HAVING SUM(i.v) > o.b
+        ) lat ON TRUE
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid | sq_having | sq_gb_having | sq_rand_cnt | lat_having |
+        | 1   | 10        | 10           | 1           | 10         |
+        | 2   | NULL      | NULL         | 0           | NULL       |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM (
+            SELECT i.ts, rand(42) AS r
+            FROM tz_corr_adv_inner i
+            WHERE CAST(i.ts AS DATE) = o.d
+          ) s
+          HAVING SUM(r) > -100
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+            AND i.iid IN (SELECT k FROM tz_corr_adv_allow)
+          HAVING SUM(i.v) > o.b
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+            AND EXISTS (SELECT 1 FROM tz_corr_adv_allow a WHERE a.k = i.iid)
+          HAVING SUM(i.v) > o.b
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+            AND i.v > (SELECT MAX(k) FROM tz_corr_adv_allow)
+          HAVING SUM(i.v) > 0
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+            AND i.v > (SELECT MAX(a.k) FROM tz_corr_adv_allow a WHERE a.iid = i.iid)
+          HAVING SUM(i.v) > 0
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE o.oid < (
+          SELECT SUM(i.v)
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+            AND i.v > (SELECT MAX(a.k) FROM tz_corr_adv_allow a WHERE a.iid = i.iid)
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM tz_corr_adv_outer o
+        WHERE o.b IN (
+          SELECT SUM(i.v) - 5
+          FROM tz_corr_adv_inner i
+          WHERE CAST(i.ts AS DATE) = o.d
+          HAVING SUM(i.v) > o.b
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Correlated LATERAL non-UTC temporal cast subquery decorrelates with seeded rand
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT 1 AS oid, DATE '2020-05-01' AS d
+          UNION ALL
+          SELECT 2 AS oid, DATE '2020-05-02' AS d
+        ),
+        inner_t AS (
+          SELECT TIMESTAMP '2020-05-01 23:30:00' AS ts
+        )
+        SELECT o.oid, lat.cnt
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT COUNT(r) AS cnt
+          FROM (
+            SELECT i.ts, rand(42) AS r
+            FROM inner_t i
+            WHERE CAST(i.ts AS DATE) = o.d
+          ) s
+        ) lat ON TRUE
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid | cnt |
+        | 1   | 1   |
+        | 2   | 0   |

@@ -603,7 +603,7 @@ pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     strict_cast_chain_column(expression)
 }
 
-fn has_unreproducible_volatile_expression(
+pub(crate) fn has_unreproducible_volatile_expression(
     plan: &LogicalPlan,
     allow_volatile_filter: bool,
 ) -> Result<bool> {

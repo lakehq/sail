@@ -33,8 +33,10 @@ use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::float_decimal_keys::restore_cast_keys;
+use crate::scalar_subquery_domain::has_unreproducible_volatile_expression;
 
 mod projection;
 
@@ -337,6 +339,16 @@ fn replace_cast_chain_column(chain: Expr, replacement: Expr) -> Expr {
     }
 }
 
+fn expr_contains_correlated_or_predicate_subquery(expression: &Expr) -> bool {
+    expression
+        .exists(|expr| match expr {
+            Expr::ScalarSubquery(query) => Ok(!query.outer_ref_columns.is_empty()),
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => Ok(true),
+            _ => Ok(false),
+        })
+        .unwrap_or(true)
+}
+
 fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a Expr, &'a Expr)> {
     let Expr::BinaryExpr(binary) = expression else {
         return None;
@@ -347,13 +359,18 @@ fn native_equality<'a>(expression: &'a Expr, schema: &DFSchema) -> Option<(&'a E
     let inner_key = |expression: &Expr| {
         matches!(expression, Expr::Column(_)) || cast_chain_column(expression).is_some()
     };
+    let outer_side = |expression: &Expr| {
+        !expression.any_column_refs()
+            && expression.contains_outer()
+            && !expr_contains_correlated_or_predicate_subquery(expression)
+    };
     let (left, right) = (
         strip_identity_cast(&binary.left, schema),
         strip_identity_cast(&binary.right, schema),
     );
-    if inner_key(left) && !binary.right.any_column_refs() && binary.right.contains_outer() {
+    if inner_key(left) && outer_side(&binary.right) {
         Some((left, &binary.right))
-    } else if inner_key(right) && !binary.left.any_column_refs() && binary.left.contains_outer() {
+    } else if inner_key(right) && outer_side(&binary.left) {
         Some((right, &binary.left))
     } else {
         None
@@ -535,62 +552,99 @@ fn normalize_keys(
         .transform_data(|plan| lift_keys(&plan, aliases, reserved, kind))
 }
 
-fn lift_keys(
-    plan: &LogicalPlan,
-    aliases: &AliasGenerator,
-    reserved: &mut BTreeSet<String>,
-    kind: SubqueryKind,
-) -> Result<Transformed<LogicalPlan>> {
-    let mut has_aggregate = false;
-    let mut has_cast = false;
-    let mut has_window = false;
-    let mut has_grouping_sets = false;
-    let mut has_column = false;
-    // Most correlated subqueries need no key; find out before the full scan below.
-    plan.apply(|node| {
+#[derive(Default)]
+struct LiftPreScan {
+    has_aggregate: bool,
+    has_window: bool,
+    has_grouping_sets: bool,
+    has_column_below_agg: bool,
+    has_cast_below_agg: bool,
+    has_cast_below_win: bool,
+}
+
+impl LiftPreScan {
+    fn visit(
+        &mut self,
+        node: &LogicalPlan,
+        below_agg: bool,
+        below_win: bool,
+        reserved: &mut BTreeSet<String>,
+    ) {
         reserve_key_names(reserved, node.schema());
-        has_aggregate |= matches!(node, LogicalPlan::Aggregate(_));
-        has_window |= matches!(node, LogicalPlan::Window(_));
-        has_grouping_sets |= matches!(node, LogicalPlan::Aggregate(aggregate) if has_grouping_set(&aggregate.group_expr));
-        if let LogicalPlan::Filter(filter) = node {
+        let is_agg = matches!(node, LogicalPlan::Aggregate(_));
+        let is_win = matches!(node, LogicalPlan::Window(_));
+        self.has_aggregate |= is_agg;
+        self.has_window |= is_win;
+        if let LogicalPlan::Aggregate(aggregate) = node {
+            self.has_grouping_sets |= has_grouping_set(&aggregate.group_expr);
+        }
+        if (below_agg || below_win)
+            && let LogicalPlan::Filter(filter) = node
+        {
             let input_schema = filter.input.schema();
             for expression in split_conjunction(&filter.predicate) {
                 match native_equality(expression, input_schema)
                     .filter(|_| expression.contains_outer())
                 {
-                    Some((Expr::Column(_), _)) => has_column = true,
-                    Some(_) => has_cast = true,
+                    Some((Expr::Column(_), _)) => {
+                        if below_agg {
+                            self.has_column_below_agg = true;
+                        }
+                    }
+                    Some(_) => {
+                        if below_agg {
+                            self.has_cast_below_agg = true;
+                        }
+                        if below_win {
+                            self.has_cast_below_win = true;
+                        }
+                    }
                     None => {}
                 }
             }
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let window_only = !has_aggregate
-        && matches!(kind, SubqueryKind::Predicate | SubqueryKind::Lateral)
-        && has_window
-        && has_cast;
-    if !(has_aggregate && (has_cast || has_window || (has_grouping_sets && has_column)))
-        && !window_only
-    {
-        return Ok(Transformed::no(plan.clone()));
+        let next_below_agg = below_agg || is_agg;
+        let next_below_win = below_win || is_win;
+        for input in node.inputs() {
+            self.visit(input, next_below_agg, next_below_win, reserved);
+        }
     }
-    let mut eligible = true;
-    let mut reads_grouping_id = false;
-    // An inner column compared to an outer value already selects one group per
-    // outer row, so casts of that column need no separate key.
-    let mut pinned = HashSet::new();
-    let mut compared = HashSet::new();
-    let mut always_grouped: Option<HashSet<Column>> = None;
-    plan.apply(|node| {
-        reads_grouping_id |= expressions_exist(node, is_grouping_id)?;
+}
+
+struct LiftEligibility {
+    window_only: bool,
+    kind: SubqueryKind,
+    eligible: bool,
+    reads_grouping_id: bool,
+    /// An inner column compared to an outer value already selects one group per
+    /// outer row, so casts of that column need no separate key.
+    pinned: HashSet<String>,
+    compared: HashSet<Column>,
+    always_grouped: Option<HashSet<Column>>,
+}
+
+impl LiftEligibility {
+    fn new(window_only: bool, kind: SubqueryKind) -> Self {
+        Self {
+            window_only,
+            kind,
+            eligible: true,
+            reads_grouping_id: false,
+            pinned: HashSet::new(),
+            compared: HashSet::new(),
+            always_grouped: None,
+        }
+    }
+
+    fn visit(&mut self, node: &LogicalPlan, below_consumer: bool) -> Result<()> {
+        self.reads_grouping_id |= expressions_exist(node, is_grouping_id)?;
         if let LogicalPlan::Aggregate(aggregate) = node
             && has_grouping_set(&aggregate.group_expr)
         {
             // Native pull-up adds no grouping for a column that every set of every
             // grouping-set aggregate already groups.
             let (_, always) = grouping_set_columns(&aggregate.group_expr)?;
-            always_grouped = Some(match always_grouped.take() {
+            self.always_grouped = Some(match self.always_grouped.take() {
                 Some(previous) => previous.intersection(&always).cloned().collect(),
                 None => always,
             });
@@ -603,14 +657,18 @@ fn lift_keys(
                     | LogicalPlan::Sort(_)
                     | LogicalPlan::Limit(_)
                     | LogicalPlan::Extension(_)
-            ) && !node.all_out_ref_exprs().is_empty())
+            ) && node.inputs().into_iter().any(|input| {
+                input
+                    .exists(|n| Ok(n.contains_outer_reference()))
+                    .unwrap_or(true)
+            }))
         {
-            eligible = false;
+            self.eligible = false;
         }
         if let LogicalPlan::Join(join) = node {
             // Pulling a filter from an outer/semi/anti join's non-preserved side
             // changes unmatched rows; native decorrelation cannot carry that key.
-            eligible &= (join.left.all_out_ref_exprs().is_empty()
+            self.eligible &= (join.left.all_out_ref_exprs().is_empty()
                 || matches!(
                     join.join_type,
                     JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
@@ -624,18 +682,37 @@ fn lift_keys(
                             | JoinType::RightAnti
                     ));
         }
-        eligible &= !expressions_exist(node, |part| match part {
+        let seeded = matches!(
+            node,
+            LogicalPlan::Extension(ext) if ext.node.as_any().is::<SeededRandomNode>()
+        );
+        let kind = self.kind;
+        self.eligible &= !expressions_exist(node, |part| match part {
             Expr::ScalarSubquery(query) => {
-                !has_window
-                    || !query.outer_ref_columns.is_empty()
-                    || query
-                        .subquery
-                        .exists(|node| expressions_exist(node, |expr| expr.is_volatile_node()))
+                let outer_refs_local_to_node = match kind {
+                    // `DecorrelatePredicateSubquery` runs before `ScalarSubqueryToJoin`, so an
+                    // inner `ScalarSubquery` correlated only with `node`'s own inputs (not the
+                    // enclosing outer query) is safe to retain in place for `ScalarSubqueryToJoin`
+                    // to decorrelate immediately afterward in Pass 1.
+                    SubqueryKind::Predicate => query.outer_ref_columns.iter().all(|expr| {
+                        matches!(
+                            expr,
+                            Expr::OuterReferenceColumn(_, col)
+                                if node.inputs().iter().any(|inp| inp.schema().has_column(col))
+                        )
+                    }),
+                    SubqueryKind::Scalar | SubqueryKind::Lateral => {
+                        query.outer_ref_columns.is_empty()
+                    }
+                };
+                !outer_refs_local_to_node
+                    || has_unreproducible_volatile_expression(&query.subquery, false)
                         .unwrap_or(true)
             }
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
             Expr::ScalarFunction(function) => {
                 function.func.signature().volatility == Volatility::Volatile
+                    && !(seeded && is_reproducible_seeded_random_call(part))
             }
             Expr::HigherOrderFunction(function) => {
                 function.func.signature().volatility == Volatility::Volatile
@@ -648,14 +725,14 @@ fn lift_keys(
             }
             _ => false,
         })?;
-        if let LogicalPlan::Filter(filter) = node {
+        if below_consumer && let LogicalPlan::Filter(filter) = node {
             for expression in split_conjunction(&filter.predicate)
                 .into_iter()
                 .filter(|expression| expression.contains_outer())
             {
                 match native_equality(expression, filter.input.schema()) {
                     Some((Expr::Column(column), _)) => {
-                        compared.insert(column.clone());
+                        self.compared.insert(column.clone());
                         // Floating equality merges values whose casts differ, including
                         // floating leaves of arrays and structs.
                         let floating = filter
@@ -666,16 +743,67 @@ fn lift_keys(
                                 NormalizeFloatKeys::has_float(field.data_type())
                             });
                         if !floating {
-                            pinned.insert(column.name.clone());
+                            self.pinned.insert(column.name.clone());
                         }
                     }
                     Some(_) => {}
-                    None => eligible = false,
+                    None => self.eligible = false,
                 }
             }
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
+        if !self.eligible {
+            return Ok(());
+        }
+        let next_below_consumer = below_consumer
+            || (!self.window_only && matches!(node, LogicalPlan::Aggregate(_)))
+            || (self.window_only && matches!(node, LogicalPlan::Window(_)));
+        for input in node.inputs() {
+            self.visit(input, next_below_consumer)?;
+            if !self.eligible {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lift_keys(
+    plan: &LogicalPlan,
+    aliases: &AliasGenerator,
+    reserved: &mut BTreeSet<String>,
+    kind: SubqueryKind,
+) -> Result<Transformed<LogicalPlan>> {
+    // Most correlated subqueries need no key; find out before the full scan below.
+    let mut pre = LiftPreScan::default();
+    pre.visit(plan, false, false, reserved);
+    let window_only = !pre.has_aggregate
+        && matches!(kind, SubqueryKind::Predicate | SubqueryKind::Lateral)
+        && pre.has_window
+        && pre.has_cast_below_win;
+    if !(pre.has_aggregate
+        && (pre.has_cast_below_agg
+            || pre.has_window
+            || (pre.has_grouping_sets && pre.has_column_below_agg)))
+        && !window_only
+    {
+        return Ok(Transformed::no(plan.clone()));
+    }
+    let has_cast = if window_only {
+        pre.has_cast_below_win
+    } else {
+        pre.has_cast_below_agg
+    };
+    let has_grouping_sets = pre.has_grouping_sets;
+    let mut scan = LiftEligibility::new(window_only, kind);
+    scan.visit(plan, false)?;
+    let LiftEligibility {
+        eligible,
+        reads_grouping_id,
+        mut pinned,
+        compared,
+        always_grouped,
+        ..
+    } = scan;
     if !eligible {
         return Ok(Transformed::no(plan.clone()));
     }
@@ -1187,28 +1315,24 @@ fn strip_scalar_outer_nodes(mut plan: &LogicalPlan) -> &LogicalPlan {
         match plan {
             LogicalPlan::Projection(projection) => plan = projection.input.as_ref(),
             LogicalPlan::SubqueryAlias(alias) => plan = alias.input.as_ref(),
+            LogicalPlan::Filter(filter) => plan = filter.input.as_ref(),
             other => return other,
         }
     }
 }
 
 fn scalar_subquery_group_columns_valid(plan: &LogicalPlan) -> Result<bool> {
-    let agg = match strip_scalar_outer_nodes(plan) {
-        LogicalPlan::Aggregate(agg) => Some(agg),
-        LogicalPlan::Filter(filter) => match filter.input.as_ref() {
-            LogicalPlan::Aggregate(agg) => Some(agg),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(agg) = agg else {
+    let LogicalPlan::Aggregate(agg) = strip_scalar_outer_nodes(plan) else {
         return Ok(true);
     };
     if agg.group_expr.is_empty() {
         return Ok(true);
     }
     let mut correlated_exprs = Vec::new();
-    plan.apply_with_subqueries(|node| {
+    agg.input.apply(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
         if let LogicalPlan::Filter(filter) = node {
             for expr in split_conjunction(&filter.predicate) {
                 if expr.contains_outer() {

@@ -31,6 +31,17 @@ impl PlanResolver<'_> {
         values: Vec<Vec<spec::Expr>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        for row in &values {
+            for cell in row {
+                if !matches!(cell, spec::Expr::DefaultColumnValue)
+                    && cell.contains_default_column_value()
+                {
+                    return Err(PlanError::invalid(
+                        "DEFAULT must be a standalone INSERT value",
+                    ));
+                }
+            }
+        }
         let schema = Arc::new(DFSchema::empty());
         let values: Vec<Vec<Expr>> = async {
             let mut results: Vec<Vec<NamedExpr>> = Vec::with_capacity(values.len());

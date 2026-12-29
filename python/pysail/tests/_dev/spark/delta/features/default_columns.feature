@@ -160,14 +160,60 @@ Feature: Delta Lake Default Columns
         """
         CREATE TABLE delta_default_col_errors (
           id INT,
-          qty INT DEFAULT 10
+          qty INT DEFAULT 10,
+          label STRING DEFAULT 'ok'
         )
         USING DELTA
+        TBLPROPERTIES('delta.feature.allowColumnDefaults' = 'supported')
         LOCATION {{ location.sql }}
         """
       When query
         """
         INSERT INTO delta_default_col_errors
-        VALUES (1, DEFAULT + 1)
+        VALUES (1, DEFAULT + 1, 'a')
         """
       Then query error DEFAULT must be a standalone INSERT value
+      When query
+        """
+        INSERT INTO delta_default_col_errors
+        VALUES (1, CAST(DEFAULT AS SMALLINT), 'a'), (2, 100000, 'b')
+        """
+      Then query error DEFAULT must be a standalone INSERT value
+      When query
+        """
+        INSERT INTO delta_default_col_errors
+        VALUES (1, CAST(CAST(DEFAULT AS SMALLINT) AS INT), 'a')
+        """
+      Then query error DEFAULT must be a standalone INSERT value
+      When query
+        """
+        INSERT INTO delta_default_col_errors
+        VALUES (1, 10, TRY_CAST(CAST(DEFAULT AS INT) AS STRING))
+        """
+      Then query error DEFAULT must be a standalone INSERT value
+      When query
+        """
+        INSERT INTO delta_default_col_errors
+        VALUES (1, IF(DEFAULT IS NULL, 0, 1), 'a')
+        """
+      Then query error DEFAULT must be a standalone INSERT value
+      When query
+        """
+        INSERT INTO delta_default_col_errors
+        VALUES (1, (SELECT * FROM VALUES (DEFAULT)), 'a')
+        """
+      Then query error DEFAULT is only supported as a standalone VALUES item in INSERT
+      Given statement
+        """
+        INSERT INTO delta_default_col_errors VALUES (1, DEFAULT, DEFAULT)
+        """
+      When query
+        """
+        UPDATE delta_default_col_errors SET label = CAST(DEFAULT AS STRING) WHERE id = 1
+        """
+      Then query error DEFAULT must be a standalone UPDATE assignment value
+      When query
+        """
+        UPDATE delta_default_col_errors SET label = CAST(CAST(DEFAULT AS INT) AS STRING) WHERE id = 1
+        """
+      Then query error DEFAULT must be a standalone UPDATE assignment value

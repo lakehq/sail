@@ -179,7 +179,7 @@ impl PlanResolver<'_> {
                 )));
             }
             if Self::expr_contains_default_column_value(&value)? {
-                if !Self::is_standalone_default_column_value_expr(&value) {
+                if !Self::is_default_column_value_expr(&value) {
                     return Err(PlanError::invalid(
                         "DEFAULT must be a standalone UPDATE assignment value",
                     ));

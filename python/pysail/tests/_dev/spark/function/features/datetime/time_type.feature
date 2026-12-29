@@ -1393,6 +1393,59 @@ Feature: TIME data type support
         | 1  | time(9) | 09:30:45.123456    | time(3) | 08:15:30.987 | time(7) | NULL             |
         | 2  | time(9) | 12:34:56.123456789 | time(3) | 12:34:56.987 | time(7) | 01:02:03.1234567 |
 
+    @spark-4.1
+    Scenario: Multi-row INSERT INTO VALUES rejects CAST-wrapped DEFAULT while allowing standalone struct and interval DEFAULT
+      Given variable loc_def_st for temporary directory time_insert_default_struct_pq
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_insert_default_struct_pq
+        """
+      Given statement template
+        """
+        CREATE TABLE time_insert_default_struct_pq (
+          id INT,
+          x INT DEFAULT 999999,
+          t2 TIME(2) DEFAULT TIME '09:30:45.6789',
+          st STRUCT<t6: TIME(6), n: INT> DEFAULT named_struct('t6', TIME '09:30:45.678901', 'n', 7),
+          iv INTERVAL HOUR TO MINUTE DEFAULT INTERVAL '02:15' HOUR TO MINUTE
+        ) USING parquet LOCATION {{ loc_def_st.sql }}
+        """
+      Given statement with error DEFAULT must be a standalone INSERT value|DEFAULT_PLACEMENT_INVALID
+        """
+        INSERT INTO time_insert_default_struct_pq VALUES
+          (1, CAST(DEFAULT AS SMALLINT), DEFAULT, DEFAULT, DEFAULT),
+          (2, 100000, CAST(TIME '12:34:56.78' AS TIME(2)), named_struct('t6', TIME '12:34:56.789012', 'n', 8), INTERVAL '01:30' HOUR TO MINUTE)
+        """
+      Given statement with error DEFAULT must be a standalone INSERT value|DEFAULT_PLACEMENT_INVALID
+        """
+        INSERT INTO time_insert_default_struct_pq VALUES
+          (3, CAST(CAST(DEFAULT AS SMALLINT) AS INT), DEFAULT, DEFAULT, DEFAULT)
+        """
+      Given statement
+        """
+        INSERT INTO time_insert_default_struct_pq VALUES
+          (1, DEFAULT, DEFAULT, DEFAULT, DEFAULT),
+          (2, 100000, CAST(TIME '12:34:56.78' AS TIME(2)), named_struct('t6', TIME '12:34:56.789012', 'n', 8), INTERVAL '01:30' HOUR TO MINUTE)
+        """
+      When query
+        """
+        SELECT
+          id,
+          x,
+          CAST(t2 AS STRING) AS s_t2,
+          typeof(st) AS st_ty,
+          CAST(st.t6 AS STRING) AS st_t6,
+          st.n AS st_n,
+          CAST(iv AS STRING) AS s_iv
+        FROM time_insert_default_struct_pq
+        ORDER BY id
+        """
+      Then query result
+        | id | x      | s_t2        | st_ty                     | st_t6           | st_n | s_iv                             |
+        | 1  | 999999 | 09:30:45.67 | struct<t6:time(6),n:int>  | 09:30:45.678901 | 7    | INTERVAL '02:15' HOUR TO MINUTE  |
+        | 2  | 100000 | 12:34:56.78 | struct<t6:time(6),n:int>  | 12:34:56.789012 | 8    | INTERVAL '01:30' HOUR TO MINUTE  |
+
   Rule: Correlated subqueries decorrelate precision-truncating TIME(p) casts
 
     @spark-4.1
@@ -1571,3 +1624,159 @@ Feature: TIME data type support
       Then query result
         | id | sum7 | lat7 |
         | 1  | 35   | 2    |
+
+    @spark-4.1
+    Scenario: Correlated TIME(p) subqueries decorrelate with correlated HAVING, seeded rand, and nested subqueries
+      Given variable loc_t_adv_o for temporary directory time_corr_adv_outer
+      Given variable loc_t_adv_i for temporary directory time_corr_adv_inner
+      Given variable loc_t_adv_a for temporary directory time_corr_adv_allow
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_corr_adv_outer
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_corr_adv_inner
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_corr_adv_allow
+        """
+      Given statement template
+        """
+        CREATE TABLE time_corr_adv_outer (oid INT, b INT, t3 TIME(3))
+        USING parquet LOCATION {{ loc_t_adv_o.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE time_corr_adv_inner (iid INT, v INT, t6 TIME(6))
+        USING parquet LOCATION {{ loc_t_adv_i.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE time_corr_adv_allow (iid INT, k INT)
+        USING parquet LOCATION {{ loc_t_adv_a.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO time_corr_adv_outer VALUES
+          (1, 25, CAST(TIME '12:34:56.789' AS TIME(3))),
+          (2, 60, CAST(TIME '01:02:03.456' AS TIME(3))),
+          (3, 5, CAST(TIME '09:09:09.999' AS TIME(3)))
+        """
+      Given statement
+        """
+        INSERT INTO time_corr_adv_inner VALUES
+          (1, 10, TIME '12:34:56.789111'),
+          (2, 20, TIME '12:34:56.789999'),
+          (3, 50, TIME '01:02:03.456777')
+        """
+      Given statement
+        """
+        INSERT INTO time_corr_adv_allow VALUES (1, 5), (2, 15)
+        """
+      When query
+        """
+        SELECT
+          o.oid,
+          (
+            SELECT SUM(i.v)
+            FROM time_corr_adv_inner i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            HAVING SUM(i.v) > o.b
+          ) AS sq_having,
+          (
+            SELECT SUM(i.v)
+            FROM time_corr_adv_inner i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            GROUP BY CAST(i.t6 AS TIME(3))
+            HAVING SUM(i.v) > o.b
+          ) AS sq_gb_having,
+          (
+            SELECT COUNT(r)
+            FROM (
+              SELECT i.t6, rand(42) AS r
+              FROM time_corr_adv_inner i
+              WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            ) s
+          ) AS sq_rand_cnt,
+          lat.lat_having
+        FROM time_corr_adv_outer o
+        LEFT JOIN LATERAL (
+          SELECT SUM(i.v) AS lat_having
+          FROM time_corr_adv_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+          HAVING SUM(i.v) > o.b
+        ) lat ON TRUE
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid | sq_having | sq_gb_having | sq_rand_cnt | lat_having |
+        | 1   | 30        | 30           | 2           | 30         |
+        | 2   | NULL      | NULL         | 1           | NULL       |
+        | 3   | NULL      | NULL         | 0           | NULL       |
+      When query
+        """
+        SELECT o.oid
+        FROM time_corr_adv_outer o
+        WHERE EXISTS (
+          SELECT 1
+          FROM time_corr_adv_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            AND i.iid IN (SELECT iid FROM time_corr_adv_allow)
+          HAVING SUM(i.v) > o.b
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+      When query
+        """
+        SELECT o.oid
+        FROM time_corr_adv_outer o
+        WHERE o.b < (
+          SELECT SUM(i.v)
+          FROM time_corr_adv_inner i
+          WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            AND i.v > (SELECT MAX(a.k) FROM time_corr_adv_allow a WHERE a.iid = i.iid)
+        )
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid |
+        | 1   |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Correlated LATERAL TIME(p) subquery decorrelates with seeded rand
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT 1 AS oid, CAST(TIME '12:34:56.789' AS TIME(3)) AS t3
+          UNION ALL
+          SELECT 2 AS oid, CAST(TIME '09:09:09.999' AS TIME(3)) AS t3
+        ),
+        inner_t AS (
+          SELECT TIME '12:34:56.789111' AS t6
+          UNION ALL
+          SELECT TIME '12:34:56.789999' AS t6
+        )
+        SELECT o.oid, lat.cnt
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT COUNT(r) AS cnt
+          FROM (
+            SELECT i.t6, rand(42) AS r
+            FROM inner_t i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+          ) s
+        ) lat ON TRUE
+        ORDER BY o.oid
+        """
+      Then query result
+        | oid | cnt |
+        | 1   | 2   |
+        | 2   | 0   |

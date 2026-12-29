@@ -52,7 +52,6 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
-use sail_common_datafusion::time_truncate::TimeTruncate;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
@@ -61,7 +60,7 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
-use sail_function::scalar::r#struct::struct_rename::{StructRename, cast_struct_positionally};
+use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -3966,19 +3965,17 @@ impl PlanResolver<'_> {
                         row.into_iter()
                             .enumerate()
                             .map(|(idx, expr)| {
-                                if Self::is_standalone_default_column_value_expr(&expr) {
-                                    let Some(target_idx) =
-                                        target_by_input.get(idx).and_then(|x| *x)
+                                if Self::expr_contains_default_column_value(&expr)? {
+                                    let Some(default_expr) = target_by_input
+                                        .get(idx)
+                                        .and_then(|x| *x)
+                                        .and_then(|target_idx| default_input_exprs.get(target_idx))
                                     else {
                                         return Err(PlanError::invalid(
                                             "DEFAULT could not be matched to a target column",
                                         ));
                                     };
-                                    Ok(default_input_exprs[target_idx].clone())
-                                } else if Self::expr_contains_default_column_value(&expr)? {
-                                    Err(PlanError::invalid(
-                                        "DEFAULT must be a standalone INSERT value",
-                                    ))
+                                    Ok(default_expr.clone())
                                 } else {
                                     Ok(expr)
                                 }
@@ -4040,18 +4037,44 @@ impl PlanResolver<'_> {
     }
 
     pub(super) fn plan_has_default_column_value(plan: &LogicalPlan) -> PlanResult<bool> {
-        Ok(exists_in_plan_or_cte_definitions(plan, &mut |node| {
+        Ok(Self::plan_has_default_column_value_inner(plan)?)
+    }
+
+    fn plan_has_default_column_value_inner(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+        exists_in_plan_or_cte_definitions(plan, &mut |node| {
             let mut found = false;
             node.apply_expressions(|expr| {
-                if Self::expr_contains_default_column_value(expr)? {
-                    found = true;
+                expr.apply(|sub| {
+                    let has_default = match sub {
+                        Expr::ScalarSubquery(sq) => {
+                            Self::plan_has_default_column_value_inner(&sq.subquery)?
+                        }
+                        Expr::Exists(exists) => {
+                            Self::plan_has_default_column_value_inner(&exists.subquery.subquery)?
+                        }
+                        Expr::InSubquery(in_sq) => {
+                            Self::plan_has_default_column_value_inner(&in_sq.subquery.subquery)?
+                        }
+                        Expr::SetComparison(set_cmp) => {
+                            Self::plan_has_default_column_value_inner(&set_cmp.subquery.subquery)?
+                        }
+                        _ => Self::is_default_column_value_expr(sub),
+                    };
+                    if has_default {
+                        found = true;
+                        Ok(TreeNodeRecursion::Stop)
+                    } else {
+                        Ok(TreeNodeRecursion::Continue)
+                    }
+                })?;
+                if found {
                     Ok(TreeNodeRecursion::Stop)
                 } else {
                     Ok(TreeNodeRecursion::Continue)
                 }
             })?;
             Ok(found)
-        })?)
+        })
     }
 
     fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
@@ -4084,30 +4107,6 @@ impl PlanResolver<'_> {
             }
         })?;
         Ok(found)
-    }
-
-    pub(super) fn is_standalone_default_column_value_expr(expr: &Expr) -> bool {
-        if Self::is_default_column_value_expr(expr) {
-            return true;
-        }
-        match expr {
-            Expr::Cast(cast) => Self::is_standalone_default_column_value_expr(cast.expr.as_ref()),
-            Expr::TryCast(cast) => {
-                Self::is_standalone_default_column_value_expr(cast.expr.as_ref())
-            }
-            Expr::Alias(alias) if alias.name.starts_with("__sail_values_interval_") => {
-                Self::is_standalone_default_column_value_expr(alias.expr.as_ref())
-            }
-            Expr::ScalarFunction(f)
-                if (f.func.inner().is::<TimeTruncate>() || f.func.inner().is::<StructRename>())
-                    && f.args.len() == 1 =>
-            {
-                f.args
-                    .first()
-                    .is_some_and(Self::is_standalone_default_column_value_expr)
-            }
-            _ => false,
-        }
     }
 
     pub(super) fn is_default_column_value_expr(expr: &Expr) -> bool {
