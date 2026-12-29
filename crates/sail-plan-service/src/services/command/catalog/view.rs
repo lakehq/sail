@@ -72,7 +72,7 @@ pub(crate) async fn resolve(
         }
         CatalogCommand::CreateView(_) => {
             let schema = bool_result_schema();
-            let mut desc = make_schema_desc(&schema, None, CommandEffects::catalog_only(), false)?;
+            let mut desc = make_schema_desc(&schema, None, CommandEffects::catalog_only(), true)?;
             desc.executable_inputs = Some(Vec::new());
             Ok(desc)
         }

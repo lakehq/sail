@@ -39,8 +39,8 @@ use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder;
 use crate::services::command::catalog::table::create::normalize_table_location_url;
 use crate::services::command::write::constraint::{
-    build_raise_error_expr, delta_check_constraints_from_properties, delta_constraint_names_equal,
-    validate_check_graph_expr, validate_resolved_delta_check_df_expr,
+    build_raise_error_expr, delta_constraint_names_equal, validate_check_graph_expr,
+    validate_resolved_delta_check_df_expr,
 };
 use crate::services::command::write::partition::convert_partition_transform;
 use crate::services::command::write::target::resolve_write_lakehouse_table;
@@ -263,7 +263,20 @@ async fn validate_delta_add_check_constraint(
         Ok(props) => props,
         Err(_) => properties.clone(),
     };
-    if delta_check_constraints_from_properties(&effective_properties)
+    let existing_req = lake_source
+        .write_requirements(
+            &context.state(),
+            sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                table_properties: effective_properties.clone(),
+                write_options: Vec::new(),
+                schema: Arc::new(arrow_schema::Schema::empty()),
+                kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                is_replace: false,
+            },
+        )
+        .await?;
+    if existing_req
+        .check_constraints
         .iter()
         .any(|c| delta_constraint_names_equal(&c.name, name))
     {

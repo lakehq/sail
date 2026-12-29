@@ -37,8 +37,8 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::catalog::table::create::convert_table_file_format;
 use crate::services::command::write::constraint::{
-    build_analyzed_dynamic_table_exprs_with_input, collect_column_status_default_expressions,
-    collect_table_dynamic_expressions, strip_delta_check_constraint_prefix,
+    build_analyzed_dynamic_table_exprs_with_input, build_check_constraint_dynamic_expressions,
+    collect_column_status_default_expressions, collect_table_dynamic_expressions_with_options,
 };
 use crate::services::command::write::input::compute_insert_default_fragments;
 use crate::services::command::write::insert::normalize::{
@@ -325,7 +325,7 @@ async fn resolve_path_or_sink_insert(
     } else {
         None
     };
-    let (target_cols, target_schema, target_parts, mut live_props, has_existing_target) =
+    let (target_cols, target_schema, target_parts, live_props, has_existing_target) =
         if let Some((cols, parts, props)) = inferred {
             let schema = (!cols.is_empty()).then(|| {
                 Arc::new(arrow_schema::Schema::new(
@@ -349,12 +349,8 @@ async fn resolve_path_or_sink_insert(
                 .collect();
             (Vec::new(), None, part_cols, Vec::new(), false)
         };
-    let option_check_props: Vec<(String, String)> = options
-        .iter()
-        .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
-        .cloned()
-        .collect();
-    live_props.extend(option_check_props.iter().cloned());
+    let merge_schema = find_option_ci(&options, &["mergeSchema", "merge_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
     let mut desc = make_schema_desc_with_contract(
         output_schema,
@@ -392,17 +388,19 @@ async fn resolve_path_or_sink_insert(
         defer_exprs = true;
     }
 
-    let mut deferred_option_check_props = Vec::new();
+    let mut deferred_check_constraints = Vec::new();
+    let lake_source_opt =
+        crate::services::command::write::lake_source_for_format(&op.context, &format);
     if let Some(ref ts) = target_schema
         && !overwrite_schema
-        && let Some(lake_source) =
-            crate::services::command::write::lake_source_for_format(&op.context, &format)
+        && let Some(ref lake_source) = lake_source_opt
     {
-        desc.dynamic_expressions = collect_table_dynamic_expressions(
+        desc.dynamic_expressions = collect_table_dynamic_expressions_with_options(
             op,
             lake_source.as_ref(),
             ts,
             &live_props,
+            &options,
             0,
             &mut desc.symbols,
         )
@@ -414,15 +412,22 @@ async fn resolve_path_or_sink_insert(
             &mut desc.symbols,
         )?;
         desc.dynamic_expressions.extend(extra_defaults);
-    } else if caps.check_constraints {
-        let retained_check_props: Vec<(String, String)> = live_props
-            .iter()
-            .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
-            .cloned()
-            .collect();
-        if !retained_check_props.is_empty() {
-            deferred_option_check_props = retained_check_props;
-        }
+    } else if caps.check_constraints
+        && let Some(ref lake_source) = lake_source_opt
+    {
+        let req = lake_source
+            .write_requirements(
+                &op.context.state(),
+                sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                    table_properties: live_props,
+                    write_options: options.clone(),
+                    schema: Arc::new(arrow_schema::Schema::empty()),
+                    kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                    is_replace: false,
+                },
+            )
+            .await?;
+        deferred_check_constraints = req.check_constraints;
     }
 
     desc.insert_mode_override = normalized.insert_mode_override.map(Box::new);
@@ -434,9 +439,11 @@ async fn resolve_path_or_sink_insert(
             replace_using: normalized.replace_using_columns,
             normalized_overwrite_mode: normalized.normalized_overwrite_mode,
             partition_columns: target_parts,
-            target_format: Some(format),
             deferred_replace_where_target_alias,
-            deferred_option_check_props,
+            deferred_check_constraints,
+            overwrite_schema,
+            merge_schema,
+            has_selective_overwrite: has_selective,
             ..PreAnalyzedWriteMetadata::default()
         }),
     );
@@ -605,7 +612,7 @@ async fn resolve_table_insert(
                     .is_ok()
             });
 
-    let mut target_meta = resolve_insert_target_meta(
+    let target_meta = resolve_insert_target_meta(
         op,
         requested_format.as_deref(),
         &qualified_parts,
@@ -615,15 +622,6 @@ async fn resolve_table_insert(
     .await;
     let caps =
         crate::services::command::write::lake_write_capabilities(&op.context, &target_meta.format);
-
-    let option_check_props: Vec<(String, String)> = options
-        .iter()
-        .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
-        .cloned()
-        .collect();
-    target_meta
-        .live_properties
-        .extend(option_check_props.iter().cloned());
 
     let insert_defaults = if cmd.is_sql_insert && graph_has_default_column_value(graph) {
         compute_insert_default_fragments(op, graph, &qualified_parts, cmd).await?
@@ -651,6 +649,10 @@ async fn resolve_table_insert(
 
     let overwrite_schema = find_option_ci(&options, &["overwriteSchema", "overwrite_schema"])
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let merge_schema = find_option_ci(&options, &["mergeSchema", "merge_schema"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let has_selective_overwrite = has_replace_matching_options(&options)
+        || find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some();
     let mut normalized_overwrite_mode = None;
     let mut replace_using_columns = None;
     let mut defer_exprs = false;
@@ -740,7 +742,7 @@ async fn resolve_table_insert(
         }
     }
 
-    let mut deferred_option_check_props = Vec::new();
+    let mut deferred_check_constraints = Vec::new();
     let skip_checks_for_overwrite_schema = overwrite_schema
         && matches!(
             cmd.existence,
@@ -748,18 +750,18 @@ async fn resolve_table_insert(
                 save_mode: Some(WriteSaveMode::Overwrite)
             }
         );
+    let lake_source_opt =
+        crate::services::command::write::lake_source_for_format(&op.context, &target_meta.format);
     if let Some(ref ts) = target_meta.schema
         && !skip_checks_for_overwrite_schema
     {
-        if let Some(lake_source) = crate::services::command::write::lake_source_for_format(
-            &op.context,
-            &target_meta.format,
-        ) {
-            desc.dynamic_expressions = collect_table_dynamic_expressions(
+        if let Some(ref lake_source) = lake_source_opt {
+            desc.dynamic_expressions = collect_table_dynamic_expressions_with_options(
                 op,
                 lake_source.as_ref(),
                 ts,
                 &target_meta.live_properties,
+                &options,
                 0,
                 &mut desc.symbols,
             )
@@ -772,16 +774,22 @@ async fn resolve_table_insert(
             &mut desc.symbols,
         )?;
         desc.dynamic_expressions.extend(extra_defaults);
-    } else if caps.check_constraints {
-        let retained_check_props: Vec<(String, String)> = target_meta
-            .live_properties
-            .iter()
-            .filter(|(k, _)| strip_delta_check_constraint_prefix(k).is_some())
-            .cloned()
-            .collect();
-        if !retained_check_props.is_empty() {
-            deferred_option_check_props = retained_check_props;
-        }
+    } else if caps.check_constraints
+        && let Some(ref lake_source) = lake_source_opt
+    {
+        let req = lake_source
+            .write_requirements(
+                &op.context.state(),
+                sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
+                    table_properties: target_meta.live_properties.clone(),
+                    write_options: options.clone(),
+                    schema: Arc::new(arrow_schema::Schema::empty()),
+                    kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
+                    is_replace: false,
+                },
+            )
+            .await?;
+        deferred_check_constraints = req.check_constraints;
     }
 
     desc.defer_command_expressions = defer_exprs;
@@ -792,9 +800,11 @@ async fn resolve_table_insert(
             replace_using: replace_using_columns,
             normalized_overwrite_mode,
             partition_columns: target_meta.partition_columns,
-            target_format: Some(target_meta.format),
             deferred_replace_where_target_alias,
-            deferred_option_check_props,
+            deferred_check_constraints,
+            overwrite_schema,
+            merge_schema,
+            has_selective_overwrite,
             ..PreAnalyzedWriteMetadata::default()
         }),
     );
@@ -834,15 +844,15 @@ pub(crate) async fn analyze(
     )?);
 
     // Round 0: disambiguate deferred `REPLACE ON`, attach fallback `schema_bindings[0]` when
-    // targeting a new path with `targetAlias` or `delta.constraints.*`, and schedule Round 1.
+    // targeting a new path with `targetAlias` or provider check constraints, and schedule Round 1.
     if round == 0
-        && (command.defer_command_expressions || !pre.deferred_option_check_props.is_empty())
+        && (command.defer_command_expressions || !pre.deferred_check_constraints.is_empty())
     {
         let mut analysis = ExternalCommandAnalysis::done();
         let mut needs_reanalysis = false;
 
         if (command.schema_bindings.is_empty() && pre.deferred_replace_where_target_alias.is_some())
-            || !pre.deferred_option_check_props.is_empty()
+            || !pre.deferred_check_constraints.is_empty()
         {
             let portable_schema = schema_from_arrow(
                 &mut analysis.symbols,
@@ -859,28 +869,22 @@ pub(crate) async fn analyze(
                 qualifier,
                 plan_id: None,
             }]);
-            if !pre.deferred_option_check_props.is_empty()
-                && let Some(ref fmt) = pre.target_format
-                && let Some(lake_source) =
-                    crate::services::command::write::lake_source_for_format(&op.context, fmt)
-            {
+            if !pre.deferred_check_constraints.is_empty() {
                 let check_only_fields: Vec<Arc<arrow_schema::Field>> = raw_input_schema
                     .fields()
                     .iter()
                     .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
                     .collect();
                 let check_only_schema = Arc::new(arrow_schema::Schema::new(check_only_fields));
-                analysis.dynamic_expressions = collect_table_dynamic_expressions(
+                analysis.dynamic_expressions = build_check_constraint_dynamic_expressions(
                     op,
-                    lake_source.as_ref(),
                     &check_only_schema,
-                    &pre.deferred_option_check_props,
+                    &pre.deferred_check_constraints,
                     0,
                     &mut analysis.symbols,
-                )
-                .await?;
+                )?;
             }
-            pre.deferred_option_check_props.clear();
+            pre.deferred_check_constraints.clear();
             needs_reanalysis = true;
         }
 

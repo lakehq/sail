@@ -51,7 +51,7 @@ use crate::operation::PlanningOperation;
 use crate::services::command::catalog::catalog_builder_with_reservation;
 use crate::services::command::write::PreAnalyzedWriteMetadata;
 use crate::services::command::write::constraint::{
-    DeltaCheckConstraint, validate_check_graph_expr, validate_resolved_delta_check_df_expr,
+    validate_check_graph_expr, validate_resolved_delta_check_df_expr,
 };
 use crate::services::command::write::insert::{
     DeferredWriteBuilder, PreparedTablePublication, PreparedWritePlan,
@@ -314,18 +314,25 @@ pub(crate) async fn resolve(
                 .file_format
                 .clone()
                 .unwrap_or_else(|| op.config.default_table_file_format.to_ascii_lowercase());
-            if !cmd.empty_result && planned_def.cluster_by.is_some() {
-                let supports_cluster = op
-                    .context
-                    .extension::<DataSourceRegistry>()
-                    .ok()
-                    .and_then(|reg| reg.get_lake_source(&format).ok())
-                    .is_some_and(|src| src.write_capabilities().liquid_clustering);
-                if !supports_cluster {
-                    return Err(PlanServiceError::InvalidInput(
-                        "CLUSTER BY is only supported for Delta Lake tables".to_string(),
-                    ));
-                }
+            let format_caps =
+                crate::services::command::write::lake_write_capabilities(&op.context, &format);
+            if (format_caps.replace_on || format_caps.replace_using)
+                && crate::services::command::write::insert::normalize::has_replace_matching_options(
+                    &planned_def.options,
+                )
+            {
+                return Err(PlanServiceError::InvalidInput(
+                    "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                        .to_string(),
+                ));
+            }
+            if !cmd.empty_result
+                && planned_def.cluster_by.is_some()
+                && !format_caps.liquid_clustering
+            {
+                return Err(PlanServiceError::InvalidInput(
+                    "CLUSTER BY is only supported for Delta Lake tables".to_string(),
+                ));
             }
             let schema = if cmd.empty_result {
                 Arc::new(arrow_schema::Schema::empty())
@@ -465,10 +472,11 @@ async fn resolve_empty_create_table(
                 .await?
                 .check_constraints
                 .into_iter()
-                .map(|(name, expression)| DeltaCheckConstraint {
-                    name,
-                    expression,
-                    violation: sail_common_datafusion::datasource::DeltaConstraintViolation::Check,
+                .filter(|c| {
+                    matches!(
+                        c.violation,
+                        sail_common_datafusion::datasource::DeltaConstraintViolation::Check
+                    )
                 })
                 .collect()
         } else {

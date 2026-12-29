@@ -119,28 +119,28 @@ structure analysis.desugar.PivotFilterRewriter where
   force_ignore_nulls : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::ExtractWindowGeneratorsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11079:0-11082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11080:0-11083:1 -/
 structure analysis.desugar.ExtractWindowGeneratorsRewriter where
   windows : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::PartitionOpKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10821:0-10824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10822:0-10825:1 -/
 @[discriminant isize]
 inductive analysis.desugar.PartitionOpKind where
 | SparkPartitionId : analysis.desugar.PartitionOpKind
 | MonotonicId : analysis.desugar.PartitionOpKind
 
 /-- [sail_plan_analyzer::analysis::desugar::ExtractPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10840:0-10843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10841:0-10844:1 -/
 structure analysis.desugar.ExtractPartitionOpsRewriter where
   ops : alloc.vec.Vec (analysis.desugar.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
   reuse_existing : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::ReplaceGroupingExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11773:0-11776:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11774:0-11777:1 -/
 structure analysis.desugar.ReplaceGroupingExprRewriter where
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
   case_sensitive : Bool
@@ -208,7 +208,7 @@ structure analysis.desugar.ContainsGeneratorVisitor where
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::SubstituteHavingAliasesRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11527:0-11533:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11528:0-11534:1 -/
 structure analysis.desugar.SubstituteHavingAliasesRewriter where
   aggregates : Slice sail_plan_core.graph.id.ExpressionId
   explicit_aliases : Slice (core.option.Option
@@ -218,20 +218,20 @@ structure analysis.desugar.SubstituteHavingAliasesRewriter where
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::ReplaceExistingWindowGenRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11171:0-11174:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11172:0-11175:1 -/
 structure analysis.desugar.ReplaceExistingWindowGenRewriter where
   windows : Slice (sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.SymbolId)
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::ReplaceExistingPartitionOpsRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10874:0-10876:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 10875:0-10877:1 -/
 structure analysis.desugar.ReplaceExistingPartitionOpsRewriter where
   ops : Slice (analysis.desugar.PartitionOpKind ×
     sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::GroupingExpandOptions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11301:0-11305:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11302:0-11306:1 -/
 structure analysis.desugar.GroupingExpandOptions where
   case_sensitive : Bool
   group_by_aliases : Bool
@@ -247,7 +247,7 @@ structure analysis.desugar.expression_references_alias_list.AliasRefVisitor
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::ReplaceSortGroupingExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11813:0-11818:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 11814:0-11819:1 -/
 structure analysis.desugar.ReplaceSortGroupingExprRewriter where
   flat_grouping : Slice sail_plan_core.graph.id.ExpressionId
   work_scope : analysis.desugar.ScopeInfo
@@ -255,7 +255,7 @@ structure analysis.desugar.ReplaceSortGroupingExprRewriter where
   added_groups : alloc.vec.Vec (Std.Usize × sail_plan_core.graph.id.SymbolId)
 
 /-- [sail_plan_analyzer::analysis::desugar::RenameUnresolvedColRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12131:0-12134:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 12132:0-12135:1 -/
 structure analysis.desugar.RenameUnresolvedColRewriter where
   «from» : sail_plan_core.graph.id.SymbolId
   «to» : sail_plan_core.graph.id.SymbolId

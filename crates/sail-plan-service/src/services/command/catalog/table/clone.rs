@@ -62,7 +62,7 @@ pub(crate) fn resolve(
         is_external: false,
     }
     .schema(&op.context)?;
-    make_schema_desc(&schema, None, CommandEffects::catalog_and_data(), false)
+    make_schema_desc(&schema, None, CommandEffects::catalog_and_data(), true)
 }
 
 pub(crate) async fn prepare(

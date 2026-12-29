@@ -19,7 +19,9 @@ use std::sync::Arc;
 use datafusion::prelude::SessionContext;
 use sail_common_datafusion::datasource::{DataSourceRegistry, DeltaCheckConstraintExpr};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::lakesource::{LakeSource, LakeWriteCapabilities, WriteOutputKind};
+use sail_common_datafusion::lakesource::{
+    LakeCheckConstraint, LakeSource, LakeWriteCapabilities, WriteOutputKind,
+};
 use sail_plan_analyzer::analysis::{ExternalCommandAnalysis, ExternalSchemaDescription};
 use sail_plan_core::graph::{CommandId, ExpressionId, ExpressionKind, PlanGraph, WriteCommand};
 use sail_plan_engine::runtime::CommandPrepareResponse;
@@ -42,9 +44,11 @@ pub(crate) struct PreAnalyzedWriteMetadata {
     pub replace_using: Option<Vec<String>>,
     pub normalized_overwrite_mode: Option<sail_common_datafusion::datasource::SinkMode>,
     pub partition_columns: Vec<String>,
-    pub target_format: Option<String>,
     pub deferred_replace_where_target_alias: Option<String>,
-    pub deferred_option_check_props: Vec<(String, String)>,
+    pub deferred_check_constraints: Vec<LakeCheckConstraint>,
+    pub overwrite_schema: bool,
+    pub merge_schema: bool,
+    pub has_selective_overwrite: bool,
 }
 
 /// Pre-analyzed `REPLACE ON` predicate expression built from the authoritative `PlanGraph`

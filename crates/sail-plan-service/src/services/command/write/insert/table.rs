@@ -21,8 +21,7 @@ use crate::services::command::write::input::{
     align_delta_save_as_table_input, align_input_to_table_columns,
 };
 use crate::services::command::write::insert::normalize::{
-    find_option_ci, has_replace_matching_options, resolve_dataframe_sink_mode,
-    resolve_insert_overwrite_mode_from_analyzed,
+    find_option_ci, resolve_dataframe_sink_mode, resolve_insert_overwrite_mode_from_analyzed,
 };
 use crate::services::command::write::insert::path::align_delta_path_input_case_insensitive;
 use crate::services::command::write::insert::sink::{
@@ -1110,32 +1109,26 @@ async fn execute_existing_table_save(
                     existing_props.clone(),
                 )
             };
-        let overwrite_schema =
-            find_option_ci(&plan.options, &["overwriteSchema", "overwrite_schema"])
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let merge_schema = find_option_ci(&plan.options, &["mergeSchema", "merge_schema"])
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let has_replace_where =
-            find_option_ci(&plan.options, &["replaceWhere", "replace_where"]).is_some();
+        let overwrite_schema = pre_analyzed.overwrite_schema;
+        let merge_schema = pre_analyzed.merge_schema;
+        let has_selective_overwrite = pre_analyzed.has_selective_overwrite
+            || pre_analyzed.replace_where.is_some()
+            || pre_analyzed.replace_on.is_some()
+            || pre_analyzed.replace_using.is_some();
         let raw_input_schema = input.schema();
-        let (mut effective_sink_mode, replace_on_originals) = if overwrite_schema
-            && !has_replace_where
-            && !has_replace_matching_options(&plan.options)
-        {
-            (SinkMode::Overwrite, Vec::new())
-        } else {
-            resolve_dataframe_sink_mode(
-                SinkMode::Overwrite,
-                pre_analyzed,
-                raw_input_schema.as_ref(),
-                true,
-                config.case_sensitive,
-            )
-        };
-        let (aligned_input, identity_to_track) = if overwrite_schema
-            && !has_replace_where
-            && !has_replace_matching_options(&plan.options)
-        {
+        let (mut effective_sink_mode, replace_on_originals) =
+            if overwrite_schema && !has_selective_overwrite {
+                (SinkMode::Overwrite, Vec::new())
+            } else {
+                resolve_dataframe_sink_mode(
+                    SinkMode::Overwrite,
+                    pre_analyzed,
+                    raw_input_schema.as_ref(),
+                    true,
+                    config.case_sensitive,
+                )
+            };
+        let (aligned_input, identity_to_track) = if overwrite_schema && !has_selective_overwrite {
             (input, Vec::new())
         } else {
             let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } =
@@ -1164,7 +1157,7 @@ async fn execute_existing_table_save(
                 pre_input,
                 &effective_cols,
                 merge_schema,
-                has_replace_where,
+                pre_analyzed.replace_where.is_some(),
                 &replace_on_originals,
                 pre_analyzed,
             )?;
@@ -1342,10 +1335,12 @@ async fn execute_format_path_table_write(
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let raw_input_schema = input.schema();
     let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
+    let has_selective_overwrite = pre_analyzed.has_selective_overwrite
+        || pre_analyzed.replace_where.is_some()
+        || pre_analyzed.replace_on.is_some()
+        || pre_analyzed.replace_using.is_some();
     let inferred = if is_insert
-        || ((format_caps.replace_on || format_caps.replace_using)
-            && (has_replace_matching_options(&options)
-                || find_option_ci(&options, &["replaceWhere", "replace_where"]).is_some()))
+        || ((format_caps.replace_on || format_caps.replace_using) && has_selective_overwrite)
     {
         infer_lake_path_metadata(context, state, config, &format, &path_part).await
     } else {
@@ -1358,8 +1353,7 @@ async fn execute_format_path_table_write(
         !is_insert,
         config.case_sensitive,
     );
-    let merge_schema = find_option_ci(&options, &["mergeSchema", "merge_schema"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let merge_schema = pre_analyzed.merge_schema;
     let (aligned_input, effective_part_by, table_props, identity_to_track) = if is_insert
         && let Some((target_columns, part_by, props)) = inferred
     {

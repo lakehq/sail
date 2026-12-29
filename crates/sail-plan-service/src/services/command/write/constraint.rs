@@ -15,6 +15,9 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, SinkMode,
 };
+use sail_common_datafusion::lakesource::{
+    LakeCheckConstraint, LakeSource, LakeWriteRequirementsRequest, WriteOutputKind,
+};
 use sail_plan_analyzer::analysis::ExternalDynamicExpression;
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::error::PlanBackendError;
@@ -28,224 +31,10 @@ use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::operation::PlanningOperation;
 use crate::services::command::write::PreAnalyzedWriteMetadata;
-use crate::services::command::write::insert::find_option_ci;
 use crate::services::command::write::target::infer_lake_path_metadata_with_ctx;
-
-pub(crate) fn table_property_bool(
-    options: &[sail_common_datafusion::datasource::OptionLayer],
-    key: &str,
-) -> Option<bool> {
-    let mut value: Option<&str> = None;
-    for layer in options {
-        if let sail_common_datafusion::datasource::OptionLayer::TablePropertyList { items }
-        | sail_common_datafusion::datasource::OptionLayer::OptionList { items } = layer
-        {
-            for (k, v) in items {
-                if k.eq_ignore_ascii_case(key) {
-                    value = Some(v.as_str());
-                }
-            }
-        }
-    }
-    value.and_then(|v| {
-        if v.eq_ignore_ascii_case("true") {
-            Some(true)
-        } else if v.eq_ignore_ascii_case("false") {
-            Some(false)
-        } else {
-            None
-        }
-    })
-}
-
-const DELTA_CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
-const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
-const SPARK_METADATA_JSON_KEY: &str = "spark.metadata";
-
-#[derive(Clone, Debug)]
-pub(crate) struct DeltaCheckConstraint {
-    pub name: String,
-    pub expression: String,
-    pub violation: DeltaConstraintViolation,
-}
 
 pub(crate) fn delta_constraint_names_equal(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
-}
-
-pub(crate) fn strip_delta_check_constraint_prefix(key: &str) -> Option<&str> {
-    let key = if key.len() > 7
-        && key
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("option."))
-    {
-        &key[7..]
-    } else {
-        key
-    };
-    if key.len() <= DELTA_CHECK_CONSTRAINT_PREFIX.len() {
-        return None;
-    }
-    let prefix = key.get(..DELTA_CHECK_CONSTRAINT_PREFIX.len())?;
-    if !prefix.eq_ignore_ascii_case(DELTA_CHECK_CONSTRAINT_PREFIX) {
-        return None;
-    }
-    let name = key.get(DELTA_CHECK_CONSTRAINT_PREFIX.len()..)?;
-    (!name.is_empty()).then_some(name)
-}
-
-pub(crate) fn delta_check_constraints_from_properties(
-    properties: &[(String, String)],
-) -> Vec<DeltaCheckConstraint> {
-    let mut constraints = Vec::new();
-    for (key, value) in properties {
-        let Some(name) = strip_delta_check_constraint_prefix(key) else {
-            continue;
-        };
-        if let Some(existing) = constraints
-            .iter_mut()
-            .find(|c: &&mut DeltaCheckConstraint| delta_constraint_names_equal(&c.name, name))
-        {
-            existing.name = name.to_string();
-            existing.expression = value.clone();
-            existing.violation = DeltaConstraintViolation::Check;
-        } else {
-            constraints.push(DeltaCheckConstraint {
-                name: name.to_string(),
-                expression: value.clone(),
-                violation: DeltaConstraintViolation::Check,
-            });
-        }
-    }
-    constraints.sort_by_key(|c| c.name.to_lowercase());
-    constraints
-}
-
-pub(crate) fn delta_constraints_from_schema_and_properties<'a>(
-    fields: impl IntoIterator<Item = &'a arrow_schema::Field>,
-    properties: &[(String, String)],
-) -> PlanServiceResult<Vec<DeltaCheckConstraint>> {
-    let mut constraints = Vec::new();
-    for field in fields {
-        collect_field_delta_constraints(field, &[], &mut constraints)?;
-    }
-    constraints.extend(delta_check_constraints_from_properties(properties));
-    constraints.sort_by_key(|c| {
-        let tier = match c.violation {
-            DeltaConstraintViolation::NotNull { .. } => 0u8,
-            DeltaConstraintViolation::Invariant { .. } => 1u8,
-            DeltaConstraintViolation::Check => 2u8,
-            DeltaConstraintViolation::ReplaceWhere => 3u8,
-        };
-        (tier, c.name.to_lowercase())
-    });
-    Ok(constraints)
-}
-
-fn quote_delta_identifier(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
-}
-
-fn collect_field_delta_constraints(
-    field: &arrow_schema::Field,
-    ancestors: &[&str],
-    out: &mut Vec<DeltaCheckConstraint>,
-) -> PlanServiceResult<()> {
-    let mut path = Vec::with_capacity(ancestors.len() + 1);
-    path.extend_from_slice(ancestors);
-    path.push(field.name().as_str());
-    let display_path = path.join(".");
-    let quoted_sql_path = path
-        .iter()
-        .map(|segment| quote_delta_identifier(segment))
-        .collect::<Vec<_>>()
-        .join(".");
-
-    if !field.is_nullable() {
-        out.push(DeltaCheckConstraint {
-            name: format!("{display_path} not null"),
-            expression: format!("{quoted_sql_path} IS NOT NULL"),
-            violation: DeltaConstraintViolation::NotNull {
-                column: display_path.clone(),
-            },
-        });
-    }
-    if let Some(inv_sql) = delta_invariant_expression(field, &display_path)? {
-        out.push(DeltaCheckConstraint {
-            name: format!("{display_path} invariant"),
-            expression: inv_sql,
-            violation: DeltaConstraintViolation::Invariant {
-                column: display_path.clone(),
-            },
-        });
-    }
-    if !sail_common_datafusion::variant::is_variant_storage_field(field)
-        && let DataType::Struct(children) = field.data_type()
-    {
-        for child in children {
-            collect_field_delta_constraints(child.as_ref(), &path, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn extract_raw_delta_invariant_metadata(
-    field: &arrow_schema::Field,
-    display_path: &str,
-) -> PlanServiceResult<Option<String>> {
-    if let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) {
-        return Ok(Some(raw.clone()));
-    }
-    let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY) else {
-        return Ok(None);
-    };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(spark_json)
-    else {
-        return Ok(None);
-    };
-    let Some(value) = map.get(DELTA_INVARIANTS_METADATA_KEY) else {
-        return Ok(None);
-    };
-    match value {
-        serde_json::Value::String(raw) => Ok(Some(raw.clone())),
-        other => Err(PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {other}"
-        ))),
-    }
-}
-
-fn delta_invariant_expression(
-    field: &arrow_schema::Field,
-    display_path: &str,
-) -> PlanServiceResult<Option<String>> {
-    let Some(raw) = extract_raw_delta_invariant_metadata(field, display_path)? else {
-        return Ok(None);
-    };
-    let unrecognized = || {
-        PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {raw}"
-        ))
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
-    let serde_json::Value::Object(outer) = parsed else {
-        return Err(unrecognized());
-    };
-    if outer.len() != 1 {
-        return Err(unrecognized());
-    }
-    let Some(serde_json::Value::Object(inner)) = outer.get("expression") else {
-        return Err(unrecognized());
-    };
-    if inner.len() != 1 {
-        return Err(unrecognized());
-    }
-    let Some(serde_json::Value::String(sql)) = inner.get("expression") else {
-        return Err(unrecognized());
-    };
-    if sql.trim().is_empty() {
-        return Err(unrecognized());
-    }
-    Ok(Some(sql.clone()))
 }
 
 fn validate_delta_check_builtin_name(name: &str, constraint_name: &str) -> PlanServiceResult<()> {
@@ -618,123 +407,118 @@ fn rewrite_expr_for_string_partition_normalization(
     Ok(transformed.data)
 }
 
-/// Collects portable `ExternalDynamicExpression`s for all provider-declared check constraints,
-/// generated columns, and SQL column defaults on `target_schema` + `live_properties` so they are
-/// analyzed directly in the authoritative `PlanGraph` schedule without temporary graphs.
-pub(crate) async fn collect_table_dynamic_expressions(
+pub(crate) fn build_check_constraint_dynamic_expressions(
     op: &mut PlanningOperation,
-    lake_source: &dyn sail_common_datafusion::lakesource::LakeSource,
     target_schema: &Arc<arrow_schema::Schema>,
-    live_properties: &[(String, String)],
+    constraints: &[LakeCheckConstraint],
     schema_binding_index: u32,
     symbols: &mut SymbolTable,
 ) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
-    let caps = lake_source.write_capabilities();
-    let mut out = Vec::new();
     let col_names: Vec<String> = target_schema
         .fields()
         .iter()
         .map(|f| f.name().clone())
         .collect();
+    let mut out = Vec::with_capacity(constraints.len());
+    for constraint in constraints {
+        let frontend = op.require_sql_frontend_arc()?;
+        let fragment = frontend
+            .translate_sql_expr(
+                &constraint.expression,
+                op.plan_context(),
+                &mut op.catalog_state,
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("subquery")
+                    || msg.to_ascii_lowercase().contains("subqueries")
+                {
+                    PlanServiceError::InvalidInput(format!(
+                        "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{}` cannot use windows or subqueries",
+                        constraint.name
+                    ))
+                } else {
+                    PlanServiceError::InvalidInput(format!(
+                        "failed to analyze Delta CHECK constraint `{}` expression `{}`: {msg}",
+                        constraint.name, constraint.expression
+                    ))
+                }
+            })?;
+        let preview = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
+        if let Some(&root_expr) = fragment.roots.first() {
+            validate_check_graph_expr(
+                &op.context,
+                &preview,
+                root_expr,
+                &constraint.name,
+                &col_names,
+                &[],
+                op.config.case_sensitive,
+            )?;
+        }
+        let violation_tag = match &constraint.violation {
+            DeltaConstraintViolation::Check => "check".to_string(),
+            DeltaConstraintViolation::NotNull { column } => format!("notnull:{column}"),
+            DeltaConstraintViolation::ReplaceWhere => "replacewhere".to_string(),
+            DeltaConstraintViolation::Invariant { column } => format!("invariant:{column}"),
+        };
+        let label = symbols
+            .intern(&format!(
+                "{}\0{}\0{}",
+                constraint.name, violation_tag, constraint.expression
+            ))
+            .map_err(PlanBackendError::from)?;
+        out.push(ExternalDynamicExpression {
+            fragment,
+            root_index: 0,
+            role: DynamicExpressionRole::CheckConstraint,
+            label: Some(label),
+            scope: ExpressionScope::schema(schema_binding_index, None),
+            context: ExpressionUseContext::predicate(),
+        });
+    }
+    Ok(out)
+}
+
+/// Collects portable `ExternalDynamicExpression`s for all provider-declared check constraints,
+/// generated columns, and SQL column defaults on `target_schema`, `live_properties`, and
+/// `write_options` so they are analyzed directly in the authoritative `PlanGraph` schedule.
+pub(crate) async fn collect_table_dynamic_expressions_with_options(
+    op: &mut PlanningOperation,
+    lake_source: &dyn LakeSource,
+    target_schema: &Arc<arrow_schema::Schema>,
+    live_properties: &[(String, String)],
+    write_options: &[(String, String)],
+    schema_binding_index: u32,
+    symbols: &mut SymbolTable,
+) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
+    let caps = lake_source.write_capabilities();
+    let req = lake_source
+        .write_requirements(
+            &op.context.state(),
+            LakeWriteRequirementsRequest {
+                table_properties: live_properties.to_vec(),
+                write_options: write_options.to_vec(),
+                schema: Arc::clone(target_schema),
+                kind: WriteOutputKind::Insert,
+                is_replace: false,
+            },
+        )
+        .await?;
+    let mut out = Vec::new();
 
     if caps.check_constraints {
-        let req = lake_source
-            .write_requirements(
-                &op.context.state(),
-                sail_common_datafusion::lakesource::LakeWriteRequirementsRequest {
-                    table_properties: live_properties.to_vec(),
-                    write_options: Vec::new(),
-                    schema: Arc::clone(target_schema),
-                    kind: sail_common_datafusion::lakesource::WriteOutputKind::Insert,
-                    is_replace: false,
-                },
-            )
-            .await?;
-        let mut raw_constraints: Vec<DeltaCheckConstraint> = req
-            .check_constraints
-            .into_iter()
-            .map(|(name, expression)| DeltaCheckConstraint {
-                name,
-                expression,
-                violation: DeltaConstraintViolation::Check,
-            })
-            .collect();
-        for extra in delta_constraints_from_schema_and_properties(
-            target_schema.fields().iter().map(|f| f.as_ref()),
-            &[],
-        )? {
-            if !raw_constraints
-                .iter()
-                .any(|c| delta_constraint_names_equal(&c.name, &extra.name))
-            {
-                raw_constraints.push(extra);
-            }
-        }
-        for constraint in raw_constraints {
-            let frontend = op.require_sql_frontend_arc()?;
-            let fragment = frontend
-                .translate_sql_expr(
-                    &constraint.expression,
-                    op.plan_context(),
-                    &mut op.catalog_state,
-                )
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if msg.to_ascii_lowercase().contains("subquery")
-                        || msg.to_ascii_lowercase().contains("subqueries")
-                    {
-                        PlanServiceError::InvalidInput(format!(
-                            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{}` cannot use windows or subqueries",
-                            constraint.name
-                        ))
-                    } else {
-                        PlanServiceError::InvalidInput(format!(
-                            "failed to analyze Delta CHECK constraint `{}` expression `{}`: {msg}",
-                            constraint.name, constraint.expression
-                        ))
-                    }
-                })?;
-            let preview = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
-            if let Some(&root_expr) = fragment.roots.first() {
-                validate_check_graph_expr(
-                    &op.context,
-                    &preview,
-                    root_expr,
-                    &constraint.name,
-                    &col_names,
-                    &[],
-                    op.config.case_sensitive,
-                )?;
-            }
-            let violation_tag = match &constraint.violation {
-                DeltaConstraintViolation::Check => "check".to_string(),
-                DeltaConstraintViolation::NotNull { column } => format!("notnull:{column}"),
-                DeltaConstraintViolation::ReplaceWhere => "replacewhere".to_string(),
-                DeltaConstraintViolation::Invariant { column } => format!("invariant:{column}"),
-            };
-            let label = symbols
-                .intern(&format!(
-                    "{}\0{}\0{}",
-                    constraint.name, violation_tag, constraint.expression
-                ))
-                .map_err(PlanBackendError::from)?;
-            out.push(ExternalDynamicExpression {
-                fragment,
-                root_index: 0,
-                role: DynamicExpressionRole::CheckConstraint,
-                label: Some(label),
-                scope: ExpressionScope::schema(schema_binding_index, None),
-                context: ExpressionUseContext::predicate(),
-            });
-        }
+        out.extend(build_check_constraint_dynamic_expressions(
+            op,
+            target_schema,
+            &req.check_constraints,
+            schema_binding_index,
+            symbols,
+        )?);
     }
 
     if caps.generated_columns {
-        for field in target_schema.fields() {
-            let features = ColumnFeatures::from_field(field);
-            let Some(gen_sql) = features.generation_expression() else {
-                continue;
-            };
+        for (col_name, gen_sql) in req.generated_columns {
             let frontend = op.require_sql_frontend_arc()?;
             let fragment = frontend
                 .translate_sql_expr(&gen_sql, op.plan_context(), &mut op.catalog_state)
@@ -743,9 +527,7 @@ pub(crate) async fn collect_table_dynamic_expressions(
                         "failed to analyze generation expression `{gen_sql}`: {e}"
                     ))
                 })?;
-            let label = symbols
-                .intern(field.name())
-                .map_err(PlanBackendError::from)?;
+            let label = symbols.intern(&col_name).map_err(PlanBackendError::from)?;
             out.push(ExternalDynamicExpression {
                 fragment,
                 root_index: 0,
@@ -757,14 +539,7 @@ pub(crate) async fn collect_table_dynamic_expressions(
         }
     }
 
-    for field in target_schema.fields() {
-        let features = ColumnFeatures::from_field(field);
-        if features.current_default_value()?.is_some() {
-            continue;
-        }
-        let Some(default_sql) = features.current_default() else {
-            continue;
-        };
+    for (col_name, default_sql) in req.default_columns {
         let frontend = op.require_sql_frontend_arc()?;
         let fragment = frontend
             .translate_sql_expr(&default_sql, op.plan_context(), &mut op.catalog_state)
@@ -773,9 +548,7 @@ pub(crate) async fn collect_table_dynamic_expressions(
                     "failed to analyze DEFAULT expression `{default_sql}`: {e}"
                 ))
             })?;
-        let label = symbols
-            .intern(field.name())
-            .map_err(PlanBackendError::from)?;
+        let label = symbols.intern(&col_name).map_err(PlanBackendError::from)?;
         out.push(ExternalDynamicExpression {
             fragment,
             root_index: 0,
@@ -787,6 +560,29 @@ pub(crate) async fn collect_table_dynamic_expressions(
     }
 
     Ok(out)
+}
+
+/// Collects portable `ExternalDynamicExpression`s for all provider-declared check constraints,
+/// generated columns, and SQL column defaults on `target_schema` + `live_properties` so they are
+/// analyzed directly in the authoritative `PlanGraph` schedule without temporary graphs.
+pub(crate) async fn collect_table_dynamic_expressions(
+    op: &mut PlanningOperation,
+    lake_source: &dyn LakeSource,
+    target_schema: &Arc<arrow_schema::Schema>,
+    live_properties: &[(String, String)],
+    schema_binding_index: u32,
+    symbols: &mut SymbolTable,
+) -> PlanServiceResult<Vec<ExternalDynamicExpression>> {
+    collect_table_dynamic_expressions_with_options(
+        op,
+        lake_source,
+        target_schema,
+        live_properties,
+        &[],
+        schema_binding_index,
+        symbols,
+    )
+    .await
 }
 
 /// Collects `TableColumnStatus::default` SQL expressions not already covered by `ColumnFeatures`
@@ -1144,7 +940,7 @@ pub(crate) async fn enforce_delta_write_constraints(
     path: &str,
     sink_mode: &SinkMode,
     table_props: &[(String, String)],
-    options: &[(String, String)],
+    _options: &[(String, String)],
     lakehouse_table: Option<LakehouseExecutionContext>,
     pre_analyzed: &PreAnalyzedWriteMetadata,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -1153,9 +949,8 @@ pub(crate) async fn enforce_delta_write_constraints(
     if !caps.check_constraints && !caps.generated_columns {
         return Ok(input);
     }
-    let overwrite_schema = matches!(sink_mode, SinkMode::Overwrite)
-        && find_option_ci(options, &["overwriteSchema", "overwrite_schema"])
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let overwrite_schema =
+        matches!(sink_mode, SinkMode::Overwrite) && pre_analyzed.overwrite_schema;
     if pre_analyzed.check_constraints.is_empty() {
         return Ok(input);
     }

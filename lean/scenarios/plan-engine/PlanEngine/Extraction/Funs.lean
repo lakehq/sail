@@ -39,14 +39,14 @@ noncomputable section
 namespace sail_plan_engine
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestId}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 20:9-20:14
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:9-19:14
     Visibility: public -/
 def runtime.RequestId.Insts.CoreCloneClone.clone
   (self : runtime.RequestId) : RustM runtime.RequestId := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 20:9-20:14 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:9-19:14 -/
 @[reducible]
 impl_def runtime.RequestId.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestId := {
@@ -56,14 +56,14 @@ impl_def runtime.RequestId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestId> for sail_plan_engine::runtime::RequestId}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 20:22-20:31
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:22-19:31
     Visibility: public -/
 def runtime.RequestId.Insts.CoreCmpPartialEqRequestId.eq
   (self : runtime.RequestId) (other : runtime.RequestId) : RustM Bool := do
   ok (self = other)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestId> for sail_plan_engine::runtime::RequestId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 20:22-20:31 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:22-19:31 -/
 @[reducible]
 impl_def runtime.RequestId.Insts.CoreCmpPartialEqRequestId : core.cmp.PartialEq
   runtime.RequestId runtime.RequestId := {
@@ -73,14 +73,14 @@ impl_def runtime.RequestId.Insts.CoreCmpPartialEqRequestId : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScopeId}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:9-25:14
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 24:9-24:14
     Visibility: public -/
 def runtime.ScopeId.Insts.CoreCloneClone.clone
   (self : runtime.ScopeId) : RustM runtime.ScopeId := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScopeId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:9-25:14 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 24:9-24:14 -/
 @[reducible]
 impl_def runtime.ScopeId.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScopeId := {
@@ -90,14 +90,14 @@ impl_def runtime.ScopeId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScopeId> for sail_plan_engine::runtime::ScopeId}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:22-25:31
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 24:22-24:31
     Visibility: public -/
 def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId.eq
   (self : runtime.ScopeId) (other : runtime.ScopeId) : RustM Bool := do
   ok (self = other)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScopeId> for sail_plan_engine::runtime::ScopeId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:22-25:31 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 24:22-24:31 -/
 @[reducible]
 impl_def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId : core.cmp.PartialEq
   runtime.ScopeId runtime.ScopeId := {
@@ -107,14 +107,14 @@ impl_def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestKind}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 30:9-30:14
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 29:9-29:14
     Visibility: public -/
 def runtime.RequestKind.Insts.CoreCloneClone.clone
   (self : runtime.RequestKind) : RustM runtime.RequestKind := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestKind}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 30:9-30:14 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 29:9-29:14 -/
 @[reducible]
 impl_def runtime.RequestKind.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestKind := {
@@ -124,7 +124,7 @@ impl_def runtime.RequestKind.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestKind> for sail_plan_engine::runtime::RequestKind}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 30:22-30:31
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 29:22-29:31
     Visibility: public -/
 def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq
   (self : runtime.RequestKind) (other : runtime.RequestKind) : RustM Bool := do
@@ -133,7 +133,7 @@ def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestKind> for sail_plan_engine::runtime::RequestKind}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 30:22-30:31 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 29:22-29:31 -/
 @[reducible]
 impl_def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind :
   core.cmp.PartialEq runtime.RequestKind runtime.RequestKind := {
@@ -143,7 +143,7 @@ impl_def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind :
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::ResponseBatch}::get]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 293:4-306:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 287:4-300:5 -/
 def runtime.ResponseBatch.get
   (self : runtime.ResponseBatch) (slot : runtime.RequestSlot) :
   RustM (core.result.Result runtime.Response sail_plan_core.error.PlanError)
@@ -166,14 +166,14 @@ def runtime.ResponseBatch.get
         (sail_plan_core.error.PlanError.InvalidResponse slot.origin))
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 310:9-310:14
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 304:9-304:14
     Visibility: public -/
 def runtime.RequestExpectation.Insts.CoreCloneClone.clone
   (self : runtime.RequestExpectation) : RustM runtime.RequestExpectation := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 310:9-310:14 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 304:9-304:14 -/
 @[reducible]
 impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestExpectation := {
@@ -183,7 +183,7 @@ impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::new]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 332:4-344:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 326:4-338:5 -/
 def runtime.PlanningRuntime.new
   (operation_id : Std.U64) : RustM runtime.PlanningRuntime := do
   let y ←
@@ -206,13 +206,13 @@ def runtime.PlanningRuntime.new
     }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::current_scope]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 346:4-348:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 340:4-342:5 -/
 def runtime.PlanningRuntime.impl.current_scope
   (self : runtime.PlanningRuntime) : RustM runtime.ScopeId := do
   ok self.current_scope
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::open_child_scope]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 350:4-359:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 344:4-353:5 -/
 def runtime.PlanningRuntime.open_child_scope
   (self : runtime.PlanningRuntime)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -236,7 +236,7 @@ def runtime.PlanningRuntime.open_child_scope
       })
 
 /-- [sail_plan_engine::runtime::remove_active_scope]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 460:4-465:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 454:4-459:5 -/
 @[rust_loop_body]
 def runtime.remove_active_scope_loop.body
   (active : alloc.vec.Vec runtime.ScopeId) (scope : runtime.ScopeId)
@@ -262,7 +262,7 @@ def runtime.remove_active_scope_loop.body
   else ok (done kept)
 
 /-- [sail_plan_engine::runtime::remove_active_scope]: loop 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 460:4-465:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 454:4-459:5 -/
 @[rust_loop]
 def runtime.remove_active_scope_loop
   (active : alloc.vec.Vec runtime.ScopeId) (scope : runtime.ScopeId)
@@ -275,7 +275,7 @@ def runtime.remove_active_scope_loop
     (kept, i)
 
 /-- [sail_plan_engine::runtime::remove_active_scope]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 457:0-467:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 451:0-461:1 -/
 def runtime.remove_active_scope
   (active : alloc.vec.Vec runtime.ScopeId) (scope : runtime.ScopeId) :
   RustM (alloc.vec.Vec runtime.ScopeId)
@@ -285,7 +285,7 @@ def runtime.remove_active_scope
   runtime.remove_active_scope_loop active scope kept 0#usize
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::retire_scope]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 361:4-371:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 355:4-365:5 -/
 def runtime.PlanningRuntime.retire_scope
   (self : runtime.PlanningRuntime) (scope : runtime.ScopeId) :
   RustM runtime.PlanningRuntime
@@ -320,7 +320,7 @@ def runtime.PlanningRuntime.retire_scope
   else ok { self with active_scopes := v, retired_scopes := v1 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::cancel]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 379:8-382:9 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 373:8-376:9 -/
 @[rust_loop_body]
 def runtime.PlanningRuntime.cancel_loop.body
   (active : alloc.vec.Vec runtime.ScopeId)
@@ -341,7 +341,7 @@ def runtime.PlanningRuntime.cancel_loop.body
   else ok (done scopes)
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::cancel]: loop 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 379:8-382:9 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 373:8-376:9 -/
 @[rust_loop]
 def runtime.PlanningRuntime.cancel_loop
   (scopes : alloc.vec.Vec runtime.ScopeId)
@@ -354,7 +354,7 @@ def runtime.PlanningRuntime.cancel_loop
     (scopes, i)
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::cancel]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 373:4-386:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 367:4-380:5 -/
 def runtime.PlanningRuntime.cancel
   (self : runtime.PlanningRuntime) :
   RustM ((alloc.vec.Vec runtime.ScopeId) × runtime.PlanningRuntime)
@@ -376,7 +376,7 @@ def runtime.PlanningRuntime.cancel
     })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::request_in_scope]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 397:4-424:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 391:4-418:5 -/
 def runtime.PlanningRuntime.request_in_scope
   (self : runtime.PlanningRuntime) (scope : runtime.ScopeId)
   (kind : runtime.RequestKind) (origin : sail_plan_core.graph.origin.Origin)
@@ -412,7 +412,7 @@ def runtime.PlanningRuntime.request_in_scope
       })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::request]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 388:4-395:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 382:4-389:5 -/
 def runtime.PlanningRuntime.request
   (self : runtime.PlanningRuntime) (kind : runtime.RequestKind)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -424,14 +424,14 @@ def runtime.PlanningRuntime.request
     payload
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::has_pending_requests]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 426:4-428:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 420:4-422:5 -/
 def runtime.PlanningRuntime.has_pending_requests
   (self : runtime.PlanningRuntime) : RustM Bool := do
   let b ← alloc.vec.Vec.is_empty self.pending_requests
   ok (¬ b)
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::take_pending_batch]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 430:4-436:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 424:4-430:5 -/
 def runtime.PlanningRuntime.take_pending_batch
   (self : runtime.PlanningRuntime) :
   RustM (((alloc.vec.Vec runtime.Request) × (alloc.vec.Vec runtime.ScopeId))
@@ -445,7 +445,7 @@ def runtime.PlanningRuntime.take_pending_batch
     { self with pending_requests := v1, retired_scopes := v3 })
 
 /-- [sail_plan_engine::runtime::is_matching_response]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 489:0-524:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 483:0-518:1 -/
 def runtime.is_matching_response
   (expectation : runtime.RequestExpectation) (response : runtime.Response)
   (operation_id : Std.U64) :
@@ -541,7 +541,7 @@ def runtime.is_matching_response
             | runtime.ResponsePayload.CommandPrepared _ => ok true
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 481:4-487:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 475:4-481:1 -/
 @[rust_loop_body]
 def runtime.find_response_mismatch_origin_loop.body
   (responses : Slice runtime.Response) (operation_id : Std.U64)
@@ -566,7 +566,7 @@ def runtime.find_response_mismatch_origin_loop.body
     else ok (done (core.option.Option.Some expectation.origin))
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 481:4-487:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 475:4-481:1 -/
 @[rust_loop]
 def runtime.find_response_mismatch_origin_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -580,7 +580,7 @@ def runtime.find_response_mismatch_origin_loop
     iter
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 469:0-487:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 463:0-481:1 -/
 def runtime.find_response_mismatch_origin
   (expectations : Slice runtime.RequestExpectation)
   (responses : Slice runtime.Response) (operation_id : Std.U64) :
@@ -605,7 +605,7 @@ def runtime.find_response_mismatch_origin
     runtime.find_response_mismatch_origin_loop iter responses operation_id
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::validate_responses]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 438:4-454:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 432:4-448:5 -/
 def runtime.PlanningRuntime.validate_responses
   (self : runtime.PlanningRuntime) (responses : alloc.vec.Vec runtime.Response)
   :
@@ -625,7 +625,7 @@ def runtime.PlanningRuntime.validate_responses
       mismatch_origin), { self with expectations := v1 })
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::into_graph]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 183:4-185:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 149:4-151:5 -/
 def schedule.markers.Plan.into_graph
   {M : Type _} (self : schedule.markers.Plan M) :
   RustM sail_plan_core.graph.PlanGraph
@@ -771,89 +771,8 @@ def schedule.markers.PhysicalPlan.root_placement
   := do
   sail_plan_core.graph.access.PlanGraph.root_placement self.graph
 
-/-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::PhysicalPlan}::apply_command_preparation]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 103:4-135:5 -/
-def schedule.markers.PhysicalPlan.apply_command_preparation
-  (self : schedule.markers.PhysicalPlan)
-  (command_id : sail_plan_core.graph.id.CommandId)
-  (response : runtime.CommandPrepareResponse)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    schedule.markers.PhysicalPlan)
-  := do
-  let (o, command_mut_back) ←
-    sail_plan_core.graph.access.PlanGraph.command_mut self.graph command_id
-  match o with
-  | core.option.Option.None =>
-    let pg := command_mut_back core.option.Option.None
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
-      origin), { graph := pg })
-  | core.option.Option.Some cmd =>
-    let cmd1 ←
-      match response.effects with
-      | core.option.Option.None => ok cmd
-      | core.option.Option.Some effects =>
-        ok
-          {
-            cmd
-              with
-              effects := (sail_plan_core.graph.deferred.Deferred.Ready effects)
-          }
-    let cmd2 ←
-      match response.placement with
-      | core.option.Option.None => ok cmd1
-      | core.option.Option.Some placement =>
-        ok
-          {
-            cmd1
-              with
-              placement :=
-                (sail_plan_core.graph.deferred.Deferred.Ready placement)
-          }
-    let cmd3 ←
-      match response.executable_inputs with
-      | core.option.Option.None => ok cmd2
-      | core.option.Option.Some inputs =>
-        do
-        let v ←
-          alloc.vec.Vec.Insts.CoreCloneClone.clone
-            sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone inputs
-        ok
-          {
-            cmd2
-              with
-              executable_inputs :=
-                (sail_plan_core.graph.deferred.Deferred.Ready v)
-          }
-    let cmd4 ←
-      match response.requires_driver_handle with
-      | core.option.Option.None => ok cmd3
-      | core.option.Option.Some req =>
-        ok { cmd3 with requires_driver_handle := req }
-    if response.skipped
-    then
-      let ce ← sail_plan_core.graph.command.effect.CommandEffects.read_only
-      let v ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-      let pg :=
-        command_mut_back (core.option.Option.Some
-          {
-            cmd4
-              with
-              effects := (sail_plan_core.graph.deferred.Deferred.Ready ce),
-              placement :=
-                (sail_plan_core.graph.deferred.Deferred.Ready
-                  sail_plan_core.graph.relation.exchange.TaskPlacement.Driver),
-              executable_inputs :=
-                (sail_plan_core.graph.deferred.Deferred.Ready v),
-              skipped := true
-          })
-      ok (core.result.Result.Ok (), { graph := pg })
-    else
-      let pg := command_mut_back (core.option.Option.Some cmd4)
-      ok (core.result.Result.Ok (), { graph := pg })
-
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<sail_plan_core::rule::Initial>}::from_validated_input]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 146:4-153:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 112:4-119:5 -/
 def schedule.markers.PlanInitial.from_validated_input
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result (schedule.markers.Plan
@@ -878,7 +797,7 @@ def schedule.markers.PlanInitial.from_validated_input
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::apply]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 157:4-163:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 123:4-129:5 -/
 def schedule.markers.Plan.apply
   {M : Type _} {R : Type _} (sail_plan_coreruleApplicableInst :
   sail_plan_core.rule.Applicable R M) (self : schedule.markers.Plan M)
@@ -897,7 +816,7 @@ def schedule.markers.Plan.apply
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::apply_tracked]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 165:4-177:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 131:4-143:5 -/
 def schedule.markers.Plan.apply_tracked
   {M : Type _} {R : Type _} (sail_plan_coreruleApplicableInst :
   sail_plan_core.rule.Applicable R M) (sail_plan_coreruleTrackedRuleInst :
@@ -918,35 +837,125 @@ def schedule.markers.Plan.apply_tracked
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::graph]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 179:4-181:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 145:4-147:5 -/
 def schedule.markers.Plan.impl.graph
   {M : Type _} (self : schedule.markers.Plan M) :
   RustM sail_plan_core.graph.PlanGraph
   := do
   ok self.graph
 
+/-- [sail_plan_engine::schedule::markers::is_final_command_analysis_metadata_only]:
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 180:0-203:1 -/
+def schedule.markers.is_final_command_analysis_metadata_only
+  (entry : sail_plan_analyzer.analysis.source.CommandAnalysisEntry) :
+  RustM Bool
+  := do
+  if entry.analysis.needs_reanalysis
+  then ok false
+  else
+    let b ← alloc.vec.Vec.is_empty entry.analysis.dynamic_expressions
+    if b
+    then
+      let b1 ← alloc.vec.Vec.is_empty entry.analysis.extra_executable_inputs
+      if b1
+      then
+        let b2 ←
+          core.option.Option.is_some entry.analysis.insert_mode_override
+        if b2
+        then ok false
+        else
+          let b3 ←
+            core.option.Option.is_some
+              entry.analysis.target_relation_schema_override
+          if b3
+          then ok false
+          else
+            let b4 ←
+              match entry.analysis.defer_command_expressions with
+              | core.option.Option.None => ok false
+              | core.option.Option.Some b5 => if b5
+                                              then ok true
+                                              else ok false
+            if b4
+            then ok false
+            else ok true
+      else ok false
+    else ok false
+
+/-- [sail_plan_engine::schedule::markers::all_final_command_analyses_metadata_only]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 210:4-215:5 -/
+@[rust_loop_body]
+def schedule.markers.all_final_command_analyses_metadata_only_loop.body
+  (entries : Slice sail_plan_analyzer.analysis.source.CommandAnalysisEntry)
+  (i : Std.Usize) (ok1 : Bool) :
+  RustM (ControlFlow (Std.Usize × Bool) Bool)
+  := do
+  let i1 ← core.slice.Slice.len entries
+  if i < i1
+  then
+    let cae ← Slice.index_usize entries i
+    let b ← schedule.markers.is_final_command_analysis_metadata_only cae
+    let ok2 ← if b
+                then ok ok1
+                else ok false
+    let i2 ← i + 1#usize
+    ok (cont (i2, ok2))
+  else ok (done ok1)
+
+/-- [sail_plan_engine::schedule::markers::all_final_command_analyses_metadata_only]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 210:4-215:5 -/
+@[rust_loop]
+def schedule.markers.all_final_command_analyses_metadata_only_loop
+  (entries : Slice sail_plan_analyzer.analysis.source.CommandAnalysisEntry)
+  (i : Std.Usize) (ok1 : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (i1, ok2) =>
+      schedule.markers.all_final_command_analyses_metadata_only_loop.body
+      entries i1 ok2)
+    (i, ok1)
+
+/-- [sail_plan_engine::schedule::markers::all_final_command_analyses_metadata_only]:
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 205:0-217:1 -/
+@[reducible]
+def schedule.markers.all_final_command_analyses_metadata_only
+  (entries : Slice sail_plan_analyzer.analysis.source.CommandAnalysisEntry) :
+  RustM Bool
+  := do
+  schedule.markers.all_final_command_analyses_metadata_only_loop entries
+    0#usize true
+
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::apply_final_command_analysis]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 189:4-199:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 155:4-170:5 -/
 def schedule.markers.Plan.apply_final_command_analysis
   {M : Type _} (self : schedule.markers.Plan M)
   (rule : sail_plan_analyzer.analysis.source.ImportCommandAnalysis) :
   RustM (core.result.Result (schedule.markers.Plan M)
     sail_plan_core.error.PlanError)
   := do
-  let r ←
-    sail_plan_analyzer.analysis.source.ImportCommandAnalysis.Insts.Sail_plan_coreRuleRule.apply
-      rule self.graph
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    ok (core.result.Result.Ok { graph := val, marker := () })
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-      (schedule.markers.Plan M) (core.convert.From.Blanket
-      sail_plan_core.error.PlanError) residual
+  let s ← alloc.vec.Vec.as_slice rule.entries
+  let b ← schedule.markers.all_final_command_analyses_metadata_only s
+  if b
+  then
+    let r ←
+      sail_plan_analyzer.analysis.source.ImportCommandAnalysis.Insts.Sail_plan_coreRuleRule.apply
+        rule self.graph
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok { graph := val, marker := () })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (schedule.markers.Plan M) (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+  else
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
+      o))
 
 /-- [sail_plan_engine::schedule::markers::{sail_plan_engine::schedule::markers::Plan<M>}::summarize]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 201:4-206:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 172:4-177:5 -/
 def schedule.markers.Plan.summarize
   {M : Type _} (S : Type _) (self : schedule.markers.Plan M) :
   RustM (schedule.markers.Plan S)
@@ -954,7 +963,7 @@ def schedule.markers.Plan.summarize
   ok { graph := self.graph, marker := () }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::InputSyntaxValid> for sail_plan_engine::schedule::markers::InputValidatedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 210:0-210:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 220:0-220:60 -/
 @[reducible]
 def
   schedule.markers.InputValidatedMarker.Insts.Sail_plan_coreRuleSatisfiesInputSyntaxValid
@@ -965,7 +974,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::DesugaredMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 213:0-213:48 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 223:0-223:48 -/
 @[reducible]
 def schedule.markers.DesugaredMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
   : sail_plan_core.rule.Satisfies schedule.markers.DesugaredMarker
@@ -975,7 +984,7 @@ def schedule.markers.DesugaredMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::ColumnsResolvedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 216:0-216:54 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 226:0-226:54 -/
 @[reducible]
 def
   schedule.markers.ColumnsResolvedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -986,7 +995,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::ColumnsResolvedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 217:0-217:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 227:0-227:60 -/
 @[reducible]
 def
   schedule.markers.ColumnsResolvedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -997,7 +1006,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::FunctionsResolvedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 220:0-220:56 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 230:0-230:56 -/
 @[reducible]
 def
   schedule.markers.FunctionsResolvedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1008,7 +1017,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::FunctionsResolvedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 221:0-221:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 231:0-231:62 -/
 @[reducible]
 def
   schedule.markers.FunctionsResolvedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1019,7 +1028,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::FunctionsResolvedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 222:0-222:64 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 232:0-232:64 -/
 @[reducible]
 def
   schedule.markers.FunctionsResolvedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1030,7 +1039,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::AnalyzedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 225:0-225:47 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 235:0-235:47 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
   : sail_plan_core.rule.Satisfies schedule.markers.AnalyzedMarker
@@ -1040,7 +1049,7 @@ def schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::AnalyzedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 226:0-226:53 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 236:0-236:53 -/
 @[reducible]
 def
   schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1051,7 +1060,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::AnalyzedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 227:0-227:55 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 237:0-237:55 -/
 @[reducible]
 def
   schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1062,7 +1071,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::AnalyzedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 228:0-228:47 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 238:0-238:47 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
   : sail_plan_core.rule.Satisfies schedule.markers.AnalyzedMarker
@@ -1072,7 +1081,7 @@ def schedule.markers.AnalyzedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::LogicalInvariant}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 231:0-231:49 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 241:0-241:49 -/
 @[reducible]
 def
   schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1083,7 +1092,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::LogicalInvariant}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 232:0-232:55 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 242:0-242:55 -/
 @[reducible]
 def
   schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1094,7 +1103,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::LogicalInvariant}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 233:0-233:57 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 243:0-243:57 -/
 @[reducible]
 def
   schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1105,7 +1114,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::LogicalInvariant}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 234:0-234:49 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 244:0-244:49 -/
 @[reducible]
 def
   schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1116,7 +1125,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::LogicalInvariant}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 235:0-235:52 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 245:0-245:52 -/
 @[reducible]
 def
   schedule.markers.LogicalInvariant.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1127,7 +1136,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 238:0-238:54 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 248:0-248:54 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1138,7 +1147,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 239:0-239:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 249:0-249:60 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1149,7 +1158,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 240:0-240:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 250:0-250:62 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1160,7 +1169,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 241:0-241:54 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 251:0-251:54 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1171,7 +1180,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 242:0-242:57 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 252:0-252:57 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1182,7 +1191,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::SourcesPreparedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 243:0-243:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 253:0-253:60 -/
 @[reducible]
 def
   schedule.markers.SourcesPreparedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1193,7 +1202,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 246:0-246:53 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 256:0-256:53 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1204,7 +1213,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 247:0-247:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 257:0-257:59 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1215,7 +1224,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 248:0-248:61 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 258:0-258:61 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1226,7 +1235,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 249:0-249:53 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 259:0-259:53 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1237,7 +1246,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 250:0-250:56 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 260:0-260:56 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1248,7 +1257,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 251:0-251:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 261:0-261:59 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1259,7 +1268,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_engine::schedule::markers::EffectsPlannedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 252:0-252:58 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 262:0-262:58 -/
 @[reducible]
 def
   schedule.markers.EffectsPlannedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
@@ -1270,7 +1279,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 255:0-255:56 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 265:0-265:56 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1281,7 +1290,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 256:0-256:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 266:0-266:62 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1292,7 +1301,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 257:0-257:64 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 267:0-267:64 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1303,7 +1312,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 258:0-258:56 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 268:0-268:56 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1314,7 +1323,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 259:0-259:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 269:0-269:59 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1325,7 +1334,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 260:0-260:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 270:0-270:62 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1336,7 +1345,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 261:0-261:61 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 271:0-271:61 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
@@ -1347,7 +1356,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_engine::schedule::markers::DomainsConsistentMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 262:0-262:64 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 272:0-272:64 -/
 @[reducible]
 def
   schedule.markers.DomainsConsistentMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
@@ -1358,7 +1367,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 265:0-265:57 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 275:0-275:57 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1369,7 +1378,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 266:0-266:63 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 276:0-276:63 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1380,7 +1389,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 267:0-267:65 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 277:0-277:65 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1391,7 +1400,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 268:0-268:57 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 278:0-278:57 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1402,7 +1411,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 269:0-269:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 279:0-279:60 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1413,7 +1422,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 270:0-270:63 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 280:0-280:63 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1424,7 +1433,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 271:0-271:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 281:0-281:62 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
@@ -1435,7 +1444,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 272:0-272:65 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 282:0-282:65 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
@@ -1446,7 +1455,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_engine::schedule::markers::StrategiesSelectedMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 273:0-273:74 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 283:0-283:74 -/
 @[reducible]
 def
   schedule.markers.StrategiesSelectedMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
@@ -1457,7 +1466,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 276:0-276:54 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 286:0-286:54 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1468,7 +1477,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 277:0-277:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 287:0-287:60 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1479,7 +1488,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 278:0-278:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 288:0-288:62 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1490,7 +1499,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 279:0-279:54 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 289:0-289:54 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1501,7 +1510,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 280:0-280:57 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 290:0-290:57 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1512,7 +1521,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 281:0-281:60 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 291:0-291:60 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1523,7 +1532,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 282:0-282:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 292:0-292:59 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
@@ -1534,7 +1543,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 283:0-283:62 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 293:0-293:62 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
@@ -1545,7 +1554,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 284:0-284:71 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 294:0-294:71 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
@@ -1556,7 +1565,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_engine::schedule::markers::RequirementsMetMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 285:0-285:68 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 295:0-295:68 -/
 @[reducible]
 def
   schedule.markers.RequirementsMetMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet
@@ -1567,7 +1576,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Desugared> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 288:0-288:53 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 298:0-298:53 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesDesugared
@@ -1578,7 +1587,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 289:0-289:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 299:0-299:59 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesColumnsResolved
@@ -1589,7 +1598,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 290:0-290:61 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 300:0-300:61 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesFunctionsResolved
@@ -1600,7 +1609,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::typing::WellTyped> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 291:0-291:53 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 301:0-301:53 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesWellTyped
@@ -1611,7 +1620,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 292:0-292:56 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 302:0-302:56 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesDecorrelated
@@ -1622,7 +1631,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::SourcesPrepared> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 293:0-293:59 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 303:0-303:59 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesSourcesPrepared
@@ -1633,7 +1642,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::syntax::EffectsPlanned> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 294:0-294:58 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 304:0-304:58 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesEffectsPlanned
@@ -1644,7 +1653,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::DomainsConsistent> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 295:0-295:61 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 305:0-305:61 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesDomainsConsistent
@@ -1655,7 +1664,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::PhysicalStrategiesSelected> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 296:0-296:70 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 306:0-306:70 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalStrategiesSelected
@@ -1666,7 +1675,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::strategies::PhysicalRequirementsMet> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 297:0-297:67 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 307:0-307:67 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesPhysicalRequirementsMet
@@ -1677,7 +1686,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_engine::schedule::markers::{impl sail_plan_core::rule::Satisfies<sail_plan_core::constraint::exchanges::ExchangesValid> for sail_plan_engine::schedule::markers::ExchangesValidMarker}]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 298:0-298:58 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 308:0-308:58 -/
 @[reducible]
 def
   schedule.markers.ExchangesValidMarker.Insts.Sail_plan_coreRuleSatisfiesExchangesValid
@@ -1688,7 +1697,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::markers::summarize_input_validated]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 300:0-305:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 310:0-315:1 -/
 def schedule.markers.summarize_input_validated
   {M : Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
   sail_plan_core.rule.Satisfies M
@@ -1699,7 +1708,7 @@ def schedule.markers.summarize_input_validated
   schedule.markers.Plan.summarize schedule.markers.InputValidatedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_desugared]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 307:0-312:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 317:0-322:1 -/
 def schedule.markers.summarize_desugared
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1709,7 +1718,7 @@ def schedule.markers.summarize_desugared
   schedule.markers.Plan.summarize schedule.markers.DesugaredMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_columns_resolved]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 314:0-319:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 324:0-329:1 -/
 def schedule.markers.summarize_columns_resolved
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1722,7 +1731,7 @@ def schedule.markers.summarize_columns_resolved
   schedule.markers.Plan.summarize schedule.markers.ColumnsResolvedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_functions_resolved]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 321:0-326:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 331:0-336:1 -/
 def schedule.markers.summarize_functions_resolved
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1738,7 +1747,7 @@ def schedule.markers.summarize_functions_resolved
   schedule.markers.Plan.summarize schedule.markers.FunctionsResolvedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_analyzed]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 328:0-336:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 338:0-346:1 -/
 def schedule.markers.summarize_analyzed
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1756,7 +1765,7 @@ def schedule.markers.summarize_analyzed
   schedule.markers.Plan.summarize schedule.markers.AnalyzedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_logical_invariant]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 338:0-347:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 348:0-357:1 -/
 def schedule.markers.summarize_logical_invariant
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1776,7 +1785,7 @@ def schedule.markers.summarize_logical_invariant
   schedule.markers.Plan.summarize schedule.markers.LogicalInvariant plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_sources_prepared]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 349:0-359:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 359:0-369:1 -/
 def schedule.markers.summarize_sources_prepared
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1799,7 +1808,7 @@ def schedule.markers.summarize_sources_prepared
   schedule.markers.Plan.summarize schedule.markers.SourcesPreparedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_effects_planned]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 361:0-372:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 371:0-382:1 -/
 def schedule.markers.summarize_effects_planned
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1825,7 +1834,7 @@ def schedule.markers.summarize_effects_planned
   schedule.markers.Plan.summarize schedule.markers.EffectsPlannedMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_domains_consistent]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 374:0-386:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 384:0-396:1 -/
 def schedule.markers.summarize_domains_consistent
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1854,7 +1863,7 @@ def schedule.markers.summarize_domains_consistent
   schedule.markers.Plan.summarize schedule.markers.DomainsConsistentMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_strategies_selected]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 388:0-401:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 398:0-411:1 -/
 def schedule.markers.summarize_strategies_selected
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1887,7 +1896,7 @@ def schedule.markers.summarize_strategies_selected
     plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_requirements_met]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 403:0-417:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 413:0-427:1 -/
 def schedule.markers.summarize_requirements_met
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -1922,7 +1931,7 @@ def schedule.markers.summarize_requirements_met
   schedule.markers.Plan.summarize schedule.markers.RequirementsMetMarker plan
 
 /-- [sail_plan_engine::schedule::markers::summarize_exchanges_valid]:
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 419:0-434:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 429:0-444:1 -/
 def schedule.markers.summarize_exchanges_valid
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
   sail_plan_core.rule.Satisfies M sail_plan_core.constraint.syntax.Desugared)
@@ -2259,7 +2268,7 @@ def schedule.steps.collect_pending_command_preparations
     items 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_command_prepare_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1444:4-1454:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1441:4-1451:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_command_prepare_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -2301,7 +2310,7 @@ def schedule.pipeline.enqueue_command_prepare_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_command_prepare_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1444:4-1454:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1441:4-1451:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_command_prepare_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -2319,7 +2328,7 @@ def schedule.pipeline.enqueue_command_prepare_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_command_prepare_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1436:0-1454:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1433:0-1451:1 -/
 def schedule.pipeline.enqueue_command_prepare_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec (schedule.steps.PendingCommandPrepareItem ×
@@ -3164,7 +3173,7 @@ def schedule.steps.build_scan_read_requests
   schedule.steps.build_scan_read_requests_loop iter graph pairs
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_scan_read_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1383:4-1397:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1380:4-1394:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_scan_read_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -3204,7 +3213,7 @@ def schedule.pipeline.enqueue_scan_read_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_scan_read_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1383:4-1397:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1380:4-1394:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_scan_read_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -3222,7 +3231,7 @@ def schedule.pipeline.enqueue_scan_read_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_scan_read_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1378:0-1397:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1375:0-1394:1 -/
 def schedule.pipeline.enqueue_scan_read_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec (sail_plan_optimizer.physical.reads.ScanReadCandidate
@@ -3787,7 +3796,7 @@ def schedule.steps.build_prepared_subquery_requests
     0#u32
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_prepared_subquery_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1341:4-1351:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1338:4-1348:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_prepared_subquery_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -3828,7 +3837,7 @@ def schedule.pipeline.enqueue_prepared_subquery_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_prepared_subquery_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1341:4-1351:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1338:4-1348:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_prepared_subquery_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -3846,7 +3855,7 @@ def schedule.pipeline.enqueue_prepared_subquery_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_prepared_subquery_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1333:0-1351:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1330:0-1348:1 -/
 def schedule.pipeline.enqueue_prepared_subquery_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -5478,7 +5487,7 @@ def schedule.steps.build_function_requests_with_queue
     requests
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_function_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1296:4-1306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1293:4-1303:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_function_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -5518,7 +5527,7 @@ def schedule.pipeline.enqueue_function_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_function_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1296:4-1306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1293:4-1303:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_function_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -5536,7 +5545,7 @@ def schedule.pipeline.enqueue_function_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_function_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1288:0-1306:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1285:0-1303:1 -/
 def schedule.pipeline.enqueue_function_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -5691,7 +5700,7 @@ def schedule.steps.build_pivot_requests
   schedule.steps.build_pivot_requests_loop graph items requests 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_pivot_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1250:4-1261:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1247:4-1258:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_pivot_requests_loop.body
   (scope : runtime.ScopeId)
@@ -5733,7 +5742,7 @@ def schedule.pipeline.enqueue_pivot_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_pivot_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1250:4-1261:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1247:4-1258:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_pivot_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -5751,7 +5760,7 @@ def schedule.pipeline.enqueue_pivot_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_pivot_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1244:0-1261:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1241:0-1258:1 -/
 def schedule.pipeline.enqueue_pivot_requests
   (runtime1 : runtime.PlanningRuntime) (scope : runtime.ScopeId)
   (pairs : alloc.vec.Vec (sail_plan_analyzer.analysis.pivot.PendingPivotItem ×
@@ -5939,7 +5948,7 @@ def schedule.steps.build_function_discovery_requests
   schedule.steps.build_function_discovery_requests_loop iter graph pairs
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_discovery_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1207:4-1217:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1204:4-1214:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_discovery_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -5981,7 +5990,7 @@ def schedule.pipeline.enqueue_discovery_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_discovery_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1207:4-1217:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1204:4-1214:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_discovery_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -6000,7 +6009,7 @@ def schedule.pipeline.enqueue_discovery_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_discovery_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1199:0-1217:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1196:0-1214:1 -/
 def schedule.pipeline.enqueue_discovery_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec
@@ -7136,7 +7145,7 @@ def schedule.steps.build_source_requests
   schedule.steps.build_source_requests_loop iter graph requests
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_source_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1160:4-1170:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1157:4-1167:1 -/
 @[rust_loop_body]
 def schedule.pipeline.enqueue_source_requests_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -7177,7 +7186,7 @@ def schedule.pipeline.enqueue_source_requests_loop.body
       ok (done (r1, runtime2))
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_source_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1160:4-1170:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1157:4-1167:1 -/
 @[rust_loop]
 def schedule.pipeline.enqueue_source_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -7195,7 +7204,7 @@ def schedule.pipeline.enqueue_source_requests_loop
     (iter, runtime1, waits)
 
 /-- [sail_plan_engine::schedule::pipeline::enqueue_source_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1155:0-1170:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1152:0-1167:1 -/
 def schedule.pipeline.enqueue_source_requests
   (runtime1 : runtime.PlanningRuntime)
   (pairs : alloc.vec.Vec (sail_plan_analyzer.analysis.source.PendingSourceItem
@@ -8215,7 +8224,7 @@ def schedule.pipeline.cancel
   ok v
 
 /-- [sail_plan_engine::schedule::pipeline::find_ancestry_for_new_site]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1560:4-1567:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1561:4-1568:1 -/
 @[rust_loop_body]
 def schedule.pipeline.find_ancestry_for_new_site_loop.body
   (ranges : Slice schedule.pipeline.ViewSiteRange)
@@ -8242,7 +8251,7 @@ def schedule.pipeline.find_ancestry_for_new_site_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_engine::schedule::pipeline::find_ancestry_for_new_site]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1560:4-1567:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1561:4-1568:1 -/
 @[rust_loop]
 def schedule.pipeline.find_ancestry_for_new_site_loop
   (ranges : Slice schedule.pipeline.ViewSiteRange)
@@ -8255,7 +8264,7 @@ def schedule.pipeline.find_ancestry_for_new_site_loop
     (site, i)
 
 /-- [sail_plan_engine::schedule::pipeline::find_ancestry_for_new_site]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1558:0-1567:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1559:0-1568:1 -/
 @[reducible]
 def schedule.pipeline.find_ancestry_for_new_site
   (ranges : Slice schedule.pipeline.ViewSiteRange)
@@ -8265,7 +8274,7 @@ def schedule.pipeline.find_ancestry_for_new_site
   schedule.pipeline.find_ancestry_for_new_site_loop ranges site 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::record_child_view_ancestries]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1578:4-1584:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1579:4-1585:5 -/
 @[rust_loop_body]
 def schedule.pipeline.record_child_view_ancestries_loop.body
   (ranges : Slice schedule.pipeline.ViewSiteRange)
@@ -8291,7 +8300,7 @@ def schedule.pipeline.record_child_view_ancestries_loop.body
   else ok (done ancestries)
 
 /-- [sail_plan_engine::schedule::pipeline::record_child_view_ancestries]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1578:4-1584:5 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1579:4-1585:5 -/
 @[rust_loop]
 def schedule.pipeline.record_child_view_ancestries_loop
   (ancestries : alloc.vec.Vec (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8307,7 +8316,7 @@ def schedule.pipeline.record_child_view_ancestries_loop
     (ancestries, i)
 
 /-- [sail_plan_engine::schedule::pipeline::record_child_view_ancestries]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1569:0-1585:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1570:0-1586:1 -/
 def schedule.pipeline.record_child_view_ancestries
   (ancestries : alloc.vec.Vec (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
   alloc.string.String))) (ranges : Slice schedule.pipeline.ViewSiteRange)
@@ -8323,7 +8332,7 @@ def schedule.pipeline.record_child_view_ancestries
       scan_sites 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::contains_view_key]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1498:4-1505:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1499:4-1506:1 -/
 @[rust_loop_body]
 def schedule.pipeline.contains_view_key_loop.body
   (ancestry : Slice alloc.string.String) (key : Str) (i : Std.Usize) :
@@ -8342,7 +8351,7 @@ def schedule.pipeline.contains_view_key_loop.body
   else ok (done false)
 
 /-- [sail_plan_engine::schedule::pipeline::contains_view_key]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1498:4-1505:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1499:4-1506:1 -/
 @[rust_loop]
 def schedule.pipeline.contains_view_key_loop
   (ancestry : Slice alloc.string.String) (key : Str) (i : Std.Usize) :
@@ -8353,14 +8362,14 @@ def schedule.pipeline.contains_view_key_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::contains_view_key]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1496:0-1505:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1497:0-1506:1 -/
 @[reducible]
 def schedule.pipeline.contains_view_key
   (ancestry : Slice alloc.string.String) (key : Str) : RustM Bool := do
   schedule.pipeline.contains_view_key_loop ancestry key 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::lookup_site_ancestry]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1487:4-1494:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1488:4-1495:1 -/
 @[rust_loop_body]
 def schedule.pipeline.lookup_site_ancestry_loop.body
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8386,7 +8395,7 @@ def schedule.pipeline.lookup_site_ancestry_loop.body
        ok (done v)
 
 /-- [sail_plan_engine::schedule::pipeline::lookup_site_ancestry]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1487:4-1494:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1488:4-1495:1 -/
 @[rust_loop]
 def schedule.pipeline.lookup_site_ancestry_loop
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8400,7 +8409,7 @@ def schedule.pipeline.lookup_site_ancestry_loop
     i
 
 /-- [sail_plan_engine::schedule::pipeline::lookup_site_ancestry]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1485:0-1494:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1486:0-1495:1 -/
 @[reducible]
 def schedule.pipeline.lookup_site_ancestry
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8410,7 +8419,7 @@ def schedule.pipeline.lookup_site_ancestry
   schedule.pipeline.lookup_site_ancestry_loop ancestries site 0#usize
 
 /-- [sail_plan_engine::schedule::pipeline::step_view_ancestry]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1507:0-1539:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1508:0-1540:1 -/
 def schedule.pipeline.step_view_ancestry
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
   alloc.string.String)))
@@ -8485,7 +8494,7 @@ def schedule.pipeline.step_view_ancestry
     ok (core.result.Result.Ok core.option.Option.None, cursor)
 
 /-- [sail_plan_engine::schedule::pipeline::collect_and_check_view_ancestry]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1549:4-1556:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1550:4-1557:1 -/
 @[rust_loop_body]
 def schedule.pipeline.collect_and_check_view_ancestry_loop.body
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8522,7 +8531,7 @@ def schedule.pipeline.collect_and_check_view_ancestry_loop.body
   else ok (done (core.result.Result.Ok ranges))
 
 /-- [sail_plan_engine::schedule::pipeline::collect_and_check_view_ancestry]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1549:4-1556:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1550:4-1557:1 -/
 @[rust_loop]
 def schedule.pipeline.collect_and_check_view_ancestry_loop
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
@@ -8540,7 +8549,7 @@ def schedule.pipeline.collect_and_check_view_ancestry_loop
     (cursor, ranges, i)
 
 /-- [sail_plan_engine::schedule::pipeline::collect_and_check_view_ancestry]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1541:0-1556:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1542:0-1557:1 -/
 def schedule.pipeline.collect_and_check_view_ancestry
   (ancestries : Slice (sail_plan_core.graph.id.SiteId × (alloc.vec.Vec
   alloc.string.String)))
@@ -8553,23 +8562,21 @@ def schedule.pipeline.collect_and_check_view_ancestry
   schedule.pipeline.collect_and_check_view_ancestry_loop ancestries resolved
     next_site_before ranges 0#usize
 
-/-- [sail_plan_engine::schedule::pipeline::apply_command_prepare_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1461:4-1475:1 -/
+/-- [sail_plan_engine::schedule::pipeline::verify_command_prepare_responses]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1458:4-1476:1 -/
 @[rust_loop_body]
-def schedule.pipeline.apply_command_prepare_responses_loop.body
-  (batch : runtime.ResponseBatch)
+def schedule.pipeline.verify_command_prepare_responses_loop.body
+  (physical : schedule.markers.PhysicalPlan) (batch : runtime.ResponseBatch)
   (iter : alloc.vec.into_iter.IntoIter
-  schedule.pipeline.PendingCommandPrepareWait)
-  (physical : schedule.markers.PhysicalPlan) :
-  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
-    schedule.pipeline.PendingCommandPrepareWait) ×
-    schedule.markers.PhysicalPlan) ((core.result.Result Unit
-    sail_plan_core.error.PlanError) × schedule.markers.PhysicalPlan))
+  schedule.pipeline.PendingCommandPrepareWait) :
+  RustM (ControlFlow (alloc.vec.into_iter.IntoIter
+    schedule.pipeline.PendingCommandPrepareWait) (core.result.Result Unit
+    sail_plan_core.error.PlanError))
   := do
   let (o, iter1) ←
     alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
   match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok (), physical))
+  | core.option.Option.None => ok (done (core.result.Result.Ok ()))
   | core.option.Option.Some wait =>
     let r ← runtime.ResponseBatch.get batch wait.slot
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
@@ -8578,81 +8585,68 @@ def schedule.pipeline.apply_command_prepare_responses_loop.body
       match val.payload with
       | runtime.ResponsePayload.SourceResolved _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.ResponsePayload.FunctionDiscovered _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.ResponsePayload.PivotResolved _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.ResponsePayload.FunctionBound _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.ResponsePayload.CommandAnalyzed _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
       | runtime.ResponsePayload.ScanReadPlanned _ =>
         ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse wait.origin),
-          physical))
-      | runtime.ResponsePayload.CommandPrepared prepared =>
-        let (r1, physical1) ←
-          schedule.markers.PhysicalPlan.apply_command_preparation physical
-            wait.item.command prepared wait.origin
-        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue _ =>
-          ok (cont (iter1, physical1))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r2 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (done (r2, physical1))
+          (sail_plan_core.error.PlanError.InvalidResponse wait.origin)))
+      | runtime.ResponsePayload.CommandPrepared _ =>
+        let pg ← schedule.markers.PhysicalPlan.impl.graph physical
+        let o1 ←
+          sail_plan_core.graph.access.PlanGraph.command pg wait.item.command
+        let b ← core.option.Option.is_none o1
+        if b
+        then
+          ok (done (core.result.Result.Err
+            (sail_plan_core.error.PlanError.InvalidIndex wait.origin)))
+        else ok (cont iter1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
           residual
-      ok (done (r1, physical))
+      ok (done r1)
 
-/-- [sail_plan_engine::schedule::pipeline::apply_command_prepare_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1461:4-1475:1 -/
+/-- [sail_plan_engine::schedule::pipeline::verify_command_prepare_responses]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1458:4-1476:1 -/
 @[rust_loop]
-def schedule.pipeline.apply_command_prepare_responses_loop
+def schedule.pipeline.verify_command_prepare_responses_loop
   (iter : alloc.vec.into_iter.IntoIter
   schedule.pipeline.PendingCommandPrepareWait)
   (physical : schedule.markers.PhysicalPlan) (batch : runtime.ResponseBatch) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    schedule.markers.PhysicalPlan)
+  RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (iter1, physical1) =>
-      schedule.pipeline.apply_command_prepare_responses_loop.body batch iter1
-      physical1)
-    (iter, physical)
+    (fun iter1 => schedule.pipeline.verify_command_prepare_responses_loop.body
+      physical batch iter1)
+    iter
 
-/-- [sail_plan_engine::schedule::pipeline::apply_command_prepare_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1456:0-1475:1 -/
-def schedule.pipeline.apply_command_prepare_responses
+/-- [sail_plan_engine::schedule::pipeline::verify_command_prepare_responses]:
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1453:0-1476:1 -/
+def schedule.pipeline.verify_command_prepare_responses
   (physical : schedule.markers.PhysicalPlan)
   (waits : alloc.vec.Vec schedule.pipeline.PendingCommandPrepareWait)
   (batch : runtime.ResponseBatch) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    schedule.markers.PhysicalPlan)
+  RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       waits
-  schedule.pipeline.apply_command_prepare_responses_loop iter physical batch
+  schedule.pipeline.verify_command_prepare_responses_loop iter physical batch
 
 /-- [sail_plan_engine::schedule::pipeline::decode_scan_read_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1404:4-1434:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1401:4-1431:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_scan_read_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -8731,7 +8725,7 @@ def schedule.pipeline.decode_scan_read_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_scan_read_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1404:4-1434:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1401:4-1431:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_scan_read_responses_loop
   (iter : alloc.vec.into_iter.IntoIter schedule.pipeline.PendingScanReadWait)
@@ -8749,7 +8743,7 @@ def schedule.pipeline.decode_scan_read_responses_loop
     (iter, decisions)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_scan_read_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1399:0-1434:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1396:0-1431:1 -/
 def schedule.pipeline.decode_scan_read_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingScanReadWait)
   (batch : runtime.ResponseBatch) :
@@ -8767,7 +8761,7 @@ def schedule.pipeline.decode_scan_read_responses
   schedule.pipeline.decode_scan_read_responses_loop iter batch decisions
 
 /-- [sail_plan_engine::schedule::pipeline::decode_prepared_subquery_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1358:4-1376:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1355:4-1373:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_prepared_subquery_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -8829,7 +8823,7 @@ def schedule.pipeline.decode_prepared_subquery_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_prepared_subquery_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1358:4-1376:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1355:4-1373:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_prepared_subquery_responses_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -8848,7 +8842,7 @@ def schedule.pipeline.decode_prepared_subquery_responses_loop
     (iter, bindings)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_prepared_subquery_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1353:0-1376:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1350:0-1373:1 -/
 def schedule.pipeline.decode_prepared_subquery_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingPreparedSubqueryWait)
   (batch : runtime.ResponseBatch) :
@@ -8866,7 +8860,7 @@ def schedule.pipeline.decode_prepared_subquery_responses
   schedule.pipeline.decode_prepared_subquery_responses_loop iter batch bindings
 
 /-- [sail_plan_engine::schedule::pipeline::decode_function_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1313:4-1331:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1310:4-1328:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_function_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -8930,7 +8924,7 @@ def schedule.pipeline.decode_function_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_function_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1313:4-1331:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1310:4-1328:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_function_responses_loop
   (iter : alloc.vec.into_iter.IntoIter schedule.pipeline.PendingFunctionWait)
@@ -8947,7 +8941,7 @@ def schedule.pipeline.decode_function_responses_loop
     (iter, bound)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_function_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1308:0-1331:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1305:0-1328:1 -/
 def schedule.pipeline.decode_function_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingFunctionWait)
   (batch : runtime.ResponseBatch) :
@@ -8965,7 +8959,7 @@ def schedule.pipeline.decode_function_responses
   schedule.pipeline.decode_function_responses_loop iter batch bound
 
 /-- [sail_plan_engine::schedule::pipeline::decode_pivot_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1268:4-1286:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1265:4-1283:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_pivot_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -9026,7 +9020,7 @@ def schedule.pipeline.decode_pivot_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_pivot_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1268:4-1286:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1265:4-1283:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_pivot_responses_loop
   (iter : alloc.vec.into_iter.IntoIter schedule.pipeline.PendingPivotWait)
@@ -9043,7 +9037,7 @@ def schedule.pipeline.decode_pivot_responses_loop
     (iter, resolved)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_pivot_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1263:0-1286:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1260:0-1283:1 -/
 def schedule.pipeline.decode_pivot_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingPivotWait)
   (batch : runtime.ResponseBatch) :
@@ -9061,7 +9055,7 @@ def schedule.pipeline.decode_pivot_responses
   schedule.pipeline.decode_pivot_responses_loop iter batch resolved
 
 /-- [sail_plan_engine::schedule::pipeline::decode_discovery_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1224:4-1242:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1221:4-1239:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_discovery_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -9122,7 +9116,7 @@ def schedule.pipeline.decode_discovery_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_discovery_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1224:4-1242:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1221:4-1239:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_discovery_responses_loop
   (iter : alloc.vec.into_iter.IntoIter schedule.pipeline.PendingDiscoveryWait)
@@ -9140,7 +9134,7 @@ def schedule.pipeline.decode_discovery_responses_loop
     (iter, discovered)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_discovery_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1219:0-1242:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1216:0-1239:1 -/
 def schedule.pipeline.decode_discovery_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingDiscoveryWait)
   (batch : runtime.ResponseBatch) :
@@ -9180,7 +9174,7 @@ def schedule.steps.pending_source_target
     ok (core.option.Option.None, core.option.Option.Some command, site)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_source_responses]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1177:4-1197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1174:4-1194:1 -/
 @[rust_loop_body]
 def schedule.pipeline.decode_source_responses_loop.body
   (batch : runtime.ResponseBatch)
@@ -9242,7 +9236,7 @@ def schedule.pipeline.decode_source_responses_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_source_responses]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1177:4-1197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1174:4-1194:1 -/
 @[rust_loop]
 def schedule.pipeline.decode_source_responses_loop
   (iter : alloc.vec.into_iter.IntoIter schedule.pipeline.PendingSourceWait)
@@ -9260,7 +9254,7 @@ def schedule.pipeline.decode_source_responses_loop
     (iter, resolved)
 
 /-- [sail_plan_engine::schedule::pipeline::decode_source_responses]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1172:0-1197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1169:0-1194:1 -/
 def schedule.pipeline.decode_source_responses
   (waits : alloc.vec.Vec schedule.pipeline.PendingSourceWait)
   (batch : runtime.ResponseBatch) :
@@ -9596,7 +9590,7 @@ def schedule.pipeline.apply_resume_batch_loop
     (bound_ids, i)
 
 /-- [sail_plan_engine::schedule::pipeline::apply_resume_batch]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1013:0-1151:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1013:0-1148:1 -/
 def schedule.pipeline.apply_resume_batch
   (state : schedule.pipeline.PlanningState) (batch : runtime.ResponseBatch) :
   RustM (core.result.Result schedule.pipeline.StepOutcome
@@ -10094,8 +10088,8 @@ def schedule.pipeline.apply_resume_batch
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
       o))
   | schedule.pipeline.EngineStage.WaitCommandPreparations physical waits =>
-    let (r, physical1) ←
-      schedule.pipeline.apply_command_prepare_responses physical waits batch
+    let r ←
+      schedule.pipeline.verify_command_prepare_responses physical waits batch
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -10106,7 +10100,7 @@ def schedule.pipeline.apply_resume_batch
         {
           state
             with
-            stage := (schedule.pipeline.EngineStage.FinalizePhysical physical1)
+            stage := (schedule.pipeline.EngineStage.FinalizePhysical physical)
         } s))
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual

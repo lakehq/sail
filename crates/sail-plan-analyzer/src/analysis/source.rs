@@ -659,6 +659,13 @@ fn import_resolved_source(
                         origin: Origin::none(),
                     });
                 };
+                if matches!(
+                    description.action,
+                    CommandResolutionAction::RewriteCreateTableToPathInsert { .. }
+                ) {
+                    command.schema = Deferred::pending();
+                    return Ok(());
+                }
                 command.schema = Deferred::Ready(schema);
                 if let Some(result) = description.result {
                     command.result = Deferred::Ready(result);

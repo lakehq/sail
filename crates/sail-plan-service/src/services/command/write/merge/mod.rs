@@ -35,7 +35,7 @@ use crate::services::command::write::assignment::{
     DefaultColumnContext, build_write_graph_expr, resolve_default_column_from_analyzed,
 };
 use crate::services::command::write::constraint::{
-    build_analyzed_dynamic_table_exprs, collect_table_dynamic_expressions, table_property_bool,
+    build_analyzed_dynamic_table_exprs, collect_table_dynamic_expressions,
 };
 use crate::services::command::write::evolution::{
     finalize_evolved_merge_target_schema, plan_merge_evolution_steps, resolve_merge_star_fields,
@@ -72,12 +72,7 @@ pub(crate) async fn resolve(
     let pre_evolve = resolved
         .lake_source
         .pre_evolves_merge_target_schema(&resolved.target.options)
-        && cmd.schema_evolution
-        && table_property_bool(
-            &resolved.target.options,
-            "write.spark.auto-schema-evolution.enabled",
-        )
-        .unwrap_or(true);
+        && cmd.schema_evolution;
     let output_schema = resolved
         .lake_source
         .write_output_schema(WriteOutputKind::Merge);

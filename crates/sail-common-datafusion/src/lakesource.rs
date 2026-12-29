@@ -612,12 +612,21 @@ pub struct LakeWriteRequirementsRequest {
     pub is_replace: bool,
 }
 
+/// One check, not-null, or column invariant constraint requirement returned by a storage provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LakeCheckConstraint {
+    pub name: String,
+    pub expression: String,
+    pub violation: crate::datasource::DeltaConstraintViolation,
+}
+
 /// Portable planning requirements returned by a storage provider for a write or table creation
 /// operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LakeWriteRequirements {
-    /// Check constraints `(constraint_name, sql_expression)` enforced on written rows.
-    pub check_constraints: Vec<(String, String)>,
+    /// Table-level CHECK constraints and column-level NOT NULL or invariant constraints enforced
+    /// on written rows, sorted in deterministic evaluation order.
+    pub check_constraints: Vec<LakeCheckConstraint>,
     /// Generated columns `(column_name, sql_expression)` computed or validated on write.
     pub generated_columns: Vec<(String, String)>,
     /// Default column expressions `(column_name, sql_expression)` from storage metadata.
@@ -637,9 +646,27 @@ pub trait LakeSource: DataSource {
     async fn write_requirements(
         &self,
         _ctx: &dyn Session,
-        _request: LakeWriteRequirementsRequest,
+        request: LakeWriteRequirementsRequest,
     ) -> Result<LakeWriteRequirements> {
-        Ok(LakeWriteRequirements::default())
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            let features = ColumnFeatures::from_field(field);
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
+            }
+        }
+        Ok(LakeWriteRequirements {
+            check_constraints: Vec::new(),
+            generated_columns: Vec::new(),
+            default_columns,
+        })
+    }
+
+    /// Returns whether table-level type widening is enabled for the given table properties.
+    fn type_widening_enabled(&self, _properties: &[(String, String)]) -> bool {
+        false
     }
 
     /// Returns whether this storage provider can convert an existing table in `source_format`

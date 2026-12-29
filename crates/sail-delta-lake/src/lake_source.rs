@@ -102,6 +102,115 @@ use crate::table::{
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::{DeltaTableError, create_delta_source};
 
+const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
+const SPARK_METADATA_JSON_KEY: &str = "spark.metadata";
+
+fn quote_delta_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn extract_raw_delta_invariant_metadata(
+    field: &datafusion::arrow::datatypes::Field,
+    display_path: &str,
+) -> Result<Option<String>> {
+    if let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) {
+        return Ok(Some(raw.clone()));
+    }
+    let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY) else {
+        return Ok(None);
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(spark_json)
+    else {
+        return Ok(None);
+    };
+    let Some(value) = map.get(DELTA_INVARIANTS_METADATA_KEY) else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::String(raw) => Ok(Some(raw.clone())),
+        other => plan_err!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {other}"
+        ),
+    }
+}
+
+fn delta_invariant_expression(
+    field: &datafusion::arrow::datatypes::Field,
+    display_path: &str,
+) -> Result<Option<String>> {
+    let Some(raw) = extract_raw_delta_invariant_metadata(field, display_path)? else {
+        return Ok(None);
+    };
+    let unrecognized = || {
+        datafusion_common::plan_datafusion_err!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {raw}"
+        )
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
+    let serde_json::Value::Object(outer) = parsed else {
+        return Err(unrecognized());
+    };
+    if outer.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(serde_json::Value::Object(inner)) = outer.get("expression") else {
+        return Err(unrecognized());
+    };
+    if inner.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(serde_json::Value::String(sql)) = inner.get("expression") else {
+        return Err(unrecognized());
+    };
+    if sql.trim().is_empty() {
+        return Err(unrecognized());
+    }
+    Ok(Some(sql.clone()))
+}
+
+fn collect_delta_field_constraints(
+    field: &datafusion::arrow::datatypes::Field,
+    ancestors: &[&str],
+    out: &mut Vec<sail_common_datafusion::lakesource::LakeCheckConstraint>,
+) -> Result<()> {
+    let mut path = Vec::with_capacity(ancestors.len() + 1);
+    path.extend_from_slice(ancestors);
+    path.push(field.name().as_str());
+    let display_path = path.join(".");
+    let quoted_sql_path = path
+        .iter()
+        .map(|segment| quote_delta_identifier(segment))
+        .collect::<Vec<_>>()
+        .join(".");
+
+    if !field.is_nullable() {
+        out.push(sail_common_datafusion::lakesource::LakeCheckConstraint {
+            name: format!("{display_path} not null"),
+            expression: format!("{quoted_sql_path} IS NOT NULL"),
+            violation: DeltaConstraintViolation::NotNull {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if let Some(inv_sql) = delta_invariant_expression(field, &display_path)? {
+        out.push(sail_common_datafusion::lakesource::LakeCheckConstraint {
+            name: format!("{display_path} invariant"),
+            expression: inv_sql,
+            violation: DeltaConstraintViolation::Invariant {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if !sail_common_datafusion::variant::is_variant_storage_field(field)
+        && let datafusion::arrow::datatypes::DataType::Struct(children) = field.data_type()
+    {
+        for child in children {
+            collect_delta_field_constraints(child.as_ref(), &path, out)?;
+        }
+    }
+    Ok(())
+}
+
 /// Delta Lake implementation of [`LakeSource`].
 #[derive(Debug)]
 pub struct DeltaLakeSource;
@@ -504,7 +613,14 @@ impl LakeSource for DeltaLakeSource {
         _ctx: &dyn Session,
         request: sail_common_datafusion::lakesource::LakeWriteRequirementsRequest,
     ) -> Result<sail_common_datafusion::lakesource::LakeWriteRequirements> {
-        let mut check_constraints: Vec<(String, String)> = Vec::new();
+        use sail_common_datafusion::column_features::ColumnFeatures;
+        use sail_common_datafusion::lakesource::LakeCheckConstraint;
+
+        let mut check_constraints: Vec<LakeCheckConstraint> = Vec::new();
+        for field in request.schema.fields() {
+            collect_delta_field_constraints(field.as_ref(), &[], &mut check_constraints)?;
+        }
+        let mut prop_constraints: Vec<LakeCheckConstraint> = Vec::new();
         for (k, v) in request
             .table_properties
             .iter()
@@ -524,30 +640,56 @@ impl LakeSource for DeltaLakeSource {
                 && stripped[.."delta.constraints.".len()].eq_ignore_ascii_case("delta.constraints.")
             {
                 let name = stripped["delta.constraints.".len()..].to_string();
-                if let Some(existing) = check_constraints
+                if let Some(existing) = prop_constraints
                     .iter_mut()
-                    .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+                    .find(|c| c.name.eq_ignore_ascii_case(&name))
                 {
-                    *existing = (name, v.clone());
+                    existing.name = name;
+                    existing.expression = v.clone();
+                    existing.violation = DeltaConstraintViolation::Check;
                 } else {
-                    check_constraints.push((name, v.clone()));
+                    prop_constraints.push(LakeCheckConstraint {
+                        name,
+                        expression: v.clone(),
+                        violation: DeltaConstraintViolation::Check,
+                    });
                 }
             }
         }
+        check_constraints.extend(prop_constraints);
+        check_constraints.sort_by_key(|c| {
+            let tier = match c.violation {
+                DeltaConstraintViolation::NotNull { .. } => 0u8,
+                DeltaConstraintViolation::Invariant { .. } => 1u8,
+                DeltaConstraintViolation::Check => 2u8,
+                DeltaConstraintViolation::ReplaceWhere => 3u8,
+            };
+            (tier, c.name.to_lowercase())
+        });
+
         let mut generated_columns = Vec::new();
         let mut default_columns = Vec::new();
         for field in request.schema.fields() {
-            if let Some(expr) = field.metadata().get("delta.generationExpression") {
-                generated_columns.push((field.name().clone(), expr.clone()));
+            let features = ColumnFeatures::from_field(field);
+            if let Some(expr) = features.generation_expression() {
+                generated_columns.push((field.name().clone(), expr));
             }
-            if let Some(expr) = field.metadata().get("CURRENT_DEFAULT") {
-                default_columns.push((field.name().clone(), expr.clone()));
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
             }
         }
         Ok(sail_common_datafusion::lakesource::LakeWriteRequirements {
             check_constraints,
             generated_columns,
             default_columns,
+        })
+    }
+
+    fn type_widening_enabled(&self, properties: &[(String, String)]) -> bool {
+        properties.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("delta.enableTypeWidening") && v.eq_ignore_ascii_case("true")
         })
     }
 

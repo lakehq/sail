@@ -10,9 +10,8 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandEffects, CommandId, DataType, ExpressionFragment, ExpressionId, Field,
-    FunctionInvocationCapabilities, Origin, PlanGraph, RelationId, Schema, SiteId, SymbolTable,
-    TaskPlacement, TypedValue, ValueStore,
+    CommandId, DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities,
+    Origin, PlanGraph, RelationId, Schema, SiteId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
@@ -246,15 +245,10 @@ pub struct ScanReadLookupResponse {
     pub partition_count: u32,
 }
 
-/// Host preparation response for a `PrepareCommand` request.
-#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
-pub struct CommandPrepareResponse {
-    pub effects: Option<CommandEffects>,
-    pub placement: Option<TaskPlacement>,
-    pub executable_inputs: Option<Vec<RelationId>>,
-    pub requires_driver_handle: Option<bool>,
-    pub skipped: bool,
-}
+/// Host preparation acknowledgement for a `PrepareCommand` request.
+/// Host preparation pins execution builders externally without mutating `PhysicalPlan`.
+#[cfg_attr(not(lean), derive(Debug, Clone, Copy, PartialEq, Eq, Default))]
+pub struct CommandPrepareResponse;
 
 /// Typed payload returned by the service for one request.
 #[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]

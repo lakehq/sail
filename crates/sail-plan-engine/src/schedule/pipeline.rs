@@ -1133,11 +1133,8 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
                 rule: String::from("ImportScanReads"),
             })
         }
-        EngineStage::WaitCommandPreparations {
-            mut physical,
-            waits,
-        } => {
-            apply_command_prepare_responses(&mut physical, waits, batch)?;
+        EngineStage::WaitCommandPreparations { physical, waits } => {
+            verify_command_prepare_responses(&physical, waits, batch)?;
             state.stage = EngineStage::FinalizePhysical(physical);
             Ok(StepOutcome::Advanced {
                 state,
@@ -1453,16 +1450,20 @@ fn enqueue_command_prepare_requests(
     Ok(waits)
 }
 
-fn apply_command_prepare_responses(
-    physical: &mut PhysicalPlan,
+fn verify_command_prepare_responses(
+    physical: &PhysicalPlan,
     waits: Vec<PendingCommandPrepareWait>,
     batch: &ResponseBatch,
 ) -> PlanResult<()> {
     for wait in waits {
         let response = batch.get(wait.slot)?;
         match &response.payload {
-            ResponsePayload::CommandPrepared(prepared) => {
-                physical.apply_command_preparation(wait.item.command, prepared, wait.origin)?;
+            ResponsePayload::CommandPrepared(_) => {
+                if physical.graph().command(wait.item.command).is_none() {
+                    return Err(PlanError::InvalidIndex {
+                        origin: wait.origin,
+                    });
+                }
             }
             _ => {
                 return Err(PlanError::InvalidResponse {

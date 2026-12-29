@@ -99,40 +99,6 @@ impl PhysicalPlan {
     pub fn root_placement(&self) -> sail_plan_core::graph::TaskPlacement {
         self.graph.root_placement()
     }
-
-    pub(crate) fn apply_command_preparation(
-        &mut self,
-        command_id: sail_plan_core::graph::CommandId,
-        response: &crate::runtime::CommandPrepareResponse,
-        origin: sail_plan_core::graph::Origin,
-    ) -> PlanResult<()> {
-        let Some(cmd) = self.graph.command_mut(command_id) else {
-            return Err(sail_plan_core::error::PlanError::InvalidIndex { origin });
-        };
-        if let Some(effects) = response.effects {
-            cmd.effects = sail_plan_core::graph::Deferred::Ready(effects);
-        }
-        if let Some(placement) = response.placement {
-            cmd.placement = sail_plan_core::graph::Deferred::Ready(placement);
-        }
-        if let Some(inputs) = &response.executable_inputs {
-            cmd.executable_inputs = sail_plan_core::graph::Deferred::Ready(inputs.clone());
-        }
-        if let Some(req) = response.requires_driver_handle {
-            cmd.requires_driver_handle = req;
-        }
-        if response.skipped {
-            cmd.skipped = true;
-            cmd.effects = sail_plan_core::graph::Deferred::Ready(
-                sail_plan_core::graph::CommandEffects::read_only(),
-            );
-            cmd.executable_inputs = sail_plan_core::graph::Deferred::Ready(alloc::vec::Vec::new());
-            cmd.placement = sail_plan_core::graph::Deferred::Ready(
-                sail_plan_core::graph::TaskPlacement::Driver,
-            );
-        }
-        Ok(())
-    }
 }
 
 /// Typed plan pairing a `PlanGraph` with a compile-time marker `M`.
@@ -185,11 +151,16 @@ impl<M> Plan<M> {
     }
 
     /// Re-wraps an analyzed plan after applying a metadata-only `ImportCommandAnalysis` that
-    /// introduced no new unresolved expressions or relations.
+    /// introduces no new unresolved expressions, relations, schema overrides, or deferred modes.
     pub(crate) fn apply_final_command_analysis(
         self,
         rule: &sail_plan_analyzer::analysis::ImportCommandAnalysis,
     ) -> PlanResult<Self> {
+        if !all_final_command_analyses_metadata_only(rule.entries.as_slice()) {
+            return Err(sail_plan_core::error::PlanError::InvalidResponse {
+                origin: sail_plan_core::graph::Origin::none(),
+            });
+        }
         let graph =
             <sail_plan_analyzer::analysis::ImportCommandAnalysis as Rule>::apply(rule, self.graph)?;
         Ok(Plan {
@@ -204,6 +175,45 @@ impl<M> Plan<M> {
             marker: PhantomData,
         }
     }
+}
+
+fn is_final_command_analysis_metadata_only(
+    entry: &sail_plan_analyzer::analysis::CommandAnalysisEntry,
+) -> bool {
+    let analysis = &entry.analysis;
+    if analysis.needs_reanalysis {
+        return false;
+    }
+    if !analysis.dynamic_expressions.is_empty() {
+        return false;
+    }
+    if !analysis.extra_executable_inputs.is_empty() {
+        return false;
+    }
+    if analysis.insert_mode_override.is_some() {
+        return false;
+    }
+    if analysis.target_relation_schema_override.is_some() {
+        return false;
+    }
+    if matches!(analysis.defer_command_expressions, Some(true)) {
+        return false;
+    }
+    true
+}
+
+fn all_final_command_analyses_metadata_only(
+    entries: &[sail_plan_analyzer::analysis::CommandAnalysisEntry],
+) -> bool {
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < entries.len() {
+        if !is_final_command_analysis_metadata_only(&entries[i]) {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
 }
 
 pub(crate) struct InputValidatedMarker;

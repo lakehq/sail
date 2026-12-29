@@ -114,7 +114,7 @@ impl CatalogCommand {
             CatalogCommand::DropFunction(cmd) if cmd.is_temporary => {
                 Some(CommandEffects::session_only())
             }
-            CatalogCommand::CreateTable(cmd) => Some(cmd.declared_effects()),
+            CatalogCommand::CreateTable(cmd) => cmd.declared_effects(),
             CatalogCommand::CloneTable(_) | CatalogCommand::ConvertTable(_) => {
                 Some(CommandEffects::catalog_and_data())
             }

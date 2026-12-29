@@ -147,13 +147,7 @@ pub(crate) async fn prepare(
 }
 
 pub(crate) fn noop_prepare_response() -> CommandPrepareResponse {
-    CommandPrepareResponse {
-        effects: None,
-        placement: None,
-        executable_inputs: None,
-        requires_driver_handle: None,
-        skipped: false,
-    }
+    CommandPrepareResponse
 }
 
 pub(crate) fn sym_str(graph: &PlanGraph, sym: SymbolId) -> PlanServiceResult<String> {

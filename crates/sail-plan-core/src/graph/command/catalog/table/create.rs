@@ -64,10 +64,13 @@ pub struct CreateTable {
 }
 
 impl CreateTable {
-    pub fn declared_effects(&self) -> CommandEffects {
+    pub fn declared_effects(&self) -> Option<CommandEffects> {
+        if self.allow_format_path_write {
+            return None;
+        }
         match &self.contents {
-            TableContents::Query(_) => CommandEffects::catalog_and_data(),
-            TableContents::Empty | TableContents::Like(_) => CommandEffects::catalog_only(),
+            TableContents::Query(_) => Some(CommandEffects::catalog_and_data()),
+            TableContents::Empty | TableContents::Like(_) => Some(CommandEffects::catalog_only()),
         }
     }
 

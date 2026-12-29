@@ -17,9 +17,7 @@ use crate::services::command::write::constraint::enforce_delta_write_constraints
 use crate::services::command::write::input::{
     align_delta_save_as_table_input, prepare_delta_selective_overwrite_input,
 };
-use crate::services::command::write::insert::normalize::{
-    find_option_ci, has_replace_matching_options, resolve_dataframe_sink_mode,
-};
+use crate::services::command::write::insert::normalize::resolve_dataframe_sink_mode;
 use crate::services::command::write::insert::sink::{
     PreparedPathWrite, build_streaming_writer, build_streaming_writer_with_cluster,
     parse_cluster_by_identifiers,
@@ -93,12 +91,12 @@ pub(crate) async fn execute_path_write(
     }
 
     let raw_input_schema = input.schema();
-    let merge_schema = find_option_ci(&plan.options, &["mergeSchema", "merge_schema"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let overwrite_schema = find_option_ci(&plan.options, &["overwriteSchema", "overwrite_schema"])
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let has_selective_overwrite = has_replace_matching_options(&plan.options)
-        || find_option_ci(&plan.options, &["replaceWhere", "replace_where"]).is_some();
+    let merge_schema = pre_analyzed.merge_schema;
+    let overwrite_schema = pre_analyzed.overwrite_schema;
+    let has_selective_overwrite = pre_analyzed.has_selective_overwrite
+        || pre_analyzed.replace_where.is_some()
+        || pre_analyzed.replace_on.is_some()
+        || pre_analyzed.replace_using.is_some();
     let caps = crate::services::command::write::lake_write_capabilities(context, &plan.format);
     let should_infer = (caps.replace_on || caps.replace_using || caps.in_place_table_replace)
         && if !plan.is_sink {

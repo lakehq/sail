@@ -311,8 +311,8 @@ impl Command {
             },
             CommandKind::Catalog(cat) => match cat {
                 CatalogCommand::CreateTable(cmd) => {
-                    matches!(cmd.contents, TableContents::Query(_))
-                        || !cmd.definition.columns.is_empty()
+                    matches!(cmd.contents, TableContents::Empty)
+                        && !self.dynamic_expressions.is_empty()
                 }
                 CatalogCommand::ShowPartitions(_) => true,
                 CatalogCommand::ListCatalogs(_)

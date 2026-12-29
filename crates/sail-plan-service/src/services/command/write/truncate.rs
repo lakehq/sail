@@ -79,7 +79,7 @@ pub(crate) async fn resolve(
         }
         .schema(context)?
     };
-    let mut desc = make_schema_desc(&schema, None, CommandEffects::data_only(), false)?;
+    let mut desc = make_schema_desc(&schema, None, CommandEffects::data_only(), !is_lake)?;
     desc.executable_inputs = Some(Vec::new());
     Ok(desc)
 }

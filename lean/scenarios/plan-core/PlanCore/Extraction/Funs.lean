@@ -2365,7 +2365,7 @@ def graph.command.catalog.table.definition.TableDefinition.is_valid
   else ok false
 
 /-- [sail_plan_core::graph::command::catalog::table::create::{sail_plan_core::graph::command::catalog::table::create::CreateTable}::is_valid]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 102:4-109:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 105:4-112:5
     Visibility: public -/
 def graph.command.catalog.table.create.CreateTable.is_valid
   (self : graph.command.catalog.table.create.CreateTable)
@@ -11396,7 +11396,7 @@ def graph.command.display.DisplayCommand.push_input_relations
     alloc.vec.Vec.push out cmd.input
 
 /-- [sail_plan_core::graph::command::catalog::table::create::{sail_plan_core::graph::command::catalog::table::create::CreateTable}::push_input_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 74:4-78:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 77:4-81:5
     Visibility: public -/
 def graph.command.catalog.table.create.CreateTable.push_input_relations
   (self : graph.command.catalog.table.create.CreateTable)
@@ -26430,7 +26430,7 @@ def graph.command.catalog.table.create.TableLike.Insts.CoreCloneClone.clone
   ok { source := on }
 
 /-- [sail_plan_core::graph::command::catalog::table::create::{sail_plan_core::graph::command::catalog::table::create::CreateTable}::remap_relations]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 80:4-100:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 83:4-103:5
     Visibility: public -/
 def graph.command.catalog.table.create.CreateTable.remap_relations
   (self : graph.command.catalog.table.create.CreateTable)
@@ -34198,19 +34198,25 @@ def graph.command.effect.CommandEffects.catalog_only
   ok { session := false, catalog := true, data := false, external := false }
 
 /-- [sail_plan_core::graph::command::catalog::table::create::{sail_plan_core::graph::command::catalog::table::create::CreateTable}::declared_effects]:
-    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 67:4-72:5
+    Source: 'crates/sail-plan-core/src/graph/command/catalog/table/create.rs', lines 67:4-75:5
     Visibility: public -/
 def graph.command.catalog.table.create.CreateTable.declared_effects
   (self : graph.command.catalog.table.create.CreateTable) :
-  RustM graph.command.effect.CommandEffects
+  RustM (core.option.Option graph.command.effect.CommandEffects)
   := do
-  match self.contents with
-  | graph.command.catalog.table.create.TableContents.Empty =>
-    graph.command.effect.CommandEffects.catalog_only
-  | graph.command.catalog.table.create.TableContents.Like _ =>
-    graph.command.effect.CommandEffects.catalog_only
-  | graph.command.catalog.table.create.TableContents.Query _ =>
-    graph.command.effect.CommandEffects.catalog_and_data
+  if self.allow_format_path_write
+  then ok core.option.Option.None
+  else
+    match self.contents with
+    | graph.command.catalog.table.create.TableContents.Empty =>
+      let ce ← graph.command.effect.CommandEffects.catalog_only
+      ok (core.option.Option.Some ce)
+    | graph.command.catalog.table.create.TableContents.Like _ =>
+      let ce ← graph.command.effect.CommandEffects.catalog_only
+      ok (core.option.Option.Some ce)
+    | graph.command.catalog.table.create.TableContents.Query _ =>
+      let ce ← graph.command.effect.CommandEffects.catalog_and_data
+      ok (core.option.Option.Some ce)
 
 /-- [sail_plan_core::graph::command::catalog::{sail_plan_core::graph::command::catalog::CatalogCommand}::declared_effects]:
     Source: 'crates/sail-plan-core/src/graph/command/catalog/mod.rs', lines 85:4-136:5
@@ -34287,9 +34293,7 @@ def graph.command.catalog.CatalogCommand.declared_effects
     let ce ← graph.command.effect.CommandEffects.read_only
     ok (core.option.Option.Some ce)
   | graph.command.catalog.CatalogCommand.CreateTable cmd =>
-    let ce ←
-      graph.command.catalog.table.create.CreateTable.declared_effects cmd
-    ok (core.option.Option.Some ce)
+    graph.command.catalog.table.create.CreateTable.declared_effects cmd
   | graph.command.catalog.CatalogCommand.CloneTable _ =>
     let ce ← graph.command.effect.CommandEffects.catalog_and_data
     ok (core.option.Option.Some ce)
@@ -36577,16 +36581,16 @@ def graph.command.Command.needs_command_analysis
             let b1 ←
               match cmd.contents with
               | graph.command.catalog.table.create.TableContents.Empty =>
-                ok false
+                ok true
               | graph.command.catalog.table.create.TableContents.Like _ =>
                 ok false
               | graph.command.catalog.table.create.TableContents.Query _ =>
-                ok true
+                ok false
             if b1
-            then ok true
-            else
-              let b2 ← alloc.vec.Vec.is_empty cmd.definition.columns
+            then
+              let b2 ← alloc.vec.Vec.is_empty self.dynamic_expressions
               ok (¬ b2)
+            else ok false
           | graph.command.catalog.CatalogCommand.CloneTable _ => ok false
           | graph.command.catalog.CatalogCommand.ConvertTable _ => ok false
           | graph.command.catalog.CatalogCommand.DropTable _ => ok false

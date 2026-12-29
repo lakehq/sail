@@ -25,9 +25,7 @@ use sail_common_datafusion::lakesource::{LakeSourceCreateTableColumn, WriteOutpu
 
 use crate::config::ServicePlanConfig;
 use crate::services::command::catalog::table::create::resolve_create_or_replace_location;
-use crate::services::command::write::insert::normalize::{
-    find_option_ci, has_replace_matching_options,
-};
+use crate::services::command::write::insert::normalize::find_option_ci;
 use crate::services::command::write::insert::sink::{
     PreparedTablePublication, build_streaming_writer, build_streaming_writer_with_cluster,
     filter_create_table_properties, normalize_cluster_by_paths,
@@ -53,14 +51,6 @@ pub(crate) async fn execute_table_publication(
         .unwrap_or(&config.default_table_file_format)
         .to_ascii_lowercase();
     let format_caps = crate::services::command::write::lake_write_capabilities(context, &format);
-    if (format_caps.replace_on || format_caps.replace_using)
-        && has_replace_matching_options(&definition.options)
-    {
-        return Err(DataFusionError::Plan(
-            "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
-                .to_string(),
-        ));
-    }
 
     let manager = task_ctx.extension::<CatalogManager>()?;
     if let Some(delta_path) = manager

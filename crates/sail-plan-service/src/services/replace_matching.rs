@@ -66,7 +66,13 @@ pub(crate) fn prepare_replace_matching_input(
 ) -> Result<(Arc<dyn ExecutionPlan>, Vec<TableColumnStatus>)> {
     validate_replace_matching(ctx, input.schema().as_ref())?;
     let aligned = align_replace_matching_columns(ctx, input)?;
-    let extended = if ctx.merge_schema || delta_type_widening_enabled(ctx.table_properties) {
+    let type_widening = ctx
+        .session_ctx
+        .extension::<DataSourceRegistry>()?
+        .get_lake_source(ctx.format)
+        .ok()
+        .is_some_and(|src| src.type_widening_enabled(ctx.table_properties));
+    let extended = if ctx.merge_schema || type_widening {
         extend_replace_matching_schema(ctx, aligned.schema().as_ref())?
     } else {
         ctx.target_columns.to_vec()
@@ -107,26 +113,20 @@ pub(crate) fn capture_replace_using_source_keys_aligned(
     Ok(source_keys)
 }
 
-fn delta_type_widening_enabled(properties: &[(String, String)]) -> bool {
-    properties.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("delta.enableTypeWidening") && v.eq_ignore_ascii_case("true")
-    })
-}
-
 fn delta_write_widening(
     session_ctx: &SessionContext,
     format: &str,
     properties: &[(String, String)],
     merge_schema: bool,
 ) -> Result<Option<Arc<dyn LakeSource>>> {
-    if merge_schema && delta_type_widening_enabled(properties) {
-        Ok(session_ctx
-            .extension::<DataSourceRegistry>()?
-            .get_lake_source(format)
-            .ok())
-    } else {
-        Ok(None)
+    if !merge_schema {
+        return Ok(None);
     }
+    let lake_source = session_ctx
+        .extension::<DataSourceRegistry>()?
+        .get_lake_source(format)
+        .ok();
+    Ok(lake_source.filter(|src| src.type_widening_enabled(properties)))
 }
 
 fn column_is_partition(col: &TableColumnStatus, partition_by: &[CatalogPartitionField]) -> bool {
