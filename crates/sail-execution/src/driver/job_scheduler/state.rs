@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
@@ -23,6 +24,18 @@ pub struct JobAbortCleanup {
     /// Stages that stage files for this write, or empty when no known writer
     /// operator appears in the job graph (falling back to any stage).
     pub writer_stages: Vec<usize>,
+}
+
+impl JobAbortCleanup {
+    pub fn tracks_stage(&self, stage: usize) -> bool {
+        self.writer_stages.is_empty() || self.writer_stages.contains(&stage)
+    }
+}
+
+pub struct AbortedJobWrites {
+    pub cleanups: Vec<JobAbortCleanup>,
+    /// Last worker sequence per (stage, partition, attempt), including reports before close.
+    pub sequences: HashMap<(usize, usize, usize), u64>,
 }
 
 /// Tracks graph/topology and runtime state for a single job.

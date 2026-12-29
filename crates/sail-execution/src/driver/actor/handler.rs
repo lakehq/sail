@@ -293,10 +293,7 @@ impl DriverActor {
                     self.run_tasks(ctx);
                     self.reconcile_worker_demands(ctx);
                 }
-                for cleanup in self
-                    .job_scheduler
-                    .late_abort_cleanups(key.job_id, key.stage)
-                {
+                for cleanup in self.job_scheduler.late_abort_cleanups(&key, sequence) {
                     cleanup.schedule();
                 }
             }
@@ -1224,9 +1221,12 @@ mod tests {
         let mut ctx = ActorContext::new(&other);
         let mut actor = DriverActor::new(test_driver_args("driver-abort-cleanup")?);
 
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = CountingListStore::new();
         let session = SessionContext::new();
-        session.register_object_store(&Url::parse("memory://test/")?, Arc::clone(&store));
+        session.register_object_store(
+            &Url::parse("memory://test/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
         let store_url = ObjectStoreUrl::parse("memory://test/")?;
         let table_path = ObjectPath::from("tbl");
         let keep = ObjectPath::from("tbl/keep.parquet");
@@ -1245,10 +1245,16 @@ mod tests {
                 .job_scheduler
                 .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
+        let key = TaskKey {
+            job_id,
+            stage: 0,
+            partition: 0,
+            attempt: 0,
+        };
         assert!(
             actor
                 .job_scheduler
-                .late_abort_cleanups(job_id, 0)
+                .late_abort_cleanups(&key, None)
                 .is_empty()
         );
 
@@ -1294,31 +1300,33 @@ mod tests {
         let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
         wait_until_only_keep().await?;
 
-        // Any slow worker task finishing after the initial `CleanUpJob` sweep — whether with
-        // `Succeeded`, `Failed`, or `Canceled` — triggers a re-sweep of newly staged objects.
+        let update = |seq, status| super::TaskStatusUpdate {
+            key: key.clone(),
+            status,
+            message: None,
+            cause: None,
+            sequence: Some(seq),
+        };
+        // A new terminal report sweeps files staged after cancellation.
         for (seq, status) in [
             (1, TaskStatus::Succeeded),
             (2, TaskStatus::Failed),
             (3, TaskStatus::Canceled),
         ] {
             let _staged_late = stage_object().await?;
-            let _ = actor.handle_update_task(
-                &mut ctx,
-                super::TaskStatusUpdate {
-                    key: TaskKey {
-                        job_id,
-                        stage: 0,
-                        partition: 0,
-                        attempt: 0,
-                    },
-                    status,
-                    message: None,
-                    cause: None,
-                    sequence: Some(seq),
-                },
-            );
+            let _ = actor.handle_update_task(&mut ctx, update(seq, status));
             wait_until_only_keep().await?;
         }
+        assert_eq!(store.list_count(), 4);
+
+        // Replaying the last report or an older one after the sweep must not list again.
+        let _ = actor.handle_update_task(&mut ctx, update(3, TaskStatus::Canceled));
+        let _ = actor.handle_update_task(&mut ctx, update(2, TaskStatus::Failed));
+        // Await one explicit pass so any sweeps queued by the replays have also finished.
+        let cleanups = actor.job_scheduler.late_abort_cleanups(&key, None);
+        assert_eq!(cleanups.len(), 1);
+        cleanups[0].run().await;
+        assert_eq!(store.list_count(), 5);
         Ok(())
     }
 
@@ -1602,7 +1610,15 @@ mod tests {
             .filter(|&s| {
                 !actor
                     .job_scheduler
-                    .late_abort_cleanups(job_id, s)
+                    .late_abort_cleanups(
+                        &TaskKey {
+                            job_id,
+                            stage: s,
+                            partition: 0,
+                            attempt: 0,
+                        },
+                        None,
+                    )
                     .is_empty()
             })
             .collect();

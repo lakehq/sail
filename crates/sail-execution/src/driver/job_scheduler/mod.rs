@@ -21,7 +21,7 @@ use sail_data_source::listing::commit::AbortedWriteCleanup;
 use sail_telemetry::events::SystemEventReporter;
 pub use state::{JobState, TaskState};
 
-use crate::driver::job_scheduler::state::{JobAbortCleanup, JobDescriptor};
+use crate::driver::job_scheduler::state::{AbortedJobWrites, JobDescriptor};
 use crate::driver::output::JobOutputHandle;
 use crate::id::{IdGenerator, JobId, TaskKey, TaskStreamKey};
 use crate::proto::RemoteExecutionCodec;
@@ -32,7 +32,7 @@ pub struct JobScheduler {
     options: JobSchedulerOptions,
     jobs: IndexMap<JobId, JobDescriptor>,
     /// A canceled writer may finish staging files after the initial cleanup.
-    aborted_writes: HashMap<JobId, Vec<JobAbortCleanup>>,
+    aborted_writes: HashMap<JobId, AbortedJobWrites>,
     job_id_generator: IdGenerator<JobId>,
     codec: Box<dyn PhysicalExtensionCodec>,
     event_reporter: SystemEventReporter,
