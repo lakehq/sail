@@ -57,7 +57,7 @@ jobs:
       - uses: actions/cache/restore@v6
         id: ivy-cache
         if: ${{ matrix.integration }}
-        name: Restore Ivy Cache
+        name: Restore Ivy cache
         with:
           path: |
             ~/.ivy2
@@ -83,13 +83,13 @@ jobs:
       - name: Install grcov
         uses: taiki-e/install-action@grcov
 
-      - name: Download Python Package
+      - name: Download Python package
         uses: actions/download-artifact@v7
         with:
           name: python-package
           path: target/wheels
 
-      - name: Set Up Hatch Environment
+      - name: Set up Hatch environment
         run: |
           hatch run install-pysail
 
@@ -104,7 +104,7 @@ jobs:
         run: |
           hatch run uv pip freeze || hatch run python -m pip freeze
 
-      - name: Verify Package Version
+      - name: Verify package version
         run: |
           declared_version="$(hatch version)"
           actual_version="$(hatch run python -c 'import pysail; print(pysail.__version__)')"
@@ -115,7 +115,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run Tests
+      - name: Run tests
         if: ${{ !matrix.integration }}
         run: |
           hatch run pytest -n auto --dist=worksteal -m "not integration" --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
@@ -124,7 +124,7 @@ jobs:
             test "$status" -eq 5
           }
 
-      - name: Run Integration Tests
+      - name: Run integration tests
         if: ${{ matrix.integration }}
         run: |
           hatch run pytest -m integration --pyargs pysail.tests pysail.tests._dev -q --timeout=60 --durations=20 || {
@@ -136,7 +136,7 @@ jobs:
       # Save the Ivy cache only on `main` so pull requests do not create
       # per-PR duplicate entries that exhaust the repository cache limit.
       # Pull requests still restore caches saved on `main`.
-      - name: Resolve Ivy Cache Save Key
+      - name: Resolve Ivy cache save key
         id: ivy-cache-save
         if: ${{ matrix.integration && github.ref == 'refs/heads/main' }}
         env:
@@ -146,7 +146,7 @@ jobs:
 
       - uses: actions/cache/save@v6
         if: ${{ matrix.integration && github.ref == 'refs/heads/main' && steps.ivy-cache-save.outputs.save == 'true' }}
-        name: Save Ivy Cache
+        name: Save Ivy cache
         with:
           path: |
             ~/.ivy2
@@ -172,6 +172,7 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-python-${{ env.COVERAGE_SUFFIX }}.info
+          disable_search: true
           flags: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}
           name: ${{ inputs.partial && 'python-partial-tests' || 'python-tests' }}-${{ env.COVERAGE_SUFFIX }}
           fail_ci_if_error: ${{ github.repository == 'lakehq/sail' }}

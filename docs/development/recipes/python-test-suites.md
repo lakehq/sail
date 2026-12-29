@@ -11,6 +11,7 @@ The Build workflow uses these suites to control which tests run in CI, and you c
 Every test belongs to one suite, based on its test area or markers.
 For example, `udf`, `dataframe`, `sql`, and `benchmark` cover their respective areas.
 Integration tests belong to <code><SyntaxText raw="'integration-'<group>" /></code> suites, and grouped function tests belong to <code><SyntaxText raw="'function-'<group>" /></code> suites.
+Slow tests outside integration suites can be assigned to the `slow` suite with `@pytest.mark.suite(name="slow")` in Python tests or the `@slow` tag in BDD feature files.
 The `default` suite contains the remaining tests.
 
 ## Selecting Suites in CI
