@@ -181,6 +181,11 @@ impl Actor for DriverActor {
             DriverMessage::CleanUpJob { job_id, outcome } => {
                 self.handle_clean_up_job(ctx, job_id, outcome)
             }
+            DriverMessage::FinishWorkerWrites {
+                job_id,
+                worker_id,
+                drained,
+            } => self.handle_finish_worker_writes(ctx, job_id, worker_id, drained),
             DriverMessage::UpdateTask {
                 key,
                 status,

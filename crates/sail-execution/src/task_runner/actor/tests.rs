@@ -474,7 +474,7 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
     assert_eq!(session_time_zone(options_2), Some("-07:00"));
 
     // Closing JobId(1) drops only JobId(1)'s context while keeping JobId(2) active.
-    runner.handle_close_job(job1);
+    runner.handle_close_job(job1, oneshot::channel().0);
     assert!(!runner.job_contexts.contains_key(&job1));
     assert!(Arc::ptr_eq(&runner.job_contexts[&job2], &first_2));
 
@@ -498,7 +498,7 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
     assert!(!runner.job_contexts.contains_key(&job1));
     assert_eq!(runner.job_contexts.len(), 1);
 
-    runner.handle_close_job(job2);
+    runner.handle_close_job(job2, oneshot::channel().0);
     assert!(runner.job_contexts.is_empty());
     Ok(())
 }
@@ -1057,7 +1057,9 @@ async fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_sta
 
     // 4. Closed job batch.
     let closed_key = task_key(2, 0);
-    direct.runner.handle_close_job(closed_key.job_id);
+    direct
+        .runner
+        .handle_close_job(closed_key.job_id, oneshot::channel().0);
     assert!(
         direct
             .admit(&closed_key, pipelined_definition(Arc::clone(&plan), 1))
@@ -1104,6 +1106,43 @@ async fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_sta
             .is_task_pending(&replay_key)
     );
     assert!(direct.runner.deferred_running.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_a_job_waits_for_stopped_and_running_monitors() -> Result<(), TestError> {
+    let mut direct = DirectWorkerHarness::new("close-drain")?;
+    let first = task_key(1, 0);
+    let second = task_key(1, 1);
+    for key in [&first, &second] {
+        direct.admit(key, pipelined_definition(empty_plan(), 1))?;
+    }
+    direct
+        .runner
+        .handle_stop_task(&mut direct.ctx, first.clone());
+    let (tx, mut closed) = oneshot::channel();
+    direct.runner.handle_close_job(first.job_id, tx);
+    let (tx, mut replay) = oneshot::channel();
+    direct.runner.handle_close_job(first.job_id, tx);
+    assert!(
+        direct
+            .admit(&task_key(1, 2), pipelined_definition(empty_plan(), 1))
+            .is_err()
+    );
+    for key in [second, first] {
+        assert_eq!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(replay.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        direct.runner.handle_report_task_status(
+            &mut direct.ctx,
+            key,
+            TaskStatus::Canceled,
+            None,
+            None,
+        );
+    }
+    assert_eq!(closed.try_recv(), Ok(()));
+    assert_eq!(replay.try_recv(), Ok(()));
+    assert!(direct.runner.running.is_empty());
     Ok(())
 }
 
@@ -1163,7 +1202,9 @@ async fn job_local_stream_cleanup_and_close_job_clear_pending_and_deferred_runni
     assert!(direct.runner.deferred_running.contains(&key2));
 
     // `CloseJob(job2)` clears both for job 2.
-    direct.runner.handle_close_job(JobId::from(2));
+    direct
+        .runner
+        .handle_close_job(JobId::from(2), oneshot::channel().0);
     assert!(
         !direct
             .runner

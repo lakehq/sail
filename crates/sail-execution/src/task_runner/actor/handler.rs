@@ -132,6 +132,7 @@ impl TaskRunnerActor {
             }
         };
         self.tasks.record_batch(job_id, stage, &tasks);
+        let running = self.running.entry(job_id).or_default();
         for task in tasks {
             let key = task.task_key(job_id, stage);
             if matches!(
@@ -154,7 +155,7 @@ impl TaskRunnerActor {
                 context.clone(),
             );
             let (tx, rx) = oneshot::channel();
-            self.signals.insert(key.clone(), tx);
+            running.signals.insert(key.clone(), Some(tx));
             ctx.spawn(
                 TaskMonitor::new(ctx.handle().clone(), key, stream, rx)
                     .supervise(self.runtime.clone()),
@@ -169,7 +170,12 @@ impl TaskRunnerActor {
         key: TaskKey,
     ) -> ActorAction {
         self.tasks.cancel(&key);
-        if let Some(signal) = self.signals.remove(&key) {
+        if let Some(signal) = self
+            .running
+            .get_mut(&key.job_id)
+            .and_then(|job| job.signals.get_mut(&key))
+            .and_then(Option::take)
+        {
             let _ = signal.send(());
         }
         self.deferred_running.remove(&key);
@@ -205,11 +211,22 @@ impl TaskRunnerActor {
         Ok(context)
     }
 
-    pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
+    pub(super) fn handle_close_job(
+        &mut self,
+        job_id: JobId,
+        drained: oneshot::Sender<()>,
+    ) -> ActorAction {
         self.tasks.close_job(job_id);
         self.job_contexts.remove(&job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
-        self.signals.retain(|key, _| key.job_id != job_id);
+        if let Some(job) = self.running.get_mut(&job_id) {
+            for signal in job.signals.values_mut() {
+                signal.take();
+            }
+            job.drained.push(drained);
+        } else {
+            let _ = drained.send(());
+        }
         self.deferred_running.retain(|key| key.job_id != job_id);
         ActorAction::Continue
     }
@@ -235,7 +252,15 @@ impl TaskRunnerActor {
         let cause = cause.map(TaskStreamError::bound_cause);
         let is_terminal = !matches!(status, TaskStatus::Running);
         let fail_cause = if is_terminal {
-            self.signals.remove(&key);
+            if let Some(job) = self.running.get_mut(&key.job_id) {
+                job.signals.remove(&key);
+                if job.signals.is_empty() {
+                    for drained in job.drained.drain(..) {
+                        let _ = drained.send(());
+                    }
+                    self.running.remove(&key.job_id);
+                }
+            }
             self.deferred_running.remove(&key);
             (matches!(status, TaskStatus::Failed)
                 && !self.tasks.is_canceled(&key)

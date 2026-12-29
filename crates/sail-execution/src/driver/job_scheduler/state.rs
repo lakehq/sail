@@ -13,6 +13,7 @@ use sail_data_source::listing::commit::AbortedWriteCleanup;
 use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
 use crate::error::{ExecutionError, ExecutionResult};
+use crate::id::{TaskKey, WorkerId};
 use crate::job_graph::JobGraph;
 use crate::job_runner::constrain_job_context;
 use crate::worker::r#gen::JobSession;
@@ -32,10 +33,14 @@ impl JobAbortCleanup {
     }
 }
 
+pub struct PendingWriter {
+    pub worker_id: Option<WorkerId>,
+    pub sequence: Option<u64>,
+}
+
 pub struct AbortedJobWrites {
     pub cleanups: Vec<JobAbortCleanup>,
-    /// Last worker sequence per (stage, partition, attempt), including reports before close.
-    pub sequences: HashMap<(usize, usize, usize), u64>,
+    pub pending: HashMap<TaskKey, PendingWriter>,
 }
 
 /// Tracks graph/topology and runtime state for a single job.
@@ -51,6 +56,8 @@ pub struct JobDescriptor {
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
     pub abort_cleanups: Vec<JobAbortCleanup>,
+    /// Dispatch until actual termination. A driver-side cancellation only requests a stop.
+    pub pending_writers: HashMap<TaskKey, PendingWriter>,
     pub access_cleanups: Vec<TableAccessCleanup>,
 }
 
@@ -129,6 +136,7 @@ impl JobDescriptor {
             range_shuffles,
             state,
             abort_cleanups: vec![],
+            pending_writers: HashMap::new(),
             access_cleanups: vec![],
         })
     }

@@ -80,6 +80,12 @@ pub enum DriverMessage {
         job_id: JobId,
         outcome: JobOutputOutcome,
     },
+    FinishWorkerWrites {
+        job_id: JobId,
+        worker_id: WorkerId,
+        /// Present when the worker confirmed all its task monitors have exited.
+        drained: Option<oneshot::Sender<()>>,
+    },
     UpdateTask {
         key: TaskKey,
         status: TaskStatus,
@@ -178,6 +184,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
+            DriverMessage::FinishWorkerWrites { .. } => "FinishWorkerWrites",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
             DriverMessage::RangeSplitPointsRead { .. } => "RangeSplitPointsRead",
@@ -240,6 +247,12 @@ impl SpanAssociation for DriverMessage {
             } => {}
             DriverMessage::CleanUpJob { job_id, .. } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+            }
+            DriverMessage::FinishWorkerWrites {
+                job_id, worker_id, ..
+            } => {
+                p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                p.push((SpanAttribute::CLUSTER_WORKER_ID, worker_id.to_string()));
             }
             DriverMessage::UpdateTask {
                 key:

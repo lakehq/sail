@@ -26,14 +26,14 @@ use uuid::Uuid;
 
 use crate::driver::DriverActor;
 use crate::driver::job_scheduler::state::{
-    AbortedJobWrites, JobAbortCleanup, JobDescriptor, RangeShuffleState, StageState,
+    AbortedJobWrites, JobAbortCleanup, JobDescriptor, PendingWriter, RangeShuffleState, StageState,
     TaskAttemptDescriptor, TaskRegionState, TaskState,
 };
 use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
 use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState};
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
-use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey};
+use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey, WorkerId};
 use crate::job_graph::{
     InputMode, JobGraph, OutputDistribution, OutputMode, Stage, StageInput, TaskPlacement,
 };
@@ -226,6 +226,36 @@ impl JobScheduler {
             .get_mut(key.partition)?
             .attempts
             .get_mut(key.attempt)
+    }
+
+    pub fn track_writer(&mut self, key: &TaskKey, worker_id: Option<WorkerId>) {
+        if let Some(job) = self.jobs.get_mut(&key.job_id)
+            && job
+                .abort_cleanups
+                .iter()
+                .any(|entry| entry.tracks_stage(key.stage))
+        {
+            job.pending_writers.insert(
+                key.clone(),
+                PendingWriter {
+                    worker_id,
+                    sequence: None,
+                },
+            );
+        }
+    }
+
+    /// An unsequenced dispatch failure cannot prove that a remote worker never
+    /// admitted the task. Wait for its terminal report or the worker's close acknowledgement.
+    pub fn writer_finished(&mut self, key: &TaskKey, sequence: Option<u64>) {
+        if let Some(job) = self.jobs.get_mut(&key.job_id)
+            && job
+                .pending_writers
+                .get(key)
+                .is_some_and(|writer| writer.worker_id.is_some() == sequence.is_some())
+        {
+            job.pending_writers.remove(key);
+        }
     }
 
     pub fn update_task(
@@ -916,14 +946,20 @@ impl JobScheduler {
         job.run_access_cleanups();
         job.abort_cleanups
             .retain(|entry| outcome != JobOutputOutcome::Completed && entry.cleanup.mark_aborted());
-        let mut sequences = HashMap::new();
         let mut actions = vec![];
         for (s, stage) in job.stages.iter().enumerate() {
-            let writer = job.abort_cleanups.iter().any(|entry| entry.tracks_stage(s));
             for (t, task) in stage.tasks.iter().enumerate() {
                 for (a, attempt) in task.attempts.iter().enumerate() {
-                    if writer && let Some(sequence) = attempt.sequence {
-                        sequences.insert((s, t, a), sequence);
+                    let key = TaskKey {
+                        job_id,
+                        stage: s,
+                        partition: t,
+                        attempt: a,
+                    };
+                    if !job.pending_writers.is_empty()
+                        && let Some(writer) = job.pending_writers.get_mut(&key)
+                    {
+                        writer.sequence = attempt.sequence;
                     }
                     if !attempt.state.is_terminal() {
                         event_reporter.report(SystemEvent::TaskUpdated {
@@ -935,14 +971,7 @@ impl JobScheduler {
                             status: TaskState::Canceled.status().to_string(),
                             updated_at: Utc::now(),
                         });
-                        actions.push(JobAction::CancelTask {
-                            key: TaskKey {
-                                job_id,
-                                stage: s,
-                                partition: t,
-                                attempt: a,
-                            },
-                        });
+                        actions.push(JobAction::CancelTask { key });
                     }
                 }
             }
@@ -967,12 +996,17 @@ impl JobScheduler {
             .iter()
             .map(|entry| entry.cleanup.clone())
             .collect();
-        if !job.abort_cleanups.is_empty() {
+        job.pending_writers.retain(|key, _| {
+            job.abort_cleanups
+                .iter()
+                .any(|entry| entry.tracks_stage(key.stage))
+        });
+        if !job.pending_writers.is_empty() {
             self.aborted_writes.insert(
                 job_id,
                 AbortedJobWrites {
                     cleanups: job.abort_cleanups,
-                    sequences,
+                    pending: job.pending_writers,
                 },
             );
         }
@@ -992,8 +1026,21 @@ impl JobScheduler {
         actions
     }
 
-    /// Record a late writer report even if the initial sweep has not started yet.
-    /// A retry of that report after the sweep must not trigger another directory scan.
+    pub fn pending_writer_workers(&self, job_id: JobId) -> IndexSet<WorkerId> {
+        self.aborted_writes
+            .get(&job_id)
+            .into_iter()
+            .flat_map(|writes| {
+                writes
+                    .pending
+                    .values()
+                    .filter_map(|writer| writer.worker_id)
+            })
+            .collect()
+    }
+
+    /// Each attempt reports one terminal status after its execution has exited.
+    /// Consuming it also suppresses retries, even before the initial sweep starts.
     pub fn late_abort_cleanups(
         &mut self,
         key: &TaskKey,
@@ -1002,29 +1049,62 @@ impl JobScheduler {
         let Some(writes) = self.aborted_writes.get_mut(&key.job_id) else {
             return vec![];
         };
-        let mut cleanups = writes
-            .cleanups
-            .iter()
-            .filter(|entry| entry.tracks_stage(key.stage))
-            .peekable();
-        if cleanups.peek().is_none() {
+        let Some(writer) = writes.pending.get(key) else {
+            return vec![];
+        };
+        if writer.worker_id.is_some() != sequence.is_some()
+            || sequence
+                .zip(writer.sequence)
+                .is_some_and(|(seq, last)| seq <= last)
+        {
             return vec![];
         }
-        if let Some(sequence) = sequence {
-            let attempt = (key.stage, key.partition, key.attempt);
-            if writes
-                .sequences
-                .get(&attempt)
-                .is_some_and(|&last| sequence <= last)
-            {
-                return vec![];
+        writes.pending.remove(key);
+        self.finish_writer_stages(key.job_id, &[key.stage])
+    }
+
+    pub fn worker_writes_finished(
+        &mut self,
+        job_id: JobId,
+        worker_id: WorkerId,
+    ) -> Vec<AbortedWriteCleanup> {
+        let Some(writes) = self.aborted_writes.get_mut(&job_id) else {
+            return vec![];
+        };
+        let mut stages = Vec::new();
+        writes.pending.retain(|key, writer| {
+            if writer.worker_id == Some(worker_id) {
+                stages.push(key.stage);
+                false
+            } else {
+                true
             }
-            writes.sequences.insert(attempt, sequence);
+        });
+        self.finish_writer_stages(job_id, &stages)
+    }
+
+    fn finish_writer_stages(
+        &mut self,
+        job_id: JobId,
+        stages: &[usize],
+    ) -> Vec<AbortedWriteCleanup> {
+        let Some(writes) = self.aborted_writes.get(&job_id) else {
+            return vec![];
+        };
+        let cleanups = writes
+            .cleanups
+            .iter()
+            .filter(|entry| {
+                stages.iter().any(|&stage| entry.tracks_stage(stage))
+                    && entry.cleanup.needs_late_sweep()
+            })
+            .map(|entry| entry.cleanup.clone())
+            .collect();
+        // The initial or final sweep now owns the handles for the rest of its lifetime.
+        if writes.pending.is_empty() {
+            self.aborted_writes.remove(&job_id);
         }
         cleanups
-            .filter(|entry| entry.cleanup.needs_late_sweep())
-            .map(|entry| entry.cleanup.clone())
-            .collect()
     }
 
     /// Returns the retry region containing a task partition.
@@ -2832,6 +2912,27 @@ pub(super) mod tests {
         assert!(list_paths().await?.contains(&completed_staged.to_string()));
         store.delete(&completed_staged).await?;
 
+        // Never dispatched or already finished writers only need the initial sweep.
+        let worker = crate::id::WorkerId::from(1);
+        for dispatched in [false, true] {
+            let (job_id, _) = accept_write(&mut scheduler, &mut ctx)?;
+            let writer = TaskKey {
+                job_id,
+                ..key.clone()
+            };
+            if dispatched {
+                scheduler.track_writer(&writer, Some(worker));
+                scheduler.writer_finished(&writer, Some(1));
+            }
+            for action in scheduler.clean_up_job(job_id, JobOutputOutcome::Canceled) {
+                if let JobAction::CleanUpJob { abort_cleanups, .. } = action {
+                    assert_eq!(abort_cleanups.len(), 1);
+                    abort_cleanups[0].run().await;
+                }
+            }
+            assert!(scheduler.aborted_writes.is_empty());
+        }
+
         // 2. Failed job returns `abort_cleanups` and `late_abort_cleanups`, sweeping only its write_id.
         let (failed_job, failed_id) = accept_write(&mut scheduler, &mut ctx)?;
         let other_id = Uuid::new_v4();
@@ -2848,12 +2949,23 @@ pub(super) mod tests {
             .task_attempt_mut(&key)
             .ok_or("missing writer attempt")?
             .sequence = Some(1);
-        let actions = scheduler.clean_up_job(failed_job, JobOutputOutcome::Failed);
-        assert!(scheduler.task_attempt_mut(&key).is_none());
         let retry = TaskKey {
             attempt: 1,
             ..key.clone()
         };
+        let lost = crate::id::WorkerId::from(2);
+        let lost_writer = TaskKey {
+            attempt: 2,
+            ..key.clone()
+        };
+        scheduler.track_writer(&key, Some(worker));
+        scheduler.track_writer(&retry, Some(worker));
+        scheduler.track_writer(&lost_writer, Some(lost));
+        // A failed dispatch RPC may have lost its acknowledgement after admission.
+        scheduler.writer_finished(&lost_writer, None);
+        let actions = scheduler.clean_up_job(failed_job, JobOutputOutcome::Failed);
+        assert!(scheduler.task_attempt_mut(&key).is_none());
+        assert_eq!(scheduler.pending_writer_workers(failed_job).len(), 2);
         assert!(scheduler.late_abort_cleanups(&retry, Some(0)).is_empty());
         for action in actions {
             if let JobAction::CleanUpJob { abort_cleanups, .. } = action {
@@ -2865,17 +2977,33 @@ pub(super) mod tests {
         }
         assert_eq!(list_paths().await?, expected_remaining);
 
+        assert!(scheduler.late_abort_cleanups(&lost_writer, None).is_empty());
+        let _after_worker_loss = stage_object(failed_id).await?;
+        let final_sweep = scheduler.worker_writes_finished(failed_job, lost);
+        assert_eq!(final_sweep.len(), 1);
+        final_sweep[0].run().await;
+        assert_eq!(list_paths().await?, expected_remaining);
+        assert!(
+            scheduler
+                .worker_writes_finished(failed_job, lost)
+                .is_empty()
+        );
+        assert_eq!(scheduler.pending_writer_workers(failed_job).len(), 1);
+
         let _late_staged = stage_object(failed_id).await?;
         // Reports already seen before close or before the first sweep are stale.
         assert!(scheduler.late_abort_cleanups(&key, Some(1)).is_empty());
         assert!(scheduler.late_abort_cleanups(&retry, Some(0)).is_empty());
-        assert_eq!(scheduler.late_abort_cleanups(&retry, Some(1)).len(), 1);
+        assert!(scheduler.late_abort_cleanups(&retry, Some(1)).is_empty());
         let late = scheduler.late_abort_cleanups(&key, Some(2));
         assert_eq!(late.len(), 1);
         for cleanup in late {
             cleanup.run().await;
         }
         assert_eq!(list_paths().await?, expected_remaining);
+
+        assert!(scheduler.aborted_writes.is_empty());
+        assert!(scheduler.late_abort_cleanups(&key, Some(2)).is_empty());
 
         // 3. `stop()` sweeps staged objects of still-running write jobs.
         let (_running_job, running_id) = accept_write(&mut scheduler, &mut ctx)?;
@@ -3039,6 +3167,17 @@ pub(super) mod tests {
             assert_eq!(writer_stages.len(), 1, "{label}");
             let writer_stage = writer_stages[0];
 
+            for stage in 0..num_stages {
+                scheduler.track_writer(
+                    &TaskKey {
+                        job_id,
+                        stage,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    None,
+                );
+            }
             for action in scheduler.clean_up_job(job_id, JobOutputOutcome::Failed) {
                 if let JobAction::CleanUpJob { abort_cleanups, .. } = action {
                     assert_eq!(abort_cleanups.len(), 1, "{label}");
