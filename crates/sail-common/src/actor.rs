@@ -33,6 +33,11 @@ where
     type Sender: Clone + Send + Sync + 'static;
     type Receiver: Send + 'static;
 
+    fn send(
+        sender: &Self::Sender,
+        message: M,
+    ) -> impl Future<Output = Result<(), mpsc::error::SendError<M>>> + Send + '_;
+
     fn recv(receiver: &mut Self::Receiver) -> impl Future<Output = Option<M>> + Send + '_;
 
     fn close(receiver: &mut Self::Receiver);
@@ -41,6 +46,10 @@ where
 impl<M: Send + 'static> Mailbox<M> for BoundedMailbox {
     type Sender = mpsc::Sender<M>;
     type Receiver = mpsc::Receiver<M>;
+
+    async fn send(sender: &Self::Sender, message: M) -> Result<(), mpsc::error::SendError<M>> {
+        sender.send(message).await
+    }
 
     fn recv(receiver: &mut Self::Receiver) -> impl Future<Output = Option<M>> + Send + '_ {
         receiver.recv()
@@ -54,6 +63,10 @@ impl<M: Send + 'static> Mailbox<M> for BoundedMailbox {
 impl<M: Send + 'static> Mailbox<M> for UnboundedMailbox {
     type Sender = mpsc::UnboundedSender<M>;
     type Receiver = mpsc::UnboundedReceiver<M>;
+
+    async fn send(sender: &Self::Sender, message: M) -> Result<(), mpsc::error::SendError<M>> {
+        sender.send(message)
+    }
 
     fn recv(receiver: &mut Self::Receiver) -> impl Future<Output = Option<M>> + Send + '_ {
         receiver.recv()
@@ -110,12 +123,15 @@ pub struct ActorTimer {
 }
 
 impl ActorTimer {
-    pub fn reset<T: Actor>(
+    pub fn reset<T, Q>(
         &mut self,
-        ctx: &mut ActorContext<T>,
+        ctx: &mut ActorContext<T, Q>,
         message: T::Message,
         delay: std::time::Duration,
-    ) {
+    ) where
+        T: Actor<Q>,
+        Q: Mailbox<MessageEnvelope<T::Message>>,
+    {
         self.cancel();
         self.task = Some(ctx.send_with_delay(message, delay));
     }
@@ -170,6 +186,19 @@ where
         self.tasks.spawn(task.in_span(span))
     }
 
+    /// Spawn a task to send a message to the actor itself after a delay.
+    pub fn send_with_delay(
+        &mut self,
+        message: T::Message,
+        delay: std::time::Duration,
+    ) -> AbortHandle {
+        let handle = self.handle.clone();
+        self.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = handle.send_async(message).await;
+        })
+    }
+
     /// Return the system that owns the children of this actor.
     pub fn children_mut(&mut self) -> &mut ActorSystem {
         &mut self.children
@@ -204,19 +233,6 @@ where
             let _ = handle.send(message).await;
         });
     }
-
-    /// Spawn a task to send a message to the actor itself after a delay.
-    pub fn send_with_delay(
-        &mut self,
-        message: T::Message,
-        delay: std::time::Duration,
-    ) -> AbortHandle {
-        let handle = self.handle.clone();
-        self.spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = handle.send(message).await;
-        })
-    }
 }
 
 impl<T> ActorContext<T, UnboundedMailbox>
@@ -226,15 +242,6 @@ where
     /// Send a message to the actor itself.
     pub fn send(&mut self, message: T::Message) {
         let _ = self.handle.send(message);
-    }
-
-    /// Spawn a task to send a message to the actor itself after a delay.
-    pub fn send_with_delay(&mut self, message: T::Message, delay: std::time::Duration) {
-        let handle = self.handle.clone();
-        self.spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = handle.send(message);
-        });
     }
 }
 
@@ -390,17 +397,29 @@ where
     T: Actor,
 {
     pub async fn send(&self, message: T::Message) -> Result<(), ActorSendError<T::Message>> {
-        let span = make_send_span::<T, BoundedMailbox>(&message);
-        self.sender
-            .send(MessageEnvelope {
+        self.send_async(message).await
+    }
+}
+
+impl<T, Q> ActorHandle<T, Q>
+where
+    T: Actor<Q>,
+    Q: Mailbox<MessageEnvelope<T::Message>>,
+{
+    async fn send_async(&self, message: T::Message) -> Result<(), ActorSendError<T::Message>> {
+        let span = make_send_span::<T, Q>(&message);
+        Q::send(
+            &self.sender,
+            MessageEnvelope {
                 message,
                 context: SpanContext::from_span(&span),
-            })
-            .in_span(span)
-            .await
-            .map_err(|mpsc::error::SendError(envelope)| ActorSendError {
-                message: envelope.message,
-            })
+            },
+        )
+        .in_span(span)
+        .await
+        .map_err(|mpsc::error::SendError(envelope)| ActorSendError {
+            message: envelope.message,
+        })
     }
 }
 
@@ -637,8 +656,16 @@ mod tests {
     #[tokio::test]
     async fn timer_reset_and_drop_release_pending_messages() {
         let mut system = ActorSystem::new();
-        let handle = system.spawn::<TestActor>(None);
-        let mut ctx = ActorContext::new(&handle);
+        check_timer(&system.spawn::<TestActor>(None)).await;
+        check_timer(&system.spawn_unbounded::<UnboundedTestActor>(())).await;
+    }
+
+    async fn check_timer<T, Q>(handle: &ActorHandle<T, Q>)
+    where
+        T: Actor<Q, Message = TestMessage>,
+        Q: Mailbox<MessageEnvelope<TestMessage>>,
+    {
+        let mut ctx = ActorContext::new(handle);
         let mut timer = ActorTimer::default();
         let (first, rx1) = oneshot::channel();
         let (second, rx2) = oneshot::channel();
@@ -663,6 +690,24 @@ mod tests {
                 .await
                 .is_ok_and(|x| x.is_err())
         );
+    }
+
+    #[tokio::test]
+    async fn unbounded_timer_delivers_message() {
+        let mut system = ActorSystem::new();
+        let handle = system.spawn_unbounded::<UnboundedTestActor>(());
+        let mut ctx = ActorContext::new(&handle);
+        let mut timer = ActorTimer::default();
+        let (reply, rx) = oneshot::channel();
+        timer.reset(
+            &mut ctx,
+            TestMessage::Echo {
+                value: "hello".to_string(),
+                reply,
+            },
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(rx.await, Ok("HELLO".to_string()));
     }
 
     #[tokio::test]

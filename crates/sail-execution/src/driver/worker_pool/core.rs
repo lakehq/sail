@@ -8,7 +8,7 @@ use fastrace::Span;
 use fastrace::collector::SpanContext;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
-use sail_common::actor::ActorContext;
+use sail_common::actor::{ActorContext, ActorTimer};
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
@@ -45,8 +45,16 @@ impl WorkerPool {
     ) -> ExecutionResult<WorkerId> {
         let worker_id = self.worker_id_generator.generate()?;
         info!("starting worker {worker_id}");
+        let mut launch_timer = ActorTimer::default();
+        launch_timer.reset(
+            ctx,
+            DriverMessage::ProbePendingWorker { worker_id },
+            self.options.worker_launch_timeout,
+        );
         let descriptor = WorkerDescriptor {
-            state: WorkerState::Pending,
+            state: WorkerState::Pending {
+                _launch_timer: launch_timer,
+            },
             messages: vec![],
             peers: HashSet::new(),
             known_storage_routes_version: 0,
@@ -61,10 +69,6 @@ impl WorkerPool {
             status,
             created_at: Utc::now(),
         });
-        ctx.send_with_delay(
-            DriverMessage::ProbePendingWorker { worker_id },
-            self.options.worker_launch_timeout,
-        );
         // We create a placeholder span when starting the worker before creating the new trace.
         let span = Span::enter_with_local_parent("WorkerPool::start_worker")
             .with_property(|| (SpanAttribute::CLUSTER_WORKER_ID, worker_id.to_string()));
@@ -128,7 +132,7 @@ impl WorkerPool {
             )));
         };
         match worker.state {
-            WorkerState::Pending => {
+            WorkerState::Pending { .. } => {
                 worker.state = WorkerState::Running {
                     host: host.clone(),
                     port,
@@ -175,7 +179,7 @@ impl WorkerPool {
             return;
         };
         match worker.state {
-            WorkerState::Pending => {
+            WorkerState::Pending { .. } => {
                 warn!("trying to stop pending worker {worker_id}");
                 worker.state = WorkerState::Completed;
                 worker.messages.extend(reason);
@@ -293,7 +297,7 @@ impl WorkerPool {
             warn!("worker {worker_id} not found");
             return false;
         };
-        if matches!(&worker.state, WorkerState::Pending) {
+        if matches!(&worker.state, WorkerState::Pending { .. }) {
             warn!("worker {worker_id} failed to start: {message}");
             worker.state = WorkerState::Failed;
             worker.messages.push(message);
@@ -668,7 +672,9 @@ mod tests {
         pool.workers.insert(
             worker_id,
             WorkerDescriptor {
-                state: WorkerState::Pending,
+                state: WorkerState::Pending {
+                    _launch_timer: ActorTimer::default(),
+                },
                 messages: vec![],
                 peers: HashSet::new(),
                 known_storage_routes_version: 0,

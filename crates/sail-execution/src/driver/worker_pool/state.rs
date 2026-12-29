@@ -23,7 +23,9 @@ pub struct WorkerDescriptor {
 }
 
 pub enum WorkerState {
-    Pending,
+    Pending {
+        _launch_timer: ActorTimer,
+    },
     Running {
         host: String,
         port: u16,
@@ -41,7 +43,7 @@ pub enum WorkerState {
 impl WorkerState {
     pub fn status(&self) -> &str {
         match self {
-            WorkerState::Pending => "PENDING",
+            WorkerState::Pending { .. } => "PENDING",
             WorkerState::Running { .. } => "RUNNING",
             WorkerState::Completed => "COMPLETED",
             WorkerState::Failed => "FAILED",
