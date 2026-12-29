@@ -23,7 +23,6 @@ sail-python-udf = { path = "../sail-python-udf" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 sail-execution = { path = "../sail-execution" }
 sail-session = { path = "../sail-session" }
-sail-telemetry = { path = "../sail-telemetry" }
 
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -48,6 +47,9 @@ log = { workspace = true }
 futures = { workspace = true }
 fastrace = { workspace = true }
 pyo3 = { workspace = true }
+
+[dev-dependencies]
+sail-telemetry = { path = "../sail-telemetry" }
 
 [build-dependencies]
 prost-build = { workspace = true }

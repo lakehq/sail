@@ -14,13 +14,10 @@ use datafusion::execution::SendableRecordBatchStream;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
-use prost::Message;
 use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::schema::{
     normalize_record_batch, record_batch_has_views, spark_arrow_schema,
 };
-use sail_telemetry::metrics::MetricRegistry;
-use sail_telemetry::telemetry::global_metrics;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -46,21 +43,6 @@ pub enum ExecutorBatch {
     Complete,
 }
 
-impl ExecutorBatch {
-    fn payload_bytes(&self) -> usize {
-        match self {
-            Self::Heartbeat | Self::Complete => 0,
-            Self::ArrowBatch(batch) => batch.encoded_len(),
-            Self::SqlCommandResult(result) => result.encoded_len(),
-            Self::WriteStreamOperationStartResult(result) => result.encoded_len(),
-            Self::StreamingQueryCommandResult(result) => result.encoded_len(),
-            Self::StreamingQueryManagerCommandResult(result) => result.encoded_len(),
-            Self::CheckpointCommandResult(result) => result.encoded_len(),
-            Self::Schema(schema) => schema.encoded_len(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ExecutorOutput {
     pub(crate) id: String,
@@ -83,7 +65,6 @@ impl ExecutorOutput {
 struct ExecutorBuffer {
     capacity: usize,
     inner: VecDeque<ExecutorOutput>,
-    metrics: Option<Arc<MetricRegistry>>,
 }
 
 // TODO: use "spark.connect.execute.reattachable.observerRetryBufferSize"
@@ -95,11 +76,6 @@ impl ExecutorBuffer {
         Self {
             capacity,
             inner: VecDeque::with_capacity(capacity),
-            metrics: if capacity > 0 {
-                global_metrics().map(|metrics| metrics.registry)
-            } else {
-                None
-            },
         }
     }
 
@@ -108,13 +84,7 @@ impl ExecutorBuffer {
             return;
         }
         if self.inner.len() >= self.capacity {
-            self.remove_front(1);
-        }
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .spark_executor_buffer_bytes
-                .adder(output.batch.payload_bytes() as i64)
-                .emit();
+            self.inner.pop_front();
         }
         self.inner.push_back(output);
     }
@@ -122,31 +92,12 @@ impl ExecutorBuffer {
     fn remove_until(&mut self, id: &str) {
         let index = self.inner.iter().position(|x| x.id == id);
         if let Some(index) = index {
-            self.remove_front(index + 1);
-        }
-    }
-
-    fn remove_front(&mut self, count: usize) {
-        let removed = self.inner.drain(..count);
-        if let Some(metrics) = &self.metrics {
-            let bytes = removed.map(|x| x.batch.payload_bytes()).sum::<usize>();
-            metrics
-                .spark_executor_buffer_bytes
-                .adder(-(bytes as i64))
-                .emit();
+            self.inner.drain(0..=index);
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &ExecutorOutput> {
         self.inner.iter()
-    }
-}
-
-impl Drop for ExecutorBuffer {
-    fn drop(&mut self) {
-        if self.metrics.is_some() && !self.inner.is_empty() {
-            self.remove_front(self.inner.len());
-        }
     }
 }
 
