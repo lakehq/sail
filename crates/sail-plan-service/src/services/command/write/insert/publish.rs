@@ -163,19 +163,23 @@ pub(crate) async fn execute_table_publication(
         definition.mode.is_replace(),
     )?;
 
-    if definition.mode == CreateTableMode::CreateIfNotExists
-        && manager.get_table(&table_parts).await.is_ok()
-    {
-        let empty_schema = if plan.empty_result {
-            Arc::new(arrow_schema::Schema::empty())
-        } else {
-            crate::services::command::write::lake_output_schema(
-                context,
-                &format,
-                WriteOutputKind::CreateTableAsSelect,
-            )
-        };
-        return Ok(Arc::new(EmptyExec::new(empty_schema)));
+    if definition.mode == CreateTableMode::CreateIfNotExists {
+        match manager.get_table(&table_parts).await {
+            Ok(_) => {
+                let empty_schema = if plan.empty_result {
+                    Arc::new(arrow_schema::Schema::empty())
+                } else {
+                    crate::services::command::write::lake_output_schema(
+                        context,
+                        &format,
+                        WriteOutputKind::CreateTableAsSelect,
+                    )
+                };
+                return Ok(Arc::new(EmptyExec::new(empty_schema)));
+            }
+            Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {}
+            Err(err) => return Err(DataFusionError::External(Box::new(err))),
+        }
     }
 
     let create_options = CreateTableOptions {
@@ -334,8 +338,10 @@ async fn try_prepare_delta_in_place_replace(
     let fqn = manager
         .resolve_fully_qualified_object_name(table_parts)
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let Ok(status) = manager.get_table(&fqn).await else {
-        return Ok(None);
+    let status = match manager.get_table(&fqn).await {
+        Ok(status) => status,
+        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => return Ok(None),
+        Err(err) => return Err(DataFusionError::External(Box::new(err))),
     };
     let Ok(resolved) = manager
         .resolve_lakehouse_table(

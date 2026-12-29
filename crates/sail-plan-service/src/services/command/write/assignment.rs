@@ -85,7 +85,7 @@ pub(crate) fn build_write_graph_expr(
         })
 }
 
-/// Resolves a column's `DEFAULT` expression using pre-analyzed `ColumnDefault` entries from
+/// Resolves a column `DEFAULT` expression using pre-analyzed `ColumnDefault` entries from
 /// `Command.dynamic_expressions` on the authoritative `PlanGraph` (or a stored literal / NULL
 /// fallback), without constructing a temporary graph.
 pub(crate) fn resolve_default_column_from_analyzed(

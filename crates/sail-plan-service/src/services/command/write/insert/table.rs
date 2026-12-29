@@ -1029,7 +1029,11 @@ async fn execute_existing_table_save(
     }
 
     let manager = task_ctx.extension::<CatalogManager>()?;
-    let existing_table = manager.get_table(&table_parts).await.ok();
+    let existing_table = match manager.get_table(&table_parts).await {
+        Ok(status) => Some(status),
+        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+        Err(err) => return Err(DataFusionError::External(Box::new(err))),
+    };
     if matches!(save_mode, Some(SaveMode::IgnoreIfExists)) && existing_table.is_some() {
         return Ok(Arc::new(EmptyExec::new(Arc::new(
             arrow_schema::Schema::empty(),

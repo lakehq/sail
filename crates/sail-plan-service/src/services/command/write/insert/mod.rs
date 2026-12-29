@@ -847,8 +847,9 @@ pub(crate) async fn analyze(
         input_rel_schema,
     )?);
 
-    // Round 0: disambiguate deferred `REPLACE ON`, attach fallback `schema_bindings[0]` when
-    // targeting a new path with `targetAlias` or provider check constraints, and schedule Round 1.
+    // Initial analysis pass (round == 0): disambiguate deferred `REPLACE ON`, attach fallback
+    // `schema_bindings[0]` when targeting a new path with `targetAlias` or provider check
+    // constraints, and schedule the follow-up pass.
     if round == 0
         && (command.defer_command_expressions || !pre.deferred_check_constraints.is_empty())
     {

@@ -63,11 +63,15 @@ pub(crate) async fn resolve(
                 )));
             }
         },
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => matches!(
+        Err(
+            sail_catalog::error::CatalogError::NotFound(_, _)
+            | sail_catalog::error::CatalogError::NotSupported(_)
+            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+        ) => matches!(
             table_parts.as_slice(),
             [fmt, _] if registry.get_lake_source(&fmt.to_ascii_lowercase()).is_ok()
         ),
-        Err(_) => false,
+        Err(err) => return Err(err.into()),
     };
     let schema = if is_lake {
         Arc::new(arrow_schema::Schema::empty())
@@ -152,10 +156,14 @@ async fn build_truncate_builder(
                 )));
             }
         },
-        Err(sail_catalog::error::CatalogError::NotFound(_, _)) if path_is_lake => {
+        Err(
+            sail_catalog::error::CatalogError::NotFound(_, _)
+            | sail_catalog::error::CatalogError::NotSupported(_)
+            | sail_catalog::error::CatalogError::InvalidNamespace(_),
+        ) if path_is_lake => {
             resolve_truncate_lake_table(op, graph, &table_parts, &part_items).await?
         }
-        Err(_) => {
+        Err(sail_catalog::error::CatalogError::NotFound(_, _)) => {
             let partition_specs = part_items
                 .iter()
                 .map(|(col, expr_opt)| {
@@ -173,6 +181,7 @@ async fn build_truncate_builder(
                 CommandEffects::data_only(),
             )?
         }
+        Err(err) => return Err(err.into()),
     };
     Ok(builder)
 }

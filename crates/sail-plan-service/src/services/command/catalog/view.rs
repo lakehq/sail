@@ -184,6 +184,28 @@ pub(crate) fn analyze_create_view(
     Ok(ExternalCommandAnalysis::done())
 }
 
+pub(crate) fn analyze_create_temporary_view(
+    graph: &PlanGraph,
+    c: &CreateTemporaryView,
+) -> PlanServiceResult<ExternalCommandAnalysis> {
+    if let Some(cols) = c.columns.as_ref() {
+        let rel_schema = graph.relation_schema(c.input).ok_or_else(|| {
+            PlanServiceError::InvalidInput(
+                "CREATE TEMPORARY VIEW query schema not ready".to_string(),
+            )
+        })?;
+        let field_count = rel_schema.attributes.len();
+        if cols.len() != field_count {
+            return Err(PlanServiceError::Unsupported(format!(
+                "temporary view column count ({}) does not match input schema ({})",
+                cols.len(),
+                field_count
+            )));
+        }
+    }
+    Ok(ExternalCommandAnalysis::done())
+}
+
 pub(crate) fn prepare_create_view(
     op: &mut PlanningOperation,
     graph: &PlanGraph,
@@ -714,8 +736,8 @@ async fn prepare_temp_view_graph(
                 {
                     paths.push(p.clone());
                 }
-                if crate::services::command::write::lake_write_capabilities(&op.context, &format)
-                    .requires_absolute_location_url
+                if crate::services::command::write::lake_source_for_format(&op.context, &format)
+                    .is_some_and(|source| source.resolves_single_path_as_table())
                     && let [path] = paths.as_slice()
                     && !path.contains(['/', '\\'])
                     && !looks_like_url_str(path)

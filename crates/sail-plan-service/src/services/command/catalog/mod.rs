@@ -107,6 +107,7 @@ pub(crate) async fn analyze(
         CatalogCommand::AlterTable(c) => table::alter::analyze(op, graph, command_id, c).await,
         CatalogCommand::CloneTable(c) => table::clone::analyze(op, graph, c),
         CatalogCommand::CreateView(c) => view::analyze_create_view(graph, c),
+        CatalogCommand::CreateTemporaryView(c) => view::analyze_create_temporary_view(graph, c),
         CatalogCommand::ListCatalogs(_)
         | CatalogCommand::CreateCatalog(_)
         | CatalogCommand::DescribeCatalog(_)
@@ -135,7 +136,6 @@ pub(crate) async fn analyze(
         | CatalogCommand::ListViews(_)
         | CatalogCommand::DropView(_)
         | CatalogCommand::AlterView(_)
-        | CatalogCommand::CreateTemporaryView(_)
         | CatalogCommand::DropTemporaryView(_)
         | CatalogCommand::ShowFunctions(_)
         | CatalogCommand::ListFunctions(_)

@@ -50,7 +50,15 @@ pub(crate) async fn resolve_row_level_target(
 ) -> PlanServiceResult<ResolvedWriteTarget> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let manager = context.extension::<CatalogManager>()?;
-    let exists_in_catalog = manager.get_table(table_parts).await.is_ok();
+    let exists_in_catalog = match manager.get_table(table_parts).await {
+        Ok(_) => true,
+        Err(
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_),
+        ) => false,
+        Err(err) => return Err(err.into()),
+    };
     if !exists_in_catalog && let [format_part, path_part] = table_parts {
         let format = format_part.to_ascii_lowercase();
         if let Ok(lake_source) = registry.get_lake_source(&format) {

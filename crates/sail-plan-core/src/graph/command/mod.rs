@@ -321,6 +321,7 @@ impl Command {
                 }
                 CatalogCommand::CloneTable(cmd) => cmd.temporal.is_some(),
                 CatalogCommand::CreateView(cmd) => cmd.columns.is_some(),
+                CatalogCommand::CreateTemporaryView(cmd) => cmd.columns.is_some(),
                 CatalogCommand::ListCatalogs(_)
                 | CatalogCommand::CreateCatalog(_)
                 | CatalogCommand::DescribeCatalog(_)
@@ -349,7 +350,6 @@ impl Command {
                 | CatalogCommand::ListViews(_)
                 | CatalogCommand::DropView(_)
                 | CatalogCommand::AlterView(_)
-                | CatalogCommand::CreateTemporaryView(_)
                 | CatalogCommand::DropTemporaryView(_)
                 | CatalogCommand::ShowFunctions(_)
                 | CatalogCommand::ListFunctions(_)

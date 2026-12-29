@@ -224,6 +224,29 @@ pub(crate) async fn resolve(
     match &cmd.contents {
         TableContents::Empty => resolve_empty_create_table(op, &table_parts, planned_def).await,
         TableContents::Like(like) => {
+            if !planned_def.columns.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "Columns cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if planned_def.has_constraints {
+                return Err(PlanServiceError::InvalidInput(
+                    "Constraints cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if !planned_def.partition_by.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "PARTITIONED BY cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if matches!(
+                planned_def.mode,
+                CreateTableMode::CreateOrReplace | CreateTableMode::Replace
+            ) {
+                return Err(PlanServiceError::InvalidInput(
+                    "OR REPLACE is not allowed with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
             let source_parts = name_parts(graph, &like.source)?;
             let schema = bool_result_schema();
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTableLikeBuilder {
@@ -442,8 +465,18 @@ async fn resolve_empty_create_table(
         Vec::new();
     let caps = crate::services::command::write::lake_write_capabilities(&context, &format);
     if caps.check_constraints && !columns.is_empty() {
-        let skip_if_exists = planned_def.mode == CreateTableMode::CreateIfNotExists
-            && manager.get_table(table_parts).await.is_ok();
+        let skip_if_exists = if planned_def.mode == CreateTableMode::CreateIfNotExists {
+            match manager.get_table(table_parts).await {
+                Ok(_) => true,
+                Err(
+                    sail_catalog::error::CatalogError::NotFound(_, _)
+                    | sail_catalog::error::CatalogError::InvalidNamespace(_),
+                ) => false,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            false
+        };
         let check_constraints: Vec<_> = if let Some(lake_source) =
             crate::services::command::write::lake_source_for_format(&context, &format)
         {
@@ -723,6 +756,7 @@ pub(crate) async fn prepare(
             {
                 Arc::new(CreatePathTableBuilder {
                     context: context.clone(),
+                    config: config.clone(),
                     format,
                     path: delta_path.to_string(),
                     columns,
@@ -831,28 +865,36 @@ async fn resolve_create_or_replace_location_with_reservation(
     is_replace: bool,
     acquire_reservation: bool,
 ) -> PlanServiceResult<(String, Option<ManagedLocationReservation>)> {
-    if let Some(loc) = explicit_location {
-        if is_replace
-            && let Ok(status) = manager.get_table(table).await
+    if is_replace {
+        let existing = match manager.get_table(table).await {
+            Ok(status) => Some(status),
+            Err(sail_catalog::error::CatalogError::NotFound(_, _)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(loc) = explicit_location {
+            if let Some(status) = existing
+                && let TableKind::Table {
+                    format: existing_format,
+                    location: Some(existing_loc),
+                    ..
+                } = status.kind
+                && same_write_location(_context, &existing_format, loc, &existing_loc)
+                    .unwrap_or(false)
+            {
+                return Ok((existing_loc, None));
+            }
+            return Ok((loc.to_string(), None));
+        }
+        if let Some(status) = existing
             && let TableKind::Table {
-                format: existing_format,
                 location: Some(existing_loc),
                 ..
             } = status.kind
-            && same_write_location(_context, &existing_format, loc, &existing_loc).unwrap_or(false)
         {
             return Ok((existing_loc, None));
         }
+    } else if let Some(loc) = explicit_location {
         return Ok((loc.to_string(), None));
-    }
-    if is_replace
-        && let Ok(status) = manager.get_table(table).await
-        && let TableKind::Table {
-            location: Some(existing_loc),
-            ..
-        } = status.kind
-    {
-        return Ok((existing_loc, None));
     }
     resolve_default_table_location_with_reservation(manager, config, table, acquire_reservation)
         .await
@@ -1319,6 +1361,7 @@ impl ExecutionPlan for CreateTableLikeExec {
                 }
                 let builder = CreatePathTableBuilder {
                     context: session_ctx.clone(),
+                    config: config.clone(),
                     format,
                     path: delta_path.to_string(),
                     columns,
@@ -1415,6 +1458,7 @@ impl ExecutionPlan for CreateTableLikeExec {
 
 struct CreatePathTableBuilder {
     context: SessionContext,
+    config: ServicePlanConfig,
     format: String,
     path: String,
     columns: Vec<CreateTableColumnOptions>,
@@ -1489,7 +1533,7 @@ impl PinnedPlanBuilder for CreatePathTableBuilder {
         let writer = crate::services::command::write::insert::build_streaming_writer_metadata_only(
             &self.context,
             state,
-            &ServicePlanConfig::default(),
+            &self.config,
             empty_input,
             self.format.clone(),
             self.path.clone(),

@@ -17529,8 +17529,8 @@ def graph.command.Command.needs_command_analysis
             core.option.Option.is_some cmd.columns
           | graph.command.catalog.CatalogCommand.DropView _ => ok false
           | graph.command.catalog.CatalogCommand.AlterView _ => ok false
-          | graph.command.catalog.CatalogCommand.CreateTemporaryView _ =>
-            ok false
+          | graph.command.catalog.CatalogCommand.CreateTemporaryView cmd =>
+            core.option.Option.is_some cmd.columns
           | graph.command.catalog.CatalogCommand.DropTemporaryView _ =>
             ok false
           | graph.command.catalog.CatalogCommand.ShowFunctions _ => ok false
