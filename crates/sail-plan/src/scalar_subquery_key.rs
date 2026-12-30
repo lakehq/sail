@@ -506,22 +506,28 @@ impl NameNormalizer {
             return Ok(None);
         };
         let input = || Arc::new(input.clone());
-        Ok(Some(if node.is::<MonotonicIdNode>() {
-            Arc::new(MonotonicIdNode::try_new(input(), self.fresh())?)
-        } else if node.is::<SparkPartitionIdNode>() {
-            Arc::new(SparkPartitionIdNode::try_new(input(), self.fresh())?)
-        } else if let Some(map) = node.downcast_ref::<MapPartitionsNode>() {
-            let width = map.udf().output_schema().fields().len();
-            let names = Vec::from_fn(width, |_| self.fresh());
-            Arc::new(MapPartitionsNode::try_new(
-                input(),
-                names,
-                vec![None; width],
-                self.stream_udf(map.udf())?,
-            )?)
-        } else {
-            return Ok(None);
-        }))
+        Ok(Some(
+            if let Some(mono) = node.downcast_ref::<MonotonicIdNode>() {
+                Arc::new(if mono.is_ephemeral_row_id() {
+                    MonotonicIdNode::try_new_ephemeral_row_id(input(), self.fresh())?
+                } else {
+                    MonotonicIdNode::try_new(input(), self.fresh())?
+                })
+            } else if node.is::<SparkPartitionIdNode>() {
+                Arc::new(SparkPartitionIdNode::try_new(input(), self.fresh())?)
+            } else if let Some(map) = node.downcast_ref::<MapPartitionsNode>() {
+                let width = map.udf().output_schema().fields().len();
+                let names = Vec::from_fn(width, |_| self.fresh());
+                Arc::new(MapPartitionsNode::try_new(
+                    input(),
+                    names,
+                    vec![None; width],
+                    self.stream_udf(map.udf())?,
+                )?)
+            } else {
+                return Ok(None);
+            },
+        ))
     }
 
     /// Returns the UDF with canonical output names, since a scalar iterator UDF names its

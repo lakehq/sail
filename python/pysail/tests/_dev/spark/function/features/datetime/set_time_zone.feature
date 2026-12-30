@@ -3318,3 +3318,271 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM VALUES (DATE '2024-07-15') AS o(d)
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    @spark-4
+    Scenario: Static INSERT PARTITION and TRUNCATE PARTITION with typed TIMESTAMP literals in non-Arrow zones
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_part_cmd_ts
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        CREATE TABLE tz_part_cmd_ts (id INT, ts TIMESTAMP)
+        USING parquet PARTITIONED BY (ts)
+        """
+      Given statement
+        """
+        SET TIME ZONE 'SystemV/EST5EDT'
+        """
+      Given statement
+        """
+        INSERT INTO tz_part_cmd_ts PARTITION (ts = TIMESTAMP '2024-07-15 12:30:00') VALUES (1)
+        """
+      Given statement
+        """
+        INSERT INTO tz_part_cmd_ts PARTITION (ts = TIMESTAMP '2024-01-15 08:15:00') VALUES (2)
+        """
+      When query
+        """
+        SELECT id, CAST(ts AS STRING) AS ts_str
+        FROM tz_part_cmd_ts
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ts_str              |
+        | 1  | 2024-07-15 12:30:00 |
+        | 2  | 2024-01-15 08:15:00 |
+      Given statement
+        """
+        TRUNCATE TABLE tz_part_cmd_ts PARTITION (ts = TIMESTAMP '2024-07-15 12:30:00')
+        """
+      When query
+        """
+        SELECT id, CAST(ts AS STRING) AS ts_str
+        FROM tz_part_cmd_ts
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ts_str              |
+        | 2  | 2024-01-15 08:15:00 |
+      Given statement
+        """
+        SET TIME ZONE '+05:30:45'
+        """
+      Given statement
+        """
+        INSERT INTO tz_part_cmd_ts PARTITION (ts = TIMESTAMP '2024-07-15 22:00:45') VALUES (3)
+        """
+      When query
+        """
+        SELECT id, CAST(ts AS STRING) AS ts_str
+        FROM tz_part_cmd_ts
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ts_str              |
+        | 2  | 2024-01-15 08:15:00 |
+        | 3  | 2024-07-15 22:00:45 |
+      Given statement
+        """
+        TRUNCATE TABLE tz_part_cmd_ts PARTITION (ts = TIMESTAMP '2024-01-15 08:15:00')
+        """
+      When query
+        """
+        SELECT id, CAST(ts AS STRING) AS ts_str
+        FROM tz_part_cmd_ts
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ts_str              |
+        | 3  | 2024-07-15 22:00:45 |
+
+    @spark-4
+    Scenario: ANSI cast ordering with stacked filters, projections, and row-guarded nested scalar subqueries
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH o_t AS (
+          SELECT * FROM VALUES
+            (1, 100, DATE '2024-07-15'),
+            (2, 999, DATE '2024-12-31')
+          AS t(id, k, d)
+        ),
+        mid_raw AS (
+          SELECT * FROM VALUES
+            ('not-an-int', 'not-a-date', 0, CAST(-1.0 AS DOUBLE), 10, 150, 99),
+            ('100',        '2024-07-15', 1, CAST( 1.5 AS DOUBLE), 10, 150, 10)
+          AS t(raw_int, raw_date, flag, flt, d_id, min_v, w)
+        ),
+        i_multi AS (
+          SELECT * FROM VALUES
+            ('010', 100),
+            ('10',  200)
+          AS t(k_str, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT MAX(sub.w)
+            FROM (
+              SELECT m.raw_int, m.flag, m.d_id, m.min_v, m.w
+              FROM mid_raw m
+              WHERE CAST(m.raw_int AS INT) = o.k
+            ) sub
+            WHERE sub.flag = 1
+              AND (
+                SELECT SUM(i.v)
+                FROM i_multi i
+                WHERE CAST(i.k_str AS INT) = sub.d_id
+                GROUP BY i.k_str
+                HAVING SUM(i.v) > sub.min_v
+              ) > 50
+          ) AS stacked_int_res,
+          (
+            SELECT MAX(sub.w)
+            FROM (
+              SELECT m.raw_date, m.flt, m.d_id, m.min_v, m.w
+              FROM mid_raw m
+              WHERE CAST(m.raw_date AS DATE) = o.d
+            ) sub
+            WHERE sub.flt > 0.0
+              AND (
+                SELECT SUM(i.v)
+                FROM i_multi i
+                WHERE CAST(i.k_str AS INT) = sub.d_id
+                GROUP BY i.k_str
+                HAVING SUM(i.v) > sub.min_v
+              ) > 50
+          ) AS stacked_date_res,
+          (
+            SELECT MAX(sub.iv)
+            FROM (
+              SELECT
+                m.flag,
+                (
+                  SELECT SUM(i.v)
+                  FROM i_multi i
+                  WHERE CAST(i.k_str AS INT) = m.d_id
+                  GROUP BY i.k_str
+                  HAVING SUM(i.v) > m.min_v
+                ) AS iv
+              FROM mid_raw m
+              WHERE CAST(m.raw_int AS INT) = o.k
+            ) sub
+            WHERE sub.flag = 1
+          ) AS proj_int_res,
+          (
+            SELECT MAX(sub.iv)
+            FROM (
+              SELECT
+                m.flt,
+                (
+                  SELECT SUM(i.v)
+                  FROM i_multi i
+                  WHERE CAST(i.k_str AS INT) = m.d_id
+                  GROUP BY i.k_str
+                  HAVING SUM(i.v) > m.min_v
+                ) AS iv
+              FROM mid_raw m
+              WHERE CAST(m.raw_date AS DATE) = o.d
+            ) sub
+            WHERE sub.flt > 0.0 AND sub.iv > 50
+          ) AS proj_double_date_res
+        FROM o_t o
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | stacked_int_res | stacked_date_res | proj_int_res | proj_double_date_res |
+        | 1  | 10              | 10               | 200          | 200                  |
+        | 2  | NULL            | NULL             | NULL         | NULL                 |
+
+    @spark-4
+    Scenario: Correlated scalar subqueries with single-set GROUPING SETS and non-UTC CAST(ts AS DATE)
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH i AS (
+          SELECT TIMESTAMP '2024-07-15 02:30:00Z' AS ts, 50 AS v
+        ),
+        i_two AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 90)
+          AS t(ts, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v)
+            FROM i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY GROUPING SETS ((i.ts))
+          ) AS gs_ts,
+          (
+            SELECT SUM(i.v) + GROUPING(i.ts)
+            FROM i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY GROUPING SETS ((i.ts))
+          ) AS gs_ts_grp,
+          (
+            SELECT SUM(i.v)
+            FROM i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY GROUPING SETS ((CAST(i.ts AS DATE)))
+          ) AS gs_date,
+          (
+            SELECT SUM(i2.v) + GROUPING(CAST(i2.ts AS DATE))
+            FROM i_two i2
+            WHERE CAST(i2.ts AS DATE) = o.d
+            GROUP BY GROUPING SETS ((CAST(i2.ts AS DATE)))
+          ) AS gs_date_two_rows
+        FROM VALUES
+          (1, DATE '2024-07-15'),
+          (2, DATE '2024-07-14')
+        AS o(id, d)
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | gs_ts | gs_ts_grp | gs_date | gs_date_two_rows |
+        | 1  | NULL  | NULL      | NULL    | NULL             |
+        | 2  | 50    | 50        | 50      | 150              |
+      When query
+        """
+        WITH i_two AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 90)
+          AS t(ts, v)
+        )
+        SELECT
+          (
+            SELECT SUM(i2.v)
+            FROM i_two i2
+            WHERE CAST(i2.ts AS DATE) = o.d
+            GROUP BY GROUPING SETS ((i2.ts))
+          ) AS boom
+        FROM VALUES (DATE '2024-07-14') AS o(d)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

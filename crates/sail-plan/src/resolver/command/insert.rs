@@ -323,8 +323,10 @@ impl PlanResolver<'_> {
                     }
                     other => other,
                 };
-                let zone = self.resolve_timezone(&timestamp_type)?;
-                let micros = parse_partition_timestamp(&value, zone.as_deref())?;
+                let zone = self
+                    .resolve_timezone(&timestamp_type)?
+                    .map(|_| self.config.session_timezone.as_ref());
+                let micros = parse_partition_timestamp(&value, zone)?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
