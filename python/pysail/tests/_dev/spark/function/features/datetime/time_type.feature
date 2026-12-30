@@ -1917,7 +1917,10 @@ Feature: TIME data type support
       When query
         """
         WITH outer_t AS (
-          SELECT * FROM VALUES (1, CAST(TIME '12:34:56.789' AS TIME(3))) AS t(id, t3)
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.789' AS TIME(3)))
+          AS t(id, t3)
         ),
         mid_t AS (
           SELECT * FROM VALUES (101, 10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100) AS t(id, k, t6, v)
@@ -1936,3 +1939,71 @@ Feature: TIME data type support
         FROM outer_t o
         """
       Then query error Physical plan does not support logical expression ScalarSubquery
+
+    @spark-4.1
+    Scenario: Grouped and order-sensitive correlated scalar subqueries across TIME(0..9) precisions and TIMESTAMP to TIME casts
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH t_in AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.78' AS TIME(2)), CAST(TIME '12:34:56.781111' AS TIME(6)), CAST(TIME '12:34:56.780000' AS TIME(6)), TIMESTAMP '2024-07-15 02:34:56.789Z', 'a', 10),
+            (2, CAST(TIME '12:34:56.78' AS TIME(2)), CAST(TIME '12:34:56.789999' AS TIME(6)), CAST(TIME '12:34:56.780000' AS TIME(6)), TIMESTAMP '2024-07-15 02:34:56.789Z', 'b', 20),
+            (3, CAST(TIME '01:02:03.45' AS TIME(2)), CAST(TIME '01:02:03.450000' AS TIME(6)), CAST(TIME '01:02:03.450000' AS TIME(6)), TIMESTAMP '2024-07-15 20:00:00.123Z', 'c', 40)
+          AS t(id, t2, t6_raw, t6_exact, ts, tag, v)
+        ),
+        t_out AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.7800' AS TIME(4)), CAST(TIME '12:34:56.7800000' AS TIME(7)), CAST(TIME '12:34:56.78000000' AS TIME(8)), TIME '12:34:56.780000000', CAST(TIME '22:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.7801' AS TIME(4)), CAST(TIME '12:34:56.7800001' AS TIME(7)), CAST(TIME '12:34:56.78000001' AS TIME(8)), TIME '12:34:56.780000001', CAST(TIME '16:00:00.123' AS TIME(3))),
+            (3, CAST(TIME '01:02:03.4500' AS TIME(4)), CAST(TIME '01:02:03.4500000' AS TIME(7)), CAST(TIME '01:02:03.45000000' AS TIME(8)), TIME '01:02:03.450000000', CAST(TIME '09:00:00.000' AS TIME(3)))
+          AS t(id, t4, t7, t8, t9, t3)
+        )
+        SELECT
+          o.id,
+          (SELECT SUM(i.v) FROM t_in i WHERE i.t6_exact = o.t9 GROUP BY i.t6_exact) AS g_t6_t9,
+          (SELECT SUM(i.v) FROM t_in i WHERE i.t6_exact = o.t8 GROUP BY i.t6_exact) AS g_t6_t8,
+          (
+            SELECT CAST(i.t2 AS STRING) || ':' || CAST(SUM(i.v) AS STRING)
+            FROM t_in i
+            WHERE i.t2 = o.t7
+            GROUP BY i.t2
+          ) AS g_t2_t7,
+          (
+            SELECT CAST(CAST(i.t6_raw AS TIME(2)) AS STRING) || ':' || CAST(SUM(i.v) AS STRING)
+            FROM t_in i
+            WHERE CAST(i.t6_raw AS TIME(2)) = o.t8
+            GROUP BY CAST(i.t6_raw AS TIME(2))
+          ) AS g_cast_t2_t8,
+          (
+            SELECT SUM(i.v)
+            FROM t_in i
+            WHERE CAST(i.t6_raw AS TIME(2)) = o.t4
+            GROUP BY CAST(i.t6_raw AS TIME(2))
+          ) AS g_cast_t2_t4,
+          CAST((
+            SELECT collect_list(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM t_in i
+              WHERE CAST(i.ts AS TIME(3)) = o.t3
+              ORDER BY i.id DESC
+            ) s
+          ) AS STRING) AS ts_to_time_ord
+        FROM t_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | g_t6_t9 | g_t6_t8 | g_t2_t7     | g_cast_t2_t8 | g_cast_t2_t4 | ts_to_time_ord |
+        | 1  | 30      | 30      | 12:34:56.78:30 | 12:34:56.78:30 | 30        | [b, a]         |
+        | 2  | NULL    | NULL    | NULL        | NULL         | NULL         | [c]            |
+        | 3  | 40      | 40      | 01:02:03.45:40 | 01:02:03.45:40 | 40        | []             |

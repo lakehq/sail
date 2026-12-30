@@ -3,16 +3,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn::{coalesce, get_field, named_struct};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result};
+use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
-use crate::scalar_subquery_keys::{normalize_user_window_keys, strict_cast_chain_column};
+use crate::scalar_subquery_keys::{
+    can_lift_scalar_subquery_keys, is_strict_cast_chain_equality_key, normalize_user_window_keys,
+};
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -67,6 +71,7 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 }
                 let mut unsupported = false;
                 let mut needs_domain = false;
+                let mut can_lift_keys = None;
                 let mut aggregates = 0;
                 let mut filters = 0;
                 let mut volatile_correlation = false;
@@ -89,11 +94,33 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                                 .iter()
                                 .any(|expr| expr.contains_outer() && expr.is_volatile());
                             if !needs_domain {
-                                needs_domain =
-                                    split_conjunction(&filter.predicate).iter().any(|expr| {
-                                        expr.contains_outer()
-                                            && correlated_equality_key(expr, true).is_none()
-                                    });
+                                for expr in split_conjunction(&filter.predicate) {
+                                    if !expr.contains_outer() {
+                                        continue;
+                                    }
+                                    if correlated_equality_key(expr, true).is_some() {
+                                        continue;
+                                    }
+                                    if is_strict_cast_chain_equality_key(
+                                        expr,
+                                        filter.input.schema(),
+                                    ) {
+                                        let liftable = match can_lift_keys {
+                                            Some(v) => v,
+                                            None => {
+                                                let v =
+                                                    can_lift_scalar_subquery_keys(&query.subquery)?;
+                                                can_lift_keys = Some(v);
+                                                v
+                                            }
+                                        };
+                                        if liftable {
+                                            continue;
+                                        }
+                                    }
+                                    needs_domain = true;
+                                    break;
+                                }
                             }
                         }
                         // The domain joins the input of the correlated filter, so a join below
@@ -144,10 +171,7 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                     return Ok(Transformed::no(Expr::ScalarSubquery(query)));
                 }
                 // A node above the correlated filter is evaluated by a projection before this rule.
-                if has_unreproducible_volatile_expression(
-                    &query.subquery,
-                    has_window && volatile_correlation,
-                )? {
+                if has_unreproducible_volatile_expression(&query.subquery, volatile_correlation)? {
                     return datafusion_common::not_impl_err!(
                         "correlated scalar aggregate with volatile inner expressions"
                     );
@@ -171,17 +195,17 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 if volatile_correlation {
                     // TODO: Share outer row identity to support duplicate bindings, larger
                     // VALUES inputs and nonliteral relations without replaying volatile work.
-                    if !has_window
-                        || !unique_literal_bindings(
-                            &input,
-                            bindings.iter().map(|(_, column, _)| column),
-                        )?
-                    {
+                    if !unique_literal_bindings(
+                        &input,
+                        bindings.iter().map(|(_, column, _)| column),
+                    )? {
                         return Ok(Transformed::no(Expr::ScalarSubquery(query)));
                     }
-                    query.subquery = Arc::new(
-                        normalize_user_window_keys(Arc::unwrap_or_clone(query.subquery))?.data,
-                    );
+                    if has_window {
+                        query.subquery = Arc::new(
+                            normalize_user_window_keys(Arc::unwrap_or_clone(query.subquery))?.data,
+                        );
+                    }
                 }
                 let domain = LogicalPlanBuilder::from(Arc::clone(&input))
                     .project(
@@ -371,6 +395,13 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
     }
 }
 
+fn unalias_expr_ref(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = alias.expr.as_ref();
+    }
+    expr
+}
+
 /// Inspect a small literal input without evaluating expressions or estimating row counts.
 fn literal_rows(plan: &LogicalPlan) -> Result<Option<Vec<Vec<Expr>>>> {
     match plan {
@@ -380,9 +411,19 @@ fn literal_rows(plan: &LogicalPlan) -> Result<Option<Vec<Vec<Expr>>>> {
                     .values
                     .iter()
                     .flatten()
-                    .all(|expr| matches!(expr, Expr::Literal(..))) =>
+                    .all(|expr| matches!(unalias_expr_ref(expr), Expr::Literal(..))) =>
         {
-            Ok(Some(values.values.clone()))
+            Ok(Some(
+                values
+                    .values
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|expr| unalias_expr_ref(expr).clone())
+                            .collect()
+                    })
+                    .collect(),
+            ))
         }
         LogicalPlan::EmptyRelation(empty)
             if empty.produce_one_row && empty.schema.fields().is_empty() =>
@@ -427,6 +468,25 @@ fn literal_rows(plan: &LogicalPlan) -> Result<Option<Vec<Vec<Expr>>>> {
     }
 }
 
+fn is_distinct_literal_domain_value(value: &ScalarValue) -> bool {
+    let dt = value.data_type();
+    dt.is_integer()
+        || dt.is_string()
+        || matches!(
+            dt,
+            DataType::Boolean
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+}
+
 fn unique_literal_bindings<'a>(
     input: &LogicalPlan,
     columns: impl Iterator<Item = &'a Column>,
@@ -439,11 +499,19 @@ fn unique_literal_bindings<'a>(
         .map(|column| schema.index_of_column(column))
         .collect::<Result<Vec<_>>>()?;
     let mut distinct = HashSet::new();
-    Ok(!rows.is_empty() && rows.iter().all(|row| {
-        let values = indexes.iter().map(|&index| &row[index]).collect::<Vec<_>>();
-        values.iter().all(|expr| matches!(expr, Expr::Literal(value, _) if value.data_type().is_integer() || value.data_type().is_string()))
-            && distinct.insert(values)
-    }))
+    Ok(!rows.is_empty()
+        && rows.iter().all(|row| {
+            let Some(values) = indexes
+                .iter()
+                .map(|&index| row.get(index))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            values.iter().all(|expr| {
+                matches!(expr, Expr::Literal(value, _) if is_distinct_literal_domain_value(value))
+            }) && distinct.insert(values)
+        }))
 }
 
 /// A single outer literal row can bind a window subquery without replaying its input.
@@ -597,10 +665,27 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     }
 }
 
-/// The column that a strict cast or cast-lowering scalar UDF chain converts. Try/fallible-null
-/// variants (`TRY_CAST`, `FloatToDecimal` with `null_on_overflow`, etc.) are excluded.
+/// The column that a strict cast or float-to-decimal function converts.
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
-    strict_cast_chain_column(expression)
+    match expression {
+        Expr::Cast(cast) => match cast.expr.as_ref() {
+            Expr::Column(column) => Some(column),
+            _ => None,
+        },
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .downcast_ref::<FloatToDecimal>()
+                .is_some_and(|decimal| !decimal.null_on_overflow()) =>
+        {
+            match function.args.as_slice() {
+                [Expr::Column(column)] => Some(column),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn has_unreproducible_volatile_expression(
@@ -611,8 +696,16 @@ fn has_unreproducible_volatile_expression(
     // copies of the plan. Inspect this plan's expressions, not those subquery bodies.
     plan.exists(|node| {
         if allow_volatile_filter
-            && matches!(node, LogicalPlan::Filter(filter) if filter.predicate.contains_outer())
+            && let LogicalPlan::Filter(filter) = node
+            && filter.predicate.contains_outer()
         {
+            for conjunct in split_conjunction(&filter.predicate) {
+                if !conjunct.contains_outer()
+                    && conjunct.exists(|expr| Ok(expr.is_volatile_node()))?
+                {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         }
         let seeded = matches!(node, LogicalPlan::Extension(extension)
@@ -633,13 +726,12 @@ fn has_unreproducible_volatile_expression(
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{Field, Schema};
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
     use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
-    use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 
     use super::*;
 

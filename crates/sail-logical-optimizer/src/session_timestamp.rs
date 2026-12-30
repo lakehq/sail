@@ -214,8 +214,7 @@ impl Rewriter<'_> {
         }
 
         if matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_))
-            && let DataType::Timestamp(unit, Some(label)) = value_leaf
-            && (self.converts || label.as_ref() != self.timezone)
+            && let DataType::Timestamp(unit, Some(_)) = value_leaf
         {
             let time_expr = cast_timestamp_ltz_to_time(
                 unpack_top(value),

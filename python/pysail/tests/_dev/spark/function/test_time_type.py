@@ -2600,3 +2600,185 @@ def test_insert_values_default_all_time_precisions(spark, tmp_path):
             ]
         finally:
             spark.sql("DROP TABLE IF EXISTS insert_def_time_tbl")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow Timestamp(s|ms|us|ns, tz) extreme i64 and Dictionary/REE casts to TIME(0..9)",
+)
+def test_timestamp_all_units_extreme_i64_to_time_no_overflow(spark, tmp_path):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        # 2262-04-11 20:00:00.123456789Z -> 2262-04-12 05:00:00.123456789 in Asia/Tokyo (+09:00)
+        # 1677-09-21 04:13:20.123456789Z -> 1677-09-20 20:20:22.123456789 in America/Los_Angeles (-07:52:58 LMT)
+        hi_ns = 9_223_358_400_123_456_789
+        lo_ns = -9_223_357_599_876_543_211
+
+        tokyo_path = tmp_path / "tokyo_extreme_ns.arrow"
+        tokyo_dict = pa.DictionaryArray.from_arrays(
+            pa.array([0, None], type=pa.int32()),
+            pa.array([hi_ns], type=pa.timestamp("ns", tz="Asia/Tokyo")),
+        )
+        tokyo_ree = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int32()),
+            pa.array([hi_ns, None], type=pa.timestamp("ns", tz="Asia/Tokyo")),
+        )
+        tokyo_schema = pa.schema(
+            [
+                pa.field("id", pa.int32(), nullable=False),
+                pa.field("ts_ns", pa.timestamp("ns", tz="Asia/Tokyo")),
+                pa.field("ts_dict", tokyo_dict.type),
+                pa.field("ts_ree", tokyo_ree.type),
+            ]
+        )
+        with pa_ipc.new_file(tokyo_path, tokyo_schema) as w:
+            w.write_batch(
+                pa.record_batch(
+                    [
+                        pa.array([1, 2], type=pa.int32()),
+                        pa.array([hi_ns, None], type=pa.timestamp("ns", tz="Asia/Tokyo")),
+                        tokyo_dict,
+                        tokyo_ree,
+                    ],
+                    schema=tokyo_schema,
+                )
+            )
+
+        la_path = tmp_path / "la_extreme_ns.arrow"
+        la_schema = pa.schema([("ts_ns", pa.timestamp("ns", tz="America/Los_Angeles"))])
+        with pa_ipc.new_file(la_path, la_schema) as w:
+            w.write_table(pa.table({"ts_ns": pa.array([lo_ns], type=pa.timestamp("ns", tz="America/Los_Angeles"))}))
+
+        # Wide-year Microsecond / Millisecond / Second timestamps beyond Chrono's +-262,142-year bound
+        wide_us = 100_000_000 * 86_400 * 1_000_000 + (3 * 3600 + 4 * 60 + 5) * 1_000_000 + 678_901
+        wide_ms = -10_000_000_000_000 * 86_400 + (14 * 3600 + 25 * 60 + 36) * 1_000 + 789
+        wide_s = 50_000_000_000 * 86_400 + (21 * 3600 + 22 * 60 + 23)
+        raw_wide_tbl = pa.table(
+            {
+                "ts_us": pa.array([wide_us], type=pa.timestamp("us", tz="UTC")),
+                "ts_ms": pa.array([wide_ms], type=pa.timestamp("ms", tz="UTC")),
+                "ts_s": pa.array([wide_s], type=pa.timestamp("s", tz="UTC")),
+            }
+        )
+
+        spark.read.format("arrow").load(str(tokyo_path)).createOrReplaceTempView("v_tokyo_ext")
+        spark.sql("SET TIME ZONE 'Asia/Tokyo'")
+        tokyo_rows = spark.sql(
+            "SELECT id, "
+            "CAST(CAST(ts_ns AS TIME(0)) AS STRING) AS t0, "
+            "CAST(CAST(ts_ns AS TIME(3)) AS STRING) AS t3, "
+            "CAST(CAST(ts_ns AS TIME(6)) AS STRING) AS t6, "
+            "CAST(CAST(ts_ns AS TIME(9)) AS STRING) AS t9, "
+            "CAST(TRY_CAST(ts_ns AS TIME(9)) AS STRING) AS try_t9, "
+            "CAST(CAST(ts_dict AS TIME(9)) AS STRING) AS dict_t9, "
+            "CAST(CAST(ts_ree AS TIME(9)) AS STRING) AS ree_t9 "
+            "FROM v_tokyo_ext ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in tokyo_rows] == [
+            (
+                1,
+                "05:00:00",
+                "05:00:00.123",
+                "05:00:00.123456",
+                "05:00:00.123456789",
+                "05:00:00.123456789",
+                "05:00:00.123456789",
+                "05:00:00.123456789",
+            ),
+            (2, None, None, None, None, None, None, None),
+        ]
+
+        df_to = (
+            spark.table("v_tokyo_ext").select("id", "ts_ns").to(T._parse_datatype_string("id INT, ts_ns TIME(9)"))  # noqa: SLF001
+        )
+        to_rows = sorted((r.id, r.t) for r in df_to.selectExpr("id", "CAST(ts_ns AS STRING) AS t").collect())
+        assert to_rows == [(1, "05:00:00.123456789"), (2, None)]
+
+        ins_loc = (tmp_path / "tokyo_time_ins").as_posix()
+        try:
+            spark.sql("DROP TABLE IF EXISTS tokyo_time_ins_tbl")
+            spark.sql(f"CREATE TABLE tokyo_time_ins_tbl (id INT, t9 TIME(9)) USING parquet LOCATION '{ins_loc}'")
+            spark.sql("INSERT INTO tokyo_time_ins_tbl SELECT id, ts_ns FROM v_tokyo_ext")
+            ins_rows = spark.sql("SELECT id, CAST(t9 AS STRING) AS s FROM tokyo_time_ins_tbl ORDER BY id").collect()
+            assert [tuple(r) for r in ins_rows] == [(1, "05:00:00.123456789"), (2, None)]
+        finally:
+            spark.sql("DROP TABLE IF EXISTS tokyo_time_ins_tbl")
+
+        spark.read.format("arrow").load(str(la_path)).createOrReplaceTempView("v_la_ext")
+        spark.sql("SET TIME ZONE 'America/Los_Angeles'")
+        la_row = spark.sql(
+            "SELECT "
+            "CAST(CAST(ts_ns AS TIME) AS STRING) AS t6, "
+            "CAST(CAST(ts_ns AS TIME(9)) AS STRING) AS t9, "
+            "CAST(TRY_CAST(ts_ns AS TIME(9)) AS STRING) AS try_t9 "
+            "FROM v_la_ext"
+        ).collect()[0]
+        assert tuple(la_row) == ("20:20:22.123456", "20:20:22.123456789", "20:20:22.123456789")
+
+        df_wide = DataFrame(LocalRelation(raw_wide_tbl), spark)
+        spark.sql("SET TIME ZONE '+02:30'")
+        wide_row = df_wide.selectExpr(
+            "CAST(CAST(ts_us AS TIME(6)) AS STRING) AS u6",
+            "CAST(CAST(ts_ms AS TIME(3)) AS STRING) AS m3",
+            "CAST(CAST(ts_s AS TIME(0)) AS STRING) AS s0",
+        ).collect()[0]
+        assert tuple(wide_row) == ("05:34:05.678901", "16:55:36.789", "23:52:23")
+        df_wide.select("ts_us").createOrReplaceTempView("v_wide_us")
+        assert spark.sql("SELECT CAST(CAST(ts_us AS TIME(6)) AS STRING) FROM v_wide_us").collect()[0][0] == (
+            "05:34:05.678901"
+        )
+    finally:
+        spark.sql(f"SET TIME ZONE '{orig_tz}'")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests TimestampToTime UDF protobuf serialization across Sail local-cluster workers",
+)
+def test_local_cluster_timestamp_to_time_extreme_ns_codec(tmp_path):
+    hi_ns = 9_223_358_400_123_456_789
+    lo_ns = -9_223_357_599_876_543_211
+    ipc_path = tmp_path / "cluster_extreme_ns.arrow"
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("ts_ns", pa.timestamp("ns", tz="Asia/Tokyo")),
+        ]
+    )
+    with pa_ipc.new_file(ipc_path, schema) as w:
+        w.write_table(
+            pa.table(
+                {
+                    "id": pa.array([1, 2], type=pa.int32()),
+                    "ts_ns": pa.array([hi_ns, lo_ns], type=pa.timestamp("ns", tz="Asia/Tokyo")),
+                }
+            )
+        )
+
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        cluster_spark = sessions.create()
+        cluster_spark.conf.set("spark.sql.timeType.enabled", "true")
+        cluster_spark.sql("SET TIME ZONE 'Asia/Tokyo'")
+        df = cluster_spark.read.format("arrow").load(str(ipc_path)).repartition(2, "id")
+        rows = (
+            df.selectExpr(
+                "id",
+                "CAST(CAST(ts_ns AS TIME(0)) AS STRING) AS t0",
+                "CAST(CAST(ts_ns AS TIME(3)) AS STRING) AS t3",
+                "CAST(CAST(ts_ns AS TIME(6)) AS STRING) AS t6",
+                "CAST(CAST(ts_ns AS TIME(9)) AS STRING) AS t9",
+                "CAST(TRY_CAST(ts_ns AS TIME(9)) AS STRING) AS try_t9",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [
+            (1, "05:00:00", "05:00:00.123", "05:00:00.123456", "05:00:00.123456789", "05:00:00.123456789"),
+            (2, "13:32:19", "13:32:19.123", "13:32:19.123456", "13:32:19.123456789", "13:32:19.123456789"),
+        ]

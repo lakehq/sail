@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,8 +24,8 @@ use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    SPARK_TIME_PRECISION_METADATA_KEY, field_has_type_metadata, field_with_type_metadata,
-    fields_have_same_logical_type,
+    SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, field_has_type_metadata,
+    field_with_type_metadata, fields_have_same_logical_type,
 };
 use sail_common_datafusion::time_truncate::TimeTruncate;
 use sail_common_datafusion::uuid::UuidCast;
@@ -33,6 +34,7 @@ use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8Vi
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::TimestampToTime;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
@@ -247,6 +249,10 @@ fn cast_chain_udf_step(function: &ScalarFunction) -> Option<(usize, bool)> {
     }
     if let Some(t) = inner.downcast_ref::<Timestamp>() {
         return (function.args.len() == 1).then_some((0, t.is_try() || !t.ansi_mode()));
+    }
+    if let Some(t) = inner.downcast_ref::<TimestampToTime>() {
+        return matches!(function.args.as_slice(), [_, Expr::Literal(..)])
+            .then_some((0, t.is_try()));
     }
     if inner.is::<ToUtf8>() || inner.is::<ToLargeUtf8>() || inner.is::<ToUtf8View>() {
         return matches!(function.args.as_slice(), [_] | [_, Expr::Literal(..)])
@@ -474,6 +480,26 @@ pub(crate) fn is_cast_chain_equality_key(expr: &Expr) -> bool {
         || (is_cast_chain(&binary.right) && is_liftable_outer_expr(&binary.left))
 }
 
+/// Returns `true` when `expr` is a correlated equality whose inner side is a strict (non-try)
+/// cast/cast-lowering UDF chain that [`NormalizeScalarSubqueryKeys`] accepts against the outer side.
+pub(crate) fn is_strict_cast_chain_equality_key(expr: &Expr, schema: &DFSchema) -> bool {
+    native_equality(expr, schema, true)
+        .is_some_and(|(inner, _)| strict_cast_chain_column(inner).is_some())
+}
+
+/// Returns `true` when [`NormalizeScalarSubqueryKeys`] can lift correlation keys for `plan`.
+pub(crate) fn can_lift_scalar_subquery_keys(plan: &LogicalPlan) -> Result<bool> {
+    let normalized = normalize_user_window_keys(plan.clone())?.data;
+    let mut reserved = BTreeSet::new();
+    Ok(lift_keys(
+        &normalized,
+        &AliasGenerator::new(),
+        &mut reserved,
+        SubqueryKind::Scalar,
+    )?
+    .transformed)
+}
+
 fn replace_cast_chain_column(chain: Expr, replacement: Expr) -> Expr {
     match chain {
         Expr::Column(_) => replacement,
@@ -666,6 +692,10 @@ fn injective_cast(from: &DataType, to: &DataType) -> bool {
         | (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Float64) => true,
         // Date32->Timestamp remains computed: late conversion regressed distributed cases.
         (DataType::Date32, DataType::Date64) => true,
+        (
+            DataType::Time32(from_unit) | DataType::Time64(from_unit),
+            DataType::Time32(to_unit) | DataType::Time64(to_unit),
+        ) => time_unit_rank(from_unit) <= time_unit_rank(to_unit),
         (DataType::Timestamp(from_unit, _), DataType::Timestamp(to_unit, _)) => {
             from_unit == to_unit
                 || matches!(
@@ -1127,7 +1157,27 @@ fn is_locally_decorrelatable_subquery(
     outer_refs_local_to_host && subquery_body_has_no_escaping_subqueries(&subquery.subquery)
 }
 
+fn reaches_ungrouped_aggregate_without_window(node: &LogicalPlan) -> bool {
+    let mut reaches = false;
+    let _ = node.apply(|inner| {
+        Ok(match inner {
+            LogicalPlan::Subquery(_) | LogicalPlan::Window(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Aggregate(agg) => {
+                if agg.group_expr.is_empty() {
+                    reaches = true;
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Jump
+                }
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    reaches
+}
+
 struct LiftEligibility {
+    kind: SubqueryKind,
     window_only: bool,
     eligible: bool,
     reads_grouping_id: bool,
@@ -1139,8 +1189,9 @@ struct LiftEligibility {
 }
 
 impl LiftEligibility {
-    fn new(window_only: bool) -> Self {
+    fn new(kind: SubqueryKind, window_only: bool) -> Self {
         Self {
+            kind,
             window_only,
             eligible: true,
             reads_grouping_id: false,
@@ -1203,6 +1254,13 @@ impl LiftEligibility {
         self.eligible &= !expressions_exist(node, |part| match part {
             Expr::ScalarSubquery(query) => {
                 !(below_consumer || query.outer_ref_columns.is_empty())
+                    || (!below_consumer
+                        && matches!(self.kind, SubqueryKind::Scalar)
+                        && (reaches_ungrouped_aggregate_without_window(node)
+                            || query
+                                .subquery
+                                .exists(|n| expressions_exist(n, |e| e.is_volatile_node()))
+                                .unwrap_or(true)))
                     || !is_locally_decorrelatable_subquery(query, node, true)
             }
             Expr::Exists(exists) => {
@@ -1291,7 +1349,7 @@ fn lift_keys(
         pre.has_cast_below_agg
     };
     let has_grouping_sets = pre.has_grouping_sets;
-    let mut scan = LiftEligibility::new(window_only);
+    let mut scan = LiftEligibility::new(kind, window_only);
     scan.visit(plan, false, false)?;
     let LiftEligibility {
         eligible,
@@ -1348,6 +1406,7 @@ fn lift_keys(
         masked: false,
         grouping_set_ancestors: 0,
         window_only,
+        kind,
     };
     // Even without a lifted key, carrying the correlated columns partitions windows
     // and refreshes cached schemas for native pull-up.
@@ -1705,70 +1764,347 @@ struct Pending {
     cast: Option<KeyCast>,
     column: Column,
     orig_target: (Option<TableReference>, String),
+    root_target: Option<(Option<TableReference>, String)>,
     outer: Expr,
 }
 
 /// Mapping from a lifted cast expression to its materialized correlation key column so
-/// `GROUP BY <same cast expr>` on the consuming aggregate references the correlation key.
+/// `GROUP BY` on the consuming aggregate references the correlation key.
 #[derive(Clone)]
 struct LiftedGroupKey {
     orig_target: (Option<TableReference>, String),
     current_target: (Option<TableReference>, String),
+    root_target: Option<(Option<TableReference>, String)>,
     cast: KeyCast,
     key_column: Column,
     key_is_cast_output: bool,
+    allow_date_to_timestamp_inverse: bool,
+}
+
+fn has_only_time_precision_type_metadata(field: &Field) -> bool {
+    TYPE_METADATA_KEYS
+        .iter()
+        .all(|&key| key == SPARK_TIME_PRECISION_METADATA_KEY || !field.metadata().contains_key(key))
+}
+
+fn is_injective_time_cast_only_chain(
+    mut expr: &Expr,
+    source_field: &Field,
+    target_field: &Field,
+) -> bool {
+    let is_time_meta_ok = |f: &Field| {
+        matches!(f.data_type(), DataType::Time32(_) | DataType::Time64(_))
+            && has_only_time_precision_type_metadata(f)
+    };
+    if !is_time_meta_ok(source_field) || !is_time_meta_ok(target_field) {
+        return false;
+    }
+    let mut steps = Vec::new();
+    while let Expr::Cast(cast) = expr {
+        if !is_time_meta_ok(cast.field.as_ref()) {
+            return false;
+        }
+        steps.push(cast.field.as_ref());
+        expr = cast.expr.as_ref();
+    }
+    if !matches!(expr, Expr::Column(_)) || steps.is_empty() {
+        return false;
+    }
+    let mut prev = source_field;
+    for next in steps.into_iter().rev() {
+        if !is_strict_upcast_field(prev, next) {
+            return false;
+        }
+        prev = next;
+    }
+    is_strict_upcast_field(prev, target_field)
+}
+
+fn can_take_injective_shortcut(
+    cast: &Option<KeyCast>,
+    source_field: &Field,
+    data_type: &DataType,
+) -> bool {
+    match cast {
+        Some(KeyCast::Cast(target_field)) => {
+            if !field_has_type_metadata(source_field) && !field_has_type_metadata(target_field) {
+                injective_cast(source_field.data_type(), data_type)
+            } else {
+                matches!(
+                    source_field.data_type(),
+                    DataType::Time32(_) | DataType::Time64(_)
+                ) && matches!(
+                    target_field.data_type(),
+                    DataType::Time32(_) | DataType::Time64(_)
+                ) && has_only_time_precision_type_metadata(source_field)
+                    && has_only_time_precision_type_metadata(target_field)
+                    && is_strict_upcast_field(source_field, target_field)
+            }
+        }
+        Some(KeyCast::Chain { field, expr }) => {
+            is_injective_time_cast_only_chain(expr, source_field, field.as_ref())
+        }
+        _ => false,
+    }
+}
+
+fn strip_identity_casts<'a>(mut expr: &'a Expr, schema: &DFSchema) -> &'a Expr {
+    while let Expr::Cast(cast) = expr {
+        let inner = cast.expr.as_ref();
+        let Ok((_, inner_field)) = inner.to_field(schema) else {
+            break;
+        };
+        if fields_have_same_logical_type(inner_field.as_ref(), cast.field.as_ref()) {
+            expr = inner;
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn is_reversible_strict_cast_step(from: &Field, to: &Field) -> bool {
+    let from_dt = unwrap_dictionary_and_ree(from.data_type());
+    let to_dt = to.data_type();
+    if matches!(from_dt, DataType::Time32(_) | DataType::Time64(_))
+        && matches!(to_dt, DataType::Time32(_) | DataType::Time64(_))
+    {
+        return has_only_time_precision_type_metadata(from)
+            && has_only_time_precision_type_metadata(to)
+            && is_strict_upcast_field(from, to);
+    }
+    if field_has_type_metadata(from) || field_has_type_metadata(to) {
+        return false;
+    }
+    match (from_dt, to_dt) {
+        _ if from_dt == to_dt => true,
+        (DataType::Date32, DataType::Date64) => true,
+        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+            tz1 == tz2 && time_unit_rank(u1) <= time_unit_rank(u2)
+        }
+        (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
+        | (DataType::Int16, DataType::Int32 | DataType::Int64)
+        | (DataType::Int32, DataType::Int64)
+        | (
+            DataType::UInt8,
+            DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
+        )
+        | (
+            DataType::UInt16,
+            DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64,
+        )
+        | (DataType::UInt32, DataType::UInt64 | DataType::Int64) => true,
+        (
+            DataType::Decimal32(p1, s1)
+            | DataType::Decimal64(p1, s1)
+            | DataType::Decimal128(p1, s1)
+            | DataType::Decimal256(p1, s1),
+            DataType::Decimal32(p2, s2)
+            | DataType::Decimal64(p2, s2)
+            | DataType::Decimal128(p2, s2)
+            | DataType::Decimal256(p2, s2),
+        ) => s2 >= s1 && (i16::from(*p2) - i16::from(*s2)) >= (i16::from(*p1) - i16::from(*s1)),
+        _ => false,
+    }
+}
+
+fn is_utc_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)),
+            _
+        ) if s.eq_ignore_ascii_case("UTC")
+    )
+}
+
+fn is_non_null_string_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(Some(_))
+                | ScalarValue::LargeUtf8(Some(_))
+                | ScalarValue::Utf8View(Some(_)),
+            _
+        )
+    )
+}
+
+fn invert_reversible_upcast_tail(
+    current_where: &Expr,
+    target_group: &Expr,
+    schema: &DFSchema,
+    acc_inv: Expr,
+    allow_date_to_timestamp_inverse: bool,
+) -> Option<Expr> {
+    let current_where = strip_identity_casts(current_where, schema);
+    if current_where == target_group {
+        return Some(acc_inv);
+    }
+    match current_where {
+        Expr::Cast(cast) => {
+            let inner = strip_identity_casts(cast.expr.as_ref(), schema);
+            let (_, inner_field) = inner.to_field(schema).ok()?;
+            if !is_reversible_strict_cast_step(inner_field.as_ref(), cast.field.as_ref()) {
+                return None;
+            }
+            let next_inv = Expr::Cast(Cast::new_from_field(Box::new(acc_inv), inner_field));
+            invert_reversible_upcast_tail(
+                inner,
+                target_group,
+                schema,
+                next_inv,
+                allow_date_to_timestamp_inverse,
+            )
+        }
+        Expr::ScalarFunction(func) if allow_date_to_timestamp_inverse => {
+            let convert_tz = func.func.inner().downcast_ref::<ConvertTz>()?;
+            if convert_tz.mode() != ConvertTzMode::Cast {
+                return None;
+            }
+            let (_, fn_field) = current_where.to_field(schema).ok()?;
+            if !matches!(fn_field.data_type(), DataType::Timestamp(_, Some(_))) {
+                return None;
+            }
+            let [tz_lit, utc_lit, child] = func.args.as_slice() else {
+                return None;
+            };
+            if !is_non_null_string_literal(tz_lit) || !is_utc_literal(utc_lit) {
+                return None;
+            }
+            let Expr::Cast(ts_cast) = strip_identity_casts(child, schema) else {
+                return None;
+            };
+            if !matches!(ts_cast.field.data_type(), DataType::Timestamp(_, None)) {
+                return None;
+            }
+            let date_inner = strip_identity_casts(ts_cast.expr.as_ref(), schema);
+            let (_, date_field) = date_inner.to_field(schema).ok()?;
+            if field_has_type_metadata(date_field.as_ref())
+                || !matches!(date_field.data_type(), DataType::Date32 | DataType::Date64)
+            {
+                return None;
+            }
+            let date_expr = ScalarUDF::from(Date::new(false)).call(vec![acc_inv, tz_lit.clone()]);
+            let next_inv = if *date_field.data_type() == DataType::Date64 {
+                Expr::Cast(Cast::new(Box::new(date_expr), DataType::Date64))
+            } else {
+                date_expr
+            };
+            invert_reversible_upcast_tail(
+                date_inner,
+                target_group,
+                schema,
+                next_inv,
+                allow_date_to_timestamp_inverse,
+            )
+        }
+        _ => None,
+    }
 }
 
 impl LiftedGroupKey {
-    fn replacement_expr(&self) -> Expr {
-        if self.key_is_cast_output {
-            Expr::Column(self.key_column.clone())
-        } else {
-            self.cast
-                .clone()
-                .apply(Expr::Column(self.key_column.clone()))
-        }
-    }
-
-    fn matches_expr(&self, expr: &Expr, plan: &LogicalPlan) -> bool {
-        let (resolved, schema) = resolve_projected_expr(expr, plan);
-        let Some((leaf_col, _)) = cast_chain_column(resolved) else {
-            return false;
+    fn match_and_replace(&self, expr: &Expr, plan: &LogicalPlan) -> Option<Expr> {
+        let (resolved_cow, sub_plan) = resolve_projected_expr(expr, plan);
+        let resolved = resolved_cow.as_ref();
+        let schema = sub_plan.schema().as_ref();
+        let leaf_col = match resolved {
+            Expr::Column(col) => col,
+            _ => cast_chain_column(resolved)?.0,
         };
-        let Ok((q, f)) = schema.qualified_field_from_column(leaf_col) else {
-            return false;
-        };
+        let (q, f) = schema.qualified_field_from_column(leaf_col).ok()?;
         let target = (q.cloned(), f.name().clone());
-        (target == self.current_target || target == self.orig_target)
-            && *resolved == self.cast.clone().apply(Expr::Column(leaf_col.clone()))
+        let root = resolve_root_column_target(leaf_col, sub_plan);
+        let same_column = target == self.current_target
+            || target == self.orig_target
+            || (root.is_some() && root == self.root_target);
+        if !same_column {
+            return None;
+        }
+        if !self.key_is_cast_output {
+            return Some(replace_cast_chain_column(
+                resolved.clone(),
+                Expr::Column(self.key_column.clone()),
+            ));
+        }
+        let (_, group_field) = resolved.to_field(schema).ok()?;
+        let where_expr = self.cast.clone().apply(Expr::Column(leaf_col.clone()));
+        let group_norm = strip_identity_casts(resolved, schema);
+        let where_norm = strip_identity_casts(&where_expr, schema);
+        let inv = invert_reversible_upcast_tail(
+            where_norm,
+            group_norm,
+            schema,
+            Expr::Column(self.key_column.clone()),
+            self.allow_date_to_timestamp_inverse,
+        )?;
+        let (_, inv_field) = inv.to_field(plan.schema().as_ref()).ok()?;
+        if fields_have_same_logical_type(inv_field.as_ref(), group_field.as_ref()) {
+            Some(inv)
+        } else {
+            Some(Expr::Cast(Cast::new_from_field(Box::new(inv), group_field)))
+        }
     }
 }
 
 fn resolve_projected_expr<'a>(
-    mut expr: &'a Expr,
+    expr: &'a Expr,
     mut plan: &'a LogicalPlan,
-) -> (&'a Expr, &'a DFSchema) {
+) -> (Cow<'a, Expr>, &'a LogicalPlan) {
+    let mut current = Cow::Borrowed(expr);
     loop {
         match plan {
             LogicalPlan::Filter(filter) => plan = filter.input.as_ref(),
-            LogicalPlan::SubqueryAlias(alias) => plan = alias.input.as_ref(),
+            LogicalPlan::SubqueryAlias(alias) => {
+                if let Expr::Column(col) = current.as_ref()
+                    && let Ok(idx) = alias.schema.index_of_column(col)
+                    && let Some(in_col) = alias.input.schema().columns().get(idx).cloned()
+                {
+                    current = Cow::Owned(Expr::Column(in_col));
+                }
+                plan = alias.input.as_ref();
+            }
             LogicalPlan::Projection(proj) => {
-                if let Expr::Column(col) = expr
+                if let Expr::Column(col) = current.as_ref()
                     && let Ok(idx) = proj.schema.index_of_column(col)
                     && let Some(proj_expr) = proj.expr.get(idx)
                 {
-                    expr = match proj_expr {
+                    let inner = match proj_expr {
                         Expr::Alias(a) => a.expr.as_ref(),
                         other => other,
                     };
+                    current = Cow::Borrowed(inner);
                     plan = proj.input.as_ref();
                     continue;
                 }
-                return (expr, proj.schema.as_ref());
+                return (current, plan);
             }
-            _ => return (expr, plan.schema().as_ref()),
+            _ => return (current, plan),
         }
     }
+}
+
+fn resolve_root_column_target(
+    col: &Column,
+    plan: &LogicalPlan,
+) -> Option<(Option<TableReference>, String)> {
+    let col_expr = Expr::Column(col.clone());
+    let (resolved, sub_plan) = resolve_projected_expr(&col_expr, plan);
+    let Expr::Column(root_col) = resolved.as_ref() else {
+        return None;
+    };
+    let (q, f) = sub_plan
+        .schema()
+        .qualified_field_from_column(root_col)
+        .ok()?;
+    Some((q.cloned(), f.name().clone()))
 }
 
 fn rewrite_aggregate_group_exprs(
@@ -1779,33 +2115,42 @@ fn rewrite_aggregate_group_exprs(
     if group_keys.is_empty() || group_exprs.is_empty() || has_grouping_set(group_exprs) {
         return Ok(false);
     }
+    let rewrite_tree = |expr: Expr| -> Result<Transformed<Expr>> {
+        expr.transform_down(|sub| {
+            if let Some(replacement) = group_keys
+                .iter()
+                .find_map(|k| k.match_and_replace(&sub, input))
+            {
+                Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump))
+            } else {
+                Ok(Transformed::no(sub))
+            }
+        })
+    };
     let mut changed = false;
     for group_expr in group_exprs.iter_mut() {
         let old_name = group_expr.schema_name().to_string();
         let current = std::mem::replace(group_expr, Expr::Literal(ScalarValue::Null, None));
         let (rewritten, item_changed) = match current {
             Expr::Alias(alias) => {
-                let rewritten = alias.expr.transform_up(|sub| {
-                    if let Some(entry) = group_keys.iter().find(|k| k.matches_expr(&sub, input)) {
-                        Ok(Transformed::yes(entry.replacement_expr()))
-                    } else {
-                        Ok(Transformed::no(sub))
-                    }
-                })?;
+                let rewritten = rewrite_tree(*alias.expr)?;
                 let rebuilt = Expr::Alias(
                     Alias::new(rewritten.data, alias.relation, alias.name)
                         .with_metadata(alias.metadata),
                 );
                 (rebuilt, rewritten.transformed)
             }
+            Expr::Column(col) => {
+                let col_expr = Expr::Column(col.clone());
+                let rewritten = rewrite_tree(col_expr)?;
+                if rewritten.transformed {
+                    (rewritten.data.alias_qualified(col.relation, col.name), true)
+                } else {
+                    (rewritten.data, false)
+                }
+            }
             other => {
-                let rewritten = other.transform_up(|sub| {
-                    if let Some(entry) = group_keys.iter().find(|k| k.matches_expr(&sub, input)) {
-                        Ok(Transformed::yes(entry.replacement_expr()))
-                    } else {
-                        Ok(Transformed::no(sub))
-                    }
-                })?;
+                let rewritten = rewrite_tree(other)?;
                 if rewritten.transformed {
                     (rewritten.data.alias_if_changed(old_name)?, true)
                 } else {
@@ -1886,6 +2231,7 @@ struct Lift<'a> {
     grouping_set_ancestors: usize,
     /// Predicate or lateral subquery with `Window` and cast/UDF equalities but no `Aggregate`.
     window_only: bool,
+    kind: SubqueryKind,
 }
 
 struct CarryResult {
@@ -1974,10 +2320,12 @@ impl Lift<'_> {
                 } else {
                     for (cast, column, outer) in lifted {
                         let (q, f) = input_schema.qualified_field_from_column(column)?;
+                        let root_target = resolve_root_column_target(column, filter.input.as_ref());
                         pending.push(Pending {
                             cast,
                             column: column.clone(),
                             orig_target: (q.cloned(), f.name().clone()),
+                            root_target,
                             outer: outer.clone(),
                         });
                     }
@@ -2204,6 +2552,7 @@ impl Lift<'_> {
             cast,
             column,
             orig_target,
+            root_target,
             outer,
         } in pending.drain(..)
         {
@@ -2257,14 +2606,10 @@ impl Lift<'_> {
             let took_injective_shortcut = !has_float_string_nan
                 && !canonical
                 && !windowed
-                && is_plain_cast
                 && input
                     .schema()
                     .qualified_field_from_column(&column)
-                    .is_ok_and(|(_, field)| {
-                        !field_has_type_metadata(field)
-                            && injective_cast(field.data_type(), &data_type)
-                    });
+                    .is_ok_and(|(_, field)| can_take_injective_shortcut(&cast, field, &data_type));
             let saved_cast = cast.clone();
             // Match Spark's float-to-string shortcut, including its signed-zero
             // collapse. Only this private key merges NaN payloads; raw values stay intact.
@@ -2308,9 +2653,11 @@ impl Lift<'_> {
                 group_keys.push(LiftedGroupKey {
                     orig_target,
                     current_target,
+                    root_target,
                     cast: saved_cast,
                     key_column: key_column.clone(),
                     key_is_cast_output: !took_injective_shortcut,
+                    allow_date_to_timestamp_inverse: matches!(self.kind, SubqueryKind::Scalar),
                 });
             }
             // Keep bare keys as columns so native EXISTS decorrelation can preserve
@@ -2578,6 +2925,7 @@ mod tests {
                         cast: Some(KeyCast::Cast(Arc::new(Field::new("", to.clone(), true)))),
                         column: column.clone(),
                         orig_target: (None, "raw".to_string()),
+                        root_target: Some((None, "raw".to_string())),
                         outer: outer.clone(),
                     }];
                     let aliases = AliasGenerator::new();
@@ -2596,6 +2944,7 @@ mod tests {
                         masked: false,
                         grouping_set_ancestors: 0,
                         window_only: false,
+                        kind: SubqueryKind::Scalar,
                     };
                     let mut keys = BTreeSet::new();
                     let mut group_keys = Vec::new();

@@ -223,6 +223,7 @@ use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
+use sail_function::scalar::datetime::timestamp_cast::TimestampToTime;
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
@@ -5123,6 +5124,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 })?;
                 Ok(Arc::new(ScalarUDF::from(function)))
             }
+            "spark_timestamp_to_time32_s"
+            | "spark_try_timestamp_to_time32_s"
+            | "spark_timestamp_to_time32_ms"
+            | "spark_try_timestamp_to_time32_ms"
+            | "spark_timestamp_to_time64_us"
+            | "spark_try_timestamp_to_time64_us"
+            | "spark_timestamp_to_time64_ns"
+            | "spark_try_timestamp_to_time64_ns" => {
+                let function = TimestampToTime::from_name(name).ok_or_else(|| {
+                    datafusion::common::internal_datafusion_err!(
+                        "invalid timestamp_to_time function {name}"
+                    )
+                })?;
+                Ok(Arc::new(ScalarUDF::from(function)))
+            }
             "correlation_cast" => Ok(Arc::new(ScalarUDF::from(CorrelationCast::new()))),
             "normalize_float_keys" => Ok(Arc::new(ScalarUDF::from(NormalizeFloatKeys::new()))),
             "normalize_nan_and_zero" => Ok(Arc::new(ScalarUDF::from(
@@ -5370,6 +5386,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MultiExpr>()
             || node_inner.is::<NegateDuration>()
             || node_inner.is::<TimestampAddInterval>()
+            || node_inner.is::<TimestampToTime>()
             || node_inner.is::<OverlayFunc>()
             || node_inner.is::<RepeatFunc>()
             || node_inner.is::<ParseUrl>()

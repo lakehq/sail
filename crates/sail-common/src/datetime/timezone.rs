@@ -17,7 +17,7 @@ use crate::datetime::calendar::{
     civil_from_days_i128, civil_to_micros_i64, civil_to_micros_i128, days_from_civil,
     days_from_civil_i128, is_leap_year, iso_weekday_zero_monday, last_sunday_of_month,
     offset_ticks_i64, split_ticks_i128_to_civil, split_ticks_to_civil, ticks_per_day,
-    ticks_per_second,
+    ticks_per_second, unit_rank, unit_scale_factor,
 };
 use crate::error::{CommonError, CommonResult};
 
@@ -1528,6 +1528,50 @@ impl SparkTimeZone {
             utc_ticks,
             unit,
             self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span),
+        )
+    }
+
+    #[inline]
+    fn local_time_ticks_from_offset(
+        utc_ticks: i64,
+        source_unit: TimeUnit,
+        target_unit: TimeUnit,
+        offset_secs: i32,
+    ) -> i64 {
+        let day_ticks = ticks_per_day(source_unit);
+        let rem_in_source = match utc_ticks.checked_add(offset_ticks_i64(offset_secs, source_unit))
+        {
+            Some(local_i64) => local_i64.rem_euclid(day_ticks),
+            None => {
+                ((i128::from(utc_ticks) + offset_ticks_i128(offset_secs, source_unit))
+                    .rem_euclid(i128::from(day_ticks))) as i64
+            }
+        };
+        let scale = unit_scale_factor(source_unit, target_unit);
+        if unit_rank(target_unit) >= unit_rank(source_unit) {
+            rem_in_source * scale
+        } else {
+            rem_in_source / scale
+        }
+    }
+
+    /// Computes local time-of-day ticks in `[0, ticks_per_day(target_unit))` directly from
+    /// `(utc_ticks, source_unit)` in `self` without materializing an intermediate `i64`
+    /// wall-clock timestamp (which would overflow `i64` near `1677` / `2262` for `Nanosecond`
+    /// or near `i64::MIN` / `i64::MAX` for other units).
+    #[inline]
+    pub fn utc_ticks_to_time_ticks_with_span(
+        &self,
+        utc_ticks: i64,
+        source_unit: TimeUnit,
+        target_unit: TimeUnit,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> i64 {
+        Self::local_time_ticks_from_offset(
+            utc_ticks,
+            source_unit,
+            target_unit,
+            self.offset_secs_at_utc_ticks_with_span(utc_ticks, source_unit, cached_span),
         )
     }
 

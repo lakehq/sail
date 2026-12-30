@@ -2433,3 +2433,156 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | id | det_sum | vol_sum |
         | 1  | 150     | 150     |
         | 2  | 150     | 150     |
+
+    Scenario: Correlated scalar subqueries with cast-chain keys and ORDER BY, REPARTITION, EXISTS, or GROUP BY DATE
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH ts_in AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2024-07-15 02:00:00Z', TIMESTAMP_NTZ '2024-07-15 10:00:00', '2024-07-14 22:00:00', CAST(10 AS SMALLINT), 'a', 100),
+            (2, TIMESTAMP '2024-07-15 02:00:00Z', TIMESTAMP_NTZ '2024-07-15 10:00:00', '2024-07-14 22:00:00', CAST(10 AS SMALLINT), 'b', 200),
+            (3, TIMESTAMP '2024-07-15 20:00:00Z', TIMESTAMP_NTZ '2024-07-16 10:00:00', '2024-07-15 16:00:00', CAST(20 AS SMALLINT), 'c', 300)
+          AS t(id, ts, ntz, s_ts, sm_i, tag, v)
+        ),
+        ts_out AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-14', TIMESTAMP '2024-07-15 10:00:00', TIMESTAMP '2024-07-14 22:00:00', TIMESTAMP_NTZ '2024-07-14 22:00:00', CAST(10 AS BIGINT), '2024-07-14 22:00:00'),
+            (2, DATE '2024-07-15', TIMESTAMP '2024-07-16 10:00:00', TIMESTAMP '2024-07-15 16:00:00', TIMESTAMP_NTZ '2024-07-15 16:00:00', CAST(20 AS BIGINT), '2024-07-15 16:00:00'),
+            (3, DATE '2024-07-19', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP_NTZ '2024-07-19 10:00:00', CAST(99 AS BIGINT), 'missing')
+          AS t(id, d, ts, ts_from_s, ntz, big_i, s)
+        ),
+        flag_t AS (
+          SELECT 1 AS c
+        )
+        SELECT
+          o.id,
+          CAST((
+            SELECT collect_list(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM ts_in i
+              WHERE CAST(CAST(i.sm_i AS INT) AS BIGINT) = o.big_i
+              ORDER BY i.id DESC
+            ) s
+          ) AS STRING) AS r_int_ord,
+          CAST((
+            SELECT collect_list(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM ts_in i
+              WHERE CAST(i.ts AS STRING) = o.s
+              ORDER BY i.id DESC
+            ) s
+          ) AS STRING) AS r_ts_str_ord,
+          (
+            SELECT first(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM ts_in i
+              WHERE CAST(i.ntz AS TIMESTAMP) = o.ts
+              ORDER BY i.id DESC
+            ) s
+          ) AS r_ntz_first,
+          CAST((
+            SELECT collect_list(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM ts_in i
+              WHERE CAST(i.s_ts AS TIMESTAMP) = o.ts_from_s
+              ORDER BY i.id DESC
+            ) s
+          ) AS STRING) AS r_str_ts_ord,
+          CAST((
+            SELECT collect_list(s.tag)
+            FROM (
+              SELECT i.id, i.tag
+              FROM ts_in i
+              WHERE CAST(i.ts AS STRING) = o.s
+              SORT BY i.id DESC
+            ) s
+          ) AS STRING) AS r_sort_by,
+          (
+            SELECT SUM(s.v)
+            FROM (
+              SELECT /*+ REPARTITION(2) */ i.id, i.v
+              FROM ts_in i
+              WHERE CAST(i.ts AS STRING) = o.s
+            ) s
+          ) AS r_repart,
+          (
+            SELECT SUM(s2.v + s2.pid * 0)
+            FROM (
+              SELECT s1.v, spark_partition_id() AS pid
+              FROM (
+                SELECT i.v
+                FROM ts_in i
+                WHERE CAST(i.ts AS STRING) = o.s
+              ) s1
+            ) s2
+          ) AS r_pid,
+          (
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM flag_t) THEN SUM(i.v) ELSE 0 END
+            FROM ts_in i
+            WHERE CAST(i.ts AS TIMESTAMP_NTZ) = o.ntz
+          ) AS r_exists_proj,
+          (
+            SELECT SUM(i.v)
+            FROM ts_in i
+            WHERE CAST(i.ts AS DATE) = date_add(o.d, CAST(rand(42) * 0 AS INT))
+          ) AS r_seeded_rand
+        FROM ts_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | r_int_ord | r_ts_str_ord | r_ntz_first | r_str_ts_ord | r_sort_by | r_repart | r_pid | r_exists_proj | r_seeded_rand |
+        | 1  | [b, a]    | [b, a]       | b           | [b, a]       | [b, a]    | 300      | 300   | 300           | 300           |
+        | 2  | [c]       | [c]          | c           | [c]          | [c]       | 300      | 300   | 300           | 300           |
+        | 3  | []        | []           | NULL        | []           | []        | NULL     | NULL  | NULL          | NULL          |
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-15', 100),
+            (2, DATE '2024-07-15', 200),
+            (3, DATE '2024-07-16', 300)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2024-07-15 00:00:00'),
+            (2, TIMESTAMP '2024-07-16 00:00:00'),
+            (3, TIMESTAMP '2024-07-19 00:00:00')
+          AS t(id, ts_midnight)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts_midnight
+            GROUP BY i.d
+          ) AS sm,
+          (
+            SELECT CAST(i.d AS STRING) || ':' || CAST(SUM(i.v) AS STRING)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts_midnight
+            GROUP BY i.d
+            HAVING i.d >= DATE '2024-07-16'
+          ) AS having_d
+        FROM d_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sm   | having_d       |
+        | 1  | 300  | NULL           |
+        | 2  | 300  | 2024-07-16:300 |
+        | 3  | NULL | NULL           |
