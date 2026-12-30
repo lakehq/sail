@@ -19,14 +19,13 @@ use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectS
 use crate::operations::write::base_writer::DataFileWriter;
 use crate::operations::write::config::WriterConfig;
 use crate::operations::write::file_writer::location_generator::DefaultLocationGenerator;
-use crate::operations::write::partition::split_record_batch_by_partition;
+use crate::operations::write::partition::{PartitionBatchResult, split_record_batch_by_partition};
 use crate::operations::write::variant_shredding::{
     VariantShreddingPlan, apply_variant_shredding_plan, build_variant_shredding_plan,
     unshred_shredded_variants_for_write,
 };
-use crate::spec::DataFile;
 use crate::spec::schema::Schema as IcebergSchema;
-use crate::spec::types::values::Literal;
+use crate::spec::{DataFile, Literal, PartitionKey};
 
 enum PartitionWriterState {
     Pending {
@@ -41,6 +40,7 @@ enum PartitionWriterState {
 }
 
 struct PartitionWriter {
+    partition_values: Vec<Option<Literal>>,
     partition_dir: String,
     state: PartitionWriterState,
 }
@@ -50,8 +50,7 @@ pub struct IcebergTableWriter {
     pub config: WriterConfig,
     pub generator: DefaultLocationGenerator,
     pub data_url: Url,
-    // Typed partition tuple -> writer.
-    writers: HashMap<Vec<Option<Literal>>, PartitionWriter>,
+    writers: HashMap<PartitionKey, PartitionWriter>,
     written: Vec<DataFile>,
     pub partition_spec_id: i32,
 }
@@ -98,26 +97,32 @@ impl IcebergTableWriter {
             .map_err(|e| e.to_string())?;
         let aligned = RecordBatch::try_new(self.config.table_schema.clone(), columns)
             .map_err(|e| e.to_string())?;
-        let parts = split_record_batch_by_partition(&aligned, spec, iceberg_schema)?;
-        for p in parts {
-            self.write_aligned_batch(p.partition_values, p.partition_dir, p.record_batch)
-                .await?;
+        let parts = split_record_batch_by_partition(
+            &aligned,
+            self.partition_spec_id,
+            spec,
+            iceberg_schema,
+        )?;
+        for part in parts {
+            self.write_aligned_batch(part).await?;
         }
 
         Ok(())
     }
 
-    async fn write_aligned_batch(
-        &mut self,
-        partition_values: Vec<Option<Literal>>,
-        partition_dir: String,
-        batch: RecordBatch,
-    ) -> Result<(), String> {
+    async fn write_aligned_batch(&mut self, part: PartitionBatchResult) -> Result<(), String> {
+        let PartitionBatchResult {
+            key,
+            partition_values,
+            partition_dir,
+            record_batch: batch,
+        } = part;
+        let mut pending = self.writers.remove(&key).map(|writer| writer.state);
         // Check encoded size at a bounded row interval even for large input batches.
         for offset in (0..batch.num_rows()).step_by(1000) {
             let chunk = batch.slice(offset, (batch.num_rows() - offset).min(1000));
-            let state = match self.writers.remove(&partition_values) {
-                Some(writer) => writer.state,
+            let state = match pending.take() {
+                Some(state) => state,
                 None => self.new_partition_writer_state(&partition_dir)?,
             };
             let state = self
@@ -129,14 +134,18 @@ impl IcebergTableWriter {
                 self.flush_partition(state, &partition_dir, partition_values.clone())
                     .await?;
             } else {
-                self.writers.insert(
-                    partition_values.clone(),
-                    PartitionWriter {
-                        partition_dir: partition_dir.clone(),
-                        state,
-                    },
-                );
+                pending = Some(state);
             }
+        }
+        if let Some(state) = pending {
+            self.writers.insert(
+                key,
+                PartitionWriter {
+                    partition_values,
+                    partition_dir,
+                    state,
+                },
+            );
         }
         Ok(())
     }
@@ -314,8 +323,8 @@ impl IcebergTableWriter {
     pub async fn close(mut self) -> Result<Vec<DataFile>, String> {
         // FIXME: Retain ownership of uploaded files across partial close failures and task cancellation.
         // Cleanup must wait for the job outcome so retries can safely reuse successful task output.
-        for (partition_values, writer) in std::mem::take(&mut self.writers) {
-            self.flush_partition(writer.state, &writer.partition_dir, partition_values)
+        for writer in std::mem::take(&mut self.writers).into_values() {
+            self.flush_partition(writer.state, &writer.partition_dir, writer.partition_values)
                 .await?;
         }
         Ok(self.written)

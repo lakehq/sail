@@ -206,7 +206,12 @@ impl PlanResolver<'_> {
                 };
             }
             let write_type = value.get_type(&input_schema)?;
-            self.validate_store_assignment_type(&write_type, target_field.data_type(), &column)?;
+            self.validate_store_assignment_type(
+                &write_type,
+                target_field.data_type(),
+                &column,
+                target_format.eq_ignore_ascii_case("delta"),
+            )?;
             value = align_row_level_value(
                 value,
                 &write_type,

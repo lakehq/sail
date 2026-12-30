@@ -8,7 +8,9 @@ use crate::listing::source::{FormatFactory, ListingDataSource};
 
 // Some of the Avro implementation is adapted from DataFusion's `AvroFormat` and `AvroSource`.
 
+mod interval;
 mod read;
+mod schema;
 mod source;
 mod write;
 

@@ -312,3 +312,122 @@ Feature: Set operation coercion preserves matching and Spark result types
       | NULL                                              |
       | Row(a=None, b='2024-01-01', n=3)                  |
       | Row(a='2024-01-01 00:00:00', b='2024-01-01', n=4) |
+
+  Scenario: ANSI UNION widens integers before removing duplicates at the FLOAT precision boundary
+    When query
+      """
+      SELECT 16777217 AS v UNION SELECT 16777216F AS v
+      """
+    Then query column types
+      | column | type   |
+      | v      | double |
+    Then query result collected
+      | v          |
+      | 16777217.0 |
+      | 16777216.0 |
+
+  Scenario: Legacy UNION retains FLOAT rounding when removing duplicates
+    Given config spark.sql.ansi.enabled = false
+    When query
+      """
+      SELECT 16777217 AS v UNION SELECT 16777216F AS v
+      """
+    Then query column types
+      | column | type  |
+      | v      | float |
+    Then query result collected
+      | v          |
+      | 16777216.0 |
+
+  Scenario Outline: ANSI membership widens integers before matching against FLOAT
+    When query
+      """
+      SELECT count(*) AS n FROM (SELECT 16777217 AS v <operation> SELECT 16777216F AS v)
+      """
+    Then query result collected
+      | n       |
+      | <count> |
+
+    Examples:
+      | operation     | count |
+      | INTERSECT     | 0     |
+      | INTERSECT ALL | 0     |
+      | EXCEPT        | 1     |
+      | EXCEPT ALL    | 1     |
+
+  Scenario Outline: ANSI UNION removes duplicates after Spark type coercion
+    When query
+      """
+      SELECT <left> AS v UNION SELECT <right> AS v
+      """
+    Then query column types
+      | column | type   |
+      | v      | <type> |
+    Then query result collected
+      | v       |
+      | <value> |
+
+    Examples:
+      | left                          | right | type          | value |
+      | '01'                          | 1     | bigint        | 1     |
+      | 't'                           | true  | boolean       | true  |
+      | 1D                            | '1D'  | double        | 1.0   |
+      | CAST('0.01' AS DECIMAL(38,2)) | 0.005 | decimal(38,2) | 0.01  |
+
+  Scenario: ANSI UNION aligns case-insensitive field names before casting by position
+    Given config spark.sql.caseSensitive = false
+    When query
+      """
+      SELECT named_struct('v', 1) AS v UNION SELECT named_struct('V', 2L) AS v
+      """
+    Then query column types
+      | column | type             |
+      | v      | struct<v:bigint> |
+    Then query result collected
+      | v        |
+      | Row(v=1) |
+      | Row(v=2) |
+
+  Scenario: ANSI UNION ALL widens map values independently of their keys
+    When query
+      """
+      SELECT map(1, 16777217) AS v UNION ALL SELECT map(2, 16777216F) AS v
+      """
+    Then query column types
+      | column | type            |
+      | v      | map<int,double> |
+    Then query result collected
+      | v               |
+      | {1: 16777217.0} |
+      | {2: 16777216.0} |
+
+  Scenario: ANSI UNION rejects maps when comparing rows
+    When query
+      """
+      SELECT map(1, 16777217) AS v UNION SELECT map(2, 16777216F) AS v
+      """
+    Then query error (?i)(orderable|map type column)
+
+  Scenario: ANSI UNION ALL accepts different struct field names without type widening
+    When query
+      """
+      SELECT named_struct('x', 1) AS v UNION ALL SELECT named_struct('y', 2) AS v
+      """
+    Then query column types
+      | column | type          |
+      | v      | struct<x:int> |
+    Then query result collected
+      | v        |
+      | Row(x=1) |
+      | Row(x=2) |
+
+  Scenario: ANSI UNION retains nullable metadata for implicit string casts
+    When query
+      """
+      SELECT '01' AS v UNION SELECT 1 AS v
+      """
+    Then query schema
+      """
+      root
+       |-- v: long (nullable = true)
+      """

@@ -520,8 +520,7 @@ Feature: Delta Lake Merge
 
   Rule: MERGE assignments honor the configured store assignment policy
 
-    Scenario Outline: Incompatible string assignments are rejected before execution
-      Given config spark.sql.storeAssignmentPolicy = <policy>
+    Background:
       Given variable location for temporary directory delta_merge_store_assignment_policy
       Given final statement
         """
@@ -541,6 +540,28 @@ Feature: Delta Lake Merge
         CREATE OR REPLACE TEMP VIEW delta_merge_store_assignment_policy_source AS
         SELECT 1 AS id, '20' AS value
         """
+
+    Scenario: ANSI MERGE casts numeric strings and rejects malformed input without changing the table
+      Given config spark.sql.storeAssignmentPolicy = ANSI
+      Given statement
+        """
+        MERGE INTO delta_merge_store_assignment_policy AS t
+        USING delta_merge_store_assignment_policy_source AS s
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET value = s.value
+        """
+      When query
+        """
+        SELECT id, value FROM delta_merge_store_assignment_policy
+        """
+      Then query result
+        | id | value |
+        | 1  | 20    |
+      Given statement
+        """
+        CREATE OR REPLACE TEMP VIEW delta_merge_store_assignment_policy_source AS
+        SELECT 1 AS id, 'not-an-integer' AS value
+        """
       When query
         """
         MERGE INTO delta_merge_store_assignment_policy AS t
@@ -548,13 +569,38 @@ Feature: Delta Lake Merge
         ON t.id = s.id
         WHEN MATCHED THEN UPDATE SET value = s.value
         """
-      Then query error (?i)(legacy store assignment policy|cannot safely cast|cannot write incompatible data)
+      Then query error (?i)(CAST_INVALID_INPUT|cannot cast string 'not-an-integer')
+      When query
+        """
+        SELECT id, value FROM delta_merge_store_assignment_policy
+        """
+      Then query result
+        | id | value |
+        | 1  | 20    |
 
+    Scenario Outline: Incompatible string assignments are rejected before execution
+      Given config spark.sql.storeAssignmentPolicy = <policy>
+      When query
+        """
+        MERGE INTO delta_merge_store_assignment_policy AS t
+        USING delta_merge_store_assignment_policy_source AS s
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET value = s.value
+        """
+      Then query error (?i)<error>
+      When query
+        """
+        SELECT id, value FROM delta_merge_store_assignment_policy
+        """
+      Then query result
+        | id | value |
+        | 1  | 10    |
+
+      # Sail currently applies its DataSource V2 LEGACY restriction to Delta MERGE.
       Examples:
-        | policy |
-        | ANSI   |
-        | STRICT |
-        | LEGACY |
+        | policy | error                          |
+        | STRICT | cannot safely cast             |
+        | LEGACY | legacy store assignment policy |
 
   Rule: Matched updates, deletes, and default inserts
     Background:

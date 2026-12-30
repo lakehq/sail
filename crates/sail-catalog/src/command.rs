@@ -1540,15 +1540,21 @@ impl CatalogCommand {
 
                 let mut rows: Vec<DescribeTableRow> = Vec::new();
 
-                for col in &table_status.kind.columns() {
-                    rows.push(DescribeTableRow {
+                let describe_column =
+                    |col: &sail_common_datafusion::catalog::TableColumnStatus| DescribeTableRow {
                         col_name: col.name.clone(),
-                        data_type: formatter
-                            .data_type_to_simple_string(&col.data_type)
-                            .unwrap_or_else(|_| "invalid".to_string()),
+                        data_type: col
+                            .metadata
+                            .get(crate::data_type::hive::CHAR_VARCHAR_TYPE_STRING)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                formatter
+                                    .data_type_to_simple_string(&col.data_type)
+                                    .unwrap_or_else(|_| "invalid".to_string())
+                            }),
                         comment: col.comment.clone(),
-                    });
-                }
+                    };
+                rows.extend(table_status.kind.columns().iter().map(describe_column));
 
                 if extended {
                     let partition_cols = table_status.kind.partition_columns();
@@ -1563,15 +1569,7 @@ impl CatalogCommand {
                             data_type: "data_type".to_string(),
                             comment: Some("comment".to_string()),
                         });
-                        for col in &partition_cols {
-                            rows.push(DescribeTableRow {
-                                col_name: col.name.clone(),
-                                data_type: formatter
-                                    .data_type_to_simple_string(&col.data_type)
-                                    .unwrap_or_else(|_| "invalid".to_string()),
-                                comment: col.comment.clone(),
-                            });
-                        }
+                        rows.extend(partition_cols.into_iter().map(describe_column));
                     }
 
                     rows.push(DescribeTableRow {

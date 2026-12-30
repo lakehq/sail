@@ -44,7 +44,7 @@ pub struct FromJson {
 
 /// Configuration options for the `from_json` function.
 #[derive(Debug)]
-struct FromJsonOptions {
+pub struct FromJsonOptions {
     timezone: SparkZone,
     timezone_name: String,
     timestamp_ntz_format: Option<DateTimeFormat>,
@@ -58,23 +58,35 @@ impl FromJsonOptions {
 
     fn new(map: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
         let option = |key| map.and_then(|m| find_key_value(m, key));
-        let format = |key| {
-            option(key)
-                .as_deref()
-                .map(DateTimeFormat::for_parsing)
-                .transpose()
-        };
-        let timezone_name = option("timeZone").unwrap_or_else(|| session_timezone.to_string());
+        Self::for_records(
+            option("timeZone").as_deref().unwrap_or(session_timezone),
+            option(Self::DATE_FORMAT_OPTION).as_deref(),
+            option(Self::TIMESTAMP_FORMAT_OPTION).as_deref(),
+            option("timestampNTZFormat").as_deref(),
+        )
+    }
+
+    pub fn for_records(
+        timezone: &str,
+        date: Option<&str>,
+        timestamp: Option<&str>,
+        ntz: Option<&str>,
+    ) -> Result<Self> {
         Ok(Self {
-            timezone: SparkZone::parse(&timezone_name)?,
-            timezone_name,
-            timestamp_format: format(Self::TIMESTAMP_FORMAT_OPTION)?,
-            timestamp_ntz_format: option("timestampNTZFormat")
-                .as_deref()
-                .map(DateTimeFormat::for_parsing)
-                .transpose()?,
-            date_format: format(Self::DATE_FORMAT_OPTION)?,
+            timezone: SparkZone::parse(timezone)?,
+            timezone_name: timezone.to_string(),
+            timestamp_format: timestamp.map(DateTimeFormat::for_parsing).transpose()?,
+            timestamp_ntz_format: ntz.map(DateTimeFormat::for_parsing).transpose()?,
+            date_format: date.map(DateTimeFormat::for_parsing).transpose()?,
         })
+    }
+
+    pub fn date(&self, text: &str) -> Option<i32> {
+        parse_date32(text, self)
+    }
+
+    pub fn timestamp_micros(&self, text: &str, ntz: bool) -> Option<i64> {
+        parse_timestamp(text, ntz, self)?.to_micros()
     }
 }
 

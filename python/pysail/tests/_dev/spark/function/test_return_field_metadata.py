@@ -363,7 +363,6 @@ def test_geoarrow_logical_type_preserved_and_stripped_by_st_asbinary(spark):
     assert agg.schema["cl_geom"].dataType.elementType == T.GeometryType(0)
 
     # Verify row execution by converting geometry/geography columns via st_asbinary
-    # (PySpark 4.3 Connect does not support casting binary GeoArrow directly via toArrow()).
     exec_rows = derived.selectExpr(
         "st_asbinary(c_geom) AS c_geom_b",
         "st_asbinary(c_geog) AS c_geog_b",

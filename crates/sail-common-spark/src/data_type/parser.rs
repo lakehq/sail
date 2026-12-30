@@ -70,7 +70,16 @@ pub(crate) fn decimal<'a>() -> impl Parser<'a, &'a str, (i32, i32), ParserExtra<
 }
 
 fn srid<'a>() -> impl Parser<'a, &'a str, i32, ParserExtra<'a>> + Clone {
-    just("ANY").to(-1).or(nonnegative_integer())
+    // Spark Parquet footers use CRS identifiers. Spark Connect and older
+    // schemas also use numeric SRIDs, or ANY for a mixed CRS.
+    choice((
+        just("OGC:CRS84").to(4326),
+        just("EPSG:3857").to(3857),
+        just("SRID:0").to(0),
+        just("SRID:ANY").to(-1),
+        just("ANY").to(-1),
+        nonnegative_integer(),
+    ))
 }
 
 pub(crate) fn geometry<'a>() -> impl Parser<'a, &'a str, i32, ParserExtra<'a>> {
@@ -87,7 +96,15 @@ pub(crate) fn geography<'a>() -> impl Parser<'a, &'a str, (i32, String), ParserE
         .ignore_then(parenthesized(
             srid().then(just(',').padded().ignore_then(algorithm).or_not()),
         ))
-        .map(|(srid, algorithm)| (srid, algorithm.unwrap_or_else(|| "spherical".to_string())))
+        .map(|(srid, algorithm)| {
+            (
+                srid,
+                algorithm
+                    .as_deref()
+                    .unwrap_or("spherical")
+                    .to_ascii_lowercase(),
+            )
+        })
 }
 
 pub(crate) fn day_time_interval_field<'a>()
@@ -140,6 +157,10 @@ mod tests {
             "varchar( 20 )",
             "decimal( 10, -2 )",
             "geometry(ANY)",
+            "geometry(SRID:0)",
+            "geometry(EPSG:3857)",
+            "geometry(SRID:ANY)",
+            "geography(OGC:CRS84, SPHERICAL)",
             "geometry( 4326 )",
             "geography(ANY)",
             "geography( 4326 , spherical )",

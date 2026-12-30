@@ -8,6 +8,8 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use crate::error::{SparkError, SparkResult};
 use crate::spark::connect::{DataType, data_type as sdt};
 
+pub(crate) mod result;
+
 /// Spark geometry and geography type metadata.
 #[derive(Debug, Clone)]
 struct SparkGeoMetadata {

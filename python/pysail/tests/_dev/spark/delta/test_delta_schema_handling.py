@@ -393,34 +393,199 @@ def test_delta_schema_enforcement_without_merge_schema(spark, tmp_path):
         df2.write.format("delta").mode("append").save(str(delta_path))
 
 
-def test_delta_schema_allows_safe_cast_without_merge(spark, tmp_path):
-    """Appending columns that can be safely widened should succeed without mergeSchema."""
-    delta_path = tmp_path / "delta_safe_cast"
+@pytest.mark.parametrize(
+    ("target", "source"),
+    [
+        ("BIGINT", "1"),
+        ("DOUBLE", "CAST(1 AS FLOAT)"),
+        ("DECIMAL(5,2)", "CAST(1.23 AS DECIMAL(4,2))"),
+        ("ARRAY<BIGINT>", "array(1)"),
+        ("STRUCT<n:BIGINT>", "named_struct('n',1)"),
+        ("MAP<STRING,DOUBLE>", "map('x',CAST(1 AS FLOAT))"),
+    ],
+)
+def test_delta_path_append_checks_logical_types(spark, write_target, target, source):
+    # Delta Spark 4.5.0 compares the input schema before writing directly to a path.
+    name, path = write_target
+    spark.sql(f"CREATE TABLE {name} (v {target}) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    before = _write_files(path)
+    with pytest.raises(PySparkException, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        spark.sql(f"SELECT {source} AS v").write.format("delta").mode("append").save(str(path))
+    assert _write_files(path) == before
 
-    table_schema = StructType(
-        [
-            StructField("id", LongType(), False),
-            StructField("score", LongType(), True),
-        ]
-    )
-    initial_data = [Row(id=1, score=100)]
-    spark.createDataFrame(initial_data, schema=table_schema).write.format("delta").mode("overwrite").save(
-        str(delta_path)
-    )
 
-    append_schema = StructType(
-        [
-            StructField("id", IntegerType(), False),
-            StructField("score", IntegerType(), True),
-        ]
-    )
-    new_data = [Row(id=2, score=200)]
-    spark.createDataFrame(new_data, schema=append_schema).write.format("delta").mode("append").save(str(delta_path))
+def test_delta_path_append_allows_smaller_int32_storage(spark, write_target):
+    name, path = write_target
+    spark.sql(f"CREATE TABLE {name} (id INT, v INT) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    for i, value in enumerate(("1Y", "2S", "NULL")):
+        spark.sql(f"SELECT {i} AS id, {value} AS v").write.format("delta").mode("append").save(str(path))
+    before = _delta_log_actions(path)
+    with pytest.raises(PySparkException, match="empty group"):
+        spark.sql("SELECT NULL AS v").write.format("delta").mode("append").save(str(path))
+    assert _delta_log_actions(path) == before
+    result = spark.read.format("delta").load(str(path))
+    assert result.schema.simpleString() == "struct<id:int,v:int>"
+    assert result.orderBy("id").collect() == [(0, 1), (1, 2), (2, None)]
 
-    result_df = spark.read.format("delta").load(str(delta_path)).sort("id")
-    assert result_df.schema["id"].dataType == LongType()
-    assert result_df.schema["score"].dataType == LongType()
-    assert [(row.id, row.score) for row in result_df.collect()] == [(1, 100), (2, 200)]
+
+@pytest.mark.parametrize("session_timezone", ["UTC"], indirect=True)
+def test_delta_row_level_timestamp_assignment_uses_seconds(spark, write_target, session_timezone):
+    _ = session_timezone
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, t TIMESTAMP, i BIGINT) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    spark.sql(f"INSERT INTO {name} VALUES (1,NULL,NULL)")  # noqa: S608
+    spark.sql(f"UPDATE {name} SET t=1.25D, i=TIMESTAMP '1969-12-31 23:59:58.9' WHERE id=1")  # noqa: S608
+    spark.sql(
+        f"MERGE INTO {name} AS t USING "
+        "(SELECT 2 AS id, -1.25D AS t, TIMESTAMP '1970-01-01 00:00:01.1' AS i) AS s "
+        "ON s.id = t.id WHEN NOT MATCHED THEN INSERT *"
+    )
+    result = spark.read.format("delta").load(str(path)).selectExpr("id", "unix_micros(t)", "i")
+    assert result.orderBy("id").collect() == [(1, 1_250_000, -2), (2, -1_250_000, 1)]
+
+
+def test_delta_row_level_ansi_casts(spark, write_target):
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, n BIGINT, b BOOLEAN, d DECIMAL(10,2), dt DATE, ntz TIMESTAMP_NTZ, s STRING) "
+        f"USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    spark.sql(f"INSERT INTO {name} VALUES (1,NULL,NULL,NULL,NULL,NULL,NULL)")  # noqa: S608
+    spark.sql(
+        f"UPDATE {name} SET n='24', b=0.00, d=TRUE, dt='2025', ntz='2024', s=map('x',1) WHERE id=1"  # noqa: S608
+    )
+    spark.sql(
+        f"MERGE INTO {name} t USING "
+        "(SELECT 2 AS id, '42' AS n, 'yes' AS b, '1.23' AS d, '2025' AS dt, '2024' AS ntz, array(1,NULL) AS s) src "
+        "ON t.id = src.id WHEN NOT MATCHED THEN INSERT *"
+    )
+    before = _delta_log_actions(path)
+    with pytest.raises(PySparkException):
+        spark.sql(f"UPDATE {name} SET n='bad' WHERE id=1").collect()  # noqa: S608
+    assert _delta_log_actions(path) == before
+    result = spark.read.format("delta").load(str(path)).selectExpr("id", "n", "b", "d", "year(dt)", "year(ntz)", "s")
+    assert result.orderBy("id").collect() == [
+        (1, 24, False, Decimal("1.00"), 2025, 2024, "{x -> 1}"),
+        (2, 42, True, Decimal("1.23"), 2025, 2024, "[1, null]"),
+    ]
+
+
+def test_delta_void_fields_are_logical_only(spark, write_target):
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, v VOID, s STRUCT<a:INT,b:VOID>) "
+        f"USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    spark.sql(f"INSERT INTO {name} SELECT 1 AS id, NULL AS v, named_struct('a', 2, 'b', NULL) AS s")
+    schema = _latest_delta_schema(path)
+    assert _delta_field(schema, "v") == {"name": "v", "type": "void", "nullable": True, "metadata": {}}
+    assert _delta_field(_delta_field(schema, "s")["type"], "b")["type"] == "void"
+    actions = _delta_log_actions(path)
+    assert next(action["protocol"] for action in actions if "protocol" in action) == {
+        "minReaderVersion": 1,
+        "minWriterVersion": 2,
+    }
+    add = next(action["add"] for action in actions if "add" in action)
+    assert pq.ParquetFile(path / add["path"]).schema.names == ["id", "a"]
+    stats = json.loads(add["stats"])
+    assert stats["nullCount"]["v"] == stats["nullCount"]["s"]["b"] == 1
+    for key in ("minValues", "maxValues"):
+        assert "v" not in stats[key]
+        assert "b" not in stats[key]["s"]
+    frame = spark.read.format("delta").load(str(path))
+    assert frame.schema.simpleString() == "struct<id:int,v:void,s:struct<a:int,b:void>>"
+    assert frame.collect() == [(1, None, Row(a=2, b=None))]
+    assert frame.where("v IS NULL").select("v").collect() == [(None,)]
+    before = _delta_log_actions(path)
+    with pytest.raises(PySparkException):
+        spark.sql(f"INSERT INTO {name} VALUES (2, 3, NULL)").collect()  # noqa: S608
+    assert _delta_log_actions(path) == before
+
+
+def test_delta_merge_schema_materializes_void_without_type_widening(spark, write_target):
+    name, path = write_target
+    spark.sql(f"CREATE TABLE {name} (id INT, v VOID) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    spark.sql(f"INSERT INTO {name} VALUES (1, NULL)")  # noqa: S608
+    source = spark.sql("SELECT 2 AS id, 1.23 AS v")
+    with pytest.raises(PySparkException, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        source.write.format("delta").mode("append").save(str(path))
+    source.write.format("delta").mode("append").option("mergeSchema", "true").save(str(path))
+    v = _delta_field(_latest_delta_schema(path), "v")
+    assert v["type"] == "decimal(3,2)"
+    assert "delta.typeChanges" not in v["metadata"]
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(1, None), (2, Decimal("1.23"))]
+
+
+@pytest.mark.parametrize(
+    ("ddl", "value", "error"),
+    [
+        ("ARRAY<VOID>", "array(NULL)", "DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE"),
+        ("MAP<INT,VOID>", "map(1,NULL)", "DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE"),
+        ("STRUCT<a:VOID>", "named_struct('a',NULL)", "STRUCT_ALL_VOID_FIELDS"),
+        ("VOID", "NULL", "TABLE_ALL_VOID_COLUMNS"),
+    ],
+)
+def test_delta_unwritable_void_schemas(spark, write_target, ddl, value, error):
+    name, path = write_target
+    spark.sql(f"CREATE TABLE {name} (v {ddl}) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
+    before = _delta_log_actions(path)
+    with pytest.raises(PySparkException, match=error):
+        spark.sql(f"INSERT INTO {name} VALUES ({value})").collect()  # noqa: S608
+    assert _delta_log_actions(path) == before
+
+
+def test_delta_char_varchar_write_checks(spark, write_target):
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, c CHAR(5), v VARCHAR(3)) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    schema = _latest_delta_schema(path)
+    assert _delta_field(schema, "c")["metadata"]["__CHAR_VARCHAR_TYPE_STRING"] == "char(5)"
+    assert _delta_field(schema, "v")["metadata"]["__CHAR_VARCHAR_TYPE_STRING"] == "varchar(3)"
+    spark.sql(f"INSERT INTO {name} VALUES (1,'x','ü中a'), (2,NULL,NULL)")  # noqa: S608
+    before = _delta_log_actions(path)
+    with pytest.raises(PySparkException, match="DELTA_EXCEED_CHAR_VARCHAR_LIMIT"):
+        spark.sql(f"INSERT INTO {name} VALUES (3,'ab    ','ok')").collect()  # noqa: S608
+    with pytest.raises(PySparkException, match="DELTA_EXCEED_CHAR_VARCHAR_LIMIT"):
+        spark.sql("SELECT 3 AS id, 'x' AS c, 'ü中ab' AS v").write.format("delta").mode("append").save(str(path))
+    assert _delta_log_actions(path) == before
+    assert spark.read.format("delta").load(str(path)).orderBy("id").collect() == [(1, "x    ", "ü中a"), (2, None, None)]
+
+
+def test_delta_char_varchar_legacy_mode(spark, write_target):
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (c CHAR(2), v VARCHAR(2)) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    option = "spark.sql.legacy.charVarcharAsString"
+    previous = spark.conf.get(option)
+    try:
+        spark.conf.set(option, "true")
+        spark.sql("SELECT 'x' AS c, 'abc' AS v").write.format("delta").mode("append").save(str(path))
+        assert spark.read.format("delta").load(str(path)).collect() == [("x", "abc")]
+    finally:
+        spark.conf.set(option, previous)
+
+
+def test_delta_nested_string_constraints(spark, write_target):
+    name, path = write_target
+    spark.sql(
+        f"CREATE TABLE {name} (a ARRAY<CHAR(2)>, b STRUCT<v:VARCHAR(3)>, c MAP<VARCHAR(2),VARCHAR(2)>) "
+        f"USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    valid = "SELECT array('xy', NULL) AS a, named_struct('v','abc') AS b, map('ab','cd') AS c"
+    spark.sql(valid).write.format("delta").mode("append").save(str(path))
+    before = _delta_log_actions(path)
+    for key in ("xy", "abc", "ab", "cd"):
+        invalid = valid.replace(f"'{key}'", f"'{key}!'")
+        with pytest.raises(PySparkException, match="DELTA_EXCEED_CHAR_VARCHAR_LIMIT"):
+            spark.sql(invalid).write.format("delta").mode("append").save(str(path))
+    assert _delta_log_actions(path) == before
+    assert spark.read.format("delta").load(str(path)).collect() == [(["xy", None], Row(v="abc"), {"ab": "cd"})]
 
 
 @pytest.mark.parametrize("session_timezone", ["UTC"], indirect=True)
@@ -459,8 +624,7 @@ def test_delta_schema_handles_timezone_timestamps(spark, tmp_path, session_timez
 
 
 @pytest.mark.parametrize("session_timezone", ["UTC"], indirect=True)
-def test_delta_schema_timestamp_ntz_cast(spark, tmp_path, session_timezone):
-    """Appending TimestampNTZType data to a TimestampType table should not require mergeSchema."""
+def test_delta_schema_timestamp_ntz_requires_explicit_cast(spark, tmp_path, session_timezone):
     _ = session_timezone
     delta_path = tmp_path / "delta_timestamp_ntz_cast"
 
@@ -482,7 +646,14 @@ def test_delta_schema_timestamp_ntz_cast(spark, tmp_path, session_timezone):
     # TimestampNTZType columns expect naive datetimes from the Python client
     ntz_wall_clock = datetime(2024, 5, 2, 7, 30, tzinfo=timezone.utc).replace(tzinfo=None)
     ntz_data = [Row(id=2, event_time=ntz_wall_clock)]
-    spark.createDataFrame(ntz_data, schema=ntz_schema).write.format("delta").mode("append").save(str(delta_path))
+    source = spark.createDataFrame(ntz_data, schema=ntz_schema)
+    before = _write_files(delta_path)
+    with pytest.raises(PySparkException, match="DELTA_FAILED_TO_MERGE_FIELDS"):
+        source.write.format("delta").mode("append").save(str(delta_path))
+    assert _write_files(delta_path) == before
+    source.selectExpr("id", "cast(event_time as timestamp) as event_time").write.format("delta").mode("append").save(
+        str(delta_path)
+    )
 
     result_df = spark.read.format("delta").load(str(delta_path)).orderBy("id")
     assert isinstance(result_df.schema["event_time"].dataType, TimestampType)

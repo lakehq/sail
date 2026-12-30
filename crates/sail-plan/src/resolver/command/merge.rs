@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, JoinType, ScalarValue};
 use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjunction};
@@ -25,6 +25,10 @@ use sail_logical_plan::merge::{
 };
 use sail_logical_plan::row_level::{
     StructFieldAlignment, align_row_level_value, evolve_row_level_field, evolved_new_field,
+};
+pub(super) use sail_logical_plan::store_assignment::strict_store_assignment_compatible;
+use sail_logical_plan::store_assignment::{
+    ansi_store_assignment_compatible, is_timestamp_ltz_type,
 };
 use sail_sql_analyzer::expression::expr_with_default_column_values;
 
@@ -73,6 +77,7 @@ impl PlanResolver<'_> {
 
         let target_metadata = self.resolve_row_level_target(&target, state).await?;
         let is_iceberg = target_metadata.format.eq_ignore_ascii_case("iceberg");
+        let is_delta = target_metadata.format.eq_ignore_ascii_case("delta");
         let with_schema_evolution = with_schema_evolution
             && (!is_iceberg
                 || Self::table_property_bool(
@@ -287,6 +292,7 @@ impl PlanResolver<'_> {
                 source_schema,
                 &resolved_source_field_names,
                 with_schema_evolution,
+                is_delta,
                 None,
             )?;
         }
@@ -299,6 +305,7 @@ impl PlanResolver<'_> {
             source_schema,
             &resolved_target_field_names,
             iceberg_evolution.then_some(write_fields.as_slice()),
+            is_delta,
             &bindings,
         )?;
         let check_constraint_exprs = self
@@ -451,6 +458,7 @@ impl PlanResolver<'_> {
                         source_schema,
                         source_names,
                         true,
+                        false,
                         Some((target_schema, star_kind)),
                     )?;
                     expanded_star = true;
@@ -1541,6 +1549,7 @@ impl PlanResolver<'_> {
         source_schema: &datafusion_common::DFSchemaRef,
         source_names: &[String],
         with_schema_evolution: bool,
+        is_delta: bool,
         evolution: Option<(&DFSchema, MergeAssignmentKind)>,
     ) -> PlanResult<()> {
         let (original, star_kind) = evolution.unzip();
@@ -1603,6 +1612,7 @@ impl PlanResolver<'_> {
                 source_field.data_type(),
                 target_field.data_type(),
                 target_field.name(),
+                is_delta,
                 star_kind.map(|kind| MergeEvolutionAssignment {
                     kind,
                     allow_missing_fields: self.config.merge_nested_type_coercion,
@@ -1854,6 +1864,7 @@ impl PlanResolver<'_> {
         source_schema: &datafusion_common::DFSchemaRef,
         target_names: &[String],
         evolved: Option<&[Field]>,
+        is_delta: bool,
         bindings: &HashMap<String, Expr>,
     ) -> PlanResult<()> {
         let align_assignment = |column: &str,
@@ -1878,6 +1889,7 @@ impl PlanResolver<'_> {
                 &write_type,
                 field.data_type(),
                 column,
+                is_delta,
                 evolved.map(|_| MergeEvolutionAssignment {
                     kind: MergeAssignmentKind::Explicit,
                     allow_missing_fields: self.config.merge_nested_type_coercion,
@@ -1929,11 +1941,13 @@ impl PlanResolver<'_> {
         write_type: &DataType,
         target_type: &DataType,
         target_name: &str,
+        is_delta: bool,
     ) -> PlanResult<()> {
         self.validate_store_assignment_type_with_evolution(
             write_type,
             target_type,
             target_name,
+            is_delta,
             None,
         )
     }
@@ -1943,8 +1957,15 @@ impl PlanResolver<'_> {
         write_type: &DataType,
         target_type: &DataType,
         target_name: &str,
+        is_delta: bool,
         evolution: Option<MergeEvolutionAssignment>,
     ) -> PlanResult<()> {
+        if is_delta
+            && self.config.store_assignment_policy == StoreAssignmentPolicy::Ansi
+            && delta_dml_cast_compatible(write_type, target_type)
+        {
+            return Ok(());
+        }
         if store_assignment_compatible(
             write_type,
             target_type,
@@ -1959,6 +1980,25 @@ impl PlanResolver<'_> {
             )))
         }
     }
+}
+
+// Delta UPDATE and MERGE insert runtime casts for these conversions even
+// under ANSI assignment. Invalid inputs must still fail before committing.
+fn delta_dml_cast_compatible(source: &DataType, target: &DataType) -> bool {
+    if source.is_string() {
+        return target.is_numeric()
+            || matches!(
+                target,
+                DataType::Boolean | DataType::Date32 | DataType::Timestamp(..)
+            );
+    }
+    if source.is_numeric() {
+        return is_timestamp_ltz_type(target) || target == &DataType::Boolean;
+    }
+    if target.is_numeric() {
+        return is_timestamp_ltz_type(source) || source == &DataType::Boolean;
+    }
+    source.is_nested() && target.is_string()
 }
 
 fn is_merge_schema_proposal_expr(expr: &spec::Expr) -> bool {
@@ -2110,19 +2150,6 @@ fn store_assignment_compatible(
                 && matches!(e.kind, MergeAssignmentKind::Star { update: true, .. })
                 && matches!(target_type, DataType::Struct(_))
         });
-    }
-    if evolution.is_some() {
-        // Iceberg exposes BINARY columns as LargeBinary, while literals
-        // have Binary storage. These are the same Spark type.
-        let variable_binary = |ty: &DataType| {
-            matches!(
-                ty,
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-            )
-        };
-        if variable_binary(write_type) && variable_binary(target_type) {
-            return true;
-        }
     }
     if let DataType::Dictionary(_, value_type) = write_type {
         return store_assignment_compatible(
@@ -2297,190 +2324,6 @@ fn is_nested_type(data_type: &DataType) -> bool {
 
 fn resolvable_nullability(write_nullable: bool, target_nullable: bool) -> bool {
     !write_nullable || target_nullable
-}
-
-fn ansi_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
-    write_type == target_type
-        || (is_numeric_type(write_type) && is_numeric_type(target_type))
-        || (is_atomic_type(write_type) && is_string_type(target_type))
-        || (is_interval_type(write_type) && is_string_type(target_type))
-        || (is_datetime_type(write_type) && is_datetime_type(target_type))
-}
-
-pub(super) fn strict_store_assignment_compatible(
-    write_type: &DataType,
-    target_type: &DataType,
-) -> bool {
-    write_type == target_type
-        || decimal_wider_than(target_type, write_type)
-        || decimal_tighter_than(write_type, target_type)
-        || legal_numeric_precedence(write_type, target_type)
-        || (is_date_type(write_type) && is_timestamp_type(target_type))
-        || (is_timestamp_type(write_type) && is_timestamp_type(target_type))
-        || (is_atomic_type(write_type) && is_string_type(target_type))
-        || (is_interval_type(write_type) && is_string_type(target_type))
-        || (is_timestamp_ltz_type(write_type) && matches!(target_type, DataType::Int64))
-        || (matches!(write_type, DataType::Int64) && is_timestamp_ltz_type(target_type))
-        || interval_family_matches(write_type, target_type)
-}
-
-fn is_numeric_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    )
-}
-
-fn is_string_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
-}
-
-fn is_datetime_type(data_type: &DataType) -> bool {
-    is_date_type(data_type) || is_timestamp_type(data_type)
-}
-
-fn is_date_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Date32 | DataType::Date64)
-}
-
-fn is_timestamp_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Timestamp(_, _))
-}
-
-fn is_timestamp_ltz_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(_))
-    )
-}
-
-fn is_interval_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Interval(_))
-}
-
-fn is_atomic_type(data_type: &DataType) -> bool {
-    !matches!(data_type, DataType::Null) && !is_nested_type(data_type)
-}
-
-fn decimal_parts(data_type: &DataType) -> Option<(u8, i8)> {
-    match data_type {
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => Some((*precision, *scale)),
-        _ => None,
-    }
-}
-
-fn integral_decimal_precision(data_type: &DataType) -> Option<u8> {
-    match data_type {
-        DataType::Int8 | DataType::UInt8 => Some(3),
-        DataType::Int16 | DataType::UInt16 => Some(5),
-        DataType::Int32 | DataType::UInt32 => Some(10),
-        DataType::Int64 | DataType::UInt64 => Some(20),
-        _ => None,
-    }
-}
-
-fn decimal_wider_than(target_type: &DataType, write_type: &DataType) -> bool {
-    let Some((target_precision, target_scale)) = decimal_parts(target_type) else {
-        return false;
-    };
-    let write_decimal = decimal_parts(write_type)
-        .or_else(|| integral_decimal_precision(write_type).map(|precision| (precision, 0)));
-    let Some((write_precision, write_scale)) = write_decimal else {
-        return false;
-    };
-    i16::from(target_precision) - i16::from(target_scale)
-        >= i16::from(write_precision) - i16::from(write_scale)
-        && target_scale >= write_scale
-}
-
-fn decimal_tighter_than(write_type: &DataType, target_type: &DataType) -> bool {
-    let Some((write_precision, write_scale)) = decimal_parts(write_type) else {
-        return false;
-    };
-    if let Some((target_precision, target_scale)) = decimal_parts(target_type) {
-        return i16::from(write_precision) - i16::from(write_scale)
-            <= i16::from(target_precision) - i16::from(target_scale)
-            && write_scale <= target_scale;
-    }
-    integral_decimal_precision(target_type)
-        .is_some_and(|target_precision| write_precision < target_precision && write_scale == 0)
-}
-
-fn legal_numeric_precedence(write_type: &DataType, target_type: &DataType) -> bool {
-    let rank = |data_type: &DataType| match data_type {
-        DataType::Int8 => Some(0),
-        DataType::Int16 => Some(1),
-        DataType::Int32 => Some(2),
-        DataType::Int64 => Some(3),
-        DataType::Float16 | DataType::Float32 => Some(4),
-        DataType::Float64 => Some(5),
-        _ => None,
-    };
-    if let (Some(write_rank), Some(target_rank)) = (rank(write_type), rank(target_type)) {
-        return write_rank < target_rank;
-    }
-
-    let unsigned_bits = |data_type: &DataType| match data_type {
-        DataType::UInt8 => Some(8),
-        DataType::UInt16 => Some(16),
-        DataType::UInt32 => Some(32),
-        DataType::UInt64 => Some(64),
-        _ => None,
-    };
-    let signed_bits = |data_type: &DataType| match data_type {
-        DataType::Int8 => Some(8),
-        DataType::Int16 => Some(16),
-        DataType::Int32 => Some(32),
-        DataType::Int64 => Some(64),
-        _ => None,
-    };
-    match (unsigned_bits(write_type), unsigned_bits(target_type)) {
-        (Some(write_bits), Some(target_bits)) => return write_bits < target_bits,
-        (Some(write_bits), None) => {
-            if let Some(target_bits) = signed_bits(target_type) {
-                return write_bits < target_bits;
-            }
-            return matches!(
-                target_type,
-                DataType::Float16 | DataType::Float32 | DataType::Float64
-            );
-        }
-        _ => {}
-    }
-    false
-}
-
-fn interval_family_matches(write_type: &DataType, target_type: &DataType) -> bool {
-    matches!(
-        (write_type, target_type),
-        (
-            DataType::Interval(IntervalUnit::YearMonth),
-            DataType::Interval(IntervalUnit::YearMonth)
-        ) | (
-            DataType::Interval(IntervalUnit::DayTime | IntervalUnit::MonthDayNano),
-            DataType::Interval(IntervalUnit::DayTime | IntervalUnit::MonthDayNano)
-        )
-    )
 }
 
 fn validate_merge_condition(condition: &Expr) -> PlanResult<()> {

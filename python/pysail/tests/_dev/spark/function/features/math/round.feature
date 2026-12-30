@@ -205,8 +205,7 @@ Feature: round with an argument coming from a column
         """
       Then query error (?i)cannot (be )?cast
 
-  # The common type of mixed CASE branches does not yet follow Spark's ANSI rules.
-  Rule: Deferred common-type coercion of mixed CASE arguments
+  Rule: Common-type coercion of mixed CASE arguments
 
     Scenario: round of a mixed CASE uses the final string type under ANSI off
       Given config spark.sql.ansi.enabled = false
@@ -220,7 +219,6 @@ Feature: round with an argument coming from a column
         | 2.0    |
         | 1.3    |
 
-    @sail-bug
     Scenario: round respects ANSI coercion inside a mixed CASE
       Given config spark.sql.ansi.enabled = true
       When query

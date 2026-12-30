@@ -16,11 +16,13 @@ use datafusion_expr::{
 use parquet_variant::{Variant, VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantArray, VariantType, variant_get};
 use parquet_variant_json::VariantToJson;
+use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{Time64MicrosecondFormatter, TimestampFormatter};
-use sail_common_datafusion::utils::datetime::SparkZone;
+use sail_common_datafusion::utils::datetime::{SparkZone, arrow_timezone_label};
 use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
+use super::variant_cast::cast_variant_values;
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_string_scalar};
 
@@ -28,7 +30,11 @@ use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_pars
 ///
 /// First tries Spark-compatible type names (e.g. `"int"`, `"string"`, `"decimal(10,2)"`),
 /// then falls back to Arrow's `DataType::parse()` for full type coverage.
-fn type_hint_from_scalar(field_name: &str, scalar: &ScalarValue) -> Result<FieldRef> {
+fn type_hint_from_scalar(
+    field_name: &str,
+    scalar: &ScalarValue,
+    timezone: &str,
+) -> Result<FieldRef> {
     let type_name = match scalar {
         ScalarValue::Utf8(Some(value))
         | ScalarValue::Utf8View(Some(value))
@@ -44,22 +50,22 @@ fn type_hint_from_scalar(field_name: &str, scalar: &ScalarValue) -> Result<Field
         }
     };
 
-    let dt = spark_type_to_arrow(type_name)?;
-    Ok(Arc::new(Field::new(field_name, dt, true)))
-}
-
-fn build_get_options<'a>(path: VariantPath<'a>, as_type: &Option<FieldRef>) -> GetOptions<'a> {
-    match as_type {
-        Some(field) => GetOptions::new_with_path(path).with_as_type(Some(field.clone())),
-        None => GetOptions::new_with_path(path),
+    if type_name.trim().eq_ignore_ascii_case("variant") {
+        return Ok(variant_field(field_name));
     }
+    let dt = spark_type_to_arrow(type_name, timezone)?;
+    Ok(Arc::new(Field::new(field_name, dt, true)))
 }
 
 /// Shared return-field logic for variant_get / try_variant_get.
 ///
 /// - 3-arg form: resolves the type hint to a concrete Arrow DataType.
 /// - 2-arg form: returns a Variant struct (Binary for PySpark compat).
-fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<FieldRef> {
+fn return_field_for_variant_get(
+    name: &str,
+    args: &ReturnFieldArgs,
+    timezone: &str,
+) -> Result<FieldRef> {
     // Validate path (arg 1) is a constant non-null string
     if let Some(path_opt) = args.scalar_arguments.get(1)
         && let Some(sv) = path_opt.as_ref()
@@ -71,7 +77,7 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
     // 3-arg form: variant_get(variant, path, type) → typed result
     if args.scalar_arguments.len() >= 3 {
         if let Some(type_sv) = args.scalar_arguments.get(2).and_then(|opt| opt.as_ref()) {
-            return type_hint_from_scalar(name, type_sv);
+            return type_hint_from_scalar(name, type_sv, timezone);
         }
         return Err(generic_exec_err(
             name,
@@ -80,6 +86,10 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
     }
 
     // 2-arg form: return Variant struct with extension metadata.
+    Ok(variant_field(name))
+}
+
+fn variant_field(name: &str) -> FieldRef {
     // Use Binary (not BinaryView) for PySpark compatibility.
     let variant_struct = DataType::Struct(
         vec![
@@ -89,13 +99,13 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
         .into(),
     );
     let field = Field::new(name, variant_struct, true).with_extension_type(VariantType);
-    Ok(Arc::new(field))
+    Arc::new(field)
 }
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
-pub(super) fn write_variant_json(
+pub(crate) fn write_variant_json(
     value: Variant,
     timezone: &SparkZone,
     out: &mut Vec<u8>,
@@ -162,7 +172,11 @@ fn write_json_float(out: &mut Vec<u8>, value: String, finite: bool) -> Result<()
     Ok(())
 }
 
-fn variant_strings(values: &VariantArray, timezone: &SparkZone, safe: bool) -> Result<ArrayRef> {
+pub(super) fn variant_strings(
+    values: &VariantArray,
+    timezone: &SparkZone,
+    safe: bool,
+) -> Result<ArrayRef> {
     let mut strings = StringBuilder::new();
     let mut json = Vec::new();
     for value in values.iter() {
@@ -228,12 +242,12 @@ fn invoke_variant_get(
     safe: bool,
     timezone: &str,
 ) -> Result<ColumnarValue> {
-    let variant_field = args
+    let input_field = args
         .arg_fields
         .first()
         .ok_or_else(|| exec_datafusion_err!("expected argument field type"))?;
 
-    try_field_as_variant_array(variant_field.as_ref())?;
+    try_field_as_variant_array(input_field.as_ref())?;
 
     // Extract path string (must be scalar/constant)
     let path_str = match args.args.get(1) {
@@ -244,153 +258,27 @@ fn invoke_variant_get(
         _ => return Err(generic_exec_err(name, "path must be a constant string")),
     };
 
-    // Extract type hint (optional — 2-arg form returns variant)
-    let type_str = if args.args.len() >= 3 {
-        match &args.args[2] {
-            ColumnarValue::Scalar(scalar) => {
-                try_parse_string_scalar(scalar)?.map(|s| s.to_string())
-            }
-            _ => return Err(generic_exec_err(name, "type must be a constant string")),
-        }
-    } else {
-        None
-    };
-
-    // Parse and validate the Spark path expression into a parquet-variant path.
-    let variant_path = spark_path_to_variant_path(&path_str, name)?;
-
-    // Resolve the target type.
-
-    // For Decimal/Timestamp, parquet-variant doesn't support direct extraction,
-    // so we extract as an intermediate type and then cast.
-    // Decimal: extract as Float64 then cast (loses precision beyond ~15 digits;
-    //   a more precise approach would be String→Decimal parsing).
-    // Timestamp: extract as Utf8 then cast (preserves full precision).
-    let final_type = type_str.as_deref().map(spark_type_to_arrow).transpose()?;
-    let (extract_field, needs_post_cast) = match &final_type {
-        Some(DataType::Decimal128(_, _)) => (
-            Some(Arc::new(Field::new(name, DataType::Float64, true))),
-            true,
-        ),
-        Some(DataType::Timestamp(_, _)) => {
-            (Some(Arc::new(Field::new(name, DataType::Utf8, true))), true)
-        }
-        Some(dt) => (Some(Arc::new(Field::new(name, dt.clone(), true))), false),
-        None => (None, false),
-    };
-
-    // Build options
-    let mut options = build_get_options(variant_path.clone(), &extract_field);
-    if safe {
-        options = options.with_cast_options(datafusion::arrow::compute::CastOptions {
-            safe: true,
-            ..Default::default()
-        });
-    }
-
-    // Get the variant array (expand scalar to single-element array)
-    let variant_arr = match &args.args[0] {
+    let path = spark_path_to_variant_path(&path_str, name)?;
+    let input = match &args.args[0] {
         ColumnarValue::Array(arr) => arr.clone(),
         ColumnarValue::Scalar(s) => s.to_array()?,
     };
 
-    // Execute
-    let result = if final_type == Some(DataType::Utf8) {
-        // Spark string casts unquote strings and map Variant null to SQL NULL.
-        // Objects and arrays retain their JSON representation.
-        // Explicit Variant output also unshreds typed values and preserves missing paths.
-        let variant_output = Field::new(
-            name,
-            DataType::Struct(
-                vec![
-                    Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
-                    variant_metadata_field(DataType::Binary, false),
-                ]
-                .into(),
-            ),
-            true,
-        )
-        .with_extension_type(VariantType);
-        let values = variant_get(
-            &variant_arr,
-            build_get_options(variant_path.clone(), &Some(Arc::new(variant_output))),
-        )?;
-        let values = VariantArray::try_new(values.as_ref())?;
-        variant_strings(&values, &SparkZone::parse(timezone)?, safe)?
+    // Extract the Variant itself, including shredded values. Casting the path
+    // directly to an Arrow type loses the source tag and conflates incompatible
+    // values with missing paths and Variant nulls.
+    let target = args.return_field.data_type();
+    let options = GetOptions::new_with_path(path);
+    let result = if supports_spark_cast(target) {
+        let extracted = variant_get(&input, options.with_as_type(Some(variant_field(name))))?;
+        let values = VariantArray::try_new(extracted.as_ref())?;
+        cast_variant_values(&values, target, &SparkZone::parse(timezone)?, safe)?
     } else {
-        variant_get(&variant_arr, options)
-            .map_err(|e| datafusion_common::DataFusionError::Execution(format!("{name}: {e}")))?
-    };
-
-    // Fallback: if extracting as numeric type returned all NULLs,
-    // try extracting as Boolean and cast (Spark casts true→1, false→0)
-    let result = if !needs_post_cast && result.null_count() == result.len() && !result.is_empty() {
-        if let Some(ref dt) = final_type {
-            if dt.is_integer() {
-                let bool_field = Some(Arc::new(Field::new(name, DataType::Boolean, true)));
-                let bool_options = build_get_options(variant_path.clone(), &bool_field);
-                let bool_result = variant_get(&variant_arr, bool_options).map_err(|e| {
-                    datafusion_common::DataFusionError::Execution(format!("{name}: {e}"))
-                })?;
-                if bool_result.null_count() < bool_result.len() {
-                    if safe {
-                        datafusion::arrow::compute::cast_with_options(
-                            &bool_result,
-                            dt,
-                            &datafusion::arrow::compute::CastOptions {
-                                safe: true,
-                                ..Default::default()
-                            },
-                        )?
-                    } else {
-                        datafusion::arrow::compute::cast(&bool_result, dt)?
-                    }
-                } else {
-                    result
-                }
-            } else {
-                result
-            }
-        } else {
-            result
-        }
-    } else {
-        result
-    };
-
-    // Post-cast for types parquet-variant can't extract directly
-    // Use safe cast for try_variant_get to return NULL instead of error
-    let result = if needs_post_cast {
-        if let Some(ref dt) = final_type {
-            if safe {
-                datafusion::arrow::compute::cast_with_options(
-                    &result,
-                    dt,
-                    &datafusion::arrow::compute::CastOptions {
-                        safe: true,
-                        ..Default::default()
-                    },
-                )?
-            } else {
-                datafusion::arrow::compute::cast(&result, dt)?
-            }
-        } else {
-            result
-        }
-    } else if type_str.is_none() {
-        // 2-arg form: convert BinaryView→Binary for PySpark compatibility
-        datafusion::arrow::compute::cast(
-            &result,
-            &DataType::Struct(
-                vec![
-                    Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
-                    variant_metadata_field(DataType::Binary, false),
-                ]
-                .into(),
-            ),
+        // Additional Arrow types accepted by the type hint.
+        variant_get(
+            &input,
+            options.with_as_type(Some(args.return_field.clone())),
         )?
-    } else {
-        result
     };
 
     // If input was scalar, return scalar
@@ -453,7 +341,7 @@ impl ScalarUDFImpl for VariantGet {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        return_field_for_variant_get(self.name(), &args)
+        return_field_for_variant_get(self.name(), &args, &self.timezone)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -499,57 +387,53 @@ impl ScalarUDFImpl for VariantGet {
     }
 }
 
-/// Converts Spark type strings to Arrow DataType.
-///
-/// Supports Spark-compatible names first, then falls back to Arrow's `DataType::parse()`
-/// for full type coverage (e.g. `"Int64"`, `"Decimal128(10,2)"`).
-fn spark_type_to_arrow(raw: &str) -> Result<DataType> {
-    let lower = raw.to_lowercase();
-    let trimmed = lower.trim();
-
-    // Handle parameterized types: decimal(p,s)
-    if let Some(params) = trimmed.strip_circumfix("decimal(", ')') {
-        let parts: Vec<&str> = params.split(',').map(|s| s.trim()).collect();
-        return match parts.as_slice() {
-            [p, s] => {
-                let precision = p.parse::<u8>().map_err(|_| {
-                    generic_exec_err(
-                        "spark_type_to_arrow",
-                        &format!("invalid decimal precision: '{p}'"),
-                    )
-                })?;
-                let scale = s.parse::<i8>().map_err(|_| {
-                    generic_exec_err(
-                        "spark_type_to_arrow",
-                        &format!("invalid decimal scale: '{s}'"),
-                    )
-                })?;
-                Ok(DataType::Decimal128(precision, scale))
-            }
-            _ => Err(generic_exec_err(
-                "spark_type_to_arrow",
-                &format!("invalid decimal type: '{raw}'. Expected: decimal(precision, scale)"),
-            )),
-        };
+fn supports_spark_cast(target: &DataType) -> bool {
+    match target {
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(_, _)
+        | DataType::Date32
+        | DataType::Timestamp(TimeUnit::Microsecond, _)
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Utf8
+        | DataType::Binary => true,
+        DataType::List(field) => supports_spark_cast(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| supports_spark_cast(field.data_type())),
+        DataType::Map(entries, _) => matches!(entries.data_type(),
+            DataType::Struct(fields) if matches!(fields.as_ref(),
+                [key, value] if key.data_type() == &DataType::Utf8 && supports_spark_cast(value.data_type()))),
+        _ => false,
     }
+}
 
-    // Spark-compatible type names
-    match trimmed {
-        "boolean" => return Ok(DataType::Boolean),
-        "byte" | "tinyint" => return Ok(DataType::Int8),
-        "short" | "smallint" => return Ok(DataType::Int16),
-        "int" | "integer" => return Ok(DataType::Int32),
-        "long" | "bigint" => return Ok(DataType::Int64),
-        "float" => return Ok(DataType::Float32),
-        "double" => return Ok(DataType::Float64),
-        "decimal" => return Ok(DataType::Decimal128(10, 0)),
-        "string" => return Ok(DataType::Utf8),
-        "binary" => return Ok(DataType::Binary),
-        "date" => return Ok(DataType::Date32),
-        "timestamp" | "timestamp_ntz" => {
-            return Ok(DataType::Timestamp(TimeUnit::Microsecond, None));
+/// Resolve DDL with the same parser as CAST so nested fields, decimal precision
+/// and timestamp kinds survive the type hint.
+fn spark_type_to_arrow(raw: &str, timezone: &str) -> Result<DataType> {
+    if let Ok(parsed) = sail_sql_analyzer::data_type::parse_data_type(raw)
+        && !matches!(
+            parsed,
+            sail_common::spec::DataType::Geometry { .. }
+                | sail_common::spec::DataType::Geography { .. }
+        )
+    {
+        let resolved = DataTypeResolver {
+            session_timezone: Arc::from(arrow_timezone_label(timezone).as_ref()),
+            default_timestamp_ltz: true,
+            use_large_var_types: false,
         }
-        _ => {}
+        .resolve_data_type(&parsed)
+        .map_err(|error| exec_datafusion_err!("{error}"))?;
+        if supports_spark_cast(&resolved) {
+            return Ok(resolved);
+        }
     }
 
     // Fallback to Arrow's DataType::parse() for full type coverage.

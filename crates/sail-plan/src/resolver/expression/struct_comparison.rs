@@ -39,8 +39,15 @@ pub(super) fn align_comparison_inputs(
                 return plan_err!("comparison requires an orderable field, got {field}");
             }
             let source = field.data_type();
-            let target =
-                aligned_type(source, reference.data_type(), require_names, case_sensitive)?;
+            let target = aligned_type(
+                source,
+                reference.data_type(),
+                FieldAlignment {
+                    require_names,
+                    rename_duplicates: true,
+                },
+                case_sensitive,
+            )?;
             if *source == target {
                 Ok((expr, false))
             } else {
@@ -90,10 +97,58 @@ fn same_comparison_type(left: &DataType, right: &DataType) -> bool {
     }
 }
 
+/// Preserve the first input's public field names for set operations and value
+/// expressions. Arrow casts match struct fields by exact name.
+pub(super) fn align_value_fields(
+    source: &DataType,
+    reference: &DataType,
+    case_sensitive: bool,
+) -> Result<DataType> {
+    if source == reference || !has_struct_fields(source) {
+        return Ok(source.clone());
+    }
+    aligned_type(
+        source,
+        reference,
+        FieldAlignment {
+            require_names: true,
+            rename_duplicates: false,
+        },
+        case_sensitive,
+    )
+}
+
+/// A positional set operation can combine structs with different names when
+/// their field types already match. Widening requires matching field names.
+pub(in crate::resolver) fn align_set_operation_fields(
+    source: &DataType,
+    reference: &DataType,
+    case_sensitive: bool,
+) -> Result<DataType> {
+    if source == reference || !has_struct_fields(source) {
+        return Ok(source.clone());
+    }
+    aligned_type(
+        source,
+        reference,
+        FieldAlignment {
+            require_names: !same_comparison_type(source, reference),
+            rename_duplicates: false,
+        },
+        case_sensitive,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct FieldAlignment {
+    require_names: bool,
+    rename_duplicates: bool,
+}
+
 fn aligned_type(
     source: &DataType,
     reference: &DataType,
-    require_names: bool,
+    alignment: FieldAlignment,
     case_sensitive: bool,
 ) -> Result<DataType> {
     let child = |source: &FieldRef, reference: &FieldRef| -> Result<FieldRef> {
@@ -101,7 +156,7 @@ fn aligned_type(
             aligned_type(
                 source.data_type(),
                 reference.data_type(),
-                require_names,
+                alignment,
                 case_sensitive,
             )?,
         )))
@@ -112,14 +167,15 @@ fn aligned_type(
                 return plan_err!("cannot compare structs with different field counts");
             }
             let mut names = HashSet::new();
-            let duplicates = other.iter().any(|field| !names.insert(field.name()));
+            let duplicates = alignment.rename_duplicates
+                && other.iter().any(|field| !names.insert(field.name()));
             DataType::Struct(
                 fields
                     .iter()
                     .zip(other)
                     .enumerate()
                     .map(|(i, (field, reference))| {
-                        if require_names
+                        if alignment.require_names
                             && !struct_field_names_equal(
                                 field.name(),
                                 reference.name(),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Projected CSV decoding for all-`Utf8` file schemas.
+//! Projected CSV decoding with Spark field conversion after tokenization.
 //!
 //! Before projection, arrow-csv's `RecordDecoder` copies every field through `csv_core` and stores
 //! every field-end offset. For wide `inferSchema=false` files, this decoder instead uses `memchr`
@@ -22,12 +22,16 @@ use std::sync::Arc;
 
 use csv_core::{ReadRecordResult, Reader, ReaderBuilder, Terminator};
 use datafusion::arrow::array::{
-    ArrayRef, BinaryBuilder, RecordBatch, RecordBatchOptions, StringArray,
+    Array, ArrayRef, BinaryBuilder, BooleanArray, RecordBatch, RecordBatchOptions, StringArray,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion_datasource::decoder::Decoder;
 use regex::Regex;
+use sail_function::scalar::json::from_json::FromJsonOptions;
+
+use super::parse::parse_column;
+use crate::options::ParseMode;
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
@@ -43,6 +47,8 @@ pub struct ProjectedCsvOptions {
     pub comment: Option<u8>,
     pub terminator: Option<u8>,
     pub has_header: bool,
+    pub mode: ParseMode,
+    pub temporal: Option<Arc<FromJsonOptions>>,
     pub truncated_rows: bool,
     pub ignore_extra_fields: bool,
     pub null_regex: Option<Regex>,
@@ -65,6 +71,8 @@ pub struct ProjectedCsvDecoder {
     comment: Option<u8>,
     terminator: Option<u8>,
     num_columns: usize,
+    mode: ParseMode,
+    temporal: Option<Arc<FromJsonOptions>>,
     truncated_rows: bool,
     ignore_extra_fields: bool,
     null_regex: Option<Regex>,
@@ -108,6 +116,8 @@ impl ProjectedCsvDecoder {
             comment,
             terminator,
             has_header,
+            mode,
+            temporal,
             truncated_rows,
             ignore_extra_fields,
             null_regex,
@@ -152,6 +162,8 @@ impl ProjectedCsvDecoder {
             comment,
             terminator,
             num_columns: schema.fields().len(),
+            mode,
+            temporal,
             truncated_rows,
             ignore_extra_fields,
             null_regex,
@@ -396,6 +408,11 @@ impl ProjectedCsvDecoder {
         if (num_fields < self.num_columns && !self.truncated_rows)
             || (num_fields > self.num_columns && !self.ignore_extra_fields)
         {
+            if self.mode == ParseMode::DropMalformed && self.to_skip == 0 {
+                self.line_number += 1;
+                self.scanned += 1;
+                return Ok(());
+            }
             return Err(ArrowError::CsvError(format!(
                 "incorrect number of fields for line {}, expected {} got {}",
                 self.line_number, self.num_columns, num_fields
@@ -589,13 +606,31 @@ impl Decoder for ProjectedCsvDecoder {
                 .then(|| RecordBatch::new_empty(Arc::clone(&self.schema))));
         }
         let rows = std::mem::take(&mut self.rows);
-        let columns = self
-            .builders
-            .iter_mut()
-            .map(
-                |builder| Ok(Arc::new(StringArray::try_from_binary(builder.finish())?) as ArrayRef),
-            )
-            .collect::<Result<Vec<_>, ArrowError>>()?;
+        let mut keep: Option<Vec<bool>> = None;
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.builders.len());
+        for (field, builder) in self.schema.fields().iter().zip(&mut self.builders) {
+            let values = StringArray::try_from_binary(builder.finish())?;
+            if field.data_type() == &arrow::datatypes::DataType::Utf8 {
+                columns.push(Arc::new(values));
+                continue;
+            }
+            let typed = parse_column(&values, field, self.temporal.as_deref())?;
+            if self.mode != ParseMode::Permissive && typed.null_count() > values.null_count() {
+                for row in 0..rows {
+                    if values.is_valid(row) && typed.is_null(row) {
+                        if self.mode == ParseMode::FailFast {
+                            return Err(ArrowError::CsvError(format!(
+                                "Malformed CSV record in FAILFAST mode: cannot parse column {} as {}",
+                                field.name(),
+                                field.data_type()
+                            )));
+                        }
+                        keep.get_or_insert_with(|| vec![true; rows])[row] = false;
+                    }
+                }
+            }
+            columns.push(typed);
+        }
         let batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
             columns,
@@ -603,7 +638,12 @@ impl Decoder for ProjectedCsvDecoder {
                 .with_match_field_names(true)
                 .with_row_count(Some(rows)),
         )?;
-        Ok(Some(batch))
+        match keep {
+            Some(mask) => {
+                arrow::compute::filter_record_batch(&batch, &BooleanArray::from(mask)).map(Some)
+            }
+            None => Ok(Some(batch)),
+        }
     }
 
     fn can_flush_early(&self) -> bool {
@@ -662,6 +702,8 @@ mod tests {
             comment: None,
             terminator: None,
             has_header: true,
+            mode: ParseMode::FailFast,
+            temporal: None,
             truncated_rows: false,
             ignore_extra_fields: false,
             null_regex: None,

@@ -59,3 +59,19 @@ Feature: VALUES relation output schema
         | g | n | a |
         | 0 | 1 | 2 |
         | 1 | 2 | 1 |
+
+  Rule: Floating point values mixed with decimals use DOUBLE
+
+    Scenario: VALUES preserves NaN infinity and tiny doubles alongside decimals
+      When query
+        """
+        SELECT id, typeof(v) AS t
+        FROM VALUES (1, 1.2), (2, CAST('NaN' AS DOUBLE)), (3, CAST('Infinity' AS FLOAT)), (4, 1.0e-20D) AS x(id, v)
+        WHERE isnan(v) OR v = CAST('Infinity' AS DOUBLE) OR v = 1.0e-20D
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | t      |
+        | 2  | double |
+        | 3  | double |
+        | 4  | double |

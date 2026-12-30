@@ -13,6 +13,7 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Oper
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
+use crate::float_decimal_keys::string_cast_target;
 use crate::scalar_subquery_keys::normalize_user_window_keys;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
@@ -604,6 +605,11 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
+        Expr::ScalarFunction(function)
+            if function.args.len() == 1 && string_cast_target(function).is_some() =>
+        {
+            function.args.first()?
+        }
         Expr::ScalarFunction(function)
             if function
                 .func

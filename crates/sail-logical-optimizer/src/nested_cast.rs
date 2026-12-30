@@ -10,6 +10,8 @@ use datafusion_expr::expr::Cast;
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, lit};
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 /// Let a cast tighten nested nullability when the actual values meet the target contract.
@@ -33,12 +35,30 @@ pub(crate) fn rewrite_plan_casts(plan: LogicalPlan) -> Result<Transformed<Logica
                 return Ok(Transformed::no(expr));
             };
             let target = field.data_type();
-            if !target.is_nested() {
+            if !target.is_nested() && !target.is_string() && !target.is_decimal() {
                 return Ok(Transformed::no(expr));
             }
             let Ok(source) = input.get_type(&schema) else {
                 return Ok(Transformed::no(expr));
             };
+            // Decorrelation needs plain CAST keys to lift a column past an
+            // aggregate. Once lifted, preserve Spark's decimal rounding and
+            // floating-point formatting, just as in projections.
+            if !target.is_nested() {
+                if !source.is_floating() {
+                    return Ok(Transformed::no(expr));
+                }
+                let udf = match target {
+                    DataType::Decimal128(precision, scale) => {
+                        ScalarUDF::from(FloatToDecimal::new(*precision, *scale, false))
+                    }
+                    DataType::Utf8 => ScalarUDF::from(ToUtf8::new()),
+                    DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new()),
+                    DataType::Utf8View => ScalarUDF::from(ToUtf8View::new()),
+                    _ => return Ok(Transformed::no(expr)),
+                };
+                return Ok(Transformed::yes(udf.call(vec![input.as_ref().clone()])));
+            }
             if !requires_nested_struct_cast(&source, target)
                 || source == *target
                 || !same_storage_type(&source, target)

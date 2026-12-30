@@ -5,6 +5,7 @@ use datafusion::common::ScalarValue;
 use indexmap::IndexMap;
 
 use super::DeltaSnapshot;
+use crate::conversion::scalar::is_local_timestamp_partition;
 use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::schema::arrow_field_physical_name;
 use crate::spec::{Add, Stats};
@@ -196,6 +197,12 @@ fn constant_group_value(
             .get(column.physical_name)
             .or_else(|| add.partition_values.get(column.logical_name))
             .and_then(Option::as_deref);
+        if matches!(column.field.data_type(), DataType::Timestamp(_, Some(_)))
+            && raw.is_some_and(is_local_timestamp_partition)
+        {
+            // Only the residual scan has the reader's session time zone.
+            return None;
+        }
         return parse_optional_partition_value(raw, column.field.data_type()).ok();
     }
 

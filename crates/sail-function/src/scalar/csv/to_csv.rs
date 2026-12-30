@@ -14,6 +14,8 @@ use datafusion_expr::{
 use datafusion_expr_common::signature::Volatility;
 use datafusion_functions::utils::make_scalar_function;
 use lazy_static::lazy_static;
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::formatter::{DurationMicrosecondFormatter, IntervalYearMonthFormatter};
 
 use crate::scalar::csv::options::{
     CsvFunction, find_option, find_option_with_alias, parse_bool_option, reject_null_entries,
@@ -64,7 +66,7 @@ pub struct ToCsv {
 
 /// Configuration options for the `to_csv` function.
 #[derive(Debug)]
-struct ToCsvOptions {
+pub struct ToCsvOptions {
     sep: String,
     quote: char,
     escape: char,
@@ -75,6 +77,7 @@ struct ToCsvOptions {
     empty_value: String,
     ignore_leading_whitespace: bool,
     ignore_trailing_whitespace: bool,
+    timestamp_ltz_format: Option<DateTimeFormat>,
     timestamp_format: DateTimeFormat,
     date_format: DateTimeFormat,
 }
@@ -100,6 +103,76 @@ impl ToCsvOptions {
     // Default formats matching Spark's defaults
     pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSS";
     pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
+
+    /// Compile the file writer options once and share field formatting with `to_csv`.
+    pub fn for_files(
+        options: &datafusion_common::config::CsvOptions,
+        escape_quotes: bool,
+        quote_all: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            sep: char::from(options.delimiter).to_string(),
+            quote: char::from(options.quote),
+            escape: char::from(options.escape.unwrap_or(0)),
+            escape_quotes,
+            quote_all,
+            null_value: options.null_value.clone().unwrap_or_default(),
+            null_value_set: options.null_value.is_some(),
+            ignore_leading_whitespace: options.ignore_leading_whitespace.unwrap_or(true),
+            ignore_trailing_whitespace: options.ignore_trailing_whitespace.unwrap_or(true),
+            timestamp_ltz_format: Some(
+                options
+                    .timestamp_tz_format
+                    .as_deref()
+                    .map(DateTimeFormat::for_formatting)
+                    .transpose()?
+                    .unwrap_or_else(|| DEFAULT_LTZ_FORMAT.clone()),
+            ),
+            timestamp_format: options
+                .timestamp_format
+                .as_deref()
+                .map(DateTimeFormat::for_formatting)
+                .transpose()?
+                .unwrap_or_else(|| DEFAULT_TIMESTAMP_FORMAT.clone()),
+            date_format: options
+                .date_format
+                .as_deref()
+                .map(DateTimeFormat::for_formatting)
+                .transpose()?
+                .unwrap_or_else(|| DEFAULT_DATE_FORMAT.clone()),
+            ..Self::default()
+        })
+    }
+
+    pub fn append_header(&self, output: &mut String, schema: &Schema) {
+        for (idx, field) in schema.fields().iter().enumerate() {
+            if idx > 0 {
+                output.push_str(&self.sep);
+            }
+            output.push_str(&write_csv_field(field.name(), self));
+        }
+    }
+
+    pub fn append_row(
+        &self,
+        output: &mut String,
+        columns: &[ArrayRef],
+        row: usize,
+        timezone: &str,
+    ) -> Result<()> {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                output.push_str(&self.sep);
+            }
+            if col.is_null(row) {
+                output.push_str(&write_csv_null_field(self));
+            } else {
+                let text = format_field_to_csv(col, row, col.data_type(), self, timezone)?;
+                output.push_str(&write_csv_field(&text, self));
+            }
+        }
+        Ok(())
+    }
 
     /// Build `ToCsvOptions` from a DataFusion `MapArray` of key-value pairs.
     fn from_map(map: &MapArray) -> Result<Self> {
@@ -159,6 +232,7 @@ impl ToCsvOptions {
             empty_value,
             ignore_leading_whitespace,
             ignore_trailing_whitespace,
+            timestamp_ltz_format: None,
             timestamp_format,
             date_format,
         })
@@ -178,6 +252,7 @@ impl Default for ToCsvOptions {
             empty_value: Self::EMPTY_VALUE_DEFAULT.to_string(),
             ignore_leading_whitespace: true,
             ignore_trailing_whitespace: true,
+            timestamp_ltz_format: None,
             timestamp_format: DEFAULT_TIMESTAMP_FORMAT.clone(),
             date_format: DEFAULT_DATE_FORMAT.clone(),
         }
@@ -316,7 +391,6 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         ToCsvOptions::default()
     };
 
-    let fields = struct_array.fields();
     let columns = struct_array.columns();
 
     // Reused row buffer + `StringBuilder`: no per-row `Vec<String>` + `join`, and no
@@ -335,25 +409,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         }
 
         row.clear();
-        for (col_idx, field) in fields.iter().enumerate() {
-            if col_idx > 0 {
-                row.push_str(&options.sep);
-            }
-            let col = &columns[col_idx];
-            if col.is_null(row_idx) {
-                row.push_str(&write_csv_null_field(&options));
-            } else {
-                let value_str = format_field_to_csv(
-                    col,
-                    row_idx,
-                    field.data_type(),
-                    &options,
-                    session_timezone,
-                )?;
-                row.push_str(&write_csv_field(&value_str, &options));
-            }
-        }
-
+        options.append_row(&mut row, columns, row_idx, session_timezone)?;
         builder.append_value(&row);
     }
 
@@ -438,7 +494,9 @@ fn format_timestamp_field(
             timestamp_kind: TimestampKind::Normal,
             precision: TimePrecision::Microsecond,
         };
-        if options.timestamp_format == *DEFAULT_TIMESTAMP_FORMAT {
+        if let Some(format) = &options.timestamp_ltz_format {
+            format.format(input)
+        } else if options.timestamp_format == *DEFAULT_TIMESTAMP_FORMAT {
             DEFAULT_LTZ_FORMAT.format(input)
         } else {
             options.timestamp_format.format(input)
@@ -583,6 +641,12 @@ fn format_field_to_csv(
             format_struct_to_csv(arr, row_idx, options, session_timezone)
         }
 
+        DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => Ok(
+            datafusion::arrow::util::display::array_value_to_string(array.as_ref(), row_idx)?,
+        ),
         // --- All other types: use ScalarValue display ---
         _ => {
             let scalar = ScalarValue::try_from_array(array, row_idx)?;
@@ -731,28 +795,14 @@ fn scalar_to_display_string(scalar: &ScalarValue) -> String {
         ScalarValue::UInt16(Some(v)) => v.to_string(),
         ScalarValue::UInt32(Some(v)) => v.to_string(),
         ScalarValue::UInt64(Some(v)) => v.to_string(),
-        ScalarValue::Float32(Some(v)) => format_float32(*v),
-        ScalarValue::Float64(Some(v)) => format_float64(*v),
+        ScalarValue::Float32(Some(v)) => spark_f32_to_string(*v),
+        ScalarValue::Float64(Some(v)) => spark_f64_to_string(*v),
         ScalarValue::Binary(Some(v))
         | ScalarValue::LargeBinary(Some(v))
         | ScalarValue::BinaryView(Some(v))
         | ScalarValue::FixedSizeBinary(_, Some(v)) => format_binary(v),
-        ScalarValue::Decimal128(Some(v), _, scale) => {
-            // Format as fixed-point decimal, e.g. 999 with scale 2 → "9.99"
-            if *scale == 0 {
-                v.to_string()
-            } else {
-                let factor = 10i128.pow(*scale as u32);
-                let abs_val = v.abs();
-                let int_part = abs_val / factor;
-                let frac_part = abs_val % factor;
-                let sign = if *v < 0 { "-" } else { "" };
-                format!(
-                    "{sign}{int_part}.{frac_part:0>width$}",
-                    width = *scale as usize
-                )
-            }
-        }
+        ScalarValue::DurationMicrosecond(Some(v)) => DurationMicrosecondFormatter(*v).to_string(),
+        ScalarValue::IntervalYearMonth(Some(v)) => IntervalYearMonthFormatter(*v).to_string(),
         // Null of any type, or unhandled complex types (List, Map, Struct) returns empty string
         // Complex types are not natively supported in CSV serialization per Spark's behaviour
         _ => String::new(),
@@ -772,34 +822,6 @@ fn format_binary(value: &[u8]) -> String {
     }
     output.push(']');
     output
-}
-
-fn format_float32(value: f32) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        }
-    } else {
-        value.to_string()
-    }
-}
-
-fn format_float64(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        }
-    } else {
-        value.to_string()
-    }
 }
 
 /// Reads a single-character CSV option. `validate_options` already rejects a value longer than one
@@ -999,7 +1021,7 @@ mod tests {
 
         let output = result.as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(output.value(0), "1.5,1000000");
-        assert_eq!(output.value(1), "0,0");
+        assert_eq!(output.value(1), "0.0,0");
         assert_eq!(output.value(2), ",-7"); // null float → empty string
         Ok(())
     }

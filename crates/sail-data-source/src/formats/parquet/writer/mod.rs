@@ -8,6 +8,7 @@ mod partition;
 mod resources;
 mod schema;
 mod sorting;
+mod spark;
 mod task;
 mod zstd_store;
 

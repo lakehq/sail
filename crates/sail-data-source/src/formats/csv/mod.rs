@@ -12,7 +12,9 @@ use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
 // Some of the CSV implementation is adapted from DataFusion's `CsvFormat` and `CsvSource`.
 
 mod decoder;
+mod infer;
 mod options;
+mod parse;
 mod projected;
 mod read;
 mod source;
@@ -20,9 +22,25 @@ mod write;
 
 pub use read::CsvReadFormat;
 pub use source::CsvSource;
-pub use write::CsvWriteFormat;
+pub use write::{CsvWriteFormat, SparkCsvSink};
 
 pub type CsvDataSource = ListingDataSource<CsvFormatFactory>;
+
+fn validate_schema(schema: &Schema) -> Result<()> {
+    if let Some(field) = schema.fields().iter().find(|field| {
+        field.data_type().is_nested()
+            || matches!(
+                field.data_type(),
+                DataType::Null | DataType::Time32(_) | DataType::Time64(_)
+            )
+    }) {
+        return datafusion_common::not_impl_err!(
+            "CSV does not support {} columns",
+            field.data_type()
+        );
+    }
+    Ok(())
+}
 
 fn convert_string_columns(schema: Schema) -> Schema {
     let string_fields = schema

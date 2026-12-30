@@ -22,11 +22,15 @@ use datafusion_expr::{
     Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
+use parquet_variant_compute::VariantArray;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::utils::datetime::SparkZone;
+use sail_common_datafusion::variant::is_marked_variant_storage_type;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
 use crate::scalar::datetime::utils::format::DateTimeFormat;
+use crate::scalar::variant::variant_get::write_variant_json;
 use crate::utils::nested::opt_downcast_arg;
 
 /// Macro to simplify downcasting arrays and extracting values as JSON
@@ -269,7 +273,7 @@ enum JsonValue {
     Null,
     Bool(bool),
     Number(serde_json::Number),
-    RawNumber(Box<RawValue>),
+    Raw(Box<RawValue>),
     String(String),
     Array(Vec<JsonValue>),
     Object(JsonObject),
@@ -313,7 +317,7 @@ impl Serialize for JsonValue {
             JsonValue::Null => serializer.serialize_unit(),
             JsonValue::Bool(v) => serializer.serialize_bool(*v),
             JsonValue::Number(n) => n.serialize(serializer),
-            JsonValue::RawNumber(raw) => raw.serialize(serializer),
+            JsonValue::Raw(raw) => raw.serialize(serializer),
             JsonValue::String(s) => serializer.serialize_str(s),
             JsonValue::Array(arr) => arr.serialize(serializer),
             JsonValue::Object(obj) => obj.serialize(serializer),
@@ -435,6 +439,20 @@ fn array_value_to_json(
                 },
             )?;
             Ok(JsonValue::String(formatted))
+        }
+        // Nested Variants must preserve JSON null and exact numeric tokens.
+        // Their binary storage fields are not user-visible struct members.
+        DataType::Struct(_) if is_marked_variant_storage_type(array.data_type()) => {
+            let values = VariantArray::try_new(array.as_ref())?;
+            let mut json = Vec::new();
+            write_variant_json(
+                values.try_value(index)?,
+                &SparkZone::parse(&options.timezone)?,
+                &mut json,
+            )?;
+            let raw = serde_json::from_slice(&json)
+                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+            Ok(JsonValue::Raw(raw))
         }
         DataType::Struct(_) => {
             let struct_array = array
@@ -670,7 +688,7 @@ fn struct_to_values_array(
     Ok(JsonValue::Array(json_values))
 }
 
-fn format_date(days: i32, format: &DateTimeFormat) -> String {
+pub fn format_date(days: i32, format: &DateTimeFormat) -> String {
     use crate::scalar::datetime::utils::format::{
         DateTimeFormatInput, TimePrecision, TimestampKind,
     };
@@ -727,7 +745,7 @@ fn decimal_to_json_number(value: i128, scale: i8) -> Result<JsonValue> {
     let decimal_str = format_decimal(value, scale);
     let raw = RawValue::from_string(decimal_str)
         .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-    Ok(JsonValue::RawNumber(raw))
+    Ok(JsonValue::Raw(raw))
 }
 
 fn number_from_f64(value: f64) -> JsonValue {

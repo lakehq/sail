@@ -10,7 +10,6 @@ use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt, SqlInfo, TicketS
 use arrow_flight::{
     FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket,
 };
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{Stream, StreamExt, stream};
@@ -66,7 +65,7 @@ impl SailFlightSqlService {
         config: Arc<PlanConfig>,
         metrics: Option<Arc<MetricRegistry>>,
         query: CommandStatementQuery,
-    ) -> Result<(SchemaRef, SendableRecordBatchStream), Status> {
+    ) -> Result<SendableRecordBatchStream, Status> {
         debug!("get_flight_info_statement: {}", query.query);
 
         let statement = parse_one_statement(&query.query)
@@ -154,7 +153,7 @@ impl SailFlightSqlService {
             }
         };
 
-        Ok((schema, stream))
+        Ok(stream)
     }
 }
 
@@ -184,7 +183,7 @@ impl FlightSqlService for SailFlightSqlService {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let (schema, stream) = self
+        let stream = self
             .session_manager
             .run_query(Self::handle_statement_query(
                 self.session_manager.clone(),
@@ -208,6 +207,17 @@ impl FlightSqlService for SailFlightSqlService {
             app_metadata: Default::default(),
         };
 
+        // The encoder can hydrate dictionaries and adjust union nullability.
+        // Advertise exactly the schema that DoGet will send for this ticket.
+        let schema = stream.schema();
+        let stream = FlightDataEncoderBuilder::new()
+            .with_schema(schema)
+            .build(stream.map(|result| {
+                result.map_err(|e| arrow_flight::error::FlightError::ExternalError(Box::new(e)))
+            }));
+        let schema = stream
+            .known_schema()
+            .ok_or_else(|| Status::internal("missing encoded Flight schema"))?;
         let info = FlightInfo::new()
             .with_endpoint(endpoint)
             .with_descriptor(request.into_inner())
@@ -236,14 +246,7 @@ impl FlightSqlService for SailFlightSqlService {
                     "query handle not found or already consumed: {handle}"
                 ))
             })?;
-        let schema = stream.schema();
-
-        let output = stream.map(|result| {
-            result.map_err(|e| arrow_flight::error::FlightError::ExternalError(Box::new(e)))
-        });
-        let output = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(output)
+        let output = stream
             .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
         let output = self
             .session_manager

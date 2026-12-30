@@ -601,3 +601,145 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | America/Los_Angeles | 1561939200120000 | 2019-06-30 17:00:00.12 | -07:00 |
         | UTC                 | 0                | 1970-01-01 00:00:00    | +00:00 |
         | +05:30              | 0                | 1970-01-01 05:30:00    | +05:30 |
+
+  Rule: Variant casts use the type of each value
+
+    Scenario: Overflow stays null even when every value overflows
+      When query
+        """
+        SELECT try_cast(parse_json('128') AS TINYINT) AS positive,
+               try_variant_get(parse_json('-129'), '$', 'tinyint') AS negative,
+               try_cast(parse_json('9223372036854775808') AS BIGINT) AS too_large
+        """
+      Then query result
+        | positive | negative | too_large |
+        | NULL     | NULL     | NULL      |
+
+    Scenario: Booleans, numeric strings and integers in the same column
+      When query
+        """
+        SELECT id, try_cast(parse_json(s) AS TINYINT) AS converted,
+               try_variant_get(parse_json(s), '$', 'tinyint') AS extracted
+        FROM VALUES (1, 'true'), (2, '2'), (3, 'false'), (4, '"123"'),
+                    (5, '128'), (6, 'null'), (7, '"bad"') AS t(id, s)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | converted | extracted |
+        | 1  | 1         | 1         |
+        | 2  | 2         | 2         |
+        | 3  | 0         | 0         |
+        | 4  | 123       | 123       |
+        | 5  | NULL      | NULL      |
+        | 6  | NULL      | NULL      |
+        | 7  | NULL      | NULL      |
+
+    Scenario Outline: Strict conversions reject <case>
+      When query
+        """
+        SELECT <expr> AS result
+        """
+      Then query error INVALID_VARIANT_CAST
+
+      Examples:
+        | case              | expr                                                       |
+        | overflow          | cast(parse_json('128') AS TINYINT)                         |
+        | malformed string  | variant_get(parse_json('{"n":"bad"}'), '$.n', 'int')       |
+        | incompatible type | cast(parse_json('12') AS DATE)                             |
+
+    Scenario: Decimal extraction preserves all significant digits
+      When query
+        """
+        SELECT cast(parse_json('9007199254740993') AS DECIMAL(38,0)) AS integral,
+               variant_get(parse_json('{"v":12345678901234567890.123456789012345678}'),
+                           '$.v', 'decimal(38,18)') AS precise,
+               cast(parse_json('1.005') AS DECIMAL(5,2)) AS positive,
+               try_cast(parse_json('-1.005') AS DECIMAL(5,2)) AS negative
+        """
+      Then query result
+        | integral         | precise                                 | positive | negative |
+        | 9007199254740993 | 12345678901234567890.123456789012345678 | 1.01     | -1.01    |
+
+    Scenario: Timestamp conversion uses seconds and checks microsecond overflow
+      When query
+        """
+        SELECT unix_micros(cast(parse_json('12') AS TIMESTAMP)) AS seconds,
+               unix_micros(variant_get(parse_json('-0.1234567'), '$', 'timestamp')) AS fractional,
+               try_cast(parse_json('9223372036855') AS TIMESTAMP) AS overflowed,
+               try_cast(parse_json('9223372036855E0') AS TIMESTAMP) AS double_overflow,
+               try_cast(parse_json('12') AS TIMESTAMP_NTZ) AS local_time
+        """
+      Then query result
+        | seconds  | fractional | overflowed | double_overflow | local_time |
+        | 12000000 | -123456    | NULL       | NULL            | NULL       |
+
+    Scenario: Variant retains its logical type across casts and extraction
+      When query
+        """
+        SELECT typeof(cast(1 AS VARIANT)) AS type_name,
+               typeof(variant_get(parse_json('{"a":1}'), '$.a', 'variant')) AS extracted,
+               to_json(cast(parse_json('12') AS VARIANT)) AS recast
+        """
+      Then query result
+        | type_name | extracted | recast |
+        | variant   | variant   | 12     |
+
+    Scenario: Nested conversions keep valid siblings and field names
+      When query
+        """
+        SELECT to_json(try_cast(parse_json('[1,true,128,"23",null]') AS ARRAY<TINYINT>)) AS items,
+               to_json(cast(parse_json('{"b":3,"a":"5"}') AS STRUCT<a:INT,b:INT>)) AS fields,
+               to_json(try_variant_get(parse_json('{"n":1.005}'), '$',
+                                       'map<string,decimal(5,2)>')) AS amounts,
+               try_cast(parse_json('true') AS ARRAY<INT>) AS incompatible
+        """
+      Then query result
+        | items              | fields        | amounts    | incompatible |
+        | [1,1,null,23,null] | {"a":5,"b":3} | {"n":1.01} | NULL         |
+
+    Scenario: Nested Variant fields retain their JSON values
+      When query
+        """
+        SELECT to_json(cast(parse_json('{"a":9007199254740993,"b":null}')
+                            AS STRUCT<a:VARIANT,b:VARIANT>)) AS encoded,
+               cast(parse_json('"1.25f"') AS FLOAT) AS single_value,
+               cast(parse_json('"1.25d"') AS DOUBLE) AS double_value
+        """
+      Then query result
+        | encoded                         | single_value | double_value |
+        | {"a":9007199254740993,"b":null} | 1.25         | 1.25         |
+
+    Scenario: Time extraction uses the session time zone only for timestamps with a zone
+      Given config spark.sql.timeType.enabled = true
+      And config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT cast(cast(cast(timestamp_micros(123456) AS VARIANT) AS TIME(6)) AS STRING) AS clock,
+               cast(variant_get(parse_json('"12:23:33.456789"'), '$', 'time(0)') AS STRING) AS text,
+               try_cast(parse_json('12') AS TIME(6)) AS invalid,
+               try_cast(TIME '12:23:45' AS VARIANT) IS NULL AS unsupported
+        """
+      Then query result
+        | clock           | text     | invalid | unsupported |
+        | 16:00:00.123456 | 12:23:33 | NULL    | true        |
+
+    Scenario: TIME is not a supported Variant source type
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT cast(TIME '12:34:56.123456' AS VARIANT) AS result
+        """
+      Then query error (DATATYPE_MISMATCH|INTERNAL_ERROR)
+
+    Scenario Outline: Spatial types cannot be converted to or from Variant with <expr>
+      When query
+        """
+        SELECT <expr> AS result
+        """
+      Then query error DATATYPE_MISMATCH
+
+      Examples:
+        | expr                                                                           |
+        | cast(parse_json('12') AS GEOMETRY(4326))                                       |
+        | try_cast(parse_json('12') AS GEOGRAPHY(4326))                                  |
+        | cast(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040') AS VARIANT) |

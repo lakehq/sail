@@ -9,6 +9,7 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{NaiveDate, NaiveTime, Timelike};
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::types::values::Literal;
@@ -36,6 +37,34 @@ pub enum Transform {
     Void,
     /// Used to represent some customized transform that can't be recognized or supported now.
     Unknown,
+}
+
+// Iceberg renders timestamps with ISO_LOCAL_DATE_TIME, including
+// seconds even on a minute boundary and only significant fractional digits.
+fn timestamp_string(value: i64, primitive: &PrimitiveType) -> String {
+    let timestamp = match primitive {
+        PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs => {
+            chrono::DateTime::from_timestamp_nanos(value)
+        }
+        _ => {
+            let Some(timestamp) = chrono::DateTime::from_timestamp_micros(value) else {
+                return value.to_string();
+            };
+            timestamp
+        }
+    };
+    let mut output = timestamp.format("%FT%T").to_string();
+    let nanos = timestamp.timestamp_subsec_nanos();
+    if nanos != 0 {
+        output.push_str(format!(".{nanos:09}").trim_end_matches('0'));
+    }
+    if matches!(
+        primitive,
+        PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs
+    ) {
+        output.push_str("+00:00");
+    }
+    output
 }
 
 impl Transform {
@@ -89,22 +118,6 @@ impl Transform {
             }
         }
 
-        fn timestamp_string(value: i64, nanos_per_unit: i64, with_zone: bool) -> Option<String> {
-            let seconds = value.div_euclid(nanos_per_unit);
-            let remainder = value.rem_euclid(nanos_per_unit);
-            let nanos = if nanos_per_unit == 1_000_000 {
-                u32::try_from(remainder).ok()?.checked_mul(1_000)?
-            } else {
-                u32::try_from(remainder).ok()?
-            };
-            let datetime = chrono::DateTime::from_timestamp(seconds, nanos)?.naive_utc();
-            let mut output = format!("{}T{}", datetime.date(), iso_local_time(datetime.time()));
-            if with_zone {
-                output.push_str("+00:00");
-            }
-            Some(output)
-        }
-
         fn primitive_string(field_type: &Type, value: &Literal) -> String {
             use super::types::values::PrimitiveLiteral;
 
@@ -136,28 +149,21 @@ impl Transform {
                         .map_or_else(|| value.to_string(), iso_local_time)
                 }
                 (
-                    Type::Primitive(PrimitiveType::Timestamp),
+                    Type::Primitive(
+                        primitive @ (PrimitiveType::Timestamp
+                        | PrimitiveType::Timestamptz
+                        | PrimitiveType::TimestampNs
+                        | PrimitiveType::TimestamptzNs),
+                    ),
                     Literal::Primitive(PrimitiveLiteral::Long(value)),
-                ) => {
-                    timestamp_string(*value, 1_000_000, false).unwrap_or_else(|| value.to_string())
-                }
-                (
-                    Type::Primitive(PrimitiveType::Timestamptz),
-                    Literal::Primitive(PrimitiveLiteral::Long(value)),
-                ) => timestamp_string(*value, 1_000_000, true).unwrap_or_else(|| value.to_string()),
-                (
-                    Type::Primitive(PrimitiveType::TimestampNs),
-                    Literal::Primitive(PrimitiveLiteral::Long(value)),
-                ) => timestamp_string(*value, 1_000_000_000, false)
-                    .unwrap_or_else(|| value.to_string()),
-                (
-                    Type::Primitive(PrimitiveType::TimestamptzNs),
-                    Literal::Primitive(PrimitiveLiteral::Long(value)),
-                ) => timestamp_string(*value, 1_000_000_000, true)
-                    .unwrap_or_else(|| value.to_string()),
+                ) => timestamp_string(*value, primitive),
                 (_, Literal::Primitive(PrimitiveLiteral::Long(value))) => value.to_string(),
-                (_, Literal::Primitive(PrimitiveLiteral::Float(value))) => value.0.to_string(),
-                (_, Literal::Primitive(PrimitiveLiteral::Double(value))) => value.0.to_string(),
+                (_, Literal::Primitive(PrimitiveLiteral::Float(value))) => {
+                    spark_f32_to_string(value.0)
+                }
+                (_, Literal::Primitive(PrimitiveLiteral::Double(value))) => {
+                    spark_f64_to_string(value.0)
+                }
                 (
                     Type::Primitive(PrimitiveType::Decimal { scale, .. }),
                     Literal::Primitive(PrimitiveLiteral::Int128(value)),
@@ -432,6 +438,40 @@ impl<'de> Deserialize<'de> for Transform {
 mod tests {
     use super::{PrimitiveType, Transform, Type};
     use crate::spec::types::values::{Literal, PrimitiveLiteral};
+
+    #[test]
+    fn identity_partition_uses_iceberg_timestamp_and_float_formats() {
+        for (primitive, value, expected) in [
+            (
+                PrimitiveType::Timestamp,
+                PrimitiveLiteral::Long(0),
+                "1970-01-01T00:00:00",
+            ),
+            (
+                PrimitiveType::Timestamptz,
+                PrimitiveLiteral::Long(120_000),
+                "1970-01-01T00:00:00.12+00:00",
+            ),
+            (
+                PrimitiveType::Float,
+                PrimitiveLiteral::Float(f32::NEG_INFINITY.into()),
+                "-Infinity",
+            ),
+            (
+                PrimitiveType::Double,
+                PrimitiveLiteral::Double((-1.23e-12).into()),
+                "-1.23E-12",
+            ),
+        ] {
+            assert_eq!(
+                Transform::Identity.to_human_string(
+                    &Type::Primitive(primitive),
+                    Some(&Literal::Primitive(value))
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn decimal_human_string_matches_big_decimal_notation() {

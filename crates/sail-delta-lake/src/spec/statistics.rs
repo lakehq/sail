@@ -349,6 +349,8 @@ pub struct SelectedStatsColumn {
     /// Whether this Delta leaf column is a repeated container (`Array` or `Map`) whose
     /// Parquet columns live beneath `physical_path`.
     pub is_repeated_container: bool,
+    /// VOID leaves are absent in Parquet, but every row contributes a null.
+    pub is_void: bool,
 }
 
 /// Generates the expected physical schema for file statistics (`numRecords`, `tightBounds`,
@@ -440,6 +442,7 @@ fn collect_selected_stats_columns(
                 out.push(SelectedStatsColumn {
                     physical_path: ColumnName::new(prefix.iter().cloned()),
                     collect_min_max: is_skipping_eligible_datatype(data_type, false),
+                    is_void: data_type == &DataType::VOID,
                     is_repeated_container: matches!(
                         data_type,
                         DataType::Array(_) | DataType::Map(_)
@@ -843,7 +846,9 @@ pub fn is_skipping_eligible_datatype(data_type: &DataType, include_variant: bool
             | PrimitiveType::String,
         ) => true,
         DataType::Variant(_) => include_variant,
-        DataType::Primitive(PrimitiveType::Boolean | PrimitiveType::Binary)
+        DataType::Primitive(
+            PrimitiveType::Boolean | PrimitiveType::Binary | PrimitiveType::Void,
+        )
         | DataType::Array(_)
         | DataType::Map(_)
         | DataType::Struct(_) => false,

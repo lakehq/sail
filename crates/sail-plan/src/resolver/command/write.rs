@@ -54,17 +54,21 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
+use sail_data_source::listing::write::FileWriteNode;
 use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
 
 use super::delta::parse_delta_generation_expr;
-use crate::config::StoreAssignmentPolicy;
+use crate::config::{MapKeyDedupPolicy, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
+use crate::resolver::expression::cast::{
+    build_rename_target_type, cast_struct_positionally, cast_struct_positionally_with_alignment,
+};
 use crate::resolver::query::visit_expression_with_lambda_scope;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
@@ -2061,6 +2065,20 @@ impl PlanResolver<'_> {
         let plan = data_source
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
+        // File sinks return an internal UInt64 count. Drain the write and propagate
+        // commit failures before returning the empty SQL result for INSERT and CTAS.
+        let plan = if (sql_insert || !is_data_source_target)
+            && matches!(&plan, LogicalPlan::Extension(ext) if ext.node.as_any().is::<FileWriteNode>())
+        {
+            LogicalPlan::Extension(Extension {
+                node: Arc::new(BarrierNode::new(
+                    vec![Arc::new(plan)],
+                    Arc::new(LogicalPlanBuilder::empty(false).build()?),
+                )),
+            })
+        } else {
+            plan
+        };
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))
@@ -2886,10 +2904,73 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Casts a value to the type of its table column. Spark takes the wall-clock time of a
-    /// TIMESTAMP value in the session time zone for a TIMESTAMP_NTZ column, and Arrow in UTC.
-    // TODO: Spark does the same for nested TIMESTAMP_NTZ fields, which still take the UTC
-    //  wall-clock time here.
+    /// SQL INSERT matches struct fields recursively in the same order as the
+    /// top-level columns. By-name writes instead resolve each field by name.
+    fn cast_write_column(
+        &self,
+        expr: Expr,
+        field: &Field,
+        schema: &DFSchema,
+        info: &TableInfo,
+        column_match: &WriteColumnMatch,
+    ) -> PlanResult<Expr> {
+        let source = expr.get_type(schema)?;
+        let target = field.data_type();
+        let is_delta = info.format.eq_ignore_ascii_case("delta");
+        let positional = matches!(column_match, WriteColumnMatch::ByPosition);
+        let policy = self.config.store_assignment_policy;
+        // Delta SQL writes accept additional conversions, e.g. a struct to
+        // STRING. Keep matching nested columns in the shared alignment below.
+        if is_delta
+            && !target.is_nested()
+            && source != *target
+            && let Some(value) =
+                self.delta_assignment_cast(expr.clone(), expr.to_field(schema)?.1.as_ref(), field)?
+        {
+            return Ok(value.cast_to(target, schema)?);
+        }
+        let value = if source == *target
+            || sail_common_datafusion::uuid::contains_uuid(field)
+            || is_variant_storage_field(field)
+        {
+            self.cast_to_column(expr, field, schema)?
+        } else {
+            // Delta applies its own assignment policy, including numeric epoch seconds.
+            if !is_delta && policy != StoreAssignmentPolicy::Legacy {
+                let renamed;
+                let input = if positional && source.is_nested() {
+                    renamed = build_rename_target_type(&source, target);
+                    &renamed
+                } else {
+                    &source
+                };
+                self.validate_store_assignment_type(input, target, field.name(), false)?;
+            }
+            let zone = self.config.session_timezone_label();
+            let alignment = StructFieldAlignment::StoreAssignment {
+                last_value_wins: self.config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin,
+            };
+            if positional && source.is_nested() && target.is_nested() {
+                cast_struct_positionally_with_alignment(expr, &source, target, alignment, &zone)?
+            } else {
+                align_row_level_value(
+                    expr,
+                    &source,
+                    target,
+                    self.config.case_sensitive,
+                    alignment,
+                    &zone,
+                )?
+            }
+        };
+        if is_delta {
+            Ok(value)
+        } else {
+            self.apply_char_varchar_write(value, field)
+        }
+    }
+
+    /// Static partition literals have their own conversion rules.
     pub(super) fn cast_to_column(
         &self,
         expr: Expr,
@@ -3081,7 +3162,7 @@ impl PlanResolver<'_> {
                     assigned_field
                 };
                 if let Some(converted) =
-                    self.replace_matching_cast(value.clone(), field.as_ref(), &assigned_field)?
+                    self.delta_assignment_cast(value.clone(), field.as_ref(), &assigned_field)?
                 {
                     current_type = assigned_field.data_type().clone();
                     value = converted;
@@ -3094,7 +3175,8 @@ impl PlanResolver<'_> {
                         field.data_type(),
                         assigned_field.data_type(),
                         false,
-                    );
+                        &self.config.session_timezone_label(),
+                    )?;
                     col_changed = true;
                 }
             }
@@ -3136,7 +3218,7 @@ impl PlanResolver<'_> {
             && input.schema().fields().len() < info.columns.len()
         {
             return Err(PlanError::analysis(
-                "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough data columns for REPLACE USING or REPLACE ON",
+                "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough data columns in Delta write",
             ));
         }
         // Spark uses dynamic partition overwrite for insertInto on partitioned
@@ -3376,7 +3458,13 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .zip(table_schema.fields().iter())
                     .map(|(column, field)| {
-                        let expr = self.cast_to_column(col(column), field, input.schema())?;
+                        let expr = self.cast_write_column(
+                            col(column),
+                            field,
+                            input.schema(),
+                            info,
+                            &column_match,
+                        )?;
                         Ok(Self::make_nullable_if_needed(expr, field, input.schema())?
                             .alias(field.name()))
                     })
@@ -3395,10 +3483,12 @@ impl PlanResolver<'_> {
                             .iter()
                             .filter(|f| f.name().eq_ignore_ascii_case(name))
                             .map(|f| {
-                                let expr = self.cast_to_column(
+                                let expr = self.cast_write_column(
                                     col(Column::from_name(f.name())),
                                     field,
                                     input.schema(),
+                                    info,
+                                    &column_match,
                                 )?;
                                 Self::make_nullable_if_needed(expr, field, input.schema())
                             })
@@ -3500,8 +3590,13 @@ impl PlanResolver<'_> {
             if col.generated_always_as.is_some() {
                 if let Some(user_expr) = provided {
                     let check_id = state.register_hidden_field_name(format!("{}__user", col.name));
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_write_column(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        info,
+                        &column_match,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(check_id.clone()));
                     gen_check_field_ids[idx] = Some(check_id);
                 }
@@ -3515,8 +3610,13 @@ impl PlanResolver<'_> {
                             col.name
                         )));
                     }
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_write_column(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        info,
+                        &column_match,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
                 }
                 continue;
@@ -3531,7 +3631,13 @@ impl PlanResolver<'_> {
                     col.name
                 )));
             };
-            let cast_expr = self.cast_to_column(input_expr, &col.field(), input.schema())?;
+            let cast_expr = self.cast_write_column(
+                input_expr,
+                &col.field(),
+                input.schema(),
+                info,
+                &column_match,
+            )?;
             intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
         }
         let intermediate = LogicalPlanBuilder::new(input)

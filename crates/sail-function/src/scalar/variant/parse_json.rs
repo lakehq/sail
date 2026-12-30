@@ -318,7 +318,7 @@ fn parse_json_kernel(args: &[ArrayRef], safe: bool, name: &str) -> Result<ArrayR
     }
 }
 
-pub(crate) fn from_utf8view_arr(arr: &ArrayRef, safe: bool) -> Result<ArrayRef> {
+pub fn from_utf8view_arr(arr: &ArrayRef, safe: bool) -> Result<ArrayRef> {
     let typed_arr = arr
         .as_any()
         .downcast_ref::<StringViewArray>()

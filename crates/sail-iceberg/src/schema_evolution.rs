@@ -180,7 +180,7 @@ impl SchemaEvolver {
         discriminant(existing) == discriminant(candidate)
     }
 
-    fn is_allowed_type_promotion(table_type: &DataType, input_type: &DataType) -> bool {
+    pub(crate) fn is_allowed_type_promotion(table_type: &DataType, input_type: &DataType) -> bool {
         matches!(
             (table_type, input_type),
             (DataType::Int32, DataType::Int64) | (DataType::Float32, DataType::Float64)
@@ -246,7 +246,7 @@ impl SchemaEvolver {
         }
     }
 
-    fn nested_types_equivalent(table_type: &DataType, input_type: &DataType) -> bool {
+    pub(crate) fn nested_types_equivalent(table_type: &DataType, input_type: &DataType) -> bool {
         if table_type == input_type {
             return true;
         }

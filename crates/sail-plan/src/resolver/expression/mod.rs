@@ -28,8 +28,10 @@ mod wildcard;
 mod window;
 
 pub(super) use predicate::{
-    ansi_float_comparison_types, is_comparison, spark_interval_metadata_for_expression,
+    ansi_float_comparison_types, cast_ansi_string_value, is_comparison,
+    spark_interval_metadata_for_expression,
 };
+pub(super) use struct_comparison::align_set_operation_fields;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {

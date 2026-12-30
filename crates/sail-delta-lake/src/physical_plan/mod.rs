@@ -16,6 +16,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, lit};
 
 mod action_schema;
+mod char_varchar;
 mod commit_exec;
 pub mod discovery_exec;
 mod dv_writer_exec;

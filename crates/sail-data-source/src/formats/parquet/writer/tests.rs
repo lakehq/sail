@@ -1213,6 +1213,19 @@ fn reference_file(
     batch: &RecordBatch,
 ) -> Result<Vec<u8>, datafusion::parquet::errors::ParquetError> {
     let mut options = options.clone();
+    // NULL leaves carry a Spark schema alongside Arrow metadata. These cases
+    // use native Arrow types, so the reference writer still writes the original
+    // batch and must never need a Spark physical storage conversion.
+    if let Some((footer, storage)) = super::spark::spark_footer(&batch.schema()) {
+        assert!(
+            storage.is_none(),
+            "unexpected storage conversion for {:?}",
+            batch.schema()
+        );
+        options
+            .key_value_metadata
+            .insert(super::super::SPARK_SCHEMA_KEY.to_owned(), Some(footer));
+    }
     let schema = file_schema(&batch.schema());
     options.arrow_schema(&schema);
     options.global.write_batch_size = options.global.data_page_row_count_limit.clamp(1, 1024);

@@ -48,6 +48,7 @@ use url::Url;
 use crate::conversion::DeltaTypeConverter;
 use crate::datasource::{RowTrackingScanColumns, with_row_tracking_fields};
 use crate::delta_log::get_object_store_from_context;
+use crate::physical_plan::char_varchar::StringConstraints;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
@@ -841,6 +842,15 @@ impl DeltaWriterExec {
                 logical_schema_for_mapping.clone()
             };
 
+            let string_constraints = if options.legacy_char_varchar_as_string {
+                StringConstraints::default()
+            } else {
+                StringConstraints::try_new(
+                    logical_writer_schema
+                        .as_deref()
+                        .unwrap_or(writer_schema.as_ref()),
+                )?
+            };
             let mut identity_candidates = write_context
                 .commit_context
                 .identity_columns_to_track
@@ -1025,6 +1035,7 @@ impl DeltaWriterExec {
                     timezone.as_ref().map(|tz| tz.as_str()),
                 )?;
 
+                string_constraints.validate(&validated_batch)?;
                 writer
                     .write(&validated_batch)
                     .await

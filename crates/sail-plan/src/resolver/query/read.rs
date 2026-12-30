@@ -1187,6 +1187,7 @@ impl PlanResolver<'_> {
                 .build()?,
         );
 
+        let table_scan = self.pad_char_columns(table_scan)?;
         if !has_duplicates {
             let mut names = Vec::new();
             for (index, field) in table_scan.schema().fields().iter().enumerate() {

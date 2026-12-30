@@ -18,17 +18,44 @@ pub(super) fn list_built_in_geo_functions() -> Vec<(&'static str, ScalarFunction
 }
 
 fn st_geomfromwkb(input: ScalarFunctionInput) -> crate::error::PlanResult<datafusion_expr::Expr> {
-    use datafusion_expr::{Expr, ScalarUDF};
+    use std::sync::Arc;
 
-    let arg = input.arguments.one()?;
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::expr::Cast;
+    use datafusion_expr::{Expr, ExprSchemable, ScalarUDF};
+    use sail_common::spec;
+    use sail_common_datafusion::data_type::DataTypeResolver;
 
-    let func = StGeomFromWKB::new();
-    Ok(Expr::ScalarFunction(
-        datafusion_expr::expr::ScalarFunction {
-            func: std::sync::Arc::new(ScalarUDF::from(func)),
-            args: vec![arg],
-        },
-    ))
+    use crate::error::PlanError;
+
+    let func = ScalarUDF::from(StGeomFromWKB::new());
+    if input.arguments.len() == 1 {
+        return Ok(func.call(input.arguments));
+    }
+    let (wkb, srid) = input.arguments.two()?;
+    let Expr::Literal(ScalarValue::Int32(Some(srid)), _) = srid else {
+        return Err(PlanError::unsupported(
+            "ST_GeomFromWKB requires a literal integer SRID",
+        ));
+    };
+    // The SRID describes the coordinate system of the input WKB. It does
+    // not transform the coordinates. Keep it on the logical result field.
+    let geometry = func.call(vec![wkb]);
+    let resolver = DataTypeResolver {
+        session_timezone: Arc::clone(&input.function_context.plan_config.session_timezone),
+        default_timestamp_ltz: true,
+        use_large_var_types: false,
+    };
+    let field = resolver.resolve_field(&spec::Field {
+        name: "st_geomfromwkb".to_owned(),
+        data_type: spec::DataType::Geometry { srid },
+        nullable: geometry.nullable(input.function_context.schema.as_ref())?,
+        metadata: vec![],
+    })?;
+    Ok(Expr::Cast(Cast::new_from_field(
+        Box::new(geometry),
+        Arc::new(field),
+    )))
 }
 
 fn st_geogfromwkb(input: ScalarFunctionInput) -> crate::error::PlanResult<datafusion_expr::Expr> {

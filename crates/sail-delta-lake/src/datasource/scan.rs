@@ -289,6 +289,8 @@ pub async fn build_file_scan_config(
     let mut per_file_stats: Vec<Arc<Statistics>> = Vec::new();
 
     let object_store_url = create_object_store_url(&log_store.config().location)?;
+    let session_zone =
+        sail_common_datafusion::session::time_zone::session_time_zone(session.config_options());
     for action in files.iter() {
         let location = rewrite_data_file_location(&log_store.config().location, &action.path)?;
         let mut part = partitioned_file_from_action(
@@ -296,6 +298,7 @@ pub async fn build_file_scan_config(
             location,
             &partition_columns_mapped,
             &complete_schema,
+            session_zone,
         )?;
         let action_stats = stats_for_add(action, &file_schema)?;
         if let Some(stats) = action_stats {

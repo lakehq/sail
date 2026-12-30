@@ -1029,6 +1029,13 @@ def test_parquet_session_encoding_propagates_and_validates_at_plan_time(spark, t
             ("v2_plain", "SELECT id FROM range(100)", "2.0", "plain", "PLAIN"),
             ("v1_delta", "SELECT id FROM range(100)", "1.0", "delta_binary_packed", "DELTA_BINARY_PACKED"),
             (
+                "v1_months",
+                "SELECT INTERVAL '-1-2' YEAR TO MONTH AS ym",
+                "1.0",
+                "delta_binary_packed",
+                "DELTA_BINARY_PACKED",
+            ),
+            (
                 "v1_bss",
                 "SELECT CAST(id * 1.25 AS DOUBLE) AS d FROM range(100)",
                 "1.0",

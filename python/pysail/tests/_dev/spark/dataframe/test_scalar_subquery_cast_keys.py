@@ -234,6 +234,11 @@ def test_cast_correlation_preserves_grouping_mask_width_and_capacity(spark, widt
         predicates = ["CAST(i.k AS STRING) = o.id", "i.k = o.s"]
         second_key = "CAST(i.k AS FLOAT) = CAST(o.s AS FLOAT)"
         expected = [(None, 1.0, None), ("1.0", 1.0, 0), ("2.0", 2.0, 0), ("3.0", 3.0, None)]
+        if width == 63:
+            # The fallback for a full grouping ID must keep Spark's string formatting.
+            keys.append(("1e10", 4, 1))
+            outers.append(("'1.0E10'", "1e10"))
+            expected.insert(2, ("1.0E10", 1e10, 0))
     else:
         keys = [("'0'", 1, 1), ("'0'", 2, 1), ("'00'", 3, 1), ("'1'", 4, 1), ("'9'", 9, 2)]
         outers = [("0L", "'0'"), ("0L", "'00'"), ("1L", "'1'"), ("2L", "'2'"), ("CAST(NULL AS BIGINT)", "'0'")]
@@ -267,25 +272,35 @@ def test_cast_correlation_preserves_grouping_mask_width_and_capacity(spark, widt
     skip_if_jvm=True,
     reason="JVM Spark rejects this correlated grouping-set shape; per-outer references validate the expected value",
 )
-def test_cast_correlation_keeps_grouping_id_within_bigint(spark):
+@pytest.mark.parametrize(
+    ("target", "key", "expected"),
+    [
+        ("STRING", "'1.0'", [("1.0", 0), ("3.0", None)]),
+        ("DECIMAL(10,2)", "CAST(1.01 AS DECIMAL(10,2))", [(Decimal("1.01"), 0), (Decimal("3.00"), None)]),
+    ],
+)
+def test_cast_correlation_keeps_grouping_id_within_bigint(spark, target, key, expected):
+    raw = "1.005D" if target.startswith("DECIMAL") else "1D"
+    missing = "CAST(3.00 AS DECIMAL(10,2))" if target.startswith("DECIMAL") else "'3.0'"
     columns = ["k", *[f"g{i}" for i in range(1, 62)]]
     group = ", ".join(columns)
     ones = ", ".join(["1"] * 61)
-    predicates = ["CAST(i.k AS STRING) = o.id", "i.k = o.s", *(f"i.g{i} = o.a{i}" for i in range(1, 62))]
+    predicates = [f"CAST(i.k AS {target}) = o.id", "i.k = o.s", *(f"i.g{i} = o.a{i}" for i in range(1, 62))]
     # A key would move the duplicate set's ordinal into the sign bit of the BIGINT
     # that GROUPING_ID returns.
     query = f"""
         SELECT o.id,
           (SELECT min(z) FROM (
             SELECT grouping_id({group}) AS z
-            FROM VALUES (1D, {ones}), (2D, {ones}) AS i({group})
+            FROM VALUES ({raw}, {ones}), (2D, {ones}) AS i({group})
             WHERE {" AND ".join(predicates)}
             GROUP BY GROUPING SETS (({group}), ({group}))
           )) AS n
-        FROM VALUES ('1.0', 1D, {ones}), ('3.0', 3D, {ones}) AS o(id, s, {", ".join(f"a{i}" for i in range(1, 62))})
+        FROM VALUES ({key}, {raw}, {ones}), ({missing}, 3D, {ones})
+          AS o(id, s, {", ".join(f"a{i}" for i in range(1, 62))})
         ORDER BY o.id
     """  # noqa: S608
-    assert [tuple(row) for row in spark.sql(query).collect()] == [("1.0", 0), ("3.0", None)]
+    assert [tuple(row) for row in spark.sql(query).collect()] == expected
 
 
 @pytest.mark.spark(
@@ -1422,7 +1437,10 @@ def test_float_string_correlation_uses_spark_numeric_keys(spark, data_type, wind
             (CAST('1.0' AS {data_type}), 4),
             (CAST('NaN' AS {data_type}), 5),
             (CAST('NaN' AS {data_type}), 6),
-            (CAST(NULL AS {data_type}), 7)
+            (CAST(NULL AS {data_type}), 7),
+            (CAST(1e10 AS {data_type}), 8),
+            (CAST('Infinity' AS {data_type}), 9),
+            (CAST('-Infinity' AS {data_type}), 10)
         """
         matching = f"FROM {source} AS i(k, v) WHERE CAST(i.k AS STRING) = o.k"
         subquery = (
@@ -1435,7 +1453,8 @@ def test_float_string_correlation_uses_spark_numeric_keys(spark, data_type, wind
             FROM VALUES (0, '-0.0'), (1, '0.0'), (2, '1.0'), (3, 'NaN'),
                         (4, '1'), (5, '+1.0'), (6, '01.0'), (7, 'nan'), (8, ' 1.0'),
                         (9, ''), (10, '1e9999'), (11, CAST(NULL AS STRING)),
-                        (12, '-0.0') AS o(id, k)
+                        (12, '-0.0'), (13, '1.0E10'), (14, 'Infinity'), (15, '-Infinity'),
+                        (16, '10000000000.0'), (17, 'inf') AS o(id, k)
             ORDER BY o.id
         """)  # noqa: S608
         missing = None if windowed else 0
@@ -1446,6 +1465,11 @@ def test_float_string_correlation_uses_spark_numeric_keys(spark, data_type, wind
             (3, 2),
             *[(i, missing) for i in range(4, 12)],
             (12, missing),
+            (13, 1),
+            (14, 1),
+            (15, 1),
+            (16, missing),
+            (17, missing),
         ]
     finally:
         spark.conf.set("spark.sql.ansi.enabled", previous_ansi)

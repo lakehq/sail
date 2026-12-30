@@ -6,6 +6,7 @@ pub mod parse_json;
 pub mod schema_of_variant;
 pub mod to_variant_object;
 pub mod utils;
+mod variant_cast;
 pub mod variant_explode;
 pub mod variant_get;
 pub mod variant_to_json;

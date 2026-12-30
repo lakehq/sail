@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import math
+from decimal import Decimal
 
 import pytest
 from pyspark.sql import Row
@@ -297,3 +299,144 @@ def test_json_write_preserves_input_sort(spark, tmp_path, mode):
         assert values == sorted(values, reverse=True)
         count += len(values)
     assert count == size
+
+
+def test_json_read_numeric_types(spark, tmp_path):
+    path = tmp_path / "number.json"
+    path.write_text(
+        '{"id":1,"v":1.005,"i":1,"s":1.00,"b":true}\n'
+        '{"id":2,"v":999.995,"i":1.5,"s":false,"b":"false"}\n'
+        '{"id":3,"v":"-1.005","i":2147483648,"s":1e-3,"b":1}\n'
+    )
+    reader = spark.read.schema("id INT, v DECIMAL(5,2), i INT, s STRING, b BOOLEAN")
+    assert reader.json(str(path)).orderBy("id").collect() == [
+        Row(id=1, v=Decimal("1.01"), i=1, s="1.00", b=True),
+        Row(id=2, v=None, i=None, s="false", b=None),
+        Row(id=3, v=Decimal("-1.01"), i=None, s="1e-3", b=None),
+    ]
+    assert reader.option("mode", "DROPMALFORMED").json(str(path)).collect() == [
+        Row(id=1, v=Decimal("1.01"), i=1, s="1.00", b=True)
+    ]
+    with pytest.raises(Exception, match="FAILFAST"):
+        reader.option("mode", "FAILFAST").json(str(path)).collect()
+
+
+def test_json_read_inference(spark, tmp_path):
+    path = tmp_path / "inferred.json"
+    path.write_text('{"z":1,"x":9223372036854775808,"y":[1.23,123456789012345678.99]}\n')
+    schema = spark.read.json(str(path)).schema.simpleString()
+    assert schema == "struct<x:decimal(19,0),y:array<double>,z:bigint>"
+    row = spark.read.option("prefersDecimal", True).json(str(path)).first()
+    assert row.y == [Decimal("1.23"), Decimal("123456789012345678.99")]
+    row = spark.read.option("primitivesAsString", True).json(str(path)).first()
+    assert row == Row(x="9223372036854775808", y=["1.23", "123456789012345678.99"], z="1")
+
+
+def test_json_read_temporal_types(spark, tmp_path):
+    path = tmp_path / "temporal.json"
+    path.write_text('{"ts":-1,"ntz":"2024-02-29T12:34:56+08:00","dt":"29/02/2024"}\n')
+    reader = spark.read.schema("ts TIMESTAMP, ntz TIMESTAMP_NTZ, dt DATE").option("dateFormat", "dd/MM/yyyy")
+    df = reader.json(str(path))
+    assert df.selectExpr("unix_micros(ts) AS ts", "ntz", "CAST(dt AS STRING) AS dt").first() == Row(
+        ts=-1000000, ntz=None, dt="2024-02-29"
+    )
+
+
+def test_json_write_temporal_types(spark, tmp_path):
+    path = tmp_path / "temporal"
+    df = spark.sql("""
+        SELECT TIMESTAMP '2024-02-29 12:34:56.123456Z' AS ts,
+               TIMESTAMP_NTZ '2024-02-29 12:34:56.987654' AS ntz,
+               DATE '2024-02-29' AS dt, CAST(NULL AS INT) AS n
+    """)
+    df.write.options(timeZone="UTC", dateFormat="dd/MM/yyyy", ignoreNullFields=False).json(str(path))
+    assert json.loads(next(path.glob("*.json")).read_text()) == {
+        "ts": "2024-02-29T12:34:56.123Z",
+        "ntz": "2024-02-29T12:34:56.987",
+        "dt": "29/02/2024",
+        "n": None,
+    }
+
+
+def test_json_binary_and_nonfinite(spark, tmp_path):
+    path = tmp_path / "special"
+    df = spark.sql("""
+        SELECT X'00FF12' AS b,
+               array(double('NaN'), double('Infinity'), double('-Infinity')) AS a,
+               named_struct('bin', X'000000') AS s
+    """)
+    df.write.json(str(path))
+    assert json.loads(next(path.glob("*.json")).read_text()) == {
+        "b": "AP8S",
+        "a": ["NaN", "Infinity", "-Infinity"],
+        "s": {"bin": "AAAA"},
+    }
+    row = spark.read.schema(df.schema).json(str(path)).first()
+    assert row.b == b"\x00\xff\x12"
+    assert row.s.bin == bytes(3)
+    assert math.isnan(row.a[0])
+    assert row.a[1:] == [math.inf, -math.inf]
+
+
+def test_json_variant(spark, tmp_path):
+    path = tmp_path / "variant"
+    df = spark.sql("""SELECT parse_json('{"a":1,"b":[2,3]}') AS v""")
+    df.write.json(str(path))
+    assert json.loads(next(path.glob("*.json")).read_text()) == {"v": {"a": 1, "b": [2, 3]}}
+    row = spark.read.schema("v VARIANT").json(str(path)).selectExpr("CAST(v AS STRING) AS v").first()
+    assert json.loads(row.v) == {"a": 1, "b": [2, 3]}
+
+
+def test_json_non_numeric_numbers_option(spark, tmp_path):
+    path = tmp_path / "numbers.json"
+    path.write_text('{"a":[NaN,+INF,-Infinity],"s":"[NaN,Infinity]"}\n')
+    df = spark.read.json(str(path))
+    assert df.schema.simpleString() == "struct<a:array<double>,s:string>"
+    row = df.first()
+    assert math.isnan(row.a[0])
+    assert row.a[1:] == [math.inf, -math.inf]
+    assert row.s == "[NaN,Infinity]"
+
+    path.write_text('{"v":"NaN"}\n{"v":"+INF"}\n{"v":"-Infinity"}\n')
+    df = spark.read.schema("v DOUBLE").option("allowNonNumericNumbers", False).json(str(path))
+    assert df.collect() == [Row(v=None)] * 3
+
+
+def test_json_intervals(spark, tmp_path):
+    path = tmp_path / "intervals"
+    df = spark.sql("SELECT INTERVAL '2-3' YEAR TO MONTH AS ym, INTERVAL '1 02:03:04.123456' DAY TO SECOND AS ds")
+    df.write.json(str(path))
+    expected = {"ym": "INTERVAL '2-3' YEAR TO MONTH", "ds": "INTERVAL '1 02:03:04.123456' DAY TO SECOND"}
+    assert json.loads(next(path.glob("*.json")).read_text()) == expected
+    intervals = spark.read.schema(df.schema).json(str(path))
+    row = intervals.selectExpr("CAST(ym AS STRING) AS ym", "CAST(ds AS STRING) AS ds").first()
+    assert row.asDict() == expected
+
+
+def test_json_nested_decimal_precision(spark, tmp_path):
+    path = tmp_path / "decimal.json"
+    value = "12345678901234567890.123456789012345678"
+    path.write_text('{"a":[{"v":' + value + '},{"v":0.000000000000000001}]}\n')
+    df = spark.read.schema("a ARRAY<STRUCT<v:DECIMAL(38,18)>>").json(str(path))
+    assert df.first().a == [Row(v=Decimal(value)), Row(v=Decimal("1E-18"))]
+    output = tmp_path / "output"
+    df.write.json(str(output))
+    row = json.loads(next(output.glob("*.json")).read_text(), parse_float=Decimal)
+    assert row == {"a": [{"v": Decimal(value)}, {"v": Decimal("1E-18")}]}
+
+
+def test_json_map_and_nested_variant_write(spark, tmp_path):
+    path = tmp_path / "nested"
+    df = spark.sql("""
+        SELECT map(1, 'x', 2, CAST(NULL AS STRING)) AS m,
+               array(parse_json('{"v":1}'), parse_json('null')) AS a
+    """)
+    df.write.json(str(path))
+    assert json.loads(next(path.glob("*.json")).read_text()) == {"m": {"1": "x", "2": None}, "a": [{"v": 1}, None]}
+
+
+def test_json_malformed_collection_values(spark, tmp_path):
+    path = tmp_path / "bad-values.json"
+    path.write_text('{"id":1,"a":[1,2.5,3],"m":{"k":1,"j":"bad"},"st":{"i":1.5,"s":"kept"}}\n')
+    schema = "id INT, a ARRAY<INT>, m MAP<STRING, INT>, st STRUCT<i:INT, s:STRING>"
+    assert spark.read.schema(schema).json(str(path)).first() == Row(id=1, a=None, m=None, st=Row(i=None, s="kept"))

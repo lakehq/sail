@@ -132,6 +132,7 @@ impl TryFrom<&DataType> for ArrowDataType {
     fn try_from(t: &DataType) -> Result<Self, ArrowError> {
         match t {
             DataType::Primitive(p) => match p {
+                PrimitiveType::Void => Ok(Self::Null),
                 PrimitiveType::String => Ok(Self::Utf8),
                 PrimitiveType::Long => Ok(Self::Int64),
                 PrimitiveType::Integer => Ok(Self::Int32),
@@ -336,6 +337,7 @@ impl TryFrom<&ArrowDataType> for DataType {
             ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
                 Ok(DataType::STRING)
             }
+            ArrowDataType::Null => Ok(DataType::VOID),
             ArrowDataType::Int64 | ArrowDataType::UInt64 => Ok(DataType::LONG),
             ArrowDataType::Int32 | ArrowDataType::UInt32 => Ok(DataType::INTEGER),
             ArrowDataType::Int16 | ArrowDataType::UInt16 => Ok(DataType::SHORT),

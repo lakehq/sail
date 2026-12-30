@@ -33,6 +33,8 @@ pub struct DeltaWriterExecOptions {
     pub session_parquet_writer_version: Option<String>,
     #[serde(default)]
     pub session_string_prefix_length: Option<String>,
+    #[serde(default)]
+    pub legacy_char_varchar_as_string: bool,
     pub merge_schema: bool,
     pub change_data: bool,
     /// The planner added row-level operation tags or source counts to the input.
@@ -113,6 +115,7 @@ impl DeltaWriterExecOptions {
             session_string_prefix_length: include_session_parquet_settings
                 .then_some(options.session_string_prefix_length)
                 .flatten(),
+            legacy_char_varchar_as_string: options.legacy_char_varchar_as_string,
             merge_schema: options.merge_schema,
             change_data: false,
             row_level_command: None,
@@ -235,6 +238,7 @@ mod tests {
             parquet_writer_version: None,
             session_parquet_writer_version: None,
             session_string_prefix_length: None,
+            legacy_char_varchar_as_string: false,
             merge_schema: false,
             change_data: false,
             row_level_command: None,

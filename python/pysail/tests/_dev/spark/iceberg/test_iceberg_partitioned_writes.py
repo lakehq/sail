@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import datetime as dt
+import math
 import platform
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from typing import List, Tuple  # noqa: UP035
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import (
     BucketTransform,
     DayTransform,
@@ -21,6 +25,7 @@ from pyiceberg.partitioning import (
 )
 from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
+from pyiceberg.typedef import Record
 from pyiceberg.types import (
     DateType,
     DecimalType,
@@ -67,6 +72,64 @@ def _build_sample_rows() -> List[Tuple[int, str, dt.datetime, dt.date]]:  # noqa
     for i in range(12):
         rows.append((i + 1, letters[i], start_ts + dt.timedelta(days=i), start_date + dt.timedelta(days=i)))  # noqa: PERF401
     return rows
+
+
+@pytest.mark.parametrize("data_type", ["FLOAT", "DOUBLE"])
+def test_identity_partition_preserves_signed_zero(spark, tmp_path, data_type):
+    path = tmp_path / "signed_zero"
+    frame = spark.createDataFrame([(1, -0.0), (2, 0.0)], f"id INT, d {data_type}")
+    frame.coalesce(1).write.format("iceberg").partitionBy("d").save(str(path))
+
+    # Iceberg readers can substitute the manifest partition value for the entire file.
+    table = StaticTable.from_metadata(path.as_uri())
+    files = [task.file for task in table.scan().plan_files()]
+    assert len(files) == 2
+    signs = {}
+    for file in files:
+        value = file.partition[0]
+        assert file.record_count == 1
+        assert value == 0.0
+        assert Path(file.file_path).parent.name == f"d={value}"
+        (row,) = pq.ParquetFile(file.file_path).read().to_pylist()
+        assert math.copysign(1, row["d"]) == math.copysign(1, value)
+        signs[row["id"]] = math.copysign(1, value)
+    assert signs == {1: -1, 2: 1}
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Hadoop absolute paths without a URI scheme")
+def test_absolute_partition_path_preserves_percent_escapes(spark, tmp_path, sql_catalog):
+    table = sql_catalog.create_table(
+        "default.escaped_partition",
+        schema=Schema(NestedField(1, "id", IntegerType()), NestedField(2, "d", StringType())),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "d")),
+    )
+    try:
+        # HadoopCatalog can record the absolute path with a literal %2F in the directory name.
+        path = tmp_path / "d=a%2Fb" / "part.parquet"
+        path.parent.mkdir()
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int32(), metadata={b"PARQUET:field_id": b"1"}),
+                pa.field("d", pa.string(), metadata={b"PARQUET:field_id": b"2"}),
+            ]
+        )
+        pq.write_table(pa.table({"id": [1, 2], "d": ["a/b", "a/b"]}, schema=schema), path)
+        with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+            append.append_data_file(
+                DataFile.from_args(
+                    content=DataFileContent.DATA,
+                    file_path=str(path),
+                    file_format=FileFormat.PARQUET,
+                    partition=Record("a/b"),
+                    record_count=2,
+                    file_size_in_bytes=path.stat().st_size,
+                    spec_id=table.spec().spec_id,
+                )
+            )
+        rows = spark.read.format("iceberg").load(table.location()).orderBy("id").collect()
+        assert [(row.id, row.d) for row in rows] == [(1, "a/b"), (2, "a/b")]
+    finally:
+        sql_catalog.drop_table("default.escaped_partition")
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="may not work on Windows")

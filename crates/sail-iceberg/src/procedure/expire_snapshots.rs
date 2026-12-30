@@ -426,7 +426,10 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
         Path::parse(format!("{}/{manifest_path}", store.prefix_path))
             .map_err(|error| DataFusionError::External(Box::new(error)))?
     };
-    if path != data_path || path != manifest_path {
+    // Older readers escaped every component, including Hive partition values.
+    // Never delete a potential alias while such a reader may still use it.
+    let legacy = Path::from(raw);
+    if path != data_path || path != manifest_path || legacy.as_ref() != raw.trim_matches('/') {
         return plan_err!(
             "Iceberg garbage collection does not support an ambiguous non-URI path: {raw}; use a URI with the reader's physical object identity"
         );

@@ -8,8 +8,10 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::array::{
+    ArrayRef, RecordBatch, RecordBatchOptions, StructArray, new_null_array,
+};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::arrow_avro::reader::{Reader, ReaderBuilder};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_adapter::BatchAdapterFactory;
@@ -17,8 +19,8 @@ use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExprs;
 use datafusion_common::error::Result;
-use datafusion_common::internal_datafusion_err;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::{DataFusionError, internal_datafusion_err};
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
@@ -66,19 +68,40 @@ impl AvroSource {
         self.field_matching
     }
 
-    fn open<R: std::io::BufRead>(
+    fn open_stream<R: std::io::BufRead + Send + 'static>(
         &self,
         reader: R,
-        projection: Option<Vec<usize>>,
-    ) -> Result<Reader<R>> {
+        probe: Reader<impl std::io::BufRead>,
+        target: SchemaRef,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let writer_schema = probe.schema();
         let batch_size = self
             .batch_size
             .ok_or_else(|| internal_datafusion_err!("Batch size must be set before open"))?;
+        if writer_schema.fields().iter().all(is_zero_width) {
+            // A record consisting only of Avro nulls consumes no bytes. The
+            // Arrow reader skips such blocks even when their row count is positive.
+            let schema = Arc::new(sail_common_datafusion::schema::nullable_query_schema(
+                &writer_schema,
+            ));
+            let batches = null_record_batches(reader, batch_size, schema.clone())?;
+            return adapt_avro_stream(batches, schema, target, self.field_matching);
+        }
         let mut builder = ReaderBuilder::new().with_batch_size(batch_size);
-        if let Some(projection) = projection {
+        if let Some(projection) = self.writer_projection_for_schema(&writer_schema, &target)? {
             builder = builder.with_projection(projection);
         }
-        builder.build(reader).map_err(Into::into)
+        if let Some(schema) =
+            super::schema::reader_schema(&probe, target.fields(), self.field_matching)?
+        {
+            builder = builder.with_reader_schema(schema);
+        }
+        let reader = builder.build(reader)?;
+        let schema = reader.schema();
+        let batches = futures::stream::iter(reader)
+            .map(|r| r.map_err(Into::into))
+            .boxed();
+        adapt_avro_stream(batches, schema, target, self.field_matching)
     }
 
     fn projected_file_schema(&self) -> Result<SchemaRef> {
@@ -200,28 +223,22 @@ mod private {
                     GetResultPayload::File(mut file, _) => {
                         // Probe the writer schema first so logical projected columns can be
                         // translated to the writer-schema ordinals expected by `arrow-avro`.
-                        let probe_reader = config.open(BufReader::new(file.try_clone()?), None)?;
-                        let writer_projection = config.writer_projection_for_schema(
-                            probe_reader.schema().as_ref(),
-                            projected_file_schema.as_ref(),
-                        )?;
+                        let probe_reader =
+                            ReaderBuilder::new().build(BufReader::new(file.try_clone()?))?;
                         file.rewind()?;
-                        let reader = config.open(BufReader::new(file), writer_projection)?;
-                        adapt_avro_stream(reader, projected_file_schema, config.field_matching)
+                        config.open_stream(
+                            BufReader::new(file),
+                            probe_reader,
+                            projected_file_schema,
+                        )
                     }
                     GetResultPayload::Stream(_) => {
                         let bytes = r.bytes().await?;
                         // As above, inspect the writer schema before constructing the real
                         // reader so `with_projection` can use writer-schema ordinals.
                         let probe_reader =
-                            config.open(BufReader::new(bytes.clone().reader()), None)?;
-                        let writer_projection = config.writer_projection_for_schema(
-                            probe_reader.schema().as_ref(),
-                            projected_file_schema.as_ref(),
-                        )?;
-                        let reader =
-                            config.open(BufReader::new(bytes.reader()), writer_projection)?;
-                        adapt_avro_stream(reader, projected_file_schema, config.field_matching)
+                            ReaderBuilder::new().build(BufReader::new(bytes.clone().reader()))?;
+                        config.open_stream(bytes.reader(), probe_reader, projected_file_schema)
                     }
                 }
             }))
@@ -230,29 +247,84 @@ mod private {
 }
 // SPDX-SnippetEnd
 
-fn adapt_avro_stream<R: std::io::BufRead + Send + 'static>(
-    reader: Reader<R>,
+fn is_zero_width(field: &FieldRef) -> bool {
+    match field.data_type() {
+        DataType::Null => true,
+        DataType::Struct(fields) if !field.is_nullable() => fields.iter().all(is_zero_width),
+        _ => false,
+    }
+}
+
+fn zero_width_column(field: &FieldRef, rows: usize) -> Result<ArrayRef> {
+    match field.data_type() {
+        DataType::Struct(fields) => {
+            let children = fields
+                .iter()
+                .map(|f| zero_width_column(f, rows))
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                None,
+                rows,
+            )?))
+        }
+        ty => Ok(new_null_array(ty, rows)),
+    }
+}
+
+fn null_record_batches<R: std::io::Read + Send + 'static>(
+    input: R,
+    batch_size: usize,
+    schema: SchemaRef,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let avro_error = |err| DataFusionError::External(Box::new(err));
+    let mut reader = apache_avro::Reader::new(input).map_err(avro_error)?;
+    Ok(async_stream::try_stream! {
+        loop {
+            let rows = reader.by_ref().take(batch_size).try_fold(0, |count, row| {
+                row.map(|_| count + 1).map_err(avro_error)
+            })?;
+            if rows == 0 {
+                break;
+            }
+            let columns = schema.fields().iter().map(|f| zero_width_column(f, rows)).collect::<Result<_>>()?;
+            yield RecordBatch::try_new_with_options(
+                schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )?;
+        }
+    }.boxed())
+}
+
+fn adapt_avro_stream(
+    batches: BoxStream<'static, Result<RecordBatch>>,
+    reader_schema: SchemaRef,
     projected_file_schema: SchemaRef,
     field_matching: StructFieldMatching,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let reader_schema = reader.schema();
     if reader_schema.as_ref() == projected_file_schema.as_ref()
         && !schema_needs_same_type_nullability_check(projected_file_schema.as_ref())
     {
-        return Ok(futures::stream::iter(reader)
-            .map(|r| r.map_err(Into::into))
-            .boxed());
+        return Ok(batches);
     }
+    let (reader_schema, batches) = super::schema::adapt_storage(
+        reader_schema,
+        &projected_file_schema,
+        field_matching,
+        batches,
+    )?;
+    super::schema::validate_fields(
+        reader_schema.fields(),
+        projected_file_schema.fields(),
+        field_matching,
+    )?;
     let batch_adapter = BatchAdapterFactory::new(projected_file_schema)
         .with_adapter_factory(Arc::new(
             SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(field_matching),
         ))
         .make_adapter(&reader_schema)?;
-    Ok(futures::stream::iter(reader)
-        .map(move |r| {
-            r.map_err(Into::into)
-                .and_then(|batch| batch_adapter.adapt_batch(&batch))
-        })
+    Ok(batches
+        .map(move |r| r.and_then(|batch| batch_adapter.adapt_batch(&batch)))
         .boxed())
 }
 
@@ -312,6 +384,35 @@ mod tests {
             batches.push(b?);
         }
         Ok(batches)
+    }
+
+    #[tokio::test]
+    async fn avro_source_preserves_rows_with_no_encoded_bytes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Null, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![new_null_array(&DataType::Null, 2051)])?;
+        let bytes = encode_avro(&batch)?;
+        let target = Arc::new(nullable_query_schema(&schema));
+        for projection in [None, Some(vec![])] {
+            let num_columns = if projection.is_none() { 1 } else { 0 };
+            let batches = read_avro_batches(
+                bytes.clone(),
+                target.clone(),
+                projection,
+                StructFieldMatching::Name,
+            )
+            .await?;
+            assert_eq!(
+                batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .collect::<Vec<_>>(),
+                [1024, 1024, 3]
+            );
+            assert!(batches.iter().all(|b| b.num_columns() == num_columns));
+        }
+        Ok(())
     }
 
     #[tokio::test]

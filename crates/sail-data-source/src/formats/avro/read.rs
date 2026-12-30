@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow_avro::reader::ReaderBuilder;
 use datafusion::catalog::Session;
 use datafusion_common::Result;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
-use datafusion_datasource_avro::read_avro_schema_from_reader;
 use object_store::{GetResultPayload, ObjectStoreExt};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 
@@ -16,6 +16,18 @@ use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
     NanosecondTimestamps, SchemaSampling, try_merge_normalized_with_matching,
 };
+
+fn read_avro_schema_from_reader(reader: impl std::io::Read) -> Result<Schema> {
+    let schema = ReaderBuilder::new()
+        .build(std::io::BufReader::new(reader))?
+        .schema();
+    let fields = schema
+        .fields()
+        .iter()
+        .map(super::interval::inferred_field)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Schema::new(fields))
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct AvroReadFormat {
@@ -65,12 +77,12 @@ impl ReadFormat for AvroReadFormat {
                 let r = group.store.as_ref().get(&object.location).await?;
                 let schema = match r.payload {
                     #[cfg(not(target_arch = "wasm32"))]
-                    GetResultPayload::File(mut file, _) => read_avro_schema_from_reader(&mut file)?,
+                    GetResultPayload::File(file, _) => read_avro_schema_from_reader(file)?,
                     GetResultPayload::Stream(_) => {
                         // Fetching entire file to get schema is potentially wasteful but required for
                         // stream payloads.
                         let data = r.bytes().await?;
-                        read_avro_schema_from_reader(&mut data.as_ref())?
+                        read_avro_schema_from_reader(data.as_ref())?
                     }
                 };
                 schemas.push(schema);

@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::error::{SparkError, SparkResult};
+use crate::proto::data_type_arrow::result::prepare_result_batch;
 use crate::schema::to_spark_schema;
 use crate::spark::connect::execute_plan_response::{ArrowBatch, SqlCommandResult};
 use crate::spark::connect::{
@@ -598,10 +599,11 @@ pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
         } else {
             batch
         };
+        let batch = prepare_result_batch(batch)?;
         let cursor = Cursor::new(&mut output.data);
         let schema = spark_arrow_schema(batch.schema().as_ref());
         let mut writer = StreamWriter::try_new(cursor, &schema)?;
-        writer.write(batch)?;
+        writer.write(&batch)?;
         output.row_count += batch.num_rows() as i64;
         writer.finish()?;
     }

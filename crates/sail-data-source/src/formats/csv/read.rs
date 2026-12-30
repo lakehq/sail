@@ -15,9 +15,9 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::delimited::newline_delimited_stream;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 use sail_common_datafusion::session::config::SessionConfigService;
-use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
+use super::infer::{infer_types, merge_types};
 use super::source::CsvSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
@@ -79,6 +79,13 @@ impl ReadFormat for CsvReadFormat {
 
         let csv_format = CsvFormat::default().with_options(options.clone());
 
+        let prefer_ntz = ctx
+            .config()
+            .get_extension::<SessionConfigService>()
+            .map(|service| service.get_option("spark.sql.timestampType"))
+            .transpose()?
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case("TIMESTAMP_NTZ"));
         let mut schemas: Vec<Schema> = vec![];
         let Some(mut records_to_read) = options.schema_infer_max_rec else {
             // `into_table_options` always sets `schema_infer_max_records` to `Some`
@@ -105,15 +112,24 @@ impl ReadFormat for CsvReadFormat {
                 }))
                 .map_err(DataFusionError::from)
                 .boxed();
-                let (schema, records_read) = csv_format
-                    .infer_schema_from_stream(ctx, records_to_read, stream)
+                let (schema, records_read) = if records_to_read == 0 {
+                    csv_format.infer_schema_from_stream(ctx, 0, stream).await
+                } else {
+                    infer_types(
+                        stream,
+                        &options,
+                        &self.options.time_zone,
+                        prefer_ntz,
+                        records_to_read,
+                    )
                     .await
-                    .map_err(|err| {
-                        DataFusionError::Context(
-                            format!("Error when processing CSV file {}", object.location),
-                            Box::new(err),
-                        )
-                    })?;
+                }
+                .map_err(|err| {
+                    DataFusionError::Context(
+                        format!("Error when processing CSV file {}", object.location),
+                        Box::new(err),
+                    )
+                })?;
 
                 // Blank or comment-only files do not supply the first multiline CSV header.
                 if self.options.multi_line && schema.fields.is_empty() {
@@ -128,28 +144,37 @@ impl ReadFormat for CsvReadFormat {
         }
 
         // Spark takes multiline CSV field names from the first header and combines
-        // the types inferred from each file by position.
-        if self.options.multi_line && schemas.len() > 1 {
-            let mut files = schemas.into_iter();
-            let mut first = files.next().unwrap_or_else(Schema::empty);
-            let mut fields = first.fields.to_vec();
-            for file in files {
-                for (field, other) in fields.iter_mut().zip(file.fields()) {
-                    let (a, b) = (field.data_type(), other.data_type());
-                    if a != b {
-                        let ty = if a.is_string() || b.is_string() {
-                            DataType::Utf8
-                        } else {
-                            type_union_coercion(a, b).unwrap_or(DataType::Utf8)
-                        };
-                        *field = Arc::new(field.as_ref().clone().with_data_type(ty));
-                    }
+        // the types inferred from each file by position. Otherwise preserve
+        // Sail's existing name-based alignment between files.
+        let mut fields: Vec<Arc<arrow::datatypes::Field>> = Vec::new();
+        for (index, schema) in schemas.into_iter().enumerate() {
+            if index == 0 {
+                fields = schema.fields.to_vec();
+                continue;
+            }
+            for (position, other) in schema.fields().iter().enumerate() {
+                let field = if self.options.multi_line {
+                    fields.get_mut(position)
+                } else {
+                    fields.iter_mut().find(|field| field.name() == other.name())
+                };
+                if let Some(field) = field {
+                    let ty = merge_types(field.data_type(), other.data_type());
+                    Arc::make_mut(field).set_data_type(ty);
+                } else if !self.options.multi_line {
+                    fields.push(Arc::clone(other));
                 }
             }
-            first.fields = fields.into();
-            schemas = vec![first];
         }
-        let mut schema = try_merge_normalized(schemas, NanosecondTimestamps::WidenToMicrosecond)?;
+        for field in &mut fields {
+            if field.data_type() == &DataType::Null {
+                Arc::make_mut(field).set_data_type(DataType::Utf8);
+            }
+        }
+        let mut schema = try_merge_normalized(
+            [Schema::new(fields)],
+            NanosecondTimestamps::WidenToMicrosecond,
+        )?;
         if !self.options.infer_schema {
             schema = super::convert_string_columns(schema);
         }
@@ -163,6 +188,7 @@ impl ReadFormat for CsvReadFormat {
     // SPDX-License-Identifier: Apache-2.0
     // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/0d1f2ebe2cc97c91b736bc0a160b5b73cf40437a/datafusion/datasource-csv/src/file_format.rs
     async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
+        super::validate_schema(input.schema.file_schema())?;
         let mut options = self
             .options
             .clone()
@@ -190,6 +216,7 @@ impl ReadFormat for CsvReadFormat {
             .is_none_or(|value| value.eq_ignore_ascii_case("true"));
         let source = CsvSource::new(input.schema)
             .with_csv_options(options.clone())
+            .with_parsing(self.options.mode, self.options.time_zone.clone())
             .with_filter_pushdown(filter_pushdown);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))

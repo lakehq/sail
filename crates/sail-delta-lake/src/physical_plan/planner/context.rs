@@ -390,6 +390,20 @@ impl<'a> PlannerContext<'a> {
             operation_override,
             table_definition_replace,
         )?;
+        // A zero-row DataFrame still needs a writable Parquet schema. DDL
+        // can declare VOID fields without attempting to write any data.
+        if !self.metadata_only()
+            && input_schema
+                .fields()
+                .iter()
+                .any(crate::writer::contains_void)
+        {
+            crate::writer::parquet_file_schema(
+                &context.writer_schema()?,
+                &context.physical_partition_columns,
+                false,
+            )?;
+        }
         if !self.options().data_change {
             if !context.schema_actions.is_empty()
                 || !context.commit_context.domain_metadata_actions.is_empty()

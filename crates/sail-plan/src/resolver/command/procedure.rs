@@ -230,10 +230,9 @@ impl PlanResolver<'_> {
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
                 Some(argument) => {
-                    if lake_source_name == "delta"
-                        && procedure.name == "restore"
-                        && parameter.data_type == LakeProcedureDataType::TimestampMicros
-                    {
+                    // A procedure accepts implicit timestamp arguments. A numeric
+                    // argument must not silently become an expiration cutoff in seconds.
+                    if parameter.data_type == LakeProcedureDataType::TimestampMicros {
                         let expression = self
                             .resolve_expression(argument.clone(), &schema, state)
                             .await?;
@@ -247,9 +246,16 @@ impl PlanResolver<'_> {
                                 | DataType::Date32
                                 | DataType::Date64
                         ) {
-                            return Err(PlanError::invalid(
-                                "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
-                            ));
+                            if lake_source_name == "delta" && procedure.name == "restore" {
+                                return Err(PlanError::invalid(
+                                    "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
+                                ));
+                            }
+                            if !source.is_null() {
+                                return Err(PlanError::invalid(format!(
+                                    "Procedure argument cannot be implicitly cast from {source} to Timestamp"
+                                )));
+                            }
                         }
                     }
                     self.evaluate_procedure_argument(

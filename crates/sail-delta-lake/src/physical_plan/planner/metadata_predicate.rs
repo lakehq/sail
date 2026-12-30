@@ -17,6 +17,8 @@ use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunctio
 use datafusion::logical_expr::{Expr, ExprSchemable, Operator, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
+use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
 use crate::datasource::pruning::canonicalize_physical_predicate_floats;
@@ -89,7 +91,12 @@ pub(crate) fn build_metadata_filter(
     } else {
         (input, predicate)
     };
-    let predicate = type_partition_columns(predicate, &partition_columns, logical_schema)?;
+    let predicate = type_partition_columns(
+        predicate,
+        &partition_columns,
+        logical_schema,
+        session_time_zone(session.config_options()),
+    )?;
     let df_schema = input.schema().to_dfschema()?;
     let predicate = canonicalize_float_comparisons(predicate, &df_schema)?;
     let physical_expr = simplify_expr(session, &df_schema, predicate)?;
@@ -190,6 +197,7 @@ fn type_partition_columns(
     predicate: Expr,
     partition_columns: &[String],
     logical_schema: &ArrowSchema,
+    session_zone: Option<&str>,
 ) -> Result<Expr> {
     // Replay carries raw strings for Add decoding; only predicate inputs use logical types.
     predicate
@@ -204,7 +212,13 @@ fn type_partition_columns(
                 .field_with_name(&column.name)?
                 .data_type()
                 .clone();
-            let value = nullif(expr, lit(""));
+            let mut value = nullif(expr, lit(""));
+            if matches!(&data_type, ArrowDataType::Timestamp(_, Some(_)))
+                && let Some(zone) = session_zone
+            {
+                let parser = Timestamp::try_new(Some(Arc::from(zone)), true, false)?;
+                value = datafusion::logical_expr::ScalarUDF::from(parser).call(vec![value]);
+            }
             let cast_expr = Expr::Cast(Cast::new(Box::new(value), data_type));
             Ok(Transformed::yes(cast_expr))
         })
@@ -801,7 +815,8 @@ mod tests {
             ]);
             let predicate = Expr::Column(LogicalColumn::new_unqualified("p"))
                 .gt(Expr::Column(LogicalColumn::new_unqualified("q")));
-            let predicate = type_partition_columns(predicate, &partition_columns, &logical_schema)?;
+            let predicate =
+                type_partition_columns(predicate, &partition_columns, &logical_schema, None)?;
             let physical = simplify_expr(&ctx.state(), &batch.schema().to_dfschema()?, predicate)?;
             let actual = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
             assert_eq!(

@@ -19,7 +19,11 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
         Ok(CsvReadPartialOptions {
             delimiter: Some(self.delimiter as char),
             quote: Some(Some(self.quote as char)),
-            escape: Some(self.escape.map(|b| b as char)),
+            escape: self.escape.map(|b| Some(b as char)),
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_zone: None,
             comment: Some(self.comment.map(|b| b as char)),
             header: self.has_header,
             null_value: self.null_value,
@@ -41,10 +45,17 @@ impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
         Ok(CsvWritePartialOptions {
             delimiter: Some(self.delimiter as char),
             quote: Some(Some(self.quote as char)),
-            escape: Some(self.escape.map(|b| b as char)),
+            escape: self.escape.map(|b| Some(b as char)),
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_zone: None,
             header: self.has_header,
             null_value: self.null_value,
-            escape_quotes: self.double_quote,
+            escape_quotes: None,
+            quote_all: None,
+            ignore_leading_white_space: self.ignore_leading_whitespace,
+            ignore_trailing_white_space: self.ignore_trailing_whitespace,
             compression: Some(self.compression.to_string()),
         })
     }
@@ -56,6 +67,10 @@ impl CsvReadOptions {
             delimiter,
             quote,
             escape,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            time_zone: _,
             comment,
             header,
             null_value,
@@ -96,7 +111,7 @@ impl CsvReadOptions {
                 })
             })
             .transpose()?
-            .unwrap_or(CsvOptions::default().quote);
+            .unwrap_or(0);
         let escape = escape
             .map(|c| {
                 char_to_u8(c, "escape").map_err(|e| DataSourceError::InvalidOption {
@@ -138,6 +153,9 @@ impl CsvReadOptions {
             .into();
         Ok(CsvOptions {
             has_header: Some(header),
+            date_format,
+            timestamp_format: timestamp_ntz_format,
+            timestamp_tz_format: timestamp_format,
             delimiter,
             quote,
             terminator,
@@ -161,7 +179,14 @@ impl CsvWriteOptions {
             escape,
             header,
             null_value,
-            escape_quotes,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            time_zone: _,
+            ignore_leading_white_space,
+            ignore_trailing_white_space,
+            quote_all: _,
+            escape_quotes: _,
             compression,
         } = self;
         let delimiter =
@@ -179,7 +204,7 @@ impl CsvWriteOptions {
                 })
             })
             .transpose()?
-            .unwrap_or(CsvOptions::default().quote);
+            .unwrap_or(0);
         let escape = escape
             .map(|c| {
                 char_to_u8(c, "escape").map_err(|e| DataSourceError::InvalidOption {
@@ -203,11 +228,16 @@ impl CsvWriteOptions {
             .into();
         Ok(CsvOptions {
             has_header: Some(header),
+            date_format,
+            timestamp_format: timestamp_ntz_format,
+            timestamp_tz_format: timestamp_format,
             delimiter,
             quote,
             escape,
             null_value,
-            double_quote: Some(escape_quotes),
+            double_quote: Some(escape == Some(quote)),
+            ignore_leading_whitespace: Some(ignore_leading_white_space),
+            ignore_trailing_whitespace: Some(ignore_trailing_white_space),
             compression,
             ..CsvOptions::default()
         })
@@ -221,6 +251,13 @@ impl ResolveOptions for CsvReadOptions {
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
+        if partial.time_zone.as_deref().is_none_or(str::is_empty) {
+            partial.time_zone = Some(
+                sail_common_datafusion::session::time_zone::session_time_zone(ctx.config_options())
+                    .unwrap_or("UTC")
+                    .to_owned(),
+            );
+        }
         partial.finalize()
     }
 }
@@ -231,6 +268,13 @@ impl ResolveOptions for CsvWriteOptions {
         partial.merge(ctx.default_table_options().csv.build_partial_options()?);
         for layer in options {
             partial.merge(layer.build_partial_options()?);
+        }
+        if partial.time_zone.as_deref().is_none_or(str::is_empty) {
+            partial.time_zone = Some(
+                sail_common_datafusion::session::time_zone::session_time_zone(ctx.config_options())
+                    .unwrap_or("UTC")
+                    .to_owned(),
+            );
         }
         partial.finalize()
     }
@@ -375,7 +419,7 @@ mod tests {
         assert_eq!(options.delimiter, b'!');
         assert_eq!(options.quote, b'(');
         assert_eq!(options.escape, Some(b'*'));
-        assert_eq!(options.double_quote, Some(true));
+        assert_eq!(options.double_quote, Some(false));
         assert_eq!(options.has_header, Some(true));
         assert_eq!(options.null_value, Some("MEOW".to_string()));
         assert_eq!(options.compression, CompressionTypeVariant::BZIP2);

@@ -8,6 +8,8 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, not_impl_err, plan_err};
 use half::f16;
+use sail_common::geoarrow::extension::GeoArrowWkbType;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{
     Date32Formatter, Date64Formatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
@@ -40,6 +42,32 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
+        } else if let Some(metadata) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
+            let interval = SparkIntervalMetadata::from_json(metadata)
+                .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
+            let start = interval.start_field();
+            let end = interval.end_field();
+            let name = if start == end {
+                format!("interval {start:?}")
+            } else {
+                format!("interval {start:?} to {end:?}")
+            };
+            Ok(name.to_ascii_lowercase())
+        } else if field.extension_type_name() == Some(GeoArrowWkbType::NAME) {
+            let geo = field.try_extension_type::<GeoArrowWkbType>()?.metadata;
+            let name = if geo.edges.is_some() {
+                "geography"
+            } else {
+                "geometry"
+            };
+            let srid = match geo.crs.map(|crs| crs.authority_code()).as_deref() {
+                Some("OGC:CRS84") => "4326",
+                Some("EPSG:3857") => "3857",
+                Some("SRID:0") => "0",
+                None => "ANY",
+                Some(crs) => return plan_err!("unsupported CRS: {crs}"),
+            };
+            Ok(format!("{name}({srid})"))
         } else {
             self.data_type_to_simple_string(field.data_type())
         }

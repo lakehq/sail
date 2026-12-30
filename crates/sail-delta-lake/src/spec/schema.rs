@@ -445,6 +445,7 @@ impl DecimalType {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PrimitiveType {
+    Void,
     String,
     Long,
     Integer,
@@ -916,6 +917,7 @@ pub enum DataType {
 }
 
 impl DataType {
+    pub const VOID: Self = Self::Primitive(PrimitiveType::Void);
     pub const STRING: Self = Self::Primitive(PrimitiveType::String);
     pub const LONG: Self = Self::Primitive(PrimitiveType::Long);
     pub const INTEGER: Self = Self::Primitive(PrimitiveType::Integer);
@@ -962,6 +964,7 @@ impl DataType {
 impl Display for PrimitiveType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Void => write!(f, "void"),
             Self::String => write!(f, "string"),
             Self::Long => write!(f, "long"),
             Self::Integer => write!(f, "integer"),

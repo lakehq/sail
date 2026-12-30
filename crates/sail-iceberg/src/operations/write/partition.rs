@@ -5,6 +5,7 @@ use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute;
 use datafusion::arrow::record_batch::RecordBatch;
 
+use crate::spec::PartitionKey;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::schema::Schema as IcebergSchema;
 use crate::spec::types::values::Literal;
@@ -12,6 +13,7 @@ use crate::utils::conversions::array_value_to_literal;
 use crate::utils::transform::apply_transform;
 
 pub(super) struct PartitionBatchResult {
+    pub(super) key: PartitionKey,
     pub(super) record_batch: RecordBatch,
     pub(super) partition_values: Vec<Option<Literal>>,
     pub(super) partition_dir: String,
@@ -59,6 +61,7 @@ pub(crate) fn build_partition_dir(
 
 pub(super) fn split_record_batch_by_partition(
     batch: &RecordBatch,
+    spec_id: i32,
     spec: &UnboundPartitionSpec,
     iceberg_schema: &IcebergSchema,
 ) -> Result<Vec<PartitionBatchResult>, String> {
@@ -67,6 +70,7 @@ pub(super) fn split_record_batch_by_partition(
     }
     if spec.fields.is_empty() {
         return Ok(vec![PartitionBatchResult {
+            key: PartitionKey::new(spec_id, &[]),
             record_batch: batch.clone(),
             partition_values: vec![],
             partition_dir: String::new(),
@@ -74,7 +78,8 @@ pub(super) fn split_record_batch_by_partition(
     }
 
     use std::collections::HashMap;
-    let mut groups: HashMap<Vec<Option<Literal>>, Vec<u32>> = HashMap::new();
+    // Iceberg distinguishes signed zeros in identity partitions. Literal equality does not.
+    let mut groups = HashMap::new();
     let partition_inputs = spec
         .fields
         .iter()
@@ -114,15 +119,18 @@ pub(super) fn split_record_batch_by_partition(
             })?;
             vals.push(apply_transform(field.transform, source_type, literal));
         }
-        groups.entry(vals).or_default().push(row as u32);
+        let key = PartitionKey::new(spec_id, &vals);
+        let (_, indices) = groups.entry(key).or_insert_with(|| (vals, Vec::new()));
+        indices.push(row as u32);
     }
 
     let mut out: Vec<PartitionBatchResult> = Vec::with_capacity(groups.len());
-    for (partition_values, group_indices) in groups {
+    for (key, (partition_values, group_indices)) in groups {
         let partition_dir = build_partition_dir(spec, iceberg_schema, &partition_values)?;
         let indices = UInt32Array::from(group_indices);
         let rb = compute::take_record_batch(batch, &indices).map_err(|e| e.to_string())?;
         out.push(PartitionBatchResult {
+            key,
             record_batch: rb,
             partition_values,
             partition_dir,

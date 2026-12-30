@@ -11,9 +11,8 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
-use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 
-use crate::spec::types::values::{Literal, PrimitiveLiteral};
+use crate::spec::types::values::Literal;
 use crate::spec::{
     FieldSummary, ManifestContentType, ManifestFile, PartitionSpec, PrimitiveType, StructType,
     TableMetadata, Type,
@@ -428,50 +427,7 @@ fn human_bound(
         .map(|bytes| primitive.literal_from_bytes(bytes).map(Literal::Primitive))
         .transpose()
         .map_err(DataFusionError::Plan)?;
-    Ok(match literal.as_ref() {
-        Some(Literal::Primitive(PrimitiveLiteral::Float(value))) => spark_f32_to_string(value.0),
-        Some(Literal::Primitive(PrimitiveLiteral::Double(value))) => spark_f64_to_string(value.0),
-        Some(Literal::Primitive(PrimitiveLiteral::Long(value)))
-            if matches!(
-                primitive,
-                PrimitiveType::Timestamp
-                    | PrimitiveType::Timestamptz
-                    | PrimitiveType::TimestampNs
-                    | PrimitiveType::TimestamptzNs
-            ) =>
-        {
-            timestamp_bound(*value, primitive)
-        }
-        other => transform.to_human_string(field_type, other),
-    })
-}
-
-// Iceberg renders timestamp bounds with ISO_LOCAL_DATE_TIME, including
-// seconds even on a minute boundary and only significant fractional digits.
-fn timestamp_bound(value: i64, primitive: &PrimitiveType) -> String {
-    let timestamp = match primitive {
-        PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs => {
-            chrono::DateTime::from_timestamp_nanos(value)
-        }
-        _ => {
-            let Some(timestamp) = chrono::DateTime::from_timestamp_micros(value) else {
-                return value.to_string();
-            };
-            timestamp
-        }
-    };
-    let mut output = timestamp.format("%FT%T").to_string();
-    let nanos = timestamp.timestamp_subsec_nanos();
-    if nanos != 0 {
-        output.push_str(format!(".{nanos:09}").trim_end_matches('0'));
-    }
-    if matches!(
-        primitive,
-        PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs
-    ) {
-        output.push_str("+00:00");
-    }
-    output
+    Ok(transform.to_human_string(field_type, literal.as_ref()))
 }
 
 fn append_partition_summary(
@@ -498,17 +454,33 @@ fn field_builder<T: ArrayBuilder>(builder: &mut StructBuilder, index: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{PrimitiveType, timestamp_bound};
+    use super::{PrimitiveType, Type, human_bound};
+    use crate::spec::Transform;
 
     #[test]
-    fn nanosecond_bounds_keep_significant_digits_across_the_epoch() {
-        assert_eq!(
-            timestamp_bound(-100, &PrimitiveType::TimestampNs),
-            "1969-12-31T23:59:59.9999999"
-        );
-        assert_eq!(
-            timestamp_bound(1, &PrimitiveType::TimestamptzNs),
-            "1970-01-01T00:00:00.000000001+00:00"
-        );
+    fn nanosecond_bounds_keep_significant_digits_across_the_epoch() -> datafusion::common::Result<()>
+    {
+        for (primitive, nanos, expected) in [
+            (
+                PrimitiveType::TimestampNs,
+                -100_i64,
+                "1969-12-31T23:59:59.9999999",
+            ),
+            (
+                PrimitiveType::TimestamptzNs,
+                1,
+                "1970-01-01T00:00:00.000000001+00:00",
+            ),
+        ] {
+            assert_eq!(
+                human_bound(
+                    Transform::Identity,
+                    &Type::Primitive(primitive),
+                    Some(&nanos.to_le_bytes()),
+                )?,
+                expected
+            );
+        }
+        Ok(())
     }
 }

@@ -26,12 +26,29 @@ use datafusion_common::{Column, DataFusionError};
 
 use crate::conversion::scalar::{
     canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
+    is_local_timestamp_partition, parse_scan_partition_value,
 };
 use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::schema::arrow_field_physical_name;
 use crate::spec::statistics::Stats;
 use crate::spec::{Add, ColumnMappingMode};
 use crate::table::DeltaSnapshot;
+
+/// Cached statistics cannot resolve legacy timestamp partitions without the
+/// reader's session zone. Leave the bounds unknown and let the scan parse them.
+pub(crate) fn has_local_timestamp_partitions(
+    adds: &[Add],
+    storage_name: &str,
+    data_type: &DataType,
+) -> bool {
+    matches!(data_type, DataType::Timestamp(_, Some(_)))
+        && adds.iter().any(|add| {
+            add.partition_values
+                .get(storage_name)
+                .and_then(Option::as_deref)
+                .is_some_and(is_local_timestamp_partition)
+        })
+}
 
 fn canonicalize_float_array(array: ArrayRef, canonicalize_neg_zero: bool) -> ArrayRef {
     match array.data_type() {
@@ -357,6 +374,8 @@ pub(crate) fn partition_filter_mask(
 ) -> Result<BooleanArray> {
     let mut fields = Vec::new();
     let mut columns = Vec::new();
+    let session_zone =
+        sail_common_datafusion::session::time_zone::session_time_zone(session.config_options());
     let referenced_columns = predicate.column_refs();
     for name in snapshot.metadata().partition_columns() {
         if !referenced_columns.iter().any(|column| column.name == *name) {
@@ -374,7 +393,7 @@ pub(crate) fn partition_filter_mask(
                     .partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref);
-                parse_optional_partition_value(raw, field.data_type())
+                parse_scan_partition_value(raw, field.data_type(), session_zone)
             })
             .collect::<crate::DeltaResult<Vec<_>>>()?;
         let column = if values.is_empty() {
@@ -484,16 +503,19 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             .iter()
             .filter_map(|name| {
                 let column = Column::from_name(name.clone());
-                self.field_for(&column).map(|_| {
-                    (
-                        name.clone(),
-                        MaterializedColumnStats {
-                            min_values: self.compute_min_values(&column),
-                            max_values: self.compute_max_values(&column),
-                            null_counts: self.compute_null_counts(&column),
-                        },
-                    )
-                })
+                let field = self.field_for(&column)?;
+                let storage_name = arrow_field_physical_name(&field, self.column_mapping_mode);
+                if has_local_timestamp_partitions(self.adds, storage_name, field.data_type()) {
+                    return None;
+                }
+                Some((
+                    name.clone(),
+                    MaterializedColumnStats {
+                        min_values: self.compute_min_values(&column),
+                        max_values: self.compute_max_values(&column),
+                        null_counts: self.compute_null_counts(&column),
+                    },
+                ))
             })
             .collect();
     }

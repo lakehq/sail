@@ -1553,9 +1553,6 @@ fn coerce_case_expression(
 /// The plan resolver casts the values of a CASE expression to this type when the expression is
 /// resolved (see `coerce_conditional_values` in `sail-plan`), so that the resolved expression has
 /// this type, which DataFusion would otherwise type by its first non-null value.
-// TODO: Unlike Spark, the common type keeps the scale of DECIMAL values that exceed the maximum
-//  precision instead of their integral digits, and it is DECIMAL rather than DOUBLE for FLOAT or
-//  DOUBLE with DECIMAL values. The type coercion of `coalesce` and UNION shares this.
 pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -> Option<DataType> {
     let (first_type, other_types) = match else_type {
         Some(else_type) => (else_type, then_types),
@@ -3241,14 +3238,37 @@ mod test {
         }
     }
 
-    /// The common type of CASE values is the same as in DataFusion, except for DECIMAL types whose
-    /// common precision overflows `i8` in DataFusion (e.g. with negative scales), which are excluded.
+    /// Keep the full DataFusion CASE type matrix, with explicit expectations for Spark's
+    /// floating-point promotion and preservation of integer digits at precision 38.
     #[test]
     fn test_case_result_type_matches_datafusion() {
         use arrow::datatypes::{Fields, IntervalUnit};
         use datafusion_expr::type_coercion::other::get_coerce_type_for_case_expression;
 
         use crate::type_coercion::case_result_type;
+
+        fn spark_decimal_type(decimal: &DataType, other: &DataType) -> Option<DataType> {
+            use DataType::*;
+
+            if decimal.is_decimal() && other.is_floating() {
+                return Some(Float64);
+            }
+            if !matches!(decimal, Decimal128(38, 38)) {
+                return None;
+            }
+            // Spark 4.3, with ANSI both enabled and disabled. Unsigned Arrow
+            // integers use the same decimal precision as their signed peers.
+            let scale = match other {
+                Int8 => 35,
+                Int16 => 33,
+                Int32 | UInt32 => 28,
+                Int64 | UInt64 => 18,
+                Dictionary(_, value) if **value == Int64 => 18,
+                Decimal128(38, 0) => 0,
+                _ => return None,
+            };
+            Some(Decimal128(38, scale))
+        }
 
         let item = |data_type: DataType, nullable: bool| {
             Arc::new(Field::new_list_field(data_type, nullable))
@@ -3260,10 +3280,13 @@ mod test {
             DataType::Null,
             DataType::Boolean,
             DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
             DataType::UInt32,
             DataType::Int64,
             DataType::UInt64,
             DataType::Float16,
+            DataType::Float32,
             DataType::Float64,
             DataType::Decimal32(9, 2),
             DataType::Decimal128(38, 0),
@@ -3323,9 +3346,12 @@ mod test {
                         Some(_) => vec![first.clone()],
                         None => vec![first.clone(), second.clone()],
                     };
+                    let expected = spark_decimal_type(first, second)
+                        .or_else(|| spark_decimal_type(second, first))
+                        .or_else(|| get_coerce_type_for_case_expression(&then_types, else_type));
                     assert_eq!(
                         case_result_type(&then_types, else_type),
-                        get_coerce_type_for_case_expression(&then_types, else_type),
+                        expected,
                         "{first} and {second}"
                     );
                 }

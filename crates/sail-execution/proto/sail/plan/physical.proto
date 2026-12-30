@@ -102,6 +102,8 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    JsonSinkExecNode json_sink = 88;
+    CsvSinkExecNode csv_sink = 89;
   }
 }
 
@@ -901,9 +903,17 @@ message ValuesExecNode {
   bytes schema = 2;
 }
 
+message JsonSinkExecNode {
+  bytes base_config = 1;
+  CompressionTypeVariant compression = 2;
+  bytes options = 3;
+  optional PhysicalSortExprNodeCollection sort_order = 4;
+}
+
 message NdJsonExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
+  optional bytes options = 3;
 }
 
 message CsvEqFilter {
@@ -915,6 +925,17 @@ message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
   repeated CsvEqFilter eq_filters = 3;
+  string time_zone = 4;
+  string mode = 5;
+}
+
+message CsvSinkExecNode {
+  bytes base_config = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+  bytes options = 3;
+  string time_zone = 4;
+  bool escape_quotes = 5;
+  bool quote_all = 6;
 }
 
 message PartitionedFileValidator {

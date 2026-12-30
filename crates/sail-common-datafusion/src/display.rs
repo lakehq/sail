@@ -12,9 +12,9 @@ use datafusion::arrow::datatypes::{
     DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
     IntervalMonthDayNanoType, IntervalYearMonthType, RunEndIndexType, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type, UnionMode,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::temporal_conversions::{
@@ -610,6 +610,15 @@ macro_rules! timestamp_display {
                         {
                             let local = local.and_utc();
                             write!(f, "{}", crate::formatter::TimestampFormatter(&local, None))?;
+                        } else if matches!(
+                            self.data_type(),
+                            DataType::Timestamp(TimeUnit::Microsecond, _)
+                        ) {
+                            write!(
+                                f,
+                                "{}",
+                                crate::formatter::ExtendedTimestampFormatter(value, Some(tz))
+                            )?;
                         } else {
                             write!(f, "ERROR")?;
                         }

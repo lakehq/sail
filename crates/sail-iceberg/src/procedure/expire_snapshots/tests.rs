@@ -895,6 +895,8 @@ async fn non_uri_paths_must_match_both_data_and_manifest_readers() {
         "data/shared%3A.parquet",
         "/table/data/part=a?b/file.parquet",
         "data/part=a?b/file.parquet",
+        "/table/data/part=a%2Fb/file.parquet",
+        "data/part=a%2Fb/file.parquet",
     ] {
         let error = checked_path(&store, &url, raw).expect_err("ambiguous path");
         assert!(

@@ -21,7 +21,9 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use datafusion::arrow::datatypes::{
+    DataType, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::common::scalar::ScalarValue;
 use indexmap::IndexMap;
@@ -257,21 +259,95 @@ impl WriterConfig {
     }
 }
 
+// Spark retains VOID leaves in the Delta schema and null counts, but omits
+// them from Parquet. Array and map elements cannot lose fields this way.
+pub(crate) fn contains_void(field: &FieldRef) -> bool {
+    match field.data_type() {
+        DataType::Null => true,
+        DataType::Struct(fields) => fields.iter().any(contains_void),
+        DataType::List(element) | DataType::Map(element, _) => contains_void(element),
+        _ => false,
+    }
+}
+
+fn parquet_field(field: &FieldRef) -> DeltaResult<FieldRef> {
+    if !contains_void(field) {
+        return Ok(Arc::clone(field));
+    }
+    let DataType::Struct(children) = field.data_type() else {
+        return Err(DeltaTableError::schema(format!(
+            "[DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE] Found nested NullType in column '{}'",
+            field.name()
+        )));
+    };
+    let fields = children
+        .iter()
+        .filter(|child| !child.data_type().is_null())
+        .map(parquet_field)
+        .collect::<DeltaResult<Vec<_>>>()?;
+    if fields.is_empty() {
+        return Err(DeltaTableError::schema(format!(
+            "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA.STRUCT_ALL_VOID_FIELDS] All fields of '{}' are VOID",
+            field.name()
+        )));
+    }
+    Ok(Arc::new(
+        field
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Struct(fields.into())),
+    ))
+}
+
+fn project_parquet_column(array: ArrayRef, field: &FieldRef) -> DeltaResult<ArrayRef> {
+    if array.data_type() == field.data_type() {
+        return Ok(array);
+    }
+    let (Some(values), DataType::Struct(fields)) = (
+        array.as_any().downcast_ref::<StructArray>(),
+        field.data_type(),
+    ) else {
+        return Err(DeltaTableError::schema(format!(
+            "Unexpected data type for '{}'",
+            field.name()
+        )));
+    };
+    let columns = fields
+        .iter()
+        .map(|child| {
+            let column = values.column_by_name(child.name()).ok_or_else(|| {
+                DeltaTableError::schema(format!("Missing nested field '{}'", child.name()))
+            })?;
+            project_parquet_column(Arc::clone(column), child)
+        })
+        .collect::<DeltaResult<Vec<_>>>()?;
+    Ok(Arc::new(
+        StructArray::try_new(fields.clone(), columns, values.nulls().cloned())
+            .map_err(DeltaTableError::generic_err)?,
+    ))
+}
+
 /// Delta Spark places materialized partition columns after the data columns, in partition order.
 pub(crate) fn parquet_file_schema(
     schema: &ArrowSchemaRef,
     partition_columns: &[String],
     materialize_partitions: bool,
 ) -> DeltaResult<ArrowSchemaRef> {
-    if partition_columns.is_empty() {
+    if partition_columns.is_empty() && !schema.fields().iter().any(contains_void) {
         return Ok(schema.clone());
     }
     let mut fields = schema
         .fields()
         .iter()
-        .filter(|field| !partition_columns.contains(field.name()))
-        .cloned()
-        .collect::<Vec<_>>();
+        .filter(|field| !partition_columns.contains(field.name()) && !field.data_type().is_null())
+        .map(parquet_field)
+        .collect::<DeltaResult<Vec<_>>>()?;
+    if fields.is_empty() && schema.fields().iter().any(contains_void) {
+        return Err(DeltaTableError::schema(
+            "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_ALL_VOID_COLUMNS] All data columns are VOID"
+                .to_string(),
+        ));
+    }
     if materialize_partitions {
         for name in partition_columns {
             let index = schema
@@ -369,8 +445,11 @@ impl DeltaWriter {
 
             let mut columns = data_indices
                 .iter()
-                .map(|&index| batch.column(index).slice(range.start, len))
-                .collect::<Vec<_>>();
+                .zip(file_schema.fields())
+                .map(|(&index, field)| {
+                    project_parquet_column(batch.column(index).slice(range.start, len), field)
+                })
+                .collect::<DeltaResult<Vec<_>>>()?;
             // The log represents empty partition strings as null. Normalize only after
             // grouping so that empty strings and nulls remain distinct sort keys.
             if self.config.materialize_partition_columns {
