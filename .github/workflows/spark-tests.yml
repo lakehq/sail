@@ -44,7 +44,10 @@ jobs:
           } &
 
       - name: Install grcov
-        uses: taiki-e/install-action@grcov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            grcov
 
       - name: Install grpc_health_probe
         run: |

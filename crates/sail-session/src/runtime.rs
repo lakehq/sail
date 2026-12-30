@@ -18,6 +18,7 @@ use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::file_metadata_cache::MokaFileMetadataCache;
 use sail_cache::file_range_cache::MokaFileRangeCache;
 use sail_cache::file_statistics_cache::MokaFileStatisticsCache;
+use sail_cache::scope::ParquetMetadataSingleFlight;
 use sail_common::config::{
     AppConfig, CacheType, FairMemoryPoolConfig, GreedyMemoryPoolConfig, MemoryPoolConfig,
 };
@@ -31,6 +32,7 @@ pub struct SessionRuntime {
     pub runtime_env: Arc<RuntimeEnv>,
     pub multipart: Arc<MultipartStoreProvider>,
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
     pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
     pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
     pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
@@ -40,6 +42,7 @@ pub(crate) struct RegisteredSessionRuntime {
     pub runtime_env: Arc<RuntimeEnv>,
     pub multipart: Option<Arc<MultipartStoreProvider>>,
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
     pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
     pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
     pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
@@ -52,6 +55,7 @@ pub struct RuntimeEnvFactory {
     global_file_listing_cache: Option<Arc<MokaFileListingCache>>,
     global_file_statistics_cache: Option<Arc<MokaFileStatisticsCache>>,
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
+    global_file_metadata_single_flight: Option<Arc<ParquetMetadataSingleFlight>>,
     global_file_range_cache: Option<Arc<MokaFileRangeCache>>,
     global_delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
     global_iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
@@ -65,6 +69,7 @@ impl RuntimeEnvFactory {
             global_file_listing_cache: None,
             global_file_statistics_cache: None,
             global_file_metadata_cache: None,
+            global_file_metadata_single_flight: None,
             global_file_range_cache: None,
             global_delta_snapshot_cache: None,
             global_iceberg_metadata_cache: None,
@@ -88,6 +93,7 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache,
             iceberg_metadata_cache,
@@ -99,6 +105,7 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache,
             iceberg_metadata_cache,
@@ -120,6 +127,7 @@ impl RuntimeEnvFactory {
         let dynamic_registry: Arc<dyn ObjectStoreRegistry> =
             Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>;
         let file_listing_cache = self.create_file_listing_cache();
+        let (file_metadata_cache, file_metadata_single_flight) = self.create_file_metadata_cache();
         let file_range_cache = self.create_file_range_cache();
         let delta_snapshot_cache = self.create_delta_snapshot_cache();
         let iceberg_metadata_cache = self.create_iceberg_metadata_cache();
@@ -130,7 +138,7 @@ impl RuntimeEnvFactory {
                     .clone()
                     .map(|cache| cache as Arc<ListFilesCache>),
             )
-            .with_file_metadata_cache(Some(self.create_file_metadata_cache()));
+            .with_file_metadata_cache(Some(file_metadata_cache));
         let cache_config = match &self.config.parquet.file_statistics_cache.r#type {
             CacheType::None => cache_config.with_file_statistics_cache_limit(0),
             CacheType::Global | CacheType::Session => cache_config,
@@ -167,6 +175,7 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache,
             iceberg_metadata_cache,
@@ -253,23 +262,37 @@ impl RuntimeEnvFactory {
         }
     }
 
-    fn create_file_metadata_cache(&mut self) -> Arc<FileMetadataCache> {
+    fn create_file_metadata_cache(
+        &mut self,
+    ) -> (Arc<FileMetadataCache>, Arc<ParquetMetadataSingleFlight>) {
         let ttl = self.config.parquet.file_metadata_cache.ttl;
         let size_limit = self.config.parquet.file_metadata_cache.size_limit;
         match self.config.parquet.file_metadata_cache.r#type {
             CacheType::None => {
                 debug!("Not using file metadata cache");
-                Arc::new(MokaFileMetadataCache::new(ttl, Some(0)))
+                (
+                    Arc::new(MokaFileMetadataCache::new(ttl, Some(0))),
+                    Arc::new(ParquetMetadataSingleFlight::default()),
+                )
             }
             CacheType::Global => {
                 debug!("Using global file metadata cache");
-                self.global_file_metadata_cache
+                let cache = self
+                    .global_file_metadata_cache
                     .get_or_insert_with(|| Arc::new(MokaFileMetadataCache::new(ttl, size_limit)))
-                    .clone()
+                    .clone();
+                let single_flight = self
+                    .global_file_metadata_single_flight
+                    .get_or_insert_with(|| Arc::new(ParquetMetadataSingleFlight::default()))
+                    .clone();
+                (cache, single_flight)
             }
             CacheType::Session => {
                 debug!("Using session file metadata cache");
-                Arc::new(MokaFileMetadataCache::new(ttl, size_limit))
+                (
+                    Arc::new(MokaFileMetadataCache::new(ttl, size_limit)),
+                    Arc::new(ParquetMetadataSingleFlight::default()),
+                )
             }
         }
     }

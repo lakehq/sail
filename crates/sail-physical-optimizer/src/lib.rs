@@ -50,6 +50,7 @@ mod join_reorder;
 mod key_distribution;
 mod mixed_numeric;
 mod offset;
+mod parquet_page_index;
 mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;

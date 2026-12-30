@@ -18,6 +18,7 @@ use sail_common_datafusion::catalog::TableAccessCleanupGuard;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::session::job::{JobService, strip_access_cleanup_nodes};
+use sail_common_datafusion::session::shared_cte::{SharedCteConfig, SharedCteExecution};
 
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
@@ -284,7 +285,7 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
 
 async fn collect_plan_with(
     ctx: &SessionContext,
-    kind: ExplainKind,
+    options: ExplainOptions,
     plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
 ) -> PlanResult<CollectedPlan> {
     let (plan, fields) = plan_future.await?;
@@ -293,7 +294,17 @@ async fn collect_plan_with(
     let mut initial_logical = plan.clone();
     let mut stringified = vec![];
 
-    let session_state = ctx.state();
+    let mut session_state = ctx.state();
+    // EXPLAIN ANALYZE collects metrics directly on the driver, bypassing worker stages.
+    if options.analyze
+        && let Ok(config) = session_state.extension::<SharedCteConfig>()
+        && matches!(config.execution(), SharedCteExecution::Workers)
+    {
+        session_state
+            .config_mut()
+            .set_extension(Arc::new(config.for_driver()));
+    }
+
     let config_options = session_state.config_options();
 
     let mut analyzed_logical = None;
@@ -301,7 +312,7 @@ async fn collect_plan_with(
     let records = Arc::new(Mutex::new(PhysicalPlanRecords::default()));
     // Only CODEGEN renders the optimizer steps. Verbose scan displays include
     // every file range, so retaining a copy per rule can dwarf the plan itself.
-    let capture_steps = kind == ExplainKind::Codegen;
+    let capture_steps = options.kind == ExplainKind::Codegen;
     let explain_state = capture_steps.then(|| {
         let optimizers = std::iter::once(None)
             .chain(
@@ -521,7 +532,7 @@ pub async fn explain_string(
     plan: spec::Plan,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, options.kind, async {
+    let collected = collect_plan_with(ctx, options, async {
         let resolver = PlanResolver::new(ctx, Arc::clone(&config)).with_shared_ctes();
         let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
         Ok((plan, fields))
@@ -536,7 +547,7 @@ pub async fn explain_string_from_logical_plan(
     fields: Option<Vec<String>>,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(ctx, options.kind, async move { Ok((plan, fields)) }).await?;
+    let collected = collect_plan_with(ctx, options, async move { Ok((plan, fields)) }).await?;
     explain_from_collected(ctx, collected, options).await
 }
 
@@ -778,7 +789,8 @@ mod tests {
             )?
             .project(vec![col("l.k").alias("lk"), col("r.k").alias("rk")])?
             .build()?;
-        let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
+        let options = ExplainOptions::from_mode(spec::ExplainMode::Codegen);
+        let collected = collect_plan_with(&context, options, async {
             Ok((logical, Some(vec!["left_key".into(), "right_key".into()])))
         })
         .await?;
@@ -853,10 +865,9 @@ mod tests {
                             .build(),
                     );
                     let logical = LogicalPlanBuilder::empty(false).build()?;
-                    let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
-                        Ok((logical, None))
-                    })
-                    .await?;
+                    let options = ExplainOptions::from_mode(spec::ExplainMode::Codegen);
+                    let collected =
+                        collect_plan_with(&context, options, async { Ok((logical, None)) }).await?;
                     assert!(collected.physical_error.is_none());
                     assert!(collected.physical_plan.is_some());
                     assert_eq!(calls.load(Ordering::SeqCst), usize::from(enable_rule));
@@ -920,10 +931,9 @@ mod tests {
                     .build(),
             );
             let logical = LogicalPlanBuilder::empty(false).build()?;
-            let collected = collect_plan_with(&context, ExplainKind::Codegen, async {
-                Ok((logical, None))
-            })
-            .await?;
+            let options = ExplainOptions::from_mode(spec::ExplainMode::Codegen);
+            let collected =
+                collect_plan_with(&context, options, async { Ok((logical, None)) }).await?;
             assert_eq!(failure_calls.load(Ordering::SeqCst), 1);
             assert_eq!(later_calls.load(Ordering::SeqCst), 0);
             assert!(collected.physical_plan.is_none());
