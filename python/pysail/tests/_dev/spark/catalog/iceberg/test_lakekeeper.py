@@ -356,3 +356,25 @@ def test_same_table_name_in_nested_namespaces(spark: SparkSession, lakekeeper_en
     finally:
         for ns in (left_ns, right_ns):
             spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_nullable_null_default(
+    spark: SparkSession, lakekeeper_endpoint: str, lakekeeper_warehouse_id: str, *, mixed: bool
+) -> None:
+    table = f"sail.{NAMESPACE}.null_default_{int(mixed)}"
+    extra = ", n INT DEFAULT 7" if mixed else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT DEFAULT NULL{extra}) USING iceberg")
+        metadata = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, table)["metadata"]
+        fields = metadata["schemas"][0]["fields"]
+        assert fields[0].get("initial-default") is None
+        assert fields[0].get("write-default") is None
+        if mixed:
+            assert metadata["format-version"] == 3
+            assert fields[1]["initial-default"] == fields[1]["write-default"] == 7
+        values = "DEFAULT, DEFAULT" if mixed else "DEFAULT"
+        spark.sql(f"INSERT INTO {table} VALUES ({values})")  # noqa: S608
+        assert spark.table(table).collect() == ([(None, 7)] if mixed else [(None,)])
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

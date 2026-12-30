@@ -1469,28 +1469,19 @@ impl IcebergRestCatalogProvider {
         result: &crate::r#gen::LoadTableResult,
     ) -> CatalogResult<TableStorageCredentialsUpdate> {
         let Some(table_location) = result.metadata.location.as_deref() else {
-            return Ok(if self.options.vended_credentials {
-                TableStorageCredentialsUpdate::NoneIssued
-            } else {
-                TableStorageCredentialsUpdate::NotLoaded
-            });
+            return Ok(TableStorageCredentialsUpdate::NoneIssued);
         };
         let additional_locations = Self::collect_additional_table_locations(result);
         if !self.options.vended_credentials {
-            if ambient_s3_endpoint_configured() {
-                return Ok(TableStorageCredentialsUpdate::NotLoaded);
-            }
-            let routes = extract_table_s3_environment_routes(
-                table_location,
-                &additional_locations,
-                catalog_config.properties.as_ref(),
-                result.config.as_ref(),
-            );
-            return Ok(if routes.is_empty() {
-                TableStorageCredentialsUpdate::NotLoaded
-            } else {
-                TableStorageCredentialsUpdate::Provided(routes)
+            let routes = (!ambient_s3_endpoint_configured()).then(|| {
+                extract_table_s3_environment_routes(
+                    table_location,
+                    &additional_locations,
+                    catalog_config.properties.as_ref(),
+                    result.config.as_ref(),
+                )
             });
+            return Ok(TableStorageCredentialsUpdate::from_authoritative(routes));
         }
         let credentials = extract_table_storage_credentials_with_locations(
             table_location,
@@ -3170,12 +3161,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let schema_version = if columns.iter().any(|column| column.default.is_some()) {
-            format_version.max(FormatVersion::V3)
-        } else {
-            format_version
-        };
-        let fields = columns_to_nested_fields(&columns, schema_version)?;
+        let fields = columns_to_nested_fields(&columns)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -3354,16 +3340,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     ));
                 }
                 let version = requested_iceberg_format_version(&property_updates)?;
-                let schema_version = if options
-                    .columns
-                    .iter()
-                    .any(|column| column.default.is_some())
-                {
-                    version.max(FormatVersion::V3)
-                } else {
-                    version
-                };
-                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
+                let fields = columns_to_nested_fields(&options.columns)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -4957,7 +4934,6 @@ fn requested_iceberg_format_version(
 /// no Iceberg field-id metadata.
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
-    format_version: FormatVersion,
 ) -> CatalogResult<Vec<Arc<NestedField>>> {
     let mut fields = Vec::new();
     for col in columns.iter() {
@@ -4980,27 +4956,6 @@ fn columns_to_nested_fields(
             .as_ref()
             .clone();
 
-        // `default` is not supported until Iceberg V3.
-        let default_literal = if let Some(default) = default {
-            if format_version >= FormatVersion::V3 {
-                Some(Literal::try_from_str(default, &field_type)
-                    .map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "Failed to convert default value to Iceberg literal for column '{name}': {e}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        CatalogError::InvalidArgument(format!(
-                            "column '{name}' has NULL/null default; null defaults are not supported here"
-                        ))
-                    })?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         // Use a placeholder field id of 0; after all fields are collected,
         // `SchemaEvolver::assign_schema_field_ids` assigns unique IDs including
         // for nested struct/list/map children.
@@ -5009,12 +4964,23 @@ fn columns_to_nested_fields(
             field = field.with_doc(comment);
         }
 
-        if format_version >= FormatVersion::V3
-            && let Some(default_literal) = default_literal
-        {
-            field = field
-                .with_initial_default(default_literal.clone())
-                .with_write_default(default_literal);
+        // Only concrete defaults require V3. An optional field with no
+        // initial or write default already defaults to NULL.
+        if let Some(default) = default {
+            let literal = Literal::try_from_str(default, &field.field_type).map_err(|e| {
+                CatalogError::InvalidArgument(format!(
+                    "Failed to convert default value to Iceberg literal for column '{name}': {e}"
+                ))
+            })?;
+            if let Some(literal) = literal {
+                field = field
+                    .with_initial_default(literal.clone())
+                    .with_write_default(literal);
+            } else if !nullable {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "required column '{name}' cannot have a NULL default"
+                )));
+            }
         }
 
         fields.push(Arc::new(field));
@@ -10187,6 +10153,26 @@ mod tests {
             error
                 .to_string()
                 .contains("format-version 2 but requires at least 3")
+        );
+    }
+
+    #[test]
+    fn null_defaults_do_not_require_v3_or_override_required_fields() {
+        let mut options = simple_create_table_options();
+        options.columns[0].default = Some("NULL".into());
+        assert!(matches!(
+            columns_to_nested_fields(&options.columns),
+            Err(CatalogError::InvalidArgument(_))
+        ));
+        options.columns[0].nullable = true;
+        let fields = columns_to_nested_fields(&options.columns).unwrap();
+        let schema = sail_iceberg::spec::Schema::builder()
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        assert_eq!(
+            sail_iceberg::operations::helpers::format_version_for_schema(&schema),
+            FormatVersion::V1
         );
     }
 
