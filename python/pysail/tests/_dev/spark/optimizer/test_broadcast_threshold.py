@@ -314,6 +314,39 @@ def test_fixed_width_join_fanout(tmp_path):
             assert spark.sql(sql).first()[0] == 128 * 128
 
 
+def test_filtered_cross_join_build_size(tmp_path):
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        for name in ["lhs", "rhs"]:
+            path = tmp_path / f"{name}.parquet"
+            pq.write_table(pa.table({"id": range(128), "v": ["x" * 32] * 128}), path)
+            spark.read.parquet(str(path)).createOrReplaceTempView(name)
+        # Both filters retain all rows. Each projected value appears 128 times.
+        query = """
+            WITH pairs AS (
+                SELECT {columns} FROM lhs a CROSS JOIN rhs b
+                WHERE length(a.v) > 1 AND length(b.v) > 1
+            )
+            SELECT {result} FROM range(0, 1000000, 1, 4) r JOIN pairs p ON r.id = p.id
+        """
+        for columns, result, width, expected in [
+            ("a.id", "count(*)", 8, 128 * 128),
+            # Include the string view, decoded bytes and two nullable columns.
+            ("a.id, a.v", "sum(length(p.v))", 8 + 16 + 32 + 2, 128 * 128 * 32),
+        ]:
+            sql = query.format(columns=columns, result=result)
+            bound = 128 * 128 * width
+            for threshold, mode in [(65536, "Partitioned"), (bound - 1, "Partitioned"), (bound, "CollectLeft")]:
+                spark.conf.set(KEY, str(threshold))
+                assert join_modes(spark, sql) == [mode]
+                assert spark.sql(sql).first()[0] == expected
+
+
 def test_skewed_join_build_size(tmp_path):
     with (
         spark_connect_server(

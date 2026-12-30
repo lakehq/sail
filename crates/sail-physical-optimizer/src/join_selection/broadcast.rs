@@ -11,7 +11,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
-    HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec,
+    CrossJoinExec, HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec,
 };
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -110,6 +110,9 @@ fn join_projection(node: &dyn ExecutionPlan) -> Option<(JoinType, Option<&[usize
         Some((*join.join_type(), join.projection.as_deref()))
     } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
         Some((join.join_type(), join.projection.as_deref()))
+    } else if node.is::<CrossJoinExec>() {
+        // All pairs match and the output concatenates the two schemas.
+        Some((JoinType::Inner, None))
     } else {
         let join = node.downcast_ref::<NestedLoopJoinExec>()?;
         Some((*join.join_type(), join.projection().as_deref()))
@@ -442,6 +445,14 @@ fn replayed_join_bytes(
     width: Option<usize>,
     before: &mut Arc<Statistics>,
 ) -> Option<usize> {
+    if node.is::<CrossJoinExec>() {
+        // DataFusion already multiplies the replayed input row counts and
+        // repeats each side's bytes once per row on the other side.
+        return match width {
+            Some(width) => before.num_rows.get_value()?.checked_mul(width),
+            None => before.total_byte_size.get_value().copied(),
+        };
+    }
     let (join_type, projection, on) = if let Some(join) = node.downcast_ref::<HashJoinExec>() {
         (*join.join_type(), join.projection.as_deref(), join.on())
     } else if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
