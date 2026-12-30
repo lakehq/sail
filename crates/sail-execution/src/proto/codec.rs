@@ -192,6 +192,9 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::Sequence;
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::avro::from_avro::FromAvro;
+use sail_function::scalar::avro::schema_of_avro::SchemaOfAvro;
+use sail_function::scalar::avro::to_avro::ToAvro;
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
@@ -4978,6 +4981,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = ToCsv::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf { session_timezone }) => {
+                let udf = FromAvro::new(Arc::from(session_timezone));
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone }) => {
                 let udf = FromJson::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
@@ -5196,6 +5203,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(SchemaOfJson::new())))
             }
             "schema_of_csv" => Ok(Arc::new(ScalarUDF::from(SchemaOfCsv::new()))),
+            "schema_of_avro" => Ok(Arc::new(ScalarUDF::from(SchemaOfAvro::new()))),
+            "to_avro" => Ok(Arc::new(ScalarUDF::from(ToAvro::new()))),
             "xpath" => Ok(Arc::new(ScalarUDF::from(Xpath::new()))),
             "spark_base64" | "base64" => Ok(Arc::new(ScalarUDF::from(Base64::new()))),
             "spark_bround" | "bround" => Ok(Arc::new(ScalarUDF::from(BRound::new()))),
@@ -5420,6 +5429,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Reverse>()
             || node_inner.is::<SchemaOfCsv>()
             || node_inner.is::<SchemaOfJson>()
+            || node_inner.is::<SchemaOfAvro>()
+            || node_inner.is::<ToAvro>()
             || node_inner.is::<Shuffle>()
             || node_inner.is::<SparkSha1>()
             || node_inner.is::<Signum>()
@@ -5664,6 +5675,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<FromJson>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone })
+        } else if let Some(func) = node.inner().downcast_ref::<FromAvro>() {
+            let session_timezone = func.session_timezone().to_string();
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf { session_timezone })
         } else if let Some(func) = node.inner().downcast_ref::<NextDay>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode })

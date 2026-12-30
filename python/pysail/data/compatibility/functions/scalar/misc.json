@@ -58,7 +58,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "from_avro",
-    "status": "planned",
+    "status": "supported",
     "note": "This is Spark SQL only (not available in PySpark)."
   },
   {
@@ -199,7 +199,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "schema_of_avro",
-    "status": "planned",
+    "status": "supported",
     "note": "This is Spark SQL only (not available in PySpark)."
   },
   {
@@ -235,7 +235,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "to_avro",
-    "status": "planned",
+    "status": "supported",
     "note": "This is Spark SQL only (not available in PySpark)."
   },
   {
