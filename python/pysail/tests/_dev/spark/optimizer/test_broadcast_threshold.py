@@ -561,6 +561,44 @@ def test_repeated_payload_after_join(tmp_path, limit):
             assert tuple(spark.sql(query).first()) == expected
 
 
+def test_filtered_window_join_payload(tmp_path):
+    path = tmp_path / "duplicates.parquet"
+    pq.write_table(pa.table({"k": [1] * 32, "id": range(32)}), path)
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.read.parquet(str(path)).createOrReplaceTempView("duplicates")
+        rows = [(1, i, "x" * 2048) for i in range(32)]
+        spark.createDataFrame(rows, "k long, i long, v string").createOrReplaceTempView("items")
+        # All strings survive the filter and each is repeated by 32 matching keys.
+        query = """
+            WITH totals AS (
+                SELECT k, v, sum(i) OVER (
+                    PARTITION BY k ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND {end}
+                ) AS total
+                FROM items WHERE length(v) > 0
+            ), expanded AS (
+                SELECT d.v, d.total, b.id FROM totals d JOIN duplicates b ON d.k = b.k
+            )
+            SELECT sum(length(b.v)), sum(b.total)
+            FROM range(0, 2000000, 1, 4) a JOIN expanded b ON a.id = b.id
+        """
+        # Both bounded and unbounded windows must carry the pre-filter size.
+        for end, total in [
+            ("CURRENT ROW", sum(sum(range(i + 1)) for i in range(32))),
+            ("UNBOUNDED FOLLOWING", 32 * sum(range(32))),
+        ]:
+            sql = query.format(end=end)
+            for threshold, mode in [("1m", "Partitioned"), ("12m", "CollectLeft")]:
+                spark.conf.set(KEY, threshold)
+                assert join_modes(spark, sql) == [mode, "CollectLeft"]
+                assert tuple(spark.sql(sql).first()) == (32 * 32 * 2048, 32 * total)
+
+
 def test_parquet_join_payload(tmp_path):
     # The 32 x 32 matches repeat both sides' decoded strings. A single
     # 512-byte column fits in 768 KiB. Another 256 bytes plus views do not.

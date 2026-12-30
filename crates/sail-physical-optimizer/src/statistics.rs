@@ -81,33 +81,37 @@ impl StatisticsProvider for WindowStatisticsProvider {
         let Some(&rows) = base.num_rows.get_value() else {
             return Ok(StatisticsResult::Delegate);
         };
-        let schema = plan.schema();
-        let input_cols = plan
-            .children()
-            .first()
-            .map_or(child_base.column_statistics.len(), |c| {
-                c.schema().fields().len()
-            });
-        let bytes = if schema_is_fixed_width(&schema) {
-            rows.saturating_mul(estimated_row_width(&schema))
-        } else if let Some(&in_bytes) = child_base.total_byte_size.get_value() {
-            let Some(extra_width) = schema
-                .fields()
-                .iter()
-                .skip(input_cols)
-                .try_fold(0usize, |acc, f| {
-                    fixed_data_type_width(f.data_type()).map(|w| acc.saturating_add(w))
-                })
-            else {
-                return Ok(StatisticsResult::Delegate);
-            };
-            in_bytes.saturating_add(rows.saturating_mul(extra_width))
-        } else {
+        let Some(bytes) = window_output_bytes(plan, child_base, rows) else {
             return Ok(StatisticsResult::Delegate);
         };
         base.total_byte_size = Precision::Inexact(bytes);
         Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
     }
+}
+
+/// Windows preserve input rows and append their results. The registry and
+/// JoinSelection's pre-filter replay must charge the same payload.
+pub(crate) fn window_output_bytes(
+    plan: &dyn ExecutionPlan,
+    input: &Statistics,
+    rows: usize,
+) -> Option<usize> {
+    let schema = plan.schema();
+    if let Some(width) = fixed_row_width(&schema) {
+        return rows.checked_mul(width);
+    }
+    let input_cols = plan.children().first()?.schema().fields().len();
+    let extra_width = schema
+        .fields()
+        .iter()
+        .skip(input_cols)
+        .try_fold(0usize, |width, field| {
+            width.checked_add(fixed_data_type_width(field.data_type())?)
+        })?;
+    input
+        .total_byte_size
+        .get_value()?
+        .checked_add(rows.checked_mul(extra_width)?)
 }
 
 /// Estimates row count and byte size for `FilterExec` predicates that bound a

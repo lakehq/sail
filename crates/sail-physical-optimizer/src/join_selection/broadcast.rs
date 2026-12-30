@@ -21,6 +21,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use sail_common_datafusion::scan::ParquetScanMetadata;
@@ -31,7 +32,9 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
 use crate::select_semi_join_build_side::grouped_on_keys;
-use crate::statistics::{estimate_join_byte_size, fixed_data_type_width, fixed_row_width};
+use crate::statistics::{
+    estimate_join_byte_size, fixed_data_type_width, fixed_row_width, window_output_bytes,
+};
 
 /// A row count alone cannot bound the size of strings or nested values. Use the
 /// row threshold only as an additional cap when byte statistics are missing.
@@ -48,7 +51,6 @@ pub(crate) fn can_collect(
     }
     let width = fixed_row_width(&plan.schema());
     match stats.total_byte_size {
-        Precision::Exact(bytes) if width.is_some() => return bytes <= max_bytes,
         Precision::Exact(bytes) | Precision::Inexact(bytes) => {
             if bytes > max_bytes {
                 return false;
@@ -454,7 +456,18 @@ fn reduction_bytes(
         let mut before = node
             .statistics_from_inputs(&inputs, &StatisticsArgs::new())
             .ok()?;
-        let bytes = replayed_join_bytes(node, &inputs, width, &mut before)?;
+        let bytes = if width.is_none()
+            && (node.is::<BoundedWindowAggExec>() || node.is::<WindowAggExec>())
+        {
+            // DataFusion drops window bytes during replay. Restore them before
+            // a parent join can repeat the retained strings for every match.
+            let rows = *before.num_rows.get_value()?;
+            let bytes = window_output_bytes(node.as_ref(), inputs.first()?, rows)?;
+            Arc::make_mut(&mut before).total_byte_size = Precision::Inexact(bytes);
+            bytes
+        } else {
+            replayed_join_bytes(node, &inputs, width, &mut before)?
+        };
         result.bytes = result.bytes.max(bytes);
         result.unfiltered = Some(before);
     }
@@ -575,6 +588,14 @@ fn replayed_join_bytes(
     }
     if let Some(width) = width {
         return rows.checked_mul(width);
+    }
+    // A default width for an unknown payload is useful for costing, but
+    // cannot bound the bytes repeated by a join.
+    for (input, stats) in [left, right].into_iter().zip(inputs) {
+        if stats.total_byte_size == Precision::Absent && fixed_row_width(&input.schema()).is_none()
+        {
+            return None;
+        }
     }
     let size = estimate_join_byte_size(
         join_type,

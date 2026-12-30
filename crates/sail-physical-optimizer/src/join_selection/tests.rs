@@ -36,6 +36,10 @@ fn size_evidence() -> Result<()> {
         (Utf8, Exact(1), Absent, false),
         (Utf8, Inexact(1), Absent, false),
         (Int64, Inexact(10), Absent, true),
+        // Exact encoded bytes do not override a larger fixed-width row count.
+        (Int64, Exact(11), Exact(16), false),
+        (Int64, Exact(10), Exact(16), true),
+        (Int64, Absent, Exact(80), true),
         (Int64, Exact(11), Absent, false),
         (DataType::Int8, Exact(11), Absent, false),
         (DataType::FixedSizeBinary(128), Exact(1), Absent, false),
