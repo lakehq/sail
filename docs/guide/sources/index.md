@@ -26,7 +26,7 @@ The table also lists features on the roadmap (:construction:).
 | Files (Avro)           | :white_check_mark: | :white_check_mark: |
 | [Python](./python/)    | :white_check_mark: | :white_check_mark: |
 | [JDBC](./jdbc/)        | :white_check_mark: | :construction:     |
-| [Kafka](./kafka/)      | :white_check_mark: | :construction:     |
+| [Kafka](./kafka/)      | :white_check_mark: | :white_check_mark: |
 | [Vortex](./vortex/)    | :white_check_mark: | :construction:     |
 | Hudi                   | :construction:     | :construction:     |
 | Files (ORC)            | :construction:     | :construction:     |

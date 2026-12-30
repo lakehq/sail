@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fake confluent-kafka clients describing one broker, for planning and read tests."""
+"""Fake confluent-kafka clients describing one broker, for planning, read, and write tests."""
 
 from __future__ import annotations
 
@@ -216,6 +216,54 @@ class FakeAdminClient:
                     continue
             out[topic_partition] = make_future(ListOffsetsResultInfo(offset=offset, timestamp=-1, leader_epoch=-1))
         return out
+
+
+class FakeProducer:
+    """The slice of the Producer API that writes use.
+
+    Records wait in a queue of ``queue_size`` until ``poll`` with a timeout or ``flush`` delivers one of them.
+    Records whose value is in ``failing_values`` are reported as timed out.
+    """
+
+    def __init__(self, *, queue_size=100, failing_values=()):
+        self.queue_size = queue_size
+        self.failing_values = failing_values
+        self.config = None
+        self.queue = []
+        self.produced = []
+        self.delivered = []
+
+    def __len__(self):
+        return len(self.queue)
+
+    def produce(self, topic, *, on_delivery, **record):
+        if len(self.queue) >= self.queue_size:
+            msg = "Local: Queue full"
+            raise BufferError(msg)
+        self.produced.append({"topic": topic, **record})
+        self.queue.append((topic, record["value"], on_delivery))
+
+    def poll(self, timeout):
+        if timeout > 0 and self.queue:
+            self.deliver_one()
+
+    def flush(self, timeout):  # noqa: ARG002
+        if self.queue:
+            self.deliver_one()
+        return len(self.queue)
+
+    def purge(self):
+        self.queue.clear()
+
+    def deliver_one(self):
+        from confluent_kafka import KafkaError
+
+        topic, value, on_delivery = self.queue.pop(0)
+        if value in self.failing_values:
+            on_delivery(KafkaError(KafkaError._MSG_TIMED_OUT), FakeMessage(-1, topic=topic))  # noqa: SLF001
+        else:
+            self.delivered.append(value)
+            on_delivery(None, FakeMessage(0, topic=topic))
 
 
 def make_reader(consumer_factory, consumer, **options):

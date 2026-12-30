@@ -37,6 +37,22 @@ def consumer_factory(monkeypatch):
     return install
 
 
+@pytest.fixture
+def producer_factory(monkeypatch):
+    """Install a fake Producer that remembers the config it was created with."""
+    from pysail.spark.datasource.kafka import client as kafka_client
+
+    def install(producer):
+        def create(config):
+            producer.config = config
+            return producer
+
+        monkeypatch.setattr(kafka_client, "Producer", create)
+        return producer
+
+    return install
+
+
 @pytest.fixture(scope="module")
 def kafka_options():
     from pysail.spark.datasource.kafka import options

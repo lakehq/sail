@@ -9,8 +9,9 @@ Sail provides a Kafka batch connector exposed under the `kafka` format name for 
 PySpark. The implementation is based on the Python `confluent-kafka` library, which wraps `librdkafka`.
 No JVM or Kafka client JAR is involved.
 
-Every read resolves to a bounded `[start, end)` offset range per partition. The schema and batch options
-follow the Kafka conventions in Spark. The `kafka.*` properties configure `librdkafka`.
+Every read resolves to a bounded `[start, end)` offset range per partition, and every write sends one Kafka
+record per row. The schema and batch options follow the Kafka conventions in Spark. The `kafka.*` properties
+configure `librdkafka`.
 
 <!--@include: ../../_common/spark-session.md-->
 
@@ -46,6 +47,20 @@ df = (
     .option("startingOffsets", "earliest")
     .option("endingOffsets", "latest")
     .load()
+)
+```
+
+Or write a DataFrame to a Kafka topic. See [Writing](#writing) for the columns and options.
+
+```python
+(
+    spark.range(10)
+    .selectExpr("CAST(id AS STRING) AS key", "to_json(struct(*)) AS value")
+    .write.format("kafka")
+    .option("kafka.bootstrap.servers", "localhost:9092")
+    .option("topic", "orders")
+    .mode("append")
+    .save()
 )
 ```
 
@@ -285,9 +300,70 @@ With `failOnDataLoss=false`, out-of-range recovery or truncated EOF logs one par
   in any letter case, but a task that creates a consumer fails unless it is spelled exactly `read_committed`
   or `read_uncommitted`. A task whose range is already bound and empty creates no consumer.
 
+## Writing
+
+`df.write.format("kafka")` sends each row as one record and follows the batch Kafka sink in Spark 4.1.
+
+### Columns
+
+| Column      | Type                                     | Required                   | Description                                                            |
+| ----------- | ---------------------------------------- | -------------------------- | ---------------------------------------------------------------------- |
+| `value`     | `string` or `binary`                     | Yes                        | Message value. `null` writes a tombstone.                              |
+| `key`       | `string` or `binary`                     | No                         | Message key.                                                           |
+| `topic`     | `string`                                 | Without the `topic` option | Destination topic. A `null` topic fails the write.                     |
+| `partition` | `int`                                    | No                         | Destination partition. `null` leaves the choice to the partitioner.    |
+| `headers`   | `array<struct<key:string,value:binary>>` | No                         | Message headers. Header keys must not be `null`; header values may be. |
+
+A header key that contains a NUL character fails the write, because the Kafka client cannot send it unchanged.
+
+Column names are case-sensitive, and other columns are ignored. Sail checks the column names and types before it
+sends any record.
+
+### Write Options
+
+| Name                      | Required                   | Description                                                                       |
+| ------------------------- | -------------------------- | --------------------------------------------------------------------------------- |
+| `kafka.bootstrap.servers` | Yes                        | Comma-separated broker list.                                                      |
+| `topic`                   | Without the `topic` column | Destination topic for every row. Takes precedence over the `topic` column.        |
+| `kafka.*`                 | No                         | Additional `librdkafka` producer property, forwarded without the `kafka.` prefix. |
+
+`kafka.key.serializer` and `kafka.value.serializer` are rejected, as in Spark.
+
+Four properties also have a `librdkafka` name: `acks` (`request.required.acks`), `retries` (`message.send.max.retries`),
+`max.in.flight.requests.per.connection` (`max.in.flight`), and `delivery.timeout.ms` (`message.timeout.ms`). If you set
+both names, Sail uses the first one. Names with a `topic.` prefix, such as `topic.acks`, count as `librdkafka` names too.
+
+Some defaults differ between `librdkafka` and the Java client that Spark uses:
+
+- **Partitioner.** Sail defaults `kafka.partitioner` to `murmur2_random`, so a key goes to the same partition
+  as with Spark. A custom `kafka.partitioner.class` is not supported.
+- **Idempotence.** Sail defaults `kafka.enable.idempotence` to `true`. As in the Java client, the default becomes
+  `false` when `kafka.acks` is not `all`, `kafka.retries` is `0`, or
+  `kafka.max.in.flight.requests.per.connection` is above `5`.
+- **Delivery timeout.** `kafka.delivery.timeout.ms` keeps the `librdkafka` default of 5 minutes, compared with
+  2 minutes in the Java client. It limits how long a write waits for an unreachable broker, so `0` is rejected.
+- **Memory.** Each task buffers up to 100,000 records or 1 GiB before it waits for the brokers. Lower
+  `kafka.queue.buffering.max.kbytes` to use less memory.
+
+### Save Modes
+
+Use `append` or `error` (the default). Both add records to the topic, whether or not it already has some.
+`overwrite` and `ignore` are rejected, as in Spark.
+
+### Delivery Guarantees
+
+With the default `kafka.acks`, a write succeeds only after the brokers have acknowledged every record. Writes are **at-least-once**:
+
+- A write is not atomic. If it fails, the records that were already sent stay in the topic. Records that are still
+  buffered are dropped.
+- In cluster mode, Sail retries a failed write, up to `cluster.task_max_attempts` attempts (3 by default). Each
+  attempt sends the records again, so a topic can contain duplicates even when the write fails in the end.
+- Idempotence only prevents duplicates caused by network retries within one attempt.
+
+Include a unique id in the key, value, or headers if consumers need to remove duplicates.
+
 ## Limitations
 
-- **No writes.** Producing messages via `df.write.format("kafka")` is not yet supported.
-- **Batch only.** Every read resolves to a bounded offset range.
+- **Batch only.** Every read resolves to a bounded offset range, and `df.writeStream` is not supported.
 - **No filter pushdown.** Sail applies predicates above the scan. To restrict ranges, use
   `startingOffsets`, `endingOffsets`, or the timestamp options.
