@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion::execution::cache::{Cache as DataFusionCache, CacheEntryInfo, CacheValue};
 use log::debug;
@@ -77,31 +78,47 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
         if self.size_limit == Some(0) {
             return None;
         }
-        let bytes = if let Some(limit) = self.size_limit {
-            let bytes = value.file_metadata.memory_size();
-            // Moka's weigher is u32. Never truncate a large entry into a small weight.
-            if bytes as u64 > limit || bytes > u32::MAX as usize {
-                return self.remove(key);
-            }
-            self.size_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-            bytes
-        } else {
-            0
-        };
+        let bytes = self
+            .size_limit
+            .map_or(0, |_| value.file_metadata.memory_size().max(1));
         let mut previous = None;
         let mut replaced = false;
-        self.metadata.entry_by_ref(key).and_upsert_with(|current| {
-            if self.size_limit.is_some() {
+        self.metadata.entry_by_ref(key).and_compute_with(|current| {
+            previous = current.map(|entry| entry.into_value());
+            // A cold route has no cache key until after I/O. Its late footer must
+            // not replace an index published in the meantime for the same file.
+            if let Some(old) = &previous
+                && old.value.meta == value.meta
+                && let Some(old) = old
+                    .value
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                && let Some(new) = value
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                && old.parquet_metadata().page_index().is_some()
+                && new.parquet_metadata().page_index().is_none()
+            {
+                return Op::Nop;
+            }
+            if let Some(limit) = self.size_limit {
+                // Moka's weigher is u32. Never truncate a large entry into a small weight.
+                if bytes as u64 > limit || bytes > u32::MAX as usize {
+                    replaced = previous.is_some();
+                    return Op::Remove;
+                }
+                self.size_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
                 // Never change an admitted entry's weight in place. A removal
                 // can otherwise subtract its new weight before Moka applies the
                 // update. A miss can still hide an expired or invalidated entry.
-                replaced = match current.as_ref() {
-                    Some(entry) if entry.value().bytes == bytes => true,
+                replaced = match &previous {
+                    Some(entry) if entry.bytes == bytes => true,
                     _ => self.metadata.remove(key).is_some(),
                 };
             }
-            previous = current.map(|entry| entry.into_value().value);
-            MetadataEntry { value, bytes }
+            Op::Put(MetadataEntry { value, bytes })
         });
         if let Some(limit) = self.size_limit {
             // Pending read and write records can still hold the old value.
@@ -120,7 +137,7 @@ impl DataFusionCache<Path, CachedFileMetadataEntry> for MokaFileMetadataCache {
                 bytes = remaining;
             }
         }
-        previous
+        previous.map(|entry| entry.value)
     }
 
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
@@ -356,5 +373,52 @@ mod tests {
         cache.remove(&object_meta.location);
         assert!(cache.get(&object_meta.location).is_none());
         assert!(!cache.contains_key(&object_meta.location));
+    }
+
+    #[test]
+    fn test_file_metadata_cache_upgrade_eviction_and_zero_limit() {
+        let meta = |name: &str| ObjectMeta {
+            location: Path::from(name),
+            last_modified: DateTime::parse_from_rfc3339("2025-07-29T12:12:12+00:00")
+                .unwrap()
+                .into(),
+            size: 1024,
+            e_tag: None,
+            version: None,
+        };
+        let entry = |name: &str, bytes: usize| {
+            CachedFileMetadataEntry::new(
+                meta(name),
+                Arc::new(TestFileMetadata {
+                    metadata: "x".repeat(bytes),
+                }),
+            )
+        };
+
+        // Zero-capacity cache (CacheType::None) stores nothing.
+        let disabled = MokaFileMetadataCache::new(None, Some(0));
+        assert!(disabled.put(&Path::from("a"), entry("a", 16)).is_none());
+        disabled.metadata.run_pending_tasks();
+        assert!(disabled.get(&Path::from("a")).is_none());
+        assert_eq!(disabled.len(), 0);
+
+        // Upgrading an existing entry updates its Moka weight and evicts older entries
+        // when the upgraded entry pushes total weight above `size_limit`.
+        let cache = MokaFileMetadataCache::new(None, Some(100));
+        let path_a = Path::from("a");
+        let path_b = Path::from("b");
+        cache.put(&path_a, entry("a", 40));
+        cache.put(&path_b, entry("b", 40));
+        cache.metadata.run_pending_tasks();
+        assert!(cache.contains_key(&path_a));
+        assert!(cache.contains_key(&path_b));
+        assert_eq!(cache.metadata.weighted_size(), 80);
+
+        // Upgrade `b` from 40 bytes (footer-only) to 80 bytes (footer + page index).
+        cache.put(&path_b, entry("b", 80));
+        cache.metadata.run_pending_tasks();
+        assert!(cache.metadata.weighted_size() <= 100);
+        assert!(cache.get(&path_b).is_some());
+        assert!(cache.get(&path_a).is_none());
     }
 }

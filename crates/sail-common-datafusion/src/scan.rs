@@ -200,7 +200,8 @@ pub async fn load_parquet_scan_metadata_with_validation(
                     store,
                     &file.object_meta,
                     file.metadata_size_hint.or(metadata_size_hint),
-                    None,
+                    // Row group offsets come from the footer. The scan loads indexes on demand.
+                    Some(PageIndexPolicy::Skip),
                 )
                 .await?;
             validate(file, metadata.file_metadata())?;

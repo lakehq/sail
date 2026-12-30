@@ -16,7 +16,7 @@ use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::{
     ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
-use datafusion::parquet::file::metadata::FileMetaData;
+use datafusion::parquet::file::metadata::{FileMetaData, PageIndexPolicy};
 use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::metadata::FieldMetadata;
@@ -498,7 +498,12 @@ impl ReadFormat for ParquetReadFormat {
         let mut schemas: Vec<_> = futures::stream::iter(objects)
             .map(|(url, store, metadata_fetcher, object)| async move {
                 let metadata = metadata_fetcher
-                    .fetch_metadata(store, object, metadata_size_hint, None)
+                    .fetch_metadata(
+                        store,
+                        object,
+                        metadata_size_hint,
+                        Some(PageIndexPolicy::Skip),
+                    )
                     .await?;
                 let schema = parquet_file_schema(
                     metadata.file_metadata(),
@@ -604,7 +609,7 @@ impl ReadFormat for ParquetReadFormat {
             metadata_cache.as_ref(),
             object,
             options.global.metadata_size_hint,
-            None,
+            Some(PageIndexPolicy::Skip),
             None,
         )
         .await?;
