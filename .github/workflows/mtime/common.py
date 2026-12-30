@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Shared helpers for saving and restoring timestamps."""
 
 # Imported by standalone CI scripts rather than a Python package.

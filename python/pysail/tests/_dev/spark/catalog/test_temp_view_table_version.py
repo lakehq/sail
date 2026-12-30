@@ -722,11 +722,61 @@ def test_self_reading_delta_overwrite_fails_cleanly_on_concurrent_append(
 
 @pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
 @pytest.mark.parametrize(
+    "mode", ["sql", "empty_sql", "dataframe", "replace_where", "uri_query", "uri_fragment", "table_marker", "retention"]
+)
+def test_self_reading_iceberg_overwrite_fails_cleanly_on_concurrent_append(
+    spark, observer, tmp_path, run_while_planning, mode
+):
+    spark.sql(f"CREATE TABLE t (x INT) USING iceberg LOCATION '{tmp_path / 't'}'")
+    try:
+        if mode != "empty_sql":
+            spark.sql("INSERT INTO t VALUES (1), (2)")
+
+        def append_concurrent():
+            observer.createDataFrame([(100,)], "x INT").write.format("iceberg").mode("append").save(str(tmp_path / "t"))
+
+        def overwrite_df(**options):
+            path = tmp_path / "t"
+            suffix = {"uri_query": "?alias=1", "uri_fragment": "#fragment"}.get(mode)
+            source = path.as_uri() + suffix if suffix else str(path)
+            (
+                spark.read.format("iceberg")
+                .load(source)
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.format("iceberg")
+                .mode("overwrite")
+                .options(**options)
+                .save(str(tmp_path / "t"))
+            )
+
+        if mode == "sql":
+            stmt = "INSERT OVERWRITE t SELECT x + 10 FROM t, hook"
+        elif mode == "empty_sql":
+            stmt = "INSERT OVERWRITE t SELECT x + 10 FROM t UNION ALL SELECT h + 20 FROM hook"
+        else:
+            options = {
+                "replace_where": {"replaceWhere": "x > 0"},
+                "table_marker": {"table_type": "ICEBERG"},
+                "retention": {"metadata.previous-versions-max": "2"},
+            }
+            stmt = partial(overwrite_df, **options.get(mode, {}))
+
+        with pytest.raises(Exception, match=r"(?i)commit|snapshot|conflict"):
+            run_while_planning(stmt, append_concurrent)
+        # Concurrent append (100) must NOT be silently lost!
+        expected = [(100,)] if mode == "empty_sql" else [(1,), (2,), (100,)]
+        assert rows(spark, spark.read.format("iceberg").load(str(tmp_path / "t"))) == expected
+    finally:
+        spark.sql("DROP TABLE IF EXISTS t")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize(
     ("when", "statement", "expected"),
     [
         ("planned", "INSERT INTO t SELECT x + 10 FROM t, hook", [1, 2, 11, 12, 100]),
         ("running", "INSERT INTO t SELECT ehook(x) + 10 FROM t", [1, 2, 11, 12, 100]),
-        ("planned", "INSERT OVERWRITE t SELECT x + 10 FROM t, hook", [11, 12]),
     ],
 )
 def test_iceberg_write_that_reads_its_table_commits_after_another_statement_appended(
@@ -1004,6 +1054,31 @@ def test_temp_view_duplicate_and_case_variant_struct_renames(spark, tmp_path, st
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
 
+def test_iceberg_catalog_and_path_reads_distinguish_table_uuids(spark, tmp_path):
+    import json
+
+    path = tmp_path / "iceberg"
+    name = f"t_{uuid.uuid4().hex}"
+    try:
+        spark.sql("SELECT CAST(NULL AS INT) AS x WHERE false").write.format("iceberg").save(str(path))
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{path}' TBLPROPERTIES ('table_type'='ICEBERG')")
+
+        # The catalog still points to the empty table. Path discovery now sees a different table.
+        metadata = json.loads(_latest_iceberg_metadata(path).read_bytes())
+        metadata["table-uuid"] = str(uuid.uuid4())
+        (path / "metadata" / "v2.metadata.json").write_text(json.dumps(metadata))
+        spark.sql("SELECT 2 AS x").write.format("iceberg").mode("append").save(str(path))
+
+        catalog_read = f"SELECT x FROM {name}"
+        path_read = f"SELECT x FROM iceberg.`{path}`"
+        assert rows(spark, catalog_read) == []
+        assert rows(spark, path_read) == [(2,)]
+        assert rows(spark, f"{path_read} UNION ALL {catalog_read}") == [(2,)]
+        assert rows(spark, f"{catalog_read} UNION ALL {path_read}") == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
 def test_iceberg_metadata_location_pin_key_isolation(spark, tmp_path):
     import shutil
 
@@ -1083,7 +1158,9 @@ def test_iceberg_self_reading_write_consistent_with_concurrent_ddl(spark, observ
             observer.sql(f"ALTER TABLE {tmp_obs1} ADD COLUMNS (extra STRING)")
             observer.sql(f"INSERT INTO {tmp_obs1} VALUES (999, 'keep_me')")
 
-        with pytest.raises(Exception, match=r"fields|schema"):
+        # Case 1: Concurrent ADD COLUMNS + INSERT during self-reading INSERT OVERWRITE must fail
+        # commit/schema validation instead of wiping out the concurrent row.
+        with pytest.raises(Exception, match=r"(?i)fields|schema|snapshot|conflict"):
             run_while_planning(
                 lambda: (
                     spark.table(t1)
@@ -1346,5 +1423,501 @@ def test_delta_cdf_path_reads_skip_source_cache_and_plain_path_options_normalize
             df = spark.range(1).select(left.scalar().alias("a"), right.scalar().alias("b"))
             slots = [int(n) for n in slots_re.findall(df._explain_string())]  # noqa: SLF001
             assert slots == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+def _latest_iceberg_metadata(table_path):
+    import re
+
+    def version_key(path):
+        match = re.match(r"v?(\d+)(?:[-.].*)?\.metadata\.json$", path.name)
+        return (int(match.group(1)) if match else -1, path.stat().st_mtime_ns, path.name)
+
+    files = list((table_path / "metadata").glob("*.metadata.json"))
+    assert files, f"no Iceberg metadata files found under {table_path}"
+    return max(files, key=version_key)
+
+
+def _pyiceberg_read_dict(table_path):
+    from pyiceberg.table import StaticTable
+
+    latest = _latest_iceberg_metadata(table_path)
+    return StaticTable.from_metadata(str(latest)).scan().to_arrow().to_pydict()
+
+
+@pytest.mark.parametrize("suffix", ["?alias=1", "#fragment"])
+def test_iceberg_self_append_does_not_publish_read_url_suffix(spark, observer, tmp_path, suffix):
+    path = tmp_path / "uri_alias"
+    spark.sql("SELECT 1 AS x").write.format("iceberg").save(str(path))
+    source = spark.read.format("iceberg").load(path.as_uri() + suffix)
+    source.selectExpr("x + 1 AS x").write.format("iceberg").mode("append").save(str(path))
+
+    assert rows(observer, observer.read.format("iceberg").load(str(path))) == [(1,), (2,)]
+    assert sorted(_pyiceberg_read_dict(path)["x"]) == [1, 2]
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+def test_iceberg_merge_schema_preserves_historical_schema_ids(spark, observer, tmp_path, run_while_planning):
+    import json
+
+    path = tmp_path / "schema_history"
+    table = f"t_{uuid.uuid4().hex}"
+    other = f"obs_{uuid.uuid4().hex}"
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT NOT NULL) USING iceberg LOCATION '{path}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        committed = {}
+
+        def evolve_and_restore():
+            observer.sql(f"CREATE TABLE {other} USING iceberg LOCATION '{path}'")
+            observer.sql(f"ALTER TABLE {other} SET IDENTIFIER FIELDS id")
+            observer.sql(f"INSERT INTO {other} VALUES (2)")
+            observer.sql(f"ALTER TABLE {other} DROP IDENTIFIER FIELDS id")
+            # The original schema is current again, but the new snapshot still uses schema 1.
+            committed.update(json.loads(_latest_iceberg_metadata(path).read_bytes()))
+            assert committed["current-schema-id"] == 0
+            assert committed["snapshots"][-1]["schema-id"] == 1
+
+        def append():
+            source = spark.read.format("iceberg").load(str(path))
+            data = source.crossJoin(spark.table("hook")).selectExpr("id", "h AS extra")
+            data.write.format("iceberg").mode("append").option("mergeSchema", "true").save(str(path))
+
+        with pytest.raises(Exception, match="Cannot replace Iceberg schema 1"):
+            run_while_planning(append, evolve_and_restore)
+
+        assert json.loads(_latest_iceberg_metadata(path).read_bytes()) == committed
+        history = spark.read.format("iceberg").option("snapshot-id", str(committed["current-snapshot-id"]))
+        frame = history.load(str(path))
+        assert frame.columns == ["id"]
+        assert rows(spark, frame) == [(1,), (2,)]
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {other}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("mode", ["reuse_spec", "add_spec", "data_only"])
+def test_iceberg_self_overwrite_preserves_concurrent_partition_ddl(spark, observer, tmp_path, run_while_planning, mode):
+    import json
+
+    path = tmp_path / "partition_ddl"
+    table = f"t_{uuid.uuid4().hex}"
+    other = f"obs_{uuid.uuid4().hex}"
+    try:
+        spark.sql(f"CREATE TABLE {table} (x INT, v INT) USING iceberg LOCATION '{path}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 101)")
+        base = json.loads(_latest_iceberg_metadata(path).read_bytes())
+
+        def change_partitioning():
+            observer.sql(f"CREATE TABLE {other} USING iceberg LOCATION '{path}'")
+            observer.sql(f"ALTER TABLE {other} ADD PARTITION FIELD x")
+            if mode == "add_spec":
+                # Restore the original default while keeping the new field ID allocated.
+                observer.sql(f"ALTER TABLE {other} DROP PARTITION FIELD x")
+
+        def overwrite():
+            data = spark.table(table).crossJoin(spark.table("hook")).selectExpr("x + 1 AS x", "v")
+            writer = data.write.format("iceberg").mode("overwrite")
+            if mode != "data_only":
+                writer = writer.option("overwriteSchema", "true")
+            if mode == "add_spec":
+                writer = writer.partitionBy("v")
+            writer.save(str(path))
+
+        if mode == "data_only":
+            run_while_planning(overwrite, change_partitioning)
+        else:
+            conflict = "default partition spec id" if mode == "reuse_spec" else "last assigned partition id"
+            with pytest.raises(Exception, match=f"expected {conflict}"):
+                run_while_planning(overwrite, change_partitioning)
+
+        latest = json.loads(_latest_iceberg_metadata(path).read_bytes())
+        assert latest["default-spec-id"] == (0 if mode == "add_spec" else 1)
+        assert latest["last-partition-id"] == 1000
+        assert latest["current-schema-id"] == base["current-schema-id"]
+        if mode != "data_only":
+            assert latest["current-snapshot-id"] == base["current-snapshot-id"]
+        expected_x = 2 if mode == "data_only" else 1
+        assert rows(spark, spark.read.format("iceberg").load(str(path))) == [(expected_x, 101)]
+        assert _pyiceberg_read_dict(path) == {"x": [expected_x], "v": [101]}
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {other}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "pinned_append_overwrite_string",
+        "pinned_append_overwrite_struct",
+        "pinned_append_replace_table_string",
+        "unpinned_append_overwrite_string",
+        "snapshot_merge_overwrite_string",
+    ],
+)
+def test_iceberg_non_evolving_writes_reject_incompatible_concurrent_schema_changes(
+    spark, observer, tmp_path, run_while_planning, scenario
+):
+    p = tmp_path / f"ice_f1_{scenario}_{uuid.uuid4().hex[:8]}"
+    tbl = f"t_f1_{uuid.uuid4().hex[:8]}"
+    src_tbl = f"src_f1_{uuid.uuid4().hex[:8]}"
+    obs_tbl = f"obs_f1_{uuid.uuid4().hex[:8]}"
+    try:
+        props = (
+            " TBLPROPERTIES ('write.merge.isolation-level'='snapshot')"
+            if scenario == "snapshot_merge_overwrite_string"
+            else ""
+        )
+        spark.sql(f"CREATE TABLE {tbl} (x INT) USING iceberg LOCATION '{p}'{props}")
+        spark.sql(f"INSERT INTO {tbl} VALUES (1), (2)")
+
+        if scenario in {"unpinned_append_overwrite_string", "snapshot_merge_overwrite_string"}:
+            spark.udf.register("ehook_f1", execution_hook(tmp_path))
+            spark.sql(f"CREATE TABLE {src_tbl} (x INT) USING iceberg LOCATION '{tmp_path / src_tbl}'")
+            spark.sql(f"INSERT INTO {src_tbl} VALUES (1), (2)")
+
+        def concurrent_change():
+            if scenario == "pinned_append_overwrite_struct":
+                (
+                    observer.sql("SELECT named_struct('a', 1) AS x")
+                    .write.format("iceberg")
+                    .mode("overwrite")
+                    .option("overwriteSchema", "true")
+                    .save(str(p))
+                )
+            elif scenario == "pinned_append_replace_table_string":
+                observer.sql(f"CREATE OR REPLACE TABLE {obs_tbl} (x STRING) USING iceberg LOCATION '{p}'")
+                observer.sql(f"INSERT INTO {obs_tbl} VALUES ('hello')")
+            else:
+                (
+                    observer.createDataFrame([("hello",)], "x STRING")
+                    .write.format("iceberg")
+                    .mode("overwrite")
+                    .option("overwriteSchema", "true")
+                    .save(str(p))
+                )
+
+        if scenario.startswith("pinned_append_"):
+            stmt = f"INSERT INTO {tbl} SELECT x + 10 FROM {tbl}, hook"
+        elif scenario == "unpinned_append_overwrite_string":
+            stmt = f"INSERT INTO {tbl} SELECT ehook_f1(x) + 10 FROM {src_tbl}"
+        else:
+            stmt = (
+                f"MERGE INTO {tbl} dst "
+                f"USING (SELECT ehook_f1(x) + 10 AS x FROM {src_tbl}) src "
+                "ON dst.x = src.x "
+                "WHEN NOT MATCHED THEN INSERT (x) VALUES (src.x)"
+            )
+
+        with pytest.raises(Exception, match=r"(?i)incompatible|schema|commit"):
+            run_while_planning(stmt, concurrent_change)
+
+        # Both Sail and PyIceberg must still read the concurrent writer's clean state.
+        if scenario == "pinned_append_overwrite_struct":
+            assert [tuple(r) for r in spark.read.format("iceberg").load(str(p)).collect()] == [((1,),)]
+            assert _pyiceberg_read_dict(p) == {"x": [{"a": 1}]}
+        else:
+            assert rows(spark, spark.read.format("iceberg").load(str(p))) == [("hello",)]
+            assert _pyiceberg_read_dict(p) == {"x": ["hello"]}
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {obs_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {src_tbl}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+def test_iceberg_non_evolving_append_allows_compatible_concurrent_ddl(spark, observer, tmp_path, run_while_planning):
+    p = tmp_path / f"ice_compat_ddl_{uuid.uuid4().hex[:8]}"
+    tbl = f"t_compat_{uuid.uuid4().hex[:8]}"
+    obs_tbl = f"obs_compat_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(f"CREATE TABLE {tbl} (x INT, f FLOAT) USING iceberg LOCATION '{p}'")
+        spark.sql(f"INSERT INTO {tbl} VALUES (1, CAST(1.5 AS FLOAT))")
+
+        def compatible_ddl():
+            observer.sql(f"CREATE TABLE {obs_tbl} USING iceberg LOCATION '{p}'")
+            observer.sql(f"ALTER TABLE {obs_tbl} RENAME COLUMN x TO x_renamed")
+            observer.sql(f"ALTER TABLE {obs_tbl} ALTER COLUMN x_renamed TYPE BIGINT")
+            observer.sql(f"ALTER TABLE {obs_tbl} ALTER COLUMN f TYPE DOUBLE")
+            observer.sql(f"ALTER TABLE {obs_tbl} ADD COLUMNS (extra STRING)")
+
+        run_while_planning(
+            lambda: (
+                spark.table(tbl)
+                .unionAll(spark.table("hook").selectExpr("h + 10 AS x", "CAST(2.5 AS FLOAT) AS f"))
+                .write.insertInto(tbl, overwrite=False)
+            ),
+            compatible_ddl,
+        )
+
+        df = spark.read.format("iceberg").load(str(p))
+        assert [field.name for field in df.schema] == ["x_renamed", "f", "extra"]
+        assert sorted(tuple(r) for r in df.collect()) == [
+            (1, 1.5, None),
+            (1, 1.5, None),
+            (11, 2.5, None),
+        ]
+        py_data = _pyiceberg_read_dict(p)
+        assert sorted(zip(py_data["x_renamed"], py_data["f"], py_data["extra"], strict=True)) == [
+            (1, 1.5, None),
+            (1, 1.5, None),
+            (11, 2.5, None),
+        ]
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {obs_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "path_to_catalog_df",
+        "path_to_catalog_sql",
+        "catalog_to_path_df",
+        "aliased_catalog_tables",
+    ],
+)
+def test_iceberg_mixed_path_and_catalog_self_overwrite_shares_snapshot_pin(spark, tmp_path, run_while_planning, mode):
+    p = tmp_path / f"ice_mixed_{mode}_{uuid.uuid4().hex[:8]}"
+    t1 = f"t_mix1_{uuid.uuid4().hex[:8]}"
+    t2 = f"t_mix2_{uuid.uuid4().hex[:8]}"
+    view = f"v_mix_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(f"CREATE TABLE {t1} (x INT) USING iceberg LOCATION '{p}' TBLPROPERTIES ('table_type'='ICEBERG')")
+        spark.sql(f"INSERT INTO {t1} VALUES (1), (2)")
+        if mode == "aliased_catalog_tables":
+            spark.sql(f"CREATE TABLE {t2} USING iceberg LOCATION '{p}' TBLPROPERTIES ('table_type'='ICEBERG')")
+
+        def concurrent_append():
+            target = t2 if mode == "aliased_catalog_tables" else t1
+            spark.sql(f"INSERT INTO {target} VALUES (100)").collect()
+
+        if mode == "path_to_catalog_df":
+            stmt = lambda: (  # noqa: E731
+                spark.read.format("iceberg")
+                .load(str(p))
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.insertInto(t1, overwrite=True)
+            )
+        elif mode == "path_to_catalog_sql":
+            spark.sql(f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM iceberg.`{p}`")
+            stmt = f"INSERT OVERWRITE {t1} SELECT x + 10 FROM {view}, hook"
+        elif mode == "catalog_to_path_df":
+            stmt = lambda: (  # noqa: E731
+                spark.table(t1)
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.format("iceberg")
+                .mode("overwrite")
+                .save(str(p))
+            )
+        else:
+            stmt = f"INSERT OVERWRITE {t2} SELECT x + 10 FROM {t1}, hook"
+
+        with pytest.raises(Exception, match=r"(?i)commit|snapshot|conflict"):
+            run_while_planning(stmt, concurrent_append)
+
+        check_target = t2 if mode == "aliased_catalog_tables" else t1
+        assert rows(spark, f"SELECT * FROM {check_target}") == [(1,), (2,), (100,)]
+        assert rows(spark, spark.read.format("iceberg").load(str(p))) == [(1,), (2,), (100,)]
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {view}")
+        spark.sql(f"DROP TABLE IF EXISTS {t1}")
+        spark.sql(f"DROP TABLE IF EXISTS {t2}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+def test_iceberg_explicit_metadata_location_read_stays_isolated_from_live_write(spark, tmp_path, run_while_planning):
+    p = tmp_path / f"ice_explicit_meta_{uuid.uuid4().hex[:8]}"
+    tbl = f"t_exp_meta_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(f"CREATE TABLE {tbl} (x INT) USING iceberg LOCATION '{p}'")
+        spark.sql(f"INSERT INTO {tbl} VALUES (1), (2)")
+        meta_v1 = _latest_iceberg_metadata(p)
+
+        # Reading an explicit metadata_location file must NOT pin the live TableRoot of `tbl`,
+        # so overwriting `tbl` picks up concurrent appends rather than colliding with the explicit file read.
+        run_while_planning(
+            lambda: (
+                spark.read.format("iceberg")
+                .option("table_type", "ICEBERG")
+                .option("metadata_location", str(meta_v1))
+                .load(str(p))
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.format("iceberg")
+                .mode("overwrite")
+                .save(str(p))
+            ),
+            lambda: spark.sql(f"INSERT INTO {tbl} VALUES (100)").collect(),
+        )
+        assert rows(spark, spark.read.format("iceberg").load(str(p))) == [(11,), (12,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("when", ["planning", "execution", "execution_merge_schema"])
+@pytest.mark.parametrize("replacement", [None, "with_uuid", "without_uuid"])
+def test_iceberg_self_append_to_legacy_table_without_uuid(spark, tmp_path, run_while_planning, when, replacement):
+    import json
+
+    path = tmp_path / "legacy"
+    name = f"legacy_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (x INT, v INT) USING iceberg LOCATION '{path}' TBLPROPERTIES ('format-version'='1')"
+        )
+        file = _latest_iceberg_metadata(path)
+        metadata = json.loads(file.read_bytes())
+        del metadata["table-uuid"]
+        file.write_text(json.dumps(metadata))
+
+        def change_table():
+            if replacement is None:
+                return
+            # Reuse the same metadata filename, schema ID and field IDs for a different empty table.
+            if replacement == "with_uuid":
+                metadata["table-uuid"] = str(uuid.uuid4())
+            else:
+                for schema in [metadata["schema"], *metadata["schemas"]]:
+                    schema["fields"][0]["name"], schema["fields"][1]["name"] = "v", "x"
+            file.write_text(json.dumps(metadata))
+
+        if when != "planning":
+            spark.udf.register("legacy_hook", execution_hook(tmp_path))
+            extra = spark.range(1, 2).selectExpr("legacy_hook(CAST(id AS INT)) AS x", "101 AS v")
+        else:
+            extra = spark.table("hook").selectExpr("h AS x", "h + 100 AS v")
+
+        def append():
+            source = spark.read.format("iceberg").load(str(path))
+            data = source.unionAll(extra)
+            evolve = when == "execution_merge_schema"
+            if evolve:
+                data = data.selectExpr("x", "v", "42 AS extra")
+            data.write.format("iceberg").mode("append").option("mergeSchema", evolve).save(str(path))
+
+        if replacement is None:
+            run_while_planning(append, change_table)
+            expected = (1, 101, 42) if when == "execution_merge_schema" else (1, 101)
+            assert rows(spark, f"SELECT * FROM iceberg.`{path}`") == [expected]
+        else:
+            with pytest.raises(Exception, match=r"UUID|schema"):
+                run_while_planning(append, change_table)
+            assert rows(spark, f"SELECT x, v FROM iceberg.`{path}`") == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("recreate_mode", ["incompatible_string", "identical_int", "delete_only"])
+def test_iceberg_self_reading_append_rejects_drop_and_recreate_or_delete(
+    spark, observer, tmp_path, run_while_planning, recreate_mode
+):
+    import shutil
+
+    p = tmp_path / f"ice_f3_{recreate_mode}_{uuid.uuid4().hex[:8]}"
+    tbl = f"t_f3_{uuid.uuid4().hex[:8]}"
+    obs_tbl = f"obs_f3_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(f"CREATE TABLE {tbl} (x INT) USING iceberg LOCATION '{p}'")
+
+        def drop_and_mutate():
+            spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
+            if p.exists():
+                shutil.rmtree(p)
+            if recreate_mode == "incompatible_string":
+                observer.sql(f"CREATE TABLE {obs_tbl} (x STRING) USING iceberg LOCATION '{p}'")
+                observer.sql(f"INSERT INTO {obs_tbl} VALUES ('brand_new')")
+            elif recreate_mode == "identical_int":
+                observer.sql(f"CREATE TABLE {obs_tbl} (x INT) USING iceberg LOCATION '{p}'")
+                observer.sql(f"INSERT INTO {obs_tbl} VALUES (999)")
+
+        if recreate_mode == "delete_only":
+            stmt = lambda: (  # noqa: E731
+                spark.read.format("iceberg")
+                .load(str(p))
+                .unionAll(spark.table("hook").selectExpr("h + 20 AS x"))
+                .write.format("iceberg")
+                .mode("append")
+                .option("path", str(p))
+                .saveAsTable(tbl)
+            )
+        else:
+            stmt = lambda: (  # noqa: E731
+                spark.read.format("iceberg")
+                .load(str(p))
+                .unionAll(spark.table("hook").selectExpr("h + 20 AS x"))
+                .write.format("iceberg")
+                .mode("append")
+                .save(str(p))
+            )
+
+        with pytest.raises(Exception, match="UUID") as exc_info:
+            run_while_planning(stmt, drop_and_mutate)
+        assert "Missing schema for bootstrap" not in str(exc_info.value)
+
+        if recreate_mode == "incompatible_string":
+            assert rows(spark, spark.read.format("iceberg").load(str(p))) == [("brand_new",)]
+            assert _pyiceberg_read_dict(p) == {"x": ["brand_new"]}
+        elif recreate_mode == "identical_int":
+            assert rows(spark, spark.read.format("iceberg").load(str(p))) == [(999,)]
+            assert _pyiceberg_read_dict(p) == {"x": [999]}
+    finally:
+        observer.sql(f"DROP TABLE IF EXISTS {obs_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {tbl}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("case", ["cor_concurrent_append", "save_as_table_concurrent_append", "cor_drop_and_delete"])
+def test_iceberg_path_authority_staged_replacement_bypasses_read_pin(
+    spark, observer, tmp_path, run_while_planning, case
+):
+    import shutil
+
+    p = tmp_path / f"ice_f4_{case}_{uuid.uuid4().hex[:8]}"
+    tbl = f"t_f4_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(f"CREATE TABLE {tbl} (x INT) USING iceberg LOCATION '{p}'")
+        if case != "cor_drop_and_delete":
+            spark.sql(f"INSERT INTO {tbl} VALUES (1), (2)")
+
+        def mutate():
+            if case == "cor_drop_and_delete":
+                spark.sql(f"DROP TABLE {tbl}").collect()
+                if p.exists():
+                    shutil.rmtree(p)
+            else:
+                observer.createDataFrame([(100,)], "x INT").write.format("iceberg").mode("append").save(str(p))
+
+        if case == "cor_drop_and_delete":
+            stmt = (
+                f"CREATE OR REPLACE TABLE {tbl} USING iceberg LOCATION '{p}' AS "
+                f"SELECT x FROM {tbl} UNION ALL SELECT h + 20 AS x FROM hook"
+            )
+            expected = [(21,)]
+        elif case == "cor_concurrent_append":
+            stmt = f"CREATE OR REPLACE TABLE {tbl} USING iceberg LOCATION '{p}' AS SELECT x + 10 AS x FROM {tbl}, hook"
+            expected = [(11,), (12,)]
+        else:
+            stmt = lambda: (  # noqa: E731
+                spark.table(tbl)
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.format("iceberg")
+                .mode("overwrite")
+                .saveAsTable(tbl)
+            )
+            expected = [(11,), (12,)]
+
+        run_while_planning(stmt, mutate)
+        assert rows(spark, f"SELECT * FROM {tbl}") == expected
+        assert _pyiceberg_read_dict(p) == {"x": [row[0] for row in expected]}
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")

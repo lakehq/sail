@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: Apache-2.0
+
 """List contributors for a commit range."""
 
 import argparse

@@ -4,7 +4,7 @@
 
 """Real-Docker Unity Catalog staging-credential lifecycle and error redaction tests.
 
-Runs against real OSS Unity Catalog (`uc-0.7.0`), real Silo S3/STS, and `s3_passthrough_proxy`:
+Runs against real OSS Unity Catalog (`uc-0.8.0`), real Silo S3/STS, and `s3_passthrough_proxy`:
 - `EXPLAIN CREATE TABLE ... AS SELECT` evicts staging credentials when dropped
 - Failed post-v0 registration (`POST /tables` 500/403) does not retry `DeltaCommitExec` or
   `CatalogCommandExec` (both CTAS and non-CTAS `CREATE TABLE`) in `local-cluster`
@@ -93,13 +93,13 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
 ):
     """Verify EXPLAIN CTAS eviction, non-retryable post-v0 registration failures in local-cluster,
     clean registration despite post-v0 v0-log GET 403 (<= 1 post-v0 GET), short-TTL staging
-    refresh via uc-0.7.0, and /credentials error secret redaction.
+    refresh via uc-0.8.0, and /credentials error secret redaction.
     """
     db = f"stg_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
     s3_admin = vended_storage.client("s3")
 
-    # Seed 5 genuine MANAGED Delta tables on real uc-0.7.0 + real Silo for the error redaction matrix.
+    # Seed 5 genuine MANAGED Delta tables on real uc-0.8.0 + real Silo for the error redaction matrix.
     seed_files = build_delta_v0_files(
         catalog_managed=False, initial_rows={"id": [1], "val": ["ok"]}, data_schema=SCHEMA_ID_VAL
     )
@@ -232,7 +232,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         assert session.sql(f"SELECT id FROM {db}.ddl_v0_read_403").collect() == []
 
         # Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
-        # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.
+        # real uc-0.8.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.
         captured_staging.clear()
         proxy.clear_requests()
         short_ttl_once[0] = True

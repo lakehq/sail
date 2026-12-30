@@ -1,4 +1,5 @@
-# [CREDIT]: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/spark/v4.0/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAddFilesProcedure.java
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileComment: Credit: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/spark/v4.0/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestAddFilesProcedure.java
 
 import uuid
 from collections import Counter
@@ -591,8 +592,10 @@ def test_hive_source_file_options(spark, jvm_spark, database, option):
         jvm_spark.sql(f"DROP TABLE IF EXISTS {src}")
 
 
-# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestMigrateTableProcedure.java#L313-L348
-# [CREDIT]: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSnapshotTableProcedure.java#L433-L469
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestMigrateTableProcedure.java#L313-L348
+# SPDX-SnippetAttributionText: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSnapshotTableProcedure.java#L433-L469
 @pytest.mark.parametrize("procedure", ["migrate", "snapshot"])
 @pytest.mark.parametrize("ignore_missing", [False, True])
 def test_import_registered_missing_partition(spark, jvm_spark, database, hms_warehouse_dir, procedure, ignore_missing):
@@ -641,6 +644,9 @@ def test_import_registered_missing_partition(spark, jvm_spark, database, hms_war
     finally:
         for name in [src, dest, f"{src}_BACKUP_"]:
             jvm_spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("procedure", ["migrate", "snapshot"])

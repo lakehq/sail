@@ -109,6 +109,7 @@ impl SessionJobRunnerFactory for ServerSessionJobRunnerFactory {
                 let SessionRuntime {
                     runtime_env: base_runtime,
                     file_listing_cache,
+                    file_metadata_single_flight,
                     file_range_cache,
                     iceberg_metadata_cache,
                     ..
@@ -126,6 +127,7 @@ impl SessionJobRunnerFactory for ServerSessionJobRunnerFactory {
                                 &runtime,
                                 &base_runtime,
                                 file_listing_cache.clone(),
+                                Arc::clone(&file_metadata_single_flight),
                                 file_range_cache.clone(),
                                 iceberg_metadata_cache.clone(),
                             )

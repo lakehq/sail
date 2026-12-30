@@ -73,23 +73,29 @@ pub async fn resolve_and_execute_plan(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
-) -> PlanResult<(Arc<dyn ExecutionPlan>, Vec<StringifiedPlan>)> {
-    let mut info = vec![];
+    mut info: Option<&mut Vec<StringifiedPlan>>,
+) -> PlanResult<Arc<dyn ExecutionPlan>> {
     let resolver = PlanResolver::new(ctx, config).with_shared_ctes();
     let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
-    info.push(plan.to_stringified(PlanType::InitialLogicalPlan));
+    if let Some(info) = &mut info {
+        info.push(plan.to_stringified(PlanType::InitialLogicalPlan));
+    }
     let df = execute_logical_plan(ctx, plan).await?;
     let (session_state, plan) = df.into_parts();
     let (logical, plan) = plan_with_shared_ctes(&session_state, plan).await?;
-    info.push(logical.to_stringified(PlanType::FinalLogicalPlan));
+    if let Some(info) = &mut info {
+        info.push(logical.to_stringified(PlanType::FinalLogicalPlan));
+    }
     let plan = if let Some(fields) = fields {
         rename_physical_plan(plan, &fields)?
     } else {
         plan
     };
-    info.push(StringifiedPlan::new(
-        PlanType::FinalPhysicalPlan,
-        displayable(plan.as_ref()).indent(true).to_string(),
-    ));
-    Ok((plan, info))
+    if let Some(info) = info {
+        info.push(StringifiedPlan::new(
+            PlanType::FinalPhysicalPlan,
+            displayable(plan.as_ref()).indent(true).to_string(),
+        ));
+    }
+    Ok(plan)
 }

@@ -342,7 +342,9 @@ def test_delta_shredded_variant_nan_and_negative_zero_float_stats(spark, tmp_pat
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/TableFeature.scala#L817-L875
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/TableFeature.scala#L817-L875
 @pytest.mark.spark(version=">=4", reason="Uses VARIANT SQL type")
 @pytest.mark.parametrize(
     ("variant_feature", "shredding_feature"),
@@ -393,6 +395,9 @@ def test_unrelated_alter_preserves_variant_feature_choice(spark, tmp_path, varia
         assert set(upgraded["writerFeatures"]) == readers | added | {"appendOnly", "invariants"}
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.integration

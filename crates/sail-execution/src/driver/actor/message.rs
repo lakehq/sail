@@ -23,6 +23,14 @@ use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
 use crate::stream::reader::TaskStreamSource;
 
+#[cfg(test)]
+pub(crate) type DriverInspectCallback = Box<
+    dyn FnOnce(
+            &mut crate::driver::DriverActor,
+            &mut sail_common::actor::ActorContext<crate::driver::DriverActor>,
+        ) + Send,
+>;
+
 pub enum DriverMessage {
     Activate {
         result: oneshot::Sender<ExecutionResult<()>>,
@@ -107,6 +115,10 @@ pub enum DriverMessage {
     Shutdown {
         result: Option<oneshot::Sender<()>>,
     },
+    #[cfg(test)]
+    Inspect {
+        callback: DriverInspectCallback,
+    },
 }
 
 /// The observed task status that drives the task state transition.
@@ -173,6 +185,8 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
             DriverMessage::Shutdown { .. } => "Shutdown",
+            #[cfg(test)]
+            DriverMessage::Inspect { .. } => "Inspect",
         };
         name.into()
     }
@@ -305,6 +319,8 @@ impl SpanAssociation for DriverMessage {
             }
             DriverMessage::CelebornGetLifecycleManager { result: _ } => {}
             DriverMessage::Shutdown { .. } => {}
+            #[cfg(test)]
+            DriverMessage::Inspect { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))
     }

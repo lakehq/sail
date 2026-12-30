@@ -374,7 +374,9 @@ pub(crate) async fn plan(
             }
             partitions.entry(key).or_default().push(add);
         }
-        // [CREDIT]: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/OptimizeTableStrategy.scala#L161-L189
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.0.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/OptimizeTableStrategy.scala#L161-L189
         for mut files in partitions.into_values() {
             files.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
             if !files.is_empty() {
@@ -382,6 +384,7 @@ pub(crate) async fn plan(
                 optimized_partitions += 1;
             }
         }
+        // SPDX-SnippetEnd
     } else {
         let partition_columns = snapshot.physical_partition_columns();
         let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
