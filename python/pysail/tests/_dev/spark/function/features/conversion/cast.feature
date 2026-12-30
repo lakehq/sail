@@ -195,6 +195,34 @@ Feature: CAST expressions
         | tinyint | smallint | int        | bigint              |
         | -1      | -1       | 2147483647 | 9223372036854775807 |
 
+    Scenario: only fractional sources make an integer cast nullable
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          CAST(d AS INT) AS double,
+          CAST(f AS BIGINT) AS float,
+          CAST(n AS INT) AS decimal,
+          int(d) AS function,
+          CAST(b AS INT) AS bigint,
+          CAST(array(d) AS ARRAY<INT>) AS array
+        FROM VALUES (3000000000D, 1F, 4294967308.5BD, 4294967308L) AS data(d, f, n, b)
+        """
+      Then query schema
+        """
+        root
+         |-- double: integer (nullable = true)
+         |-- float: long (nullable = true)
+         |-- decimal: integer (nullable = true)
+         |-- function: integer (nullable = true)
+         |-- bigint: integer (nullable = false)
+         |-- array: array (nullable = false)
+         |    |-- element: integer (containsNull = true)
+        """
+      Then query result
+        | double     | float | decimal | function   | bigint | array        |
+        | 2147483647 | 1     | 12      | 2147483647 | 12     | [2147483647] |
+
     Scenario: a wrapping integer cast correlates a subquery
       Given config spark.sql.ansi.enabled = false
       When query

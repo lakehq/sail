@@ -83,7 +83,10 @@ impl ScalarUDFImpl for NumericToInteger {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        // Spark `Cast.forceNullable`: FLOAT, DOUBLE and DECIMAL to integer is always nullable.
+        let nullable = args.arg_fields.iter().any(|field| {
+            field.is_nullable() || field.data_type().is_floating() || field.data_type().is_decimal()
+        });
         Ok(Arc::new(Field::new(
             self.name(),
             self.target_type.clone(),
