@@ -387,6 +387,52 @@ def test_replay_summary_reconciles_checkpoint_files(spark, tmp_path, operation):
         spark.catalog.dropTempView("summary_files")
 
 
+@pytest.mark.parametrize("removal", ["with_size", "without_size", "all_without_size"])
+def test_checkpoint_summary_removes_live_bytes_with_deletion_vectors(spark, tmp_path, removal):
+    path = tmp_path / "dv_summary"
+    with _settings(spark, **{_ALL_FILES: "false"}):
+        for start in (0, 100):
+            # A variable-width projection preserves the scan's file-size estimate.
+            (
+                spark.range(start, start + 100, numPartitions=1)
+                .selectExpr("id", "concat('foo', id) AS txt")
+                .write.format("delta")
+                .mode("append")
+                .option("delta.enableDeletionVectors", "true")
+                .option("delta.checkpointInterval", "2")
+                .save(str(path))
+            )
+        spark.sql(f"DELETE FROM delta.`{escape_sql_identifier(str(path))}` WHERE id % 10 <> 0").collect()
+
+    log = path / "_delta_log"
+    assert (log / f"{2:020}.checkpoint.parquet").exists()
+    adds = [action["add"] for action in _commits(path)[2] if "add" in action]
+    adds.sort(key=lambda add: json.loads(add["stats"])["minValues"]["id"])
+    assert [add["deletionVector"]["cardinality"] for add in adds] == [90, 90]
+    remove_all = removal == "all_without_size"
+    actions = []
+    for add in adds if remove_all else adds[:1]:
+        remove = {key: add[key] for key in ("path", "stats", "deletionVector", "dataChange")}
+        if removal == "with_size":
+            remove.update(extendedFileMetadata=True, size=add["size"], partitionValues=add["partitionValues"])
+        actions.append(json.dumps({"remove": remove}))
+    (log / f"{3:020}.json").write_text("\n".join(actions) + "\n", encoding="utf-8")
+
+    frame = spark.read.format("delta").option("metadataAsDataRead", "true").load(str(path))
+    assert sorted(row.id for row in frame.collect()) == ([] if remove_all else list(range(100, 200, 10)))
+    frame.createOrReplaceTempView("dv_summary")
+    try:
+        plan = _physical_plan(spark, "SELECT * FROM dv_summary", cost=True)
+        scan = next(line for line in plan.splitlines() if "DeltaScanByAddsExec" in line)
+        if removal == "without_size":
+            assert "Rows=Absent, Bytes=Absent" in scan, plan
+        else:
+            live_bytes = 0 if remove_all else (adds[1]["size"] + 9) // 10
+            assert f"Bytes=Inexact({live_bytes})" in scan, plan
+    finally:
+        spark.catalog.dropTempView("dv_summary")
+
+
 def test_replay_summary_across_partition_overwrite(spark, tmp_path):
     path = str(tmp_path / "partition_overwrite")
     with _settings(spark, **{_ALL_FILES: "false"}):

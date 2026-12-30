@@ -968,6 +968,22 @@ struct PartitionAcc {
     total_bytes: usize,
 }
 
+// Checkpoint Adds and tail actions must contribute identical rounded live bytes
+// so that removing a file exactly reverses its addition.
+fn live_file_stats(size: i64, physical: i64, deleted: i64) -> Option<(usize, usize)> {
+    let size = usize::try_from(size).ok()?;
+    let physical = usize::try_from(physical).ok()?;
+    let logical = physical.checked_sub(usize::try_from(deleted).ok()?)?;
+    let bytes = if logical == 0 {
+        0
+    } else if logical == physical {
+        size
+    } else {
+        ((size as u128 * logical as u128).div_ceil(physical as u128)) as usize
+    };
+    Some((logical, bytes))
+}
+
 /// Lazily loads and caches a narrow-projection partition row/byte summary from the latest
 /// Parquet checkpoint (plus V2 sidecars) at or below `snapshot.version()`, then overlays any
 /// bounded tail JSON commits.
@@ -1211,40 +1227,21 @@ async fn compute_checkpoint_partition_summary(
                 if add_col.is_null(row) {
                     continue;
                 }
-                let size_bytes = sizes
-                    .filter(|arr| !arr.is_null(row))
-                    .and_then(|arr| usize::try_from(arr.value(row)).ok())
-                    .unwrap_or(0);
+                let size = sizes.filter(|arr| !arr.is_null(row))?.value(row);
                 let physical_rows = parsed_num_records
                     .filter(|arr| !arr.is_null(row))
-                    .and_then(|arr| usize::try_from(arr.value(row)).ok())
+                    .map(|arr| arr.value(row))
                     .or_else(|| {
                         stats_json
                             .filter(|arr| !arr.is_null(row))
                             .and_then(|arr| stats_num_records(arr.value(row)).ok().flatten())
-                            .and_then(|count| usize::try_from(count).ok())
-                    });
+                    })?;
                 let deleted = if dv_struct.is_some_and(|dv| !dv.is_null(row)) {
-                    dv_card
-                        .filter(|arr| !arr.is_null(row))
-                        .and_then(|arr| usize::try_from(arr.value(row)).ok())
+                    dv_card.filter(|arr| !arr.is_null(row))?.value(row)
                 } else {
-                    Some(0)
+                    0
                 };
-                let (logical_rows, live_bytes) = match (physical_rows, deleted) {
-                    (Some(phys), Some(del)) if del <= phys => {
-                        let logical = phys - del;
-                        let live = if logical == 0 {
-                            0
-                        } else if logical == phys {
-                            size_bytes
-                        } else {
-                            ((size_bytes as u128 * logical as u128).div_ceil(phys as u128)) as usize
-                        };
-                        (logical, live)
-                    }
-                    _ => return None,
-                };
+                let (logical_rows, live_bytes) = live_file_stats(size, physical_rows, deleted)?;
 
                 let key = extract_partition_key_for_row(
                     row,
@@ -1401,26 +1398,22 @@ async fn overlay_tail_commits_on_summary(
                 unknown_removals.remove(&key);
                 continue;
             }
-            let removed_rows = remove
+            let removed = remove
                 .stats
                 .as_deref()
                 .and_then(|s| stats_num_records(s).ok().flatten())
-                .and_then(|count| {
-                    let phys = usize::try_from(count).ok()?;
-                    let del = remove
+                .and_then(|physical| {
+                    let deleted = remove
                         .deletion_vector
                         .as_ref()
-                        .map(|dv| usize::try_from(dv.cardinality).ok())
-                        .unwrap_or(Some(0))?;
-                    phys.checked_sub(del)
+                        .map_or(0, |dv| dv.cardinality);
+                    live_file_stats(remove.size?, physical, deleted)
                 });
-            if let Some(rows) = removed_rows {
+            if let Some((rows, bytes)) = removed {
                 entry.num_rows = entry.num_rows.checked_sub(rows)?;
+                entry.total_bytes = entry.total_bytes.checked_sub(bytes)?;
             } else {
                 unknown_removals.insert(key);
-            }
-            if let Some(size) = remove.size.and_then(|s| usize::try_from(s).ok()) {
-                entry.total_bytes = entry.total_bytes.saturating_sub(size);
             }
         }
         if !unknown_removals.is_empty() {
@@ -1457,17 +1450,9 @@ async fn overlay_tail_commits_on_summary(
             }
             let key =
                 partition_key_from_map(&add.partition_values, &partition_cols, &partition_types)?;
-            let logical_rows = add.num_logical_records()?;
-            let size_bytes = usize::try_from(add.size).unwrap_or(0);
-            let live_bytes = if let Some(dv) = &add.deletion_vector
-                && let Ok(del) = usize::try_from(dv.cardinality)
-                && let Some(phys) = logical_rows.checked_add(del)
-                && phys > 0
-            {
-                ((size_bytes as u128 * logical_rows as u128).div_ceil(phys as u128)) as usize
-            } else {
-                size_bytes
-            };
+            let deleted = add.deletion_vector.as_ref().map_or(0, |dv| dv.cardinality);
+            let (logical_rows, live_bytes) =
+                live_file_stats(add.size, add.num_records().ok()??, deleted)?;
             let entry = acc_map.entry(key).or_default();
             entry.num_files = entry.num_files.saturating_add(1);
             entry.num_rows = entry.num_rows.saturating_add(logical_rows);
