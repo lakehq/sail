@@ -135,16 +135,24 @@ def test_cast_correlation_keeps_shared_dataframe_aliases_distinct(spark):
 
 @pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
 @pytest.mark.parametrize("ansi", [True, False])
-@pytest.mark.parametrize("boundary", ["filter", "renamed_semi", "replaced_semi", "filtered_generator"])
-def test_cast_correlation_evaluates_keys_after_row_elimination(spark, boundary, ansi):
+@pytest.mark.parametrize("boundary", ["filter", "renamed_semi", "replaced_semi", "filtered_generator", "anti"])
+@pytest.mark.parametrize(
+    ("target", "keys"),
+    [("bigint", ("'0'", "'00'", "'1'", "'bad'")), ("decimal(10,2)", ("0.001D", "0.002D", "1D", "1e20D"))],
+    ids=["string_to_bigint", "double_to_decimal"],
+)
+def test_cast_correlation_evaluates_keys_after_row_elimination(spark, target, keys, boundary, ansi):
     previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
     spark.conf.set("spark.sql.ansi.enabled", str(ansi).lower())
     try:
-        outer = spark.sql("SELECT * FROM VALUES (0L), (0L), (1L), (2L), (CAST(NULL AS BIGINT)) AS o(id)").alias("o")
+        outer = spark.sql(
+            f"SELECT CAST(id AS {target}) AS id FROM VALUES (0), (0), (1), (2), (NULL) AS o(id)"  # noqa: S608
+        ).alias("o")
+        zero, other_zero, one, failing = keys
         inner = spark.sql(
-            "SELECT * FROM VALUES ('0', 1), ('00', 2), ('1', 3), ('bad', 9), (CAST(NULL AS STRING), 4) AS i(k, v)"
+            f"SELECT * FROM VALUES ({zero}, 1), ({other_zero}, 2), ({one}, 3), ({failing}, 9), (NULL, 4) AS i(k, v)"  # noqa: S608
         ).alias("i")
-        matching = inner.where(F.col("i.k").cast("long") == F.col("o.id").outer())
+        matching = inner.where(F.col("i.k").cast(target) == F.col("o.id").outer())
         if boundary == "renamed_semi":
             matching = matching.select(F.col("k").alias("renamed"), "v").alias("a")
         elif boundary == "replaced_semi":
@@ -153,6 +161,8 @@ def test_cast_correlation_evaluates_keys_after_row_elimination(spark, boundary, 
             matching = matching.alias("a").where(F.col("v") < 9)
             if boundary == "filtered_generator":
                 matching = matching.select("k", F.explode(F.array("v", F.col("v") + 1)).alias("x"))
+        elif boundary == "anti":
+            matching = matching.join(spark.sql("SELECT 9 AS w"), F.col("v") == F.col("w"), "left_anti")
         else:
             other = spark.sql("SELECT * FROM VALUES (1), (2), (2), (3) AS j(w)")
             matching = matching.join(other, F.col("v") == F.col("w"), "left_semi")
@@ -168,17 +178,22 @@ def test_cast_correlation_evaluates_keys_after_row_elimination(spark, boundary, 
 
 
 @pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
-def test_cast_correlation_still_validates_rows_kept_by_a_semi_join(spark):
+@pytest.mark.parametrize(
+    ("target", "keys"),
+    [("bigint", "('0', 1), ('00', 2), ('bad', 9)"), ("decimal(10,2)", "(0D, 1), (0.001D, 2), (1e20D, 9)")],
+    ids=["string_to_bigint", "double_to_decimal"],
+)
+def test_cast_correlation_still_validates_rows_kept_by_a_semi_join(spark, target, keys):
     previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
     spark.conf.set("spark.sql.ansi.enabled", "true")
     try:
-        outer = spark.sql("SELECT * FROM VALUES (0L), (1L) AS o(id)").alias("o")
-        inner = spark.sql("SELECT * FROM VALUES ('0', 1), ('00', 2), ('bad', 9) AS i(k, v)").alias("i")
-        matching = inner.where(F.col("i.k").cast("long") == F.col("o.id").outer())
+        outer = spark.sql(f"SELECT CAST(id AS {target}) AS id FROM VALUES (0), (1) AS o(id)").alias("o")  # noqa: S608
+        inner = spark.sql(f"SELECT * FROM VALUES {keys} AS i(k, v)").alias("i")  # noqa: S608
+        matching = inner.where(F.col("i.k").cast(target) == F.col("o.id").outer())
         other = spark.sql("SELECT * FROM VALUES (1), (2), (9) AS j(w)")
         matching = matching.join(other, F.col("v") == F.col("w"), "left_semi")
         result = outer.select("id", matching.select(F.count("*")).scalar().alias("n")).orderBy("id")
-        with pytest.raises(Exception, match=r"(?i)cast"):
+        with pytest.raises(Exception, match=r"(?i)cast|cannot be represented as Decimal"):
             result.collect()
     finally:
         spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
@@ -870,6 +885,43 @@ def test_floating_window_keys_share_completed_volatile_values(spark, correlated,
             [0, 0, 1],
             id="uuid-in-exists",
         ),
+        pytest.param(
+            "SELECT count(*) FROM (SELECT id FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e JOIN range(5) r ON e.id = r.id",
+            [3, 3, 2, 0],
+            id="inner-join",
+        ),
+        pytest.param(
+            "SELECT count(*) FROM (SELECT id FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e LEFT SEMI JOIN range(5) r ON e.id = r.id",
+            [3, 3, 2, 0],
+            id="semi-join",
+        ),
+        pytest.param(
+            "SELECT count(*) FROM (SELECT id FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e LEFT ANTI JOIN range(5) r ON e.id = r.id",
+            [1, 1, 2, 0],
+            id="anti-join",
+        ),
+        pytest.param(
+            "SELECT count(u) FROM (SELECT uuid() AS u FROM (SELECT id FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e"
+            " JOIN range(5) r ON e.id = r.id)",
+            [3, 3, 2, 0],
+            id="uuid-above-join",
+        ),
+        pytest.param(
+            "SELECT count(u) FROM (SELECT uuid() AS u FROM (SELECT b FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e"
+            " WHERE CAST(e.b AS INT) = o.k)",
+            [4, 4, 4, 0],
+            id="uuid-above-two-filters",
+        ),
+        pytest.param(
+            "LATERAL (SELECT count(*) AS n FROM (SELECT id FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k) e JOIN range(5) r ON e.id = r.id)",
+            [3, 3, 2, 0],
+            id="lateral-join",
+        ),
+        pytest.param(
+            "LATERAL (SELECT id AS n FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k ORDER BY id DESC LIMIT 1)",
+            [6, 6, 7],
+            id="lateral-limit",
+        ),
     ],
 )
 def test_wrapping_integer_cast_correlation(spark, subquery, expected):
@@ -885,6 +937,8 @@ def test_wrapping_integer_cast_correlation(spark, subquery, expected):
     try:
         if subquery.startswith("EXISTS"):
             query = f"SELECT o.k {outer} WHERE {subquery} ORDER BY o.k"
+        elif subquery.startswith("LATERAL"):
+            query = f"SELECT l.n {outer}, {subquery} l ORDER BY o.k"
         else:
             query = f"SELECT ({subquery}) AS n {outer} ORDER BY o.k"
         assert [row[0] for row in spark.sql(query).collect()] == expected

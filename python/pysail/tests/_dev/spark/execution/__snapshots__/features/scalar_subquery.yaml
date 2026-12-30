@@ -82,9 +82,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -122,6 +119,9 @@ data:
                     Projection: #4 AS #6, #5 AS #7
                       Projection: column1 AS #4, column2 AS #5
                         Values: (Int32(1), Int32(4)), (Int32(1), Int32(2)), (Int32(2), Int32(3)), (Int32(2), Int32(1))
+
+    logical_plan after project_spark_cast_keys:
+    SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
@@ -285,9 +285,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -310,6 +307,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -409,9 +409,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -434,6 +431,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -870,9 +870,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -908,6 +905,9 @@ data:
                 Projection: #4 AS #6, #5 AS #7
                   Projection: column1 AS #4, column2 AS #5
                     Values: (Int32(1), Int32(4)), (Int32(1), Int32(2)), (Int32(2), Int32(3)), (Int32(2), Int32(1))
+
+    logical_plan after project_spark_cast_keys:
+    SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
@@ -1031,9 +1031,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1056,6 +1053,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -1505,9 +1505,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1543,6 +1540,9 @@ data:
                 Projection: #4 AS #6, #5 AS #7
                   Projection: column1 AS #4, column2 AS #5
                     Values: (Int32(1), Int32(4)), (Int32(1), Int32(2))
+
+    logical_plan after project_spark_cast_keys:
+    SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
@@ -1666,9 +1666,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1691,6 +1688,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -2156,9 +2156,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2203,6 +2200,9 @@ data:
                     Projection: #4 AS #6, #5 AS #7
                       Projection: column1 AS #4, column2 AS #5
                         Values: (Int32(1), Int32(4)), (Int32(1), Int32(2)), (Int32(2), Int32(3)), (Int32(2), Int32(1))
+
+    logical_plan after project_spark_cast_keys:
+    SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
@@ -2406,9 +2406,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2431,6 +2428,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -2536,9 +2536,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2561,6 +2558,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -3091,9 +3091,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3136,6 +3133,9 @@ data:
                 Projection: #4 AS #6, #5 AS #7
                   Projection: column1 AS #4, column2 AS #5
                     Values: (Int32(1), Int32(4)), (Int32(1), Int32(2)), (Int32(2), Int32(3)), (Int32(2), Int32(1))
+
+    logical_plan after project_spark_cast_keys:
+    SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
     SAME TEXT AS ABOVE
@@ -3279,9 +3279,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3304,6 +3301,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -3822,9 +3822,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3847,6 +3844,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -3945,9 +3945,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3970,6 +3967,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -4334,9 +4334,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4359,6 +4356,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -4470,9 +4470,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4495,6 +4492,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -4890,9 +4890,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4915,6 +4912,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -5020,9 +5020,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -5045,6 +5042,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -5503,9 +5503,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -5528,6 +5525,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -5633,9 +5633,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -5658,6 +5655,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -6117,9 +6117,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -6142,6 +6139,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -6241,9 +6241,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -6266,6 +6263,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -6645,9 +6645,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -6670,6 +6667,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -6769,9 +6769,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -6794,6 +6791,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -7228,9 +7228,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -7253,6 +7250,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -7366,9 +7366,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -7391,6 +7388,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -7812,9 +7812,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -7837,6 +7834,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -7950,9 +7950,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -7975,6 +7972,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -8407,9 +8407,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -8432,6 +8429,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -8531,9 +8531,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -8556,6 +8553,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -8964,9 +8964,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -8989,6 +8986,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -9088,9 +9088,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -9113,6 +9110,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -9537,9 +9537,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -9562,6 +9559,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -9662,9 +9662,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -9687,6 +9684,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -10111,9 +10111,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -10136,6 +10133,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -10256,9 +10256,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -10281,6 +10278,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -10753,9 +10753,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -10778,6 +10775,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -10900,9 +10900,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -10925,6 +10922,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -11357,9 +11357,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -11382,6 +11379,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -11483,9 +11483,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -11508,6 +11505,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -11936,9 +11936,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -11961,6 +11958,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -12060,9 +12060,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -12085,6 +12082,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -12464,9 +12464,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -12489,6 +12486,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -12588,9 +12588,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -12613,6 +12610,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -12992,9 +12992,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -13017,6 +13014,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -13117,9 +13117,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -13142,6 +13139,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -13539,9 +13539,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -13564,6 +13561,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -13664,9 +13664,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -13689,6 +13686,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -14112,9 +14112,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -14137,6 +14134,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:
@@ -14237,9 +14237,6 @@ data:
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
     SAME TEXT AS ABOVE
 
-    logical_plan after project_spark_cast_keys:
-    SAME TEXT AS ABOVE
-
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -14262,6 +14259,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after scalar_subquery_to_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after project_spark_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_lateral_join:

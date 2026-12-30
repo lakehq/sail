@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
@@ -93,7 +94,6 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(
                 partition_sensitive_subquery::PullUpCorrelatedFiltersAbovePartitionSensitiveNodes,
             ));
-            custom.push(Arc::new(ProjectSparkCastKeys));
             // The top-level sort of a correlated subquery prevents its decorrelation.
             custom.push(Arc::new(EliminateSorts));
             // SimplifyExpressions must first fold LIMIT/OFFSET casts into
@@ -111,6 +111,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
+            custom.push(rule);
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(ProjectSparkCastKeys));
             custom.push(rule);
             continue;
         }
