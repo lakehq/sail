@@ -2666,3 +2666,149 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM d_out o
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    Scenario: Grouped correlated scalar subqueries with correlated HAVING evaluate HAVING per outer row before checking cardinality
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-15', TIMESTAMP '2024-07-15 10:00:00', 100),
+            (2, DATE '2024-07-15', TIMESTAMP '2024-07-15 18:00:00', 200)
+          AS t(id, d, ts_v, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2024-07-15 00:00:00', 150, DATE '2024-07-15'),
+            (2, TIMESTAMP '2024-07-15 00:00:00', 350, DATE '2024-07-16'),
+            (3, TIMESTAMP '2024-07-16 00:00:00', 50, DATE '2024-07-16')
+          AS t(id, ts, min_v, target_d)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING SUM(i.v) > o.min_v
+          ) AS sum_gt,
+          (
+            SELECT SUM(s.v)
+            FROM (SELECT d AS dt, v FROM d_in) s
+            WHERE CAST(s.dt AS TIMESTAMP) = o.ts
+            GROUP BY s.dt
+            HAVING SUM(s.v) > o.min_v
+          ) AS derived_gt,
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING CAST(MIN(i.ts_v) AS DATE) = o.target_d
+          ) AS min_ts_date_eq
+        FROM d_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sum_gt | derived_gt | min_ts_date_eq |
+        | 1  | 300    | 300        | 300            |
+        | 2  | NULL   | NULL       | NULL           |
+        | 3  | NULL   | NULL       | NULL           |
+      Given statement
+        """
+        SET TIME ZONE 'Pacific/Apia'
+        """
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2011-12-31 00:00:00', 150, DATE '2011-12-30'),
+            (2, TIMESTAMP '2011-12-31 00:00:00', 250, DATE '2011-12-31')
+          AS t(id, ts, min_v, min_d)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING SUM(i.v) > o.min_v
+          ) AS sum_gt,
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING i.d > o.min_d
+          ) AS d_gt
+        FROM d_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | sum_gt | d_gt |
+        | 1  | 200    | 200  |
+        | 2  | NULL   | NULL |
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2011-12-31 00:00:00', 50)
+          AS t(id, ts, min_v)
+        )
+        SELECT
+          (
+            SELECT SUM(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING SUM(i.v) > o.min_v
+          ) AS two_survive_gt
+        FROM d_out o
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 9007199254740992L),
+            (2, DATE '2011-12-31', 9007199254740993L)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2011-12-31 00:00:00', CAST(9007199254740992L AS DOUBLE))
+          AS t(id, ts, target_fv)
+        )
+        SELECT
+          (
+            SELECT MIN(i.v)
+            FROM d_in i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING CAST(MIN(i.v) AS DOUBLE) = o.target_fv
+          ) AS two_survive_lossy_eq
+        FROM d_out o
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

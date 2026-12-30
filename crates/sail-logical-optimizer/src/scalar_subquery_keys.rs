@@ -10,14 +10,17 @@ use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion_expr::expr::{Alias, BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::{NamePreserver, strip_outer_reference};
-use datafusion_expr::logical_plan::{Aggregate, Distinct, Filter, Join, Projection, Subquery};
+use datafusion_expr::logical_plan::{
+    Aggregate, Distinct, Extension, Filter, Join, Projection, Subquery,
+};
 use datafusion_expr::utils::{
-    collect_subquery_cols, conjunction, enumerate_grouping_sets, find_out_reference_exprs,
-    grouping_set_to_exprlist, split_conjunction,
+    can_hash, collect_subquery_cols, conjunction, enumerate_grouping_sets,
+    find_out_reference_exprs, grouping_set_to_exprlist, split_conjunction,
 };
 use datafusion_expr::{
     Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, ScalarUDF,
@@ -43,6 +46,7 @@ use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_logical_plan::monotonic_id::MonotonicIdNode;
 
 use crate::float_decimal_keys::restore_cast_keys;
 
@@ -128,18 +132,27 @@ fn normalize_subqueries(
     config: &dyn OptimizerConfig,
     kind: SubqueryKind,
 ) -> Result<Transformed<LogicalPlan>> {
-    if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Filter(_))
-        || !expressions_exist(&plan, |expression| {
-            kind.subquery(expression)
-                .is_some_and(|query| !query.outer_ref_columns.is_empty())
-        })?
-    {
+    let outer_input = match &plan {
+        LogicalPlan::Projection(projection) => Arc::clone(&projection.input),
+        LogicalPlan::Filter(filter) => Arc::clone(&filter.input),
+        _ => return Ok(Transformed::no(plan)),
+    };
+    if !expressions_exist(&plan, |expression| {
+        kind.subquery(expression)
+            .is_some_and(|query| !query.outer_ref_columns.is_empty())
+    })? {
         return Ok(Transformed::no(plan));
     }
+    let can_row_guard =
+        matches!(kind, SubqueryKind::Scalar) && !holds_scope_outer_reference(&outer_input);
+    let mut used_names = HashSet::new();
+    collect_schema_names(&mut used_names, outer_input.schema());
+    collect_schema_names(&mut used_names, plan.schema());
+    let mut row_guarded = Vec::new();
     let names = NamePreserver::new(&plan);
     let mut reserved = BTreeSet::new();
     reserve_key_names(&mut reserved, plan.schema());
-    plan.map_expressions(|expression| {
+    let mut rewrite_expr = |expression: Expr| -> Result<Transformed<Expr>> {
         let name = names.save(&expression);
         expression
             .transform_up(|mut expression| {
@@ -160,6 +173,25 @@ fn normalize_subqueries(
                     SubqueryKind::Predicate | SubqueryKind::Lateral => Ok(Transformed::no(plan)),
                 })?;
                 if outcome.needs_cardinality_guard {
+                    if has_correlated_filter_above_aggregate(&result.data) {
+                        if !can_row_guard {
+                            return Ok(Transformed::no(expression));
+                        }
+                        let Some(prepared) = prepare_row_guarded_scalar_subquery(
+                            result.data,
+                            outer_input.schema(),
+                            config.alias_generator(),
+                            &mut used_names,
+                        )?
+                        else {
+                            return Ok(Transformed::no(expression));
+                        };
+                        let packed_col = Column::new_unqualified(prepared.packed_name.clone());
+                        row_guarded.push(prepared);
+                        let wrapped = ScalarUDF::from(ScalarSubqueryResult::new())
+                            .call(vec![Expr::Column(packed_col)]);
+                        return Ok(Transformed::yes(wrapped));
+                    }
                     let Some(guarded) = wrap_scalar_subquery_cardinality_guard(
                         result.data,
                         config.alias_generator(),
@@ -178,7 +210,76 @@ fn normalize_subqueries(
                 Ok(Transformed::new_transformed(expression, result.transformed))
             })
             .map(|result| result.update_data(|expression| name.restore(expression)))
-    })
+    };
+
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let mut any_transformed = false;
+            let mut new_exprs = Vec::with_capacity(projection.expr.len());
+            for expr in projection.expr {
+                let rewritten = rewrite_expr(expr)?;
+                any_transformed |= rewritten.transformed;
+                new_exprs.push(rewritten.data);
+            }
+            if !any_transformed && row_guarded.is_empty() {
+                return Ok(Transformed::no(LogicalPlan::Projection(
+                    Projection::try_new_with_schema(
+                        new_exprs,
+                        projection.input,
+                        projection.schema,
+                    )?,
+                )));
+            }
+            let mut cur_input = Arc::unwrap_or_clone(projection.input);
+            for prepared in row_guarded {
+                cur_input = apply_row_guarded_scalar_subquery(
+                    cur_input,
+                    prepared,
+                    config.alias_generator(),
+                    &mut used_names,
+                )?;
+            }
+            Ok(Transformed::yes(LogicalPlan::Projection(
+                Projection::try_new(new_exprs, Arc::new(cur_input))?,
+            )))
+        }
+        LogicalPlan::Filter(filter) => {
+            let rewritten = rewrite_expr(filter.predicate)?;
+            if !rewritten.transformed && row_guarded.is_empty() {
+                return Ok(Transformed::no(LogicalPlan::Filter(Filter::try_new(
+                    rewritten.data,
+                    filter.input,
+                )?)));
+            }
+            if row_guarded.is_empty() {
+                return Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                    rewritten.data,
+                    filter.input,
+                )?)));
+            }
+            let orig_cols: Vec<Expr> = filter
+                .input
+                .schema()
+                .iter()
+                .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name().clone())))
+                .collect();
+            let mut cur_input = Arc::unwrap_or_clone(filter.input);
+            for prepared in row_guarded {
+                cur_input = apply_row_guarded_scalar_subquery(
+                    cur_input,
+                    prepared,
+                    config.alias_generator(),
+                    &mut used_names,
+                )?;
+            }
+            let filtered =
+                LogicalPlan::Filter(Filter::try_new(rewritten.data, Arc::new(cur_input))?);
+            Ok(Transformed::yes(LogicalPlan::Projection(
+                Projection::try_new(orig_cols, Arc::new(filtered))?,
+            )))
+        }
+        other => Ok(Transformed::no(other)),
+    }
 }
 
 fn extract_lateral_subquery_ref(plan: &LogicalPlan) -> Option<&Subquery> {
@@ -718,6 +819,232 @@ impl LiftOutcome {
             needs_cardinality_guard: false,
         }
     }
+}
+
+fn collect_schema_names(used: &mut HashSet<String>, schema: &DFSchema) {
+    for (qualifier, field) in schema.iter() {
+        used.insert(field.name().clone());
+        if let Some(q) = qualifier {
+            used.insert(q.table().to_string());
+        }
+    }
+}
+
+fn next_unique_name(aliases: &AliasGenerator, used: &mut HashSet<String>, prefix: &str) -> String {
+    loop {
+        let candidate = aliases.next(prefix);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+fn has_correlated_filter_above_aggregate(mut plan: &LogicalPlan) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::Projection(projection) => plan = projection.input.as_ref(),
+            LogicalPlan::SubqueryAlias(alias) => plan = alias.input.as_ref(),
+            LogicalPlan::Filter(filter) => {
+                if filter.predicate.contains_outer() {
+                    return true;
+                }
+                plan = filter.input.as_ref();
+            }
+            _ => return false,
+        }
+    }
+}
+
+struct PreparedRowGuardedSubquery {
+    aliased_subquery: LogicalPlan,
+    join_filter: Option<Expr>,
+    val_col: Column,
+    match_col: Column,
+    packed_name: String,
+}
+
+enum OuterCarry {
+    Grouped(Column),
+    Aggregated {
+        carry_name: String,
+        qualifier: Option<TableReference>,
+        field: FieldRef,
+    },
+}
+
+fn prepare_row_guarded_scalar_subquery(
+    subquery_plan: LogicalPlan,
+    outer_schema: &DFSchema,
+    aliases: &AliasGenerator,
+    used_names: &mut HashSet<String>,
+) -> Result<Option<PreparedRowGuardedSubquery>> {
+    if subquery_plan.schema().fields().len() != 1 {
+        return Ok(None);
+    }
+    let mut pull_up = PullUpCorrelatedExpr::new();
+    let Ok(decorrelated_tnr) = subquery_plan.rewrite(&mut pull_up) else {
+        return Ok(None);
+    };
+    if !pull_up.can_pull_up {
+        return Ok(None);
+    }
+    let decorrelated = decorrelated_tnr.data;
+    let decorrelated_schema = Arc::clone(decorrelated.schema());
+    if decorrelated_schema.fields().is_empty() {
+        return Ok(None);
+    }
+
+    let subqry_alias = next_unique_name(aliases, used_names, "__scalar_sq");
+    let mut fresh_names = Vec::with_capacity(decorrelated_schema.fields().len());
+    let mut proj_exprs = Vec::with_capacity(decorrelated_schema.fields().len() + 1);
+    for (qualifier, field) in decorrelated_schema.iter() {
+        let fresh = next_unique_name(aliases, used_names, "__sail_sq_col");
+        let col = Column::new(qualifier.cloned(), field.name().clone());
+        proj_exprs.push(Expr::Column(col).alias(&fresh));
+        fresh_names.push(fresh);
+    }
+    let Some(val_fresh_name) = fresh_names.first().cloned() else {
+        return Ok(None);
+    };
+    let match_fresh_name = next_unique_name(aliases, used_names, "__sail_sq_match");
+    proj_exprs.push(lit(true).alias(&match_fresh_name));
+    let aliased_subquery = LogicalPlanBuilder::from(decorrelated)
+        .project(proj_exprs)?
+        .alias(subqry_alias.clone())?
+        .build()?;
+
+    let mut resolved_all = true;
+    let join_filter = match conjunction(pull_up.join_filters) {
+        Some(filter_expr) => {
+            let rewritten = filter_expr
+                .transform_up(|expr| match expr {
+                    Expr::Column(col) => {
+                        let idx = match decorrelated_schema.index_of_column(&col) {
+                            Ok(idx) => Some(idx),
+                            Err(_) => decorrelated_schema.index_of_column_by_name(None, &col.name),
+                        };
+                        match idx.and_then(|idx| fresh_names.get(idx)) {
+                            Some(fresh_name) => Ok(Transformed::yes(Expr::Column(Column::new(
+                                Some(subqry_alias.clone()),
+                                fresh_name.clone(),
+                            )))),
+                            None => {
+                                resolved_all = false;
+                                Ok(Transformed::no(Expr::Column(col)))
+                            }
+                        }
+                    }
+                    Expr::OuterReferenceColumn(_, outer_col) => {
+                        if !outer_schema.has_column(&outer_col) {
+                            resolved_all = false;
+                            Ok(Transformed::no(Expr::Column(outer_col)))
+                        } else {
+                            Ok(Transformed::yes(Expr::Column(outer_col)))
+                        }
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?
+                .data;
+            Some(rewritten)
+        }
+        None => None,
+    };
+    if !resolved_all {
+        return Ok(None);
+    }
+
+    let packed_name = next_unique_name(aliases, used_names, "__sail_scalar_packed");
+    Ok(Some(PreparedRowGuardedSubquery {
+        aliased_subquery,
+        join_filter,
+        val_col: Column::new(Some(subqry_alias.clone()), val_fresh_name),
+        match_col: Column::new(Some(subqry_alias), match_fresh_name),
+        packed_name,
+    }))
+}
+
+fn apply_row_guarded_scalar_subquery(
+    cur_input: LogicalPlan,
+    prepared: PreparedRowGuardedSubquery,
+    aliases: &AliasGenerator,
+    used_names: &mut HashSet<String>,
+) -> Result<LogicalPlan> {
+    let outer_schema = Arc::clone(cur_input.schema());
+    let row_id_name = next_unique_name(aliases, used_names, "__sail_scalar_row_id");
+    let with_id = LogicalPlan::Extension(Extension {
+        node: Arc::new(MonotonicIdNode::try_new(
+            Arc::new(cur_input),
+            row_id_name.clone(),
+        )?),
+    });
+    let join_filter = prepared.join_filter.or_else(|| Some(lit(true)));
+    let joined = LogicalPlanBuilder::from(with_id)
+        .join_on(prepared.aliased_subquery, JoinType::Left, join_filter)?
+        .build()?;
+
+    let mut group_expr = Vec::with_capacity(outer_schema.fields().len() + 1);
+    group_expr.push(Expr::Column(Column::new_unqualified(row_id_name)));
+    let mut aggr_expr = Vec::new();
+    let mut carries = Vec::with_capacity(outer_schema.fields().len());
+    for (qualifier, field) in outer_schema.iter() {
+        let col = Column::new(qualifier.cloned(), field.name().clone());
+        if can_hash(field.data_type()) && !NormalizeFloatKeys::has_float(field.data_type()) {
+            group_expr.push(Expr::Column(col.clone()));
+            carries.push(OuterCarry::Grouped(col));
+        } else {
+            let carry_name = next_unique_name(aliases, used_names, "__sail_outer_col");
+            aggr_expr.push(first_value(Expr::Column(col), Vec::new())?.alias(&carry_name));
+            carries.push(OuterCarry::Aggregated {
+                carry_name,
+                qualifier: qualifier.cloned(),
+                field: Arc::clone(field),
+            });
+        }
+    }
+    let val_aggr_name = next_unique_name(aliases, used_names, "__sail_scalar_val");
+    let cnt_aggr_name = next_unique_name(aliases, used_names, "__sail_scalar_cnt");
+    aggr_expr.push(first_value(Expr::Column(prepared.val_col), Vec::new())?.alias(&val_aggr_name));
+    aggr_expr.push(count(Expr::Column(prepared.match_col)).alias(&cnt_aggr_name));
+
+    let aggregated = LogicalPlanBuilder::from(joined)
+        .aggregate(group_expr, aggr_expr)?
+        .build()?;
+
+    let mut post_proj = Vec::with_capacity(carries.len() + 1);
+    for carry in carries {
+        match carry {
+            OuterCarry::Grouped(col) => post_proj.push(Expr::Column(col)),
+            OuterCarry::Aggregated {
+                carry_name,
+                qualifier,
+                field,
+            } => {
+                let mut alias = Alias::new(
+                    Expr::Column(Column::new_unqualified(carry_name)),
+                    qualifier,
+                    field.name().clone(),
+                );
+                if !field.metadata().is_empty() {
+                    alias = alias.with_metadata(Some(FieldMetadata::from(field.metadata())));
+                }
+                post_proj.push(Expr::Alias(alias));
+            }
+        }
+    }
+    let packed = ScalarUDF::from(StructFromFields::new(vec![
+        "value".to_string(),
+        "count".to_string(),
+    ]))
+    .call(vec![
+        Expr::Column(Column::new_unqualified(val_aggr_name)),
+        Expr::Column(Column::new_unqualified(cnt_aggr_name)),
+    ])
+    .alias(&prepared.packed_name);
+    post_proj.push(packed);
+
+    LogicalPlanBuilder::from(aggregated)
+        .project(post_proj)?
+        .build()
 }
 
 fn wrap_scalar_subquery_cardinality_guard(
