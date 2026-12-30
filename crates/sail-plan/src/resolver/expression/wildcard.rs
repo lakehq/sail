@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 
 use arrow::datatypes::DataType;
-use datafusion_common::DFSchemaRef;
+use datafusion_common::{DFSchema, DFSchemaRef};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::sql::{Ident, ObjectName, ObjectNamePart};
-use datafusion_expr::{ScalarUDF, col, expr, lit};
+use datafusion_expr::utils::expand_wildcard;
+use datafusion_expr::{EmptyRelation, LogicalPlan, ScalarUDF, col, expr, lit};
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -31,13 +32,74 @@ impl PlanResolver<'_> {
         if plan_id.is_some() {
             return Err(PlanError::todo("wildcard with plan ID"));
         }
+        if let Some(name) = &target {
+            let parts: Vec<String> = name
+                .parts()
+                .iter()
+                .map(|p| p.as_ref().to_string())
+                .collect();
+            // Match the whole suffix in the nearest scope before expanding. A single
+            // DataFusion TableReference cannot represent multipart namespaces.
+            let matches = |schema: &DFSchemaRef| {
+                schema
+                    .iter()
+                    .filter(|(q, _)| {
+                        qualifier_matches(Some(&parts), *q, self.config.case_sensitive, state)
+                    })
+                    .map(|(q, f)| (q.cloned(), f.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let mut fields = matches(schema);
+            let outer = fields.is_empty();
+            if outer && let Some(parent) = state.get_outer_query_schema() {
+                fields = matches(parent);
+            }
+            if fields
+                .iter()
+                .any(|(q, _)| q.as_ref().is_some_and(|q| state.is_multipart_relation(q)))
+            {
+                let matched = DFSchemaRef::new(DFSchema::new_with_metadata(
+                    fields,
+                    schema.metadata().clone(),
+                )?);
+                let options = self
+                    .resolve_wildcard_options(wildcard_options, &matched, state)
+                    .await?;
+                let plan = LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: matched.clone(),
+                });
+                let mut names = vec![];
+                let mut expressions = vec![];
+                for expanded in expand_wildcard(&matched, &plan, Some(&options))? {
+                    let expr::Expr::Column(column) = expanded else {
+                        return Err(PlanError::internal("expected column in wildcard expansion"));
+                    };
+                    let info = state.get_field_info(column.name())?;
+                    if info.is_metadata() || (outer && info.is_hidden()) {
+                        continue;
+                    }
+                    names.push(info.name().to_string());
+                    expressions.push(if outer {
+                        let (_, field) = matched.qualified_field_from_column(&column)?;
+                        expr::Expr::OuterReferenceColumn(field.clone(), column)
+                    } else {
+                        expr::Expr::Column(column)
+                    });
+                }
+                return Ok(NamedExpr::new(
+                    names,
+                    ScalarUDF::from(MultiExpr::new()).call(expressions),
+                ));
+            }
+        }
         match target {
             Some(target) if wildcard_options == Default::default() => {
                 self.resolve_wildcard_or_nested_field_wildcard(&target, schema, state)
             }
             _ => {
                 let qualifier = target
-                    .map(|x| self.resolve_wildcard_qualifier(&x, schema, state))
+                    .map(|x| self.resolve_table_reference(&x))
                     .transpose()?;
                 let options = self
                     .resolve_wildcard_options(wildcard_options, schema, state)
@@ -52,51 +114,6 @@ impl PlanResolver<'_> {
                 ))
             }
         }
-    }
-
-    fn resolve_wildcard_qualifier(
-        &self,
-        name: &spec::ObjectName,
-        schema: &DFSchemaRef,
-        state: &PlanResolverState,
-    ) -> PlanResult<datafusion_common::TableReference> {
-        let parts: Vec<String> = name
-            .parts()
-            .iter()
-            .map(|p| p.as_ref().to_string())
-            .collect();
-        if let Some(matched) = schema
-            .iter()
-            .filter_map(|(qualifier, _)| qualifier)
-            .find(|qualifier| {
-                state.is_multipart_relation(qualifier)
-                    && qualifier_matches(
-                        Some(&parts),
-                        Some(qualifier),
-                        self.config.case_sensitive,
-                        state,
-                    )
-            })
-            .or_else(|| {
-                state.get_outer_query_schema().and_then(|outer_schema| {
-                    outer_schema
-                        .iter()
-                        .filter_map(|(qualifier, _)| qualifier)
-                        .find(|qualifier| {
-                            state.is_multipart_relation(qualifier)
-                                && qualifier_matches(
-                                    Some(&parts),
-                                    Some(qualifier),
-                                    self.config.case_sensitive,
-                                    state,
-                                )
-                        })
-                })
-            })
-        {
-            return Ok(matched.clone());
-        }
-        self.resolve_table_reference(name)
     }
 
     fn resolve_wildcard_or_nested_field_wildcard(
@@ -115,42 +132,12 @@ impl PlanResolver<'_> {
                         qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
                     })
                 });
-                if in_input
-                    && schema.iter().any(|(qualifier, _)| {
-                        qualifier.is_some_and(|qualifier| state.is_multipart_relation(qualifier))
-                            && qualifier_matches(
-                                q.as_ref(),
-                                qualifier,
-                                self.config.case_sensitive,
-                                state,
-                            )
-                    })
-                {
-                    let (names, expressions) = schema
-                        .iter()
-                        .filter_map(|(qualifier, field)| {
-                            let info = state.get_field_info(field.name()).ok()?;
-                            (!info.is_hidden()
-                                && qualifier_matches(
-                                    q.as_ref(),
-                                    qualifier,
-                                    self.config.case_sensitive,
-                                    state,
-                                ))
-                            .then(|| (info.name().to_string(), col((qualifier, field))))
-                        })
-                        .unzip();
-                    return Ok(NamedExpr::new(
-                        names,
-                        ScalarUDF::from(MultiExpr::new()).call(expressions),
-                    ));
-                }
                 if in_input || in_outer {
                     return Ok(NamedExpr::new(
                         vec!["*".to_string()],
                         #[expect(deprecated)]
                         expr::Expr::Wildcard {
-                            qualifier: Some(self.resolve_wildcard_qualifier(name, schema, state)?),
+                            qualifier: Some(self.resolve_table_reference(name)?),
                             options: Default::default(),
                         },
                     ));
