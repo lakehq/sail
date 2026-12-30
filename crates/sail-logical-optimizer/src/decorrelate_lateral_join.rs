@@ -22,7 +22,8 @@ use crate::scalar_subquery_keys::{
     expr_contains_correlated_subquery, next_unique_name,
 };
 use crate::scalar_subquery_to_join::{
-    plan_contains_scalar_subquery_to_rewrite, restrict_nested_subquery_hosts_to_outer_domain,
+    filter_outer_domain_with_guards, plan_contains_scalar_subquery_to_rewrite,
+    restrict_nested_subquery_hosts_to_outer_domain,
 };
 
 /// Optimizer rule for rewriting lateral joins to joins
@@ -33,6 +34,20 @@ impl DecorrelateLateralJoin {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn rewrite_with_domain_guards(
+        &self,
+        plan: LogicalPlan,
+        domain_guards: &[Expr],
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        // Find cross joins with outer column references on the right side (i.e., the apply operator).
+        let LogicalPlan::Join(join) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+
+        rewrite_internal(join, domain_guards, config)
+    }
 }
 
 impl OptimizerRule for DecorrelateLateralJoin {
@@ -41,12 +56,7 @@ impl OptimizerRule for DecorrelateLateralJoin {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        // Find cross joins with outer column references on the right side (i.e., the apply operator).
-        let LogicalPlan::Join(join) = plan else {
-            return Ok(Transformed::no(plan));
-        };
-
-        rewrite_internal(join, config)
+        self.rewrite_with_domain_guards(plan, &[], config)
     }
 
     fn name(&self) -> &str {
@@ -60,7 +70,11 @@ impl OptimizerRule for DecorrelateLateralJoin {
 
 // Build the decorrelated join based on the original lateral join query.
 // Supports INNER and LEFT lateral joins.
-fn rewrite_internal(join: Join, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+fn rewrite_internal(
+    join: Join,
+    domain_guards: &[Expr],
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
     if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
@@ -135,9 +149,10 @@ fn rewrite_internal(join: Join, config: &dyn OptimizerConfig) -> Result<Transfor
         collect_plan_schema_names(&mut used_names, &rewritten_subquery);
         collect_schema_names(&mut used_names, rewritten_subquery.schema());
     }
+    let domain_left = filter_outer_domain_with_guards(&join.left, domain_guards)?;
     let rewritten_subquery = restrict_nested_subquery_hosts_to_outer_domain(
         rewritten_subquery,
-        &join.left,
+        &domain_left,
         &pull_up.join_filters,
         physical_uncorrelated,
         false,

@@ -698,7 +698,11 @@ pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     }
 }
 
-fn has_unreproducible_volatile_expression(
+pub(crate) fn expr_has_unreproducible_volatile(expr: &Expr) -> bool {
+    expr.exists(|e| Ok(e.is_volatile_node())).unwrap_or(true)
+}
+
+pub(crate) fn has_unreproducible_volatile_expression(
     plan: &LogicalPlan,
     allow_volatile_filter: bool,
 ) -> Result<bool> {

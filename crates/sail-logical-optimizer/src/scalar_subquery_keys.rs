@@ -355,11 +355,6 @@ pub(crate) fn plan_has_scope_aggregate(plan: &LogicalPlan) -> bool {
     found
 }
 
-pub(crate) fn plan_has_volatile_expr(plan: &LogicalPlan) -> bool {
-    plan.exists(|node| expressions_exist(node, |e| e.is_volatile_node()))
-        .unwrap_or(true)
-}
-
 fn expr_contains_correlated_or_predicate_subquery(expression: &Expr) -> bool {
     expression
         .exists(|expr| match expr {

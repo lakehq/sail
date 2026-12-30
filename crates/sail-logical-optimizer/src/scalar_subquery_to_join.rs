@@ -10,27 +10,35 @@ use datafusion::optimizer::decorrelate::{PullUpCorrelatedExpr, UN_MATCHED_ROW_IN
 use datafusion::optimizer::utils::evaluates_to_null;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, Result, ScalarValue, plan_err};
-use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
+use datafusion_common::{Column, DFSchema, Result, ScalarValue, plan_err};
+use datafusion_expr::expr::{Alias, Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, replace_col, strip_outer_reference,
 };
-use datafusion_expr::logical_plan::{Filter, JoinType, check_subquery_expr};
+use datafusion_expr::logical_plan::{
+    Distinct, Filter, JoinType, Projection, Repartition, Sort, SubqueryAlias, check_subquery_expr,
+};
 use datafusion_expr::utils::{conjunction, find_out_reference_exprs, split_conjunction};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, lit, not, when};
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
+use sail_logical_plan::monotonic_id::MonotonicIdNode;
+use sail_logical_plan::seeded_random::SeededRandomNode;
+use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
 use crate::decorrelate_lateral_join::DecorrelateLateralJoin;
 use crate::float_decimal_keys::restore_cast_keys;
 use crate::push_down_filter::push_down_scope_filters;
+use crate::scalar_subquery_domain::{
+    expr_has_unreproducible_volatile, has_unreproducible_volatile_expression,
+};
 use crate::scalar_subquery_keys::{
     SubqueryKind, apply_row_guarded_scalar_subquery, collect_plan_schema_names,
     collect_schema_names, expr_contains_any_subquery, expr_contains_correlated_subquery,
     extract_lateral_subquery_ref, holds_scope_outer_reference, next_unique_name, normalize_keys,
-    normalize_lateral_subquery, plan_has_scope_aggregate, plan_has_volatile_expr,
-    prepare_row_guarded_scalar_subquery, reserve_key_names, scalar_subquery_guarantees_single_row,
-    scope_out_ref_exprs,
+    normalize_lateral_subquery, plan_has_scope_aggregate, prepare_row_guarded_scalar_subquery,
+    reserve_key_names, scalar_subquery_guarantees_single_row, scope_out_ref_exprs, strip_aliases,
 };
 use crate::type_coercion::TypeCoercionRewriter;
 
@@ -53,6 +61,7 @@ impl ScalarSubqueryToJoin {
     fn rewrite_plan(
         &self,
         plan: LogicalPlan,
+        domain_guards: &[Expr],
         config: &dyn OptimizerConfig,
         physical_uncorrelated: bool,
         scope_filters_pushed: bool,
@@ -71,20 +80,30 @@ impl ScalarSubqueryToJoin {
         } else {
             (plan, true)
         };
-        let step1 = self.rewrite_node(plan, config, physical_uncorrelated)?;
+        let step1 = self.rewrite_node(plan, domain_guards, config, physical_uncorrelated)?;
         changed |= step1.transformed;
         let step2 =
             self.rewrite_remaining_expr_subqueries(step1.data, config, physical_uncorrelated)?;
         changed |= step2.transformed;
         let child_filters_pushed = scope_filters_pushed && !step1.transformed;
+        let child_guards = child_domain_guards_for_plan(&step2.data, domain_guards)?;
+        let mut child_idx = 0usize;
         let mut child_schema_changed = false;
         let step3 = step2.data.map_children(|child| {
+            let cur_idx = child_idx;
+            child_idx += 1;
             if !plan_contains_scalar_subquery_to_rewrite(&child, physical_uncorrelated) {
                 return Ok(Transformed::no(child));
             }
+            let guards_for_child = child_guards.get(cur_idx).map_or(&[][..], Vec::as_slice);
             let old_schema = Arc::clone(child.schema());
-            let res =
-                self.rewrite_plan(child, config, physical_uncorrelated, child_filters_pushed)?;
+            let res = self.rewrite_plan(
+                child,
+                guards_for_child,
+                config,
+                physical_uncorrelated,
+                child_filters_pushed,
+            )?;
             if res.transformed && &old_schema != res.data.schema() {
                 child_schema_changed = true;
             }
@@ -102,6 +121,7 @@ impl ScalarSubqueryToJoin {
     fn rewrite_node(
         &self,
         plan: LogicalPlan,
+        domain_guards: &[Expr],
         config: &dyn OptimizerConfig,
         physical_uncorrelated: bool,
     ) -> Result<Transformed<LogicalPlan>> {
@@ -117,6 +137,21 @@ impl ScalarSubqueryToJoin {
                             )
                     })
                 {
+                    let left_len = join.left.schema().fields().len();
+                    let left_guards: Vec<Expr> = domain_guards
+                        .iter()
+                        .filter(|g| {
+                            let refs = g.column_refs();
+                            !refs.is_empty()
+                                && refs.into_iter().all(|col| {
+                                    join.schema
+                                        .index_of_column(col)
+                                        .is_ok_and(|idx| idx < left_len)
+                                        && join.left.schema().has_column(col)
+                                })
+                        })
+                        .cloned()
+                        .collect();
                     let orig_cols: Vec<Expr> = join
                         .schema
                         .iter()
@@ -124,8 +159,11 @@ impl ScalarSubqueryToJoin {
                         .collect();
                     let orig_len = orig_cols.len();
                     let normalized = normalize_lateral_subquery(LogicalPlan::Join(join), config)?;
-                    let decorrelated =
-                        DecorrelateLateralJoin::new().rewrite(normalized.data, config)?;
+                    let decorrelated = DecorrelateLateralJoin::new().rewrite_with_domain_guards(
+                        normalized.data,
+                        &left_guards,
+                        config,
+                    )?;
                     if decorrelated.transformed {
                         let plan = if decorrelated.data.schema().fields().len() != orig_len {
                             LogicalPlanBuilder::from(decorrelated.data)
@@ -156,16 +194,22 @@ impl ScalarSubqueryToJoin {
                 collect_schema_names(&mut used_names, filter.input.schema());
                 let mut reserved = BTreeSet::new();
                 reserve_key_names(&mut reserved, filter.input.schema());
-                let domain_guards: Vec<Expr> = split_conjunction(&filter.predicate)
-                    .into_iter()
-                    .filter(|c| !c.is_volatile() && !expr_contains_any_subquery(c))
-                    .cloned()
-                    .collect();
+                let mut combined_guards =
+                    filter_guards_to_schema(domain_guards, filter.input.schema());
+                for c in split_conjunction(&filter.predicate) {
+                    if !c.is_volatile()
+                        && !expr_contains_any_subquery(c)
+                        && !c.contains_outer()
+                        && !combined_guards.contains(c)
+                    {
+                        combined_guards.push(c.clone());
+                    }
+                }
 
                 let Some(rewrite_expr) = rewrite_expr_scalar_subqueries(
                     filter.predicate.clone(),
                     &mut cur_input,
-                    &domain_guards,
+                    &combined_guards,
                     config,
                     physical_uncorrelated,
                     &mut used_names,
@@ -195,6 +239,8 @@ impl ScalarSubqueryToJoin {
                     return Ok(Transformed::no(LogicalPlan::Projection(projection)));
                 }
 
+                let proj_domain_guards =
+                    remap_guards_through_projection(domain_guards, &projection)?;
                 let mut cur_input = projection.input.as_ref().clone();
                 let mut used_names = HashSet::new();
                 collect_plan_schema_names(&mut used_names, &projection.input);
@@ -211,7 +257,7 @@ impl ScalarSubqueryToJoin {
                     let Some(rewritten) = rewrite_expr_scalar_subqueries(
                         expr.clone(),
                         &mut cur_input,
-                        &[],
+                        &proj_domain_guards,
                         config,
                         physical_uncorrelated,
                         &mut used_names,
@@ -292,6 +338,7 @@ impl ScalarSubqueryToJoin {
                 {
                     let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&sq.subquery)),
+                        &[],
                         config,
                         physical_uncorrelated,
                         false,
@@ -322,6 +369,7 @@ impl ScalarSubqueryToJoin {
                 {
                     let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&ex.subquery.subquery)),
+                        &[],
                         config,
                         physical_uncorrelated,
                         false,
@@ -354,6 +402,7 @@ impl ScalarSubqueryToJoin {
                 {
                     let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&insq.subquery.subquery)),
+                        &[],
                         config,
                         physical_uncorrelated,
                         false,
@@ -387,6 +436,7 @@ impl ScalarSubqueryToJoin {
                 {
                     let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&sc.subquery.subquery)),
+                        &[],
                         config,
                         physical_uncorrelated,
                         false,
@@ -433,7 +483,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
         if !plan_contains_scalar_subquery_to_rewrite(&plan, physical_uncorrelated) {
             return Ok(Transformed::no(plan));
         }
-        self.rewrite_plan(plan, config, physical_uncorrelated, false)
+        self.rewrite_plan(plan, &[], config, physical_uncorrelated, false)
     }
 
     fn name(&self) -> &str {
@@ -445,7 +495,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     }
 }
 
-fn filter_outer_domain_with_guards(
+pub(crate) fn filter_outer_domain_with_guards(
     outer_input: &LogicalPlan,
     domain_guards: &[Expr],
 ) -> Result<LogicalPlan> {
@@ -469,6 +519,429 @@ fn filter_outer_domain_with_guards(
             Arc::new(outer_input.clone()),
         )?)),
         None => Ok(outer_input.clone()),
+    }
+}
+
+fn filter_guards_to_schema(guards: &[Expr], schema: &DFSchema) -> Vec<Expr> {
+    guards
+        .iter()
+        .filter(|g| {
+            let refs = g.column_refs();
+            !refs.is_empty()
+                && !g.is_volatile()
+                && !expr_contains_any_subquery(g)
+                && !g.contains_outer()
+                && refs.into_iter().all(|col| schema.has_column(col))
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_pure_scalar_target(expr: &Expr) -> bool {
+    if expr.is_volatile() || expr_contains_any_subquery(expr) || expr.contains_outer() {
+        return false;
+    }
+    let mut ok = true;
+    let _ = expr.apply(|sub| {
+        if matches!(
+            sub,
+            Expr::AggregateFunction(_)
+                | Expr::WindowFunction(_)
+                | Expr::GroupingSet(_)
+                | Expr::Unnest(_)
+                | Expr::Placeholder(_)
+        ) {
+            ok = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    ok
+}
+
+fn remap_guards_through_projection(guards: &[Expr], proj: &Projection) -> Result<Vec<Expr>> {
+    if guards.is_empty() || proj.schema.fields().len() != proj.expr.len() {
+        return Ok(Vec::new());
+    }
+    let targets: Vec<Option<Expr>> = proj
+        .expr
+        .iter()
+        .map(|e| {
+            let inner = strip_aliases(e);
+            is_pure_scalar_target(inner).then(|| inner.clone())
+        })
+        .collect();
+    let in_schema = proj.input.schema();
+    let mut out = Vec::new();
+    for guard in guards {
+        let mut ok = true;
+        let mapped = guard
+            .clone()
+            .transform_down(|sub| {
+                if !ok {
+                    return Ok(Transformed::new(sub, false, TreeNodeRecursion::Stop));
+                }
+                match sub {
+                    Expr::Column(col) => {
+                        let Some(target) = proj
+                            .schema
+                            .index_of_column(&col)
+                            .ok()
+                            .and_then(|idx| targets.get(idx))
+                            .and_then(Option::as_ref)
+                        else {
+                            ok = false;
+                            return Ok(Transformed::new(
+                                Expr::Column(col),
+                                false,
+                                TreeNodeRecursion::Stop,
+                            ));
+                        };
+                        Ok(Transformed::new(
+                            target.clone(),
+                            true,
+                            TreeNodeRecursion::Jump,
+                        ))
+                    }
+                    other => Ok(Transformed::no(other)),
+                }
+            })?
+            .data;
+        if ok
+            && !mapped.column_refs().is_empty()
+            && mapped
+                .column_refs()
+                .into_iter()
+                .all(|col| in_schema.has_column(col))
+            && !out.contains(&mapped)
+        {
+            out.push(mapped);
+        }
+    }
+    Ok(out)
+}
+
+fn remap_guards_through_subquery_alias(guards: &[Expr], sa: &SubqueryAlias) -> Result<Vec<Expr>> {
+    let in_schema = sa.input.schema();
+    if guards.is_empty() || sa.schema.fields().len() != in_schema.fields().len() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for guard in guards {
+        let mut ok = true;
+        let mapped = guard
+            .clone()
+            .transform_down(|sub| {
+                if !ok {
+                    return Ok(Transformed::new(sub, false, TreeNodeRecursion::Stop));
+                }
+                match sub {
+                    Expr::Column(col) => {
+                        let Some(idx) = sa
+                            .schema
+                            .index_of_column(&col)
+                            .ok()
+                            .filter(|&i| i < in_schema.fields().len())
+                        else {
+                            ok = false;
+                            return Ok(Transformed::new(
+                                Expr::Column(col),
+                                false,
+                                TreeNodeRecursion::Stop,
+                            ));
+                        };
+                        let (q, f) = in_schema.qualified_field(idx);
+                        Ok(Transformed::new(
+                            Expr::Column(Column::new(q.cloned(), f.name().clone())),
+                            true,
+                            TreeNodeRecursion::Jump,
+                        ))
+                    }
+                    other => Ok(Transformed::no(other)),
+                }
+            })?
+            .data;
+        if ok && !mapped.column_refs().is_empty() && !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    Ok(out)
+}
+
+fn child_domain_guards_for_plan(
+    plan: &LogicalPlan,
+    domain_guards: &[Expr],
+) -> Result<Vec<Vec<Expr>>> {
+    match plan {
+        LogicalPlan::Filter(f) => {
+            let mut out = filter_guards_to_schema(domain_guards, f.input.schema());
+            for c in split_conjunction(&f.predicate) {
+                if !c.column_refs().is_empty()
+                    && !c.is_volatile()
+                    && !expr_contains_any_subquery(c)
+                    && !c.contains_outer()
+                    && c.column_refs()
+                        .into_iter()
+                        .all(|col| f.input.schema().has_column(col))
+                    && !out.contains(c)
+                {
+                    out.push(c.clone());
+                }
+            }
+            Ok(vec![out])
+        }
+        LogicalPlan::Projection(p) => Ok(vec![remap_guards_through_projection(domain_guards, p)?]),
+        LogicalPlan::SubqueryAlias(sa) => Ok(vec![remap_guards_through_subquery_alias(
+            domain_guards,
+            sa,
+        )?]),
+        LogicalPlan::Sort(s) => Ok(vec![filter_guards_to_schema(
+            domain_guards,
+            s.input.schema(),
+        )]),
+        LogicalPlan::Repartition(r) => Ok(vec![filter_guards_to_schema(
+            domain_guards,
+            r.input.schema(),
+        )]),
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            Ok(vec![filter_guards_to_schema(domain_guards, input.schema())])
+        }
+        LogicalPlan::Extension(ext) => {
+            let any = ext.node.as_any();
+            if (any.is::<SeededRandomNode>()
+                || any.is::<MonotonicIdNode>()
+                || any.is::<RequiredSortNode>()
+                || any.is::<SortWithinPartitionsNode>())
+                && let [input] = ext.node.inputs().as_slice()
+            {
+                Ok(vec![filter_guards_to_schema(domain_guards, input.schema())])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        LogicalPlan::Join(join) => {
+            let left_len = join.left.schema().fields().len();
+            let filter_left = |guards: &[Expr]| -> Vec<Expr> {
+                guards
+                    .iter()
+                    .filter(|g| {
+                        let refs = g.column_refs();
+                        !refs.is_empty()
+                            && !g.is_volatile()
+                            && !expr_contains_any_subquery(g)
+                            && !g.contains_outer()
+                            && refs.into_iter().all(|col| {
+                                join.schema
+                                    .index_of_column(col)
+                                    .is_ok_and(|idx| idx < left_len)
+                                    && join.left.schema().has_column(col)
+                            })
+                    })
+                    .cloned()
+                    .collect()
+            };
+            match join.join_type {
+                JoinType::Inner => {
+                    let mut combined: Vec<Expr> = domain_guards.to_vec();
+                    if let Some(ref jf) = join.filter {
+                        for c in split_conjunction(jf) {
+                            if !c.is_volatile()
+                                && !expr_contains_any_subquery(c)
+                                && !c.contains_outer()
+                                && !combined.contains(c)
+                            {
+                                combined.push(c.clone());
+                            }
+                        }
+                    }
+                    let right_guards: Vec<Expr> = combined
+                        .iter()
+                        .filter(|g| {
+                            let refs = g.column_refs();
+                            !refs.is_empty()
+                                && !g.is_volatile()
+                                && !expr_contains_any_subquery(g)
+                                && !g.contains_outer()
+                                && refs.into_iter().all(|col| {
+                                    join.schema
+                                        .index_of_column(col)
+                                        .is_ok_and(|idx| idx >= left_len)
+                                        && join.right.schema().has_column(col)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    Ok(vec![filter_left(&combined), right_guards])
+                }
+                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                    Ok(vec![filter_left(domain_guards), Vec::new()])
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn prepare_outer_domain_for_semi_join(
+    outer_input: &LogicalPlan,
+    outer_cols: &[Column],
+) -> Result<Option<LogicalPlan>> {
+    if !has_unreproducible_volatile_expression(outer_input, false)? {
+        return Ok(Some(outer_input.clone()));
+    }
+    let Some((widened, bad_indices)) = widen_unreproducible_outer_domain(outer_input)? else {
+        return Ok(None);
+    };
+    let cols_clean = outer_cols.iter().all(|col| {
+        widened
+            .schema()
+            .index_of_column(col)
+            .is_ok_and(|idx| !bad_indices.contains(&idx))
+    });
+    if cols_clean && !has_unreproducible_volatile_expression(&widened, false)? {
+        Ok(Some(widened))
+    } else {
+        Ok(None)
+    }
+}
+
+fn widen_unreproducible_outer_domain(
+    plan: &LogicalPlan,
+) -> Result<Option<(LogicalPlan, HashSet<usize>)>> {
+    match plan {
+        LogicalPlan::Filter(f) => {
+            let Some((new_input, bad)) = widen_unreproducible_outer_domain(&f.input)? else {
+                return Ok(None);
+            };
+            let in_schema = new_input.schema();
+            let kept: Vec<Expr> = split_conjunction(&f.predicate)
+                .into_iter()
+                .filter(|c| {
+                    !expr_has_unreproducible_volatile(c)
+                        && c.column_refs().into_iter().all(|col| {
+                            in_schema
+                                .index_of_column(col)
+                                .is_ok_and(|idx| !bad.contains(&idx))
+                        })
+                })
+                .cloned()
+                .collect();
+            let out = match conjunction(kept) {
+                Some(pred) => LogicalPlan::Filter(Filter::try_new(pred, Arc::new(new_input))?),
+                None => new_input,
+            };
+            Ok(Some((out, bad)))
+        }
+        LogicalPlan::SubqueryAlias(sa) => {
+            if sa.schema.fields().len() != sa.input.schema().fields().len() {
+                return Ok(None);
+            }
+            let Some((new_input, bad)) = widen_unreproducible_outer_domain(&sa.input)? else {
+                return Ok(None);
+            };
+            let out = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(new_input),
+                sa.alias.clone(),
+            )?);
+            Ok(Some((out, bad)))
+        }
+        LogicalPlan::Projection(p) => {
+            if p.schema.fields().len() != p.expr.len() {
+                return Ok(None);
+            }
+            let Some((new_input, child_bad)) = widen_unreproducible_outer_domain(&p.input)? else {
+                return Ok(None);
+            };
+            let in_schema = new_input.schema();
+            let mut new_exprs = Vec::with_capacity(p.expr.len());
+            let mut my_bad = HashSet::new();
+            for (idx, expr) in p.expr.iter().enumerate() {
+                let is_bad = expr_has_unreproducible_volatile(expr)
+                    || expr.column_refs().into_iter().any(|col| {
+                        in_schema
+                            .index_of_column(col)
+                            .map_or(true, |i| child_bad.contains(&i))
+                    });
+                if is_bad {
+                    let (q, f) = p.schema.qualified_field(idx);
+                    let Ok(typed_null) = ScalarValue::try_from(f.data_type()) else {
+                        return Ok(None);
+                    };
+                    let metadata =
+                        (!f.metadata().is_empty()).then(|| FieldMetadata::from(f.metadata()));
+                    new_exprs.push(Expr::Alias(Alias {
+                        expr: Box::new(Expr::Literal(typed_null, metadata.clone())),
+                        relation: q.cloned(),
+                        name: f.name().clone(),
+                        metadata,
+                    }));
+                    my_bad.insert(idx);
+                } else {
+                    new_exprs.push(expr.clone());
+                }
+            }
+            let out = LogicalPlan::Projection(Projection::try_new_with_schema(
+                new_exprs,
+                Arc::new(new_input),
+                Arc::clone(&p.schema),
+            )?);
+            Ok(Some((out, my_bad)))
+        }
+        LogicalPlan::Sort(s) if s.fetch.is_none() => {
+            let Some((new_input, bad)) = widen_unreproducible_outer_domain(&s.input)? else {
+                return Ok(None);
+            };
+            let in_schema = new_input.schema();
+            let sort_is_bad = s.expr.iter().any(|se| {
+                expr_has_unreproducible_volatile(&se.expr)
+                    || se.expr.column_refs().into_iter().any(|col| {
+                        in_schema
+                            .index_of_column(col)
+                            .map_or(true, |i| bad.contains(&i))
+                    })
+            });
+            let out = if sort_is_bad {
+                new_input
+            } else {
+                LogicalPlan::Sort(Sort {
+                    expr: s.expr.clone(),
+                    input: Arc::new(new_input),
+                    fetch: None,
+                })
+            };
+            Ok(Some((out, bad)))
+        }
+        LogicalPlan::Repartition(r) => {
+            let Some((new_input, bad)) = widen_unreproducible_outer_domain(&r.input)? else {
+                return Ok(None);
+            };
+            let in_schema = new_input.schema();
+            let part_is_bad = plan.expressions().iter().any(|e| {
+                expr_has_unreproducible_volatile(e)
+                    || e.column_refs().into_iter().any(|col| {
+                        in_schema
+                            .index_of_column(col)
+                            .map_or(true, |i| bad.contains(&i))
+                    })
+            });
+            let out = if part_is_bad {
+                new_input
+            } else {
+                LogicalPlan::Repartition(Repartition {
+                    input: Arc::new(new_input),
+                    partitioning_scheme: r.partitioning_scheme.clone(),
+                })
+            };
+            Ok(Some((out, bad)))
+        }
+        other => {
+            if has_unreproducible_volatile_expression(other, false)? {
+                Ok(None)
+            } else {
+                Ok(Some((other.clone(), HashSet::new())))
+            }
+        }
     }
 }
 
@@ -691,7 +1164,6 @@ pub(crate) fn restrict_nested_subquery_hosts_to_outer_domain(
         || !plan_contains_scalar_subquery_to_rewrite(scope_body, physical_uncorrelated)
         || !plan_has_scope_aggregate(scope_body)
         || holds_scope_outer_reference(outer_input)
-        || plan_has_volatile_expr(outer_input)
     {
         return Ok(decorrelated);
     }
@@ -867,6 +1339,10 @@ fn build_outer_domain_semi_join(
         return Ok((host_input, 0));
     }
 
+    let Some(clean_outer) = prepare_outer_domain_for_semi_join(outer_input, &outer_cols)? else {
+        return Ok((host_input, 0));
+    };
+
     let domain_alias = next_unique_name(aliases, used_names, "__sail_domain_sq");
     let mut outer_to_domain = HashMap::with_capacity(outer_cols.len());
     let mut domain_proj = Vec::with_capacity(outer_cols.len());
@@ -879,7 +1355,7 @@ fn build_outer_domain_semi_join(
         );
     }
 
-    let domain_plan = LogicalPlanBuilder::from(outer_input.clone())
+    let domain_plan = LogicalPlanBuilder::from(clean_outer)
         .project(domain_proj)?
         .alias(domain_alias)?
         .build()?;

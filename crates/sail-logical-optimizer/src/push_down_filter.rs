@@ -7,10 +7,9 @@ use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDow
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result};
-use datafusion_expr::logical_plan::Filter;
+use datafusion_expr::logical_plan::{Filter, Join};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, JoinType, LogicalPlan};
-use itertools::Itertools;
 use sail_function::aggregate::first_last::FirstValue;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 
@@ -70,12 +69,14 @@ impl OptimizerRule for PushDownFilter {
 /// - `LogicalPlan::Subquery` boundaries are not crossed so correlated inner
 ///   predicates (`OuterReferenceColumn`) are never pushed into `TableScan` or
 ///   `Join` nodes before `PullUpCorrelatedExpr` extracts them.
-/// - Lateral `Join` nodes only accept left-only outer predicates into
-///   `join.left`, keeping `join.right` and `join.filter` intact for lateral
-///   decorrelation.
-/// - Conjuncts referencing `Projection` columns that contain a scalar subquery
-///   to rewrite stay above that `Projection` so the subquery expression is not
-///   duplicated into a `Filter` below the `Projection`.
+/// - Lateral `Join` nodes accept left-only outer `WHERE` predicates into
+///   `join.left` (and deterministic left-only `ON` conjuncts for `Inner`
+///   lateral joins, while preserving `Left` lateral join `ON` clauses intact),
+///   keeping `join.right` untouched for lateral decorrelation.
+/// - Volatile conjuncts and conjuncts referencing `Projection` columns that
+///   contain a scalar subquery to rewrite stay above that `Projection` so
+///   neither volatile predicates nor subquery expressions are pushed into
+///   `outer_input` or duplicated below the `Projection`.
 pub(crate) fn push_down_scope_filters(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
@@ -94,10 +95,11 @@ fn collapse_stacked_filters(mut filter: Filter) -> Result<(Filter, bool)> {
     while matches!(filter.input.as_ref(), LogicalPlan::Filter(_)) {
         match Arc::unwrap_or_clone(filter.input) {
             LogicalPlan::Filter(mut child_filter) => {
+                let mut seen = HashSet::new();
                 let combined = split_conjunction_owned(child_filter.predicate)
                     .into_iter()
                     .chain(split_conjunction_owned(filter.predicate))
-                    .unique();
+                    .filter(|c| c.is_volatile() || seen.insert(c.clone()));
                 let Some(predicate) = conjunction(combined) else {
                     return datafusion_common::plan_err!("at least one expression exists");
                 };
@@ -114,13 +116,52 @@ fn collapse_stacked_filters(mut filter: Filter) -> Result<(Filter, bool)> {
     Ok((filter, merged))
 }
 
+fn is_lateral_left_only_conjunct(conj: &Expr, join: &Join, left_len: usize) -> bool {
+    let refs = conj.column_refs();
+    !conj.is_volatile()
+        && !expr_contains_any_subquery(conj)
+        && !conj.contains_outer()
+        && !refs.is_empty()
+        && refs.into_iter().all(|col| {
+            join.schema
+                .index_of_column(col)
+                .is_ok_and(|idx| idx < left_len)
+                && join.left.schema().has_column(col)
+        })
+}
+
 fn rewrite_scope_filter_node(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
     physical_uncorrelated: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     match plan {
-        LogicalPlan::Join(join) if extract_lateral_subquery_ref(join.right.as_ref()).is_some() => {
+        LogicalPlan::Join(mut join)
+            if extract_lateral_subquery_ref(join.right.as_ref()).is_some() =>
+        {
+            if join.join_type == JoinType::Inner
+                && let Some(join_filter) = join.filter.take()
+            {
+                let left_len = join.left.schema().fields().len();
+                let mut left_push = Vec::new();
+                let mut keep = Vec::new();
+                for conj in split_conjunction_owned(join_filter) {
+                    if is_lateral_left_only_conjunct(&conj, &join, left_len) {
+                        left_push.push(conj);
+                    } else {
+                        keep.push(conj);
+                    }
+                }
+                if let Some(pushed_pred) = conjunction(left_push) {
+                    join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        pushed_pred,
+                        join.left,
+                    )?));
+                    join.filter = conjunction(keep);
+                    return Ok(Transformed::yes(LogicalPlan::Join(join)));
+                }
+                join.filter = conjunction(keep);
+            }
             Ok(Transformed::no(LogicalPlan::Join(join)))
         }
         LogicalPlan::Filter(filter) => {
@@ -150,7 +191,8 @@ fn rewrite_scope_filter_node(
                             })
                     })
                 });
-                if expr_contains_any_subquery(&conj) || refs_subquery_proj_col {
+                if conj.is_volatile() || expr_contains_any_subquery(&conj) || refs_subquery_proj_col
+                {
                     kept_conjuncts.push(conj);
                 } else {
                     candidate_conjuncts.push(conj);
@@ -226,18 +268,7 @@ fn push_down_lateral_join_left_filter(
     let mut left_push = Vec::new();
     let mut keep = Vec::new();
     for conj in split_conjunction_owned(filter.predicate.clone()) {
-        let refs = conj.column_refs();
-        if !conj.is_volatile()
-            && !expr_contains_any_subquery(&conj)
-            && !conj.contains_outer()
-            && !refs.is_empty()
-            && refs.into_iter().all(|col| {
-                join.schema
-                    .index_of_column(col)
-                    .is_ok_and(|idx| idx < left_len)
-                    && join.left.schema().has_column(col)
-            })
-        {
+        if is_lateral_left_only_conjunct(&conj, join, left_len) {
             left_push.push(conj);
         } else {
             keep.push(conj);
