@@ -68,6 +68,7 @@ glob = "0.3.3"
 chrono = { version = "0.4.44", features = ["serde"] }
 chrono-tz = "0.10.4"
 futures = "0.3.32"
+stacker = "0.1.25"
 fjall = "3.1.12"
 flate2 = "1.1.9"
 comfy-table = "8.0.1"
