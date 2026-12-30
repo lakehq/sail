@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use datafusion::functions_aggregate::{count, sum};
 use datafusion::optimizer::decorrelate::{PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR};
 use datafusion::optimizer::utils::evaluates_to_null;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -22,10 +23,17 @@ use datafusion_expr::logical_plan::{
     check_subquery_expr,
 };
 use datafusion_expr::utils::{conjunction, find_out_reference_exprs, split_conjunction};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, lit, not, when};
+use datafusion_expr::{
+    AggregateUDF, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarUDF, lit, not, when,
+};
+use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_data_source::reuse::is_reusable_source;
+use sail_function::aggregate::average::Avg;
+use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::first_last::FirstValue;
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
+use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
@@ -36,7 +44,6 @@ use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
 
 use crate::decorrelate_lateral_join::DecorrelateLateralJoin;
-use crate::eliminate_sorts::{is_order_irrelevant, is_order_irrelevant_aggregate};
 use crate::float_decimal_keys::restore_cast_keys;
 use crate::push_down_filter::{
     aggregate_pushable_targets, ephemeral_row_id_determinants, push_down_scope_filters,
@@ -298,6 +305,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     )
                 {
+                    let old_input_schema = Arc::clone(projection.input.schema());
                     let input_res = self.rewrite_plan(
                         Arc::unwrap_or_clone(projection.input),
                         &proj_domain_guards,
@@ -307,6 +315,9 @@ impl ScalarSubqueryToJoin {
                     )?;
                     input_changed = input_res.transformed;
                     projection.input = Arc::new(input_res.data);
+                    if input_changed && &old_input_schema != projection.input.schema() {
+                        projection = recompute_projection_schema(projection)?;
+                    }
                 }
 
                 let mut used_names = HashSet::new();
@@ -1058,6 +1069,105 @@ impl OuterDomainHandle {
     }
 }
 
+fn recompute_projection_schema(projection: Projection) -> Result<Projection> {
+    let old_schema = Arc::clone(&projection.schema);
+    let rebuilt = Projection::try_new(projection.expr, projection.input)?;
+    if rebuilt
+        .schema
+        .fields()
+        .iter()
+        .zip(old_schema.fields())
+        .all(|(new_f, old_f)| new_f.metadata() == old_f.metadata())
+    {
+        return Ok(rebuilt);
+    }
+    let fields: Vec<_> = rebuilt
+        .schema
+        .iter()
+        .zip(old_schema.fields())
+        .map(|((q, new_f), old_f)| {
+            let field = if new_f.metadata().is_empty() && !old_f.metadata().is_empty() {
+                Arc::new(
+                    new_f
+                        .as_ref()
+                        .clone()
+                        .with_metadata(old_f.metadata().clone()),
+                )
+            } else {
+                Arc::clone(new_f)
+            };
+            (q.cloned(), field)
+        })
+        .collect();
+    let schema = DFSchema::new_with_metadata(fields, rebuilt.schema.metadata().clone())?
+        .with_functional_dependencies(rebuilt.schema.functional_dependencies().clone())?;
+    Projection::try_new_with_schema(rebuilt.expr, rebuilt.input, Arc::new(schema))
+}
+
+fn is_set_reproducible_aggregate(aggregate: &Aggregate) -> Result<bool> {
+    if aggregate.group_expr.iter().any(Expr::is_volatile) {
+        return Ok(false);
+    }
+    let schema = aggregate.input.schema();
+    for expr in &aggregate.aggr_expr {
+        if expr.is_volatile() {
+            return Ok(false);
+        }
+        let mut reproducible = true;
+        expr.apply(|sub| {
+            let Expr::AggregateFunction(function) = sub else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            let params = &function.params;
+            reproducible = !params.args.iter().any(Expr::is_volatile)
+                && !params.filter.as_deref().is_some_and(Expr::is_volatile)
+                && is_set_reproducible_aggregate_func(&function.func, &params.args, schema)?;
+            Ok(if reproducible {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        })?;
+        if !reproducible {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_set_reproducible_aggregate_func(
+    udf: &AggregateUDF,
+    args: &[Expr],
+    schema: &DFSchema,
+) -> Result<bool> {
+    if udf == count::count_udaf().as_ref()
+        || udf.inner().is::<BitwiseOperation>()
+        || udf.inner().is::<BoolAnd>()
+        || udf.inner().is::<BoolOr>()
+    {
+        return Ok(true);
+    }
+
+    if udf.inner().is::<Min>()
+        || udf.inner().is::<Max>()
+        || udf == sum::sum_udaf().as_ref()
+        || udf.inner().is::<Avg>()
+    {
+        if args.is_empty() {
+            return Ok(false);
+        }
+        for arg in args {
+            let dt = arg.get_type(schema)?;
+            if NormalizeFloatKeys::has_float(&dt) || (udf.inner().is::<Avg>() && dt.is_integer()) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 fn is_ephemeral_row_id_aggregate(agg: &Aggregate) -> Result<bool> {
     let in_schema = agg.input.schema();
     let has_ephemeral_group_key =
@@ -1081,7 +1191,7 @@ fn is_ephemeral_row_id_aggregate(agg: &Aggregate) -> Result<bool> {
             let params = &function.params;
             let allowed = !params.args.iter().any(Expr::is_volatile)
                 && !params.filter.as_deref().is_some_and(Expr::is_volatile)
-                && (is_order_irrelevant_aggregate(&function.func, &params.args, in_schema)?
+                && (is_set_reproducible_aggregate_func(&function.func, &params.args, in_schema)?
                     || (function.func.inner().is::<FirstValue>()
                         && params.filter.is_none()
                         && params.order_by.is_empty()));
@@ -1118,13 +1228,12 @@ fn is_set_reproducible_plan(plan: &LogicalPlan, physical_uncorrelated: bool) -> 
             | LogicalPlan::Repartition(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::Join(_)
-            | LogicalPlan::AsOfJoin(_)
             | LogicalPlan::Unnest(_)
             | LogicalPlan::Subquery(_)
             | LogicalPlan::Distinct(Distinct::All(_)) => true,
             LogicalPlan::Sort(s) => s.fetch.is_none(),
             LogicalPlan::Aggregate(agg) => {
-                is_order_irrelevant(agg)? || is_ephemeral_row_id_aggregate(agg)?
+                is_set_reproducible_aggregate(agg)? || is_ephemeral_row_id_aggregate(agg)?
             }
             LogicalPlan::Extension(ext) => {
                 let any = ext.node.as_any();

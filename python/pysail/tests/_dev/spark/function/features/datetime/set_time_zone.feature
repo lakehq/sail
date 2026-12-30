@@ -5378,3 +5378,239 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result ordered
         | id | rw_ok | ds         | res |
         | 2  | true  | 2024-07-15 | 75  |
+
+    @spark-4
+    Scenario: Stacked volatile filters and non-associative aggregates share single-evaluation outer subquery domains
+      Given variable mid_loc for temporary directory set_tz_stk_mid_pq
+      Given variable avg_loc for temporary directory set_tz_stk_avg_pq
+      Given variable sum_loc for temporary directory set_tz_stk_sum_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_stk_mid_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_stk_avg_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_stk_sum_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_stk_mid_pq (
+          mid_id INT,
+          flt DOUBLE,
+          ts TIMESTAMP,
+          val INT,
+          d_key DATE,
+          min_v INT
+        ) USING parquet LOCATION {{ mid_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_mid_pq VALUES
+          (12, CAST(1.0 AS DOUBLE), TIMESTAMP '2024-07-15 02:00:00Z', 99,  DATE '2024-07-14', 100),
+          (20, CAST(2.0 AS DOUBLE), TIMESTAMP '2024-07-16 02:30:00Z', 75,  DATE '2024-07-15', 100),
+          (30, CAST(3.0 AS DOUBLE), TIMESTAMP '2024-07-18 02:30:00Z', 600, DATE '2024-07-17', 100)
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_stk_avg_pq (
+          p INT,
+          x BIGINT
+        ) USING parquet LOCATION {{ avg_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_avg_pq VALUES (0, CAST(1152921504606846976 AS BIGINT))
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_avg_pq VALUES (1, CAST(1 AS BIGINT))
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_avg_pq VALUES (2, CAST(1 AS BIGINT))
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_avg_pq VALUES (3, CAST(-1152921504606846976 AS BIGINT))
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_stk_sum_pq (
+          p INT,
+          x BIGINT
+        ) USING parquet LOCATION {{ sum_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_sum_pq VALUES (0, CAST(9223372036854775807 AS BIGINT))
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_sum_pq VALUES (1, CAST(1 AS BIGINT))
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_stk_sum_pq VALUES (2, CAST(-1 AS BIGINT))
+        """
+      When query
+        """
+        WITH i1_simple AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180),
+            (TIMESTAMP '2024-07-18 02:30:00Z', 600)
+          AS t(ts, v)
+        ),
+        h AS (
+          SELECT id AS hid FROM range(2000)
+        ),
+        v AS (
+          SELECT id AS rid, DATE '2024-07-15' AS d, rand() AS r
+          FROM range(2000)
+        ),
+        sub AS (
+          SELECT
+            v.rid,
+            v.r,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_stk_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_simple i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                ) > 50
+            ) AS res
+          FROM v
+        )
+        SELECT COUNT(*) BETWEEN 750 AND 1250 AS stacked_ok
+        FROM h
+        LEFT JOIN (
+          SELECT * FROM sub
+          WHERE res > 10 AND rand() < CAST(0.5 AS DOUBLE)
+        ) s ON h.hid = s.rid
+        WHERE s.res < 100
+        """
+      Then query result
+        | stacked_ok |
+        | true       |
+      When query
+        """
+        WITH i1_simple AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180),
+            (TIMESTAMP '2024-07-18 02:30:00Z', 600)
+          AS t(ts, v)
+        ),
+        v_avg AS (
+          SELECT
+            CASE WHEN avg_x = CAST(0.0 AS DOUBLE) THEN DATE '2024-07-15' ELSE DATE '2024-07-17' END AS d
+          FROM (
+            SELECT AVG(x) AS avg_x
+            FROM (SELECT /*+ REPARTITION(4, p) */ x FROM set_tz_stk_avg_pq) s
+          ) a
+        ),
+        v_try_avg AS (
+          SELECT
+            CASE WHEN avg_x = CAST(0.0 AS DOUBLE) THEN DATE '2024-07-15' ELSE DATE '2024-07-17' END AS d
+          FROM (
+            SELECT try_avg(x) AS avg_x
+            FROM (SELECT /*+ REPARTITION(4, p) */ x FROM set_tz_stk_avg_pq) s
+          ) a
+        ),
+        v_try_sum AS (
+          SELECT
+            CASE WHEN sx < 0 THEN DATE '2024-07-15' ELSE DATE '2024-07-17' END AS d
+          FROM (
+            SELECT COALESCE(try_sum(x), CAST(-1 AS BIGINT)) AS sx
+            FROM (SELECT /*+ REPARTITION(3, p) */ x FROM set_tz_stk_sum_pq) s
+          ) a
+        ),
+        eval_avg AS (
+          SELECT
+            v_avg.d,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_stk_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v_avg.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_simple i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                ) > 50
+            ) AS res
+          FROM v_avg
+        ),
+        eval_try_avg AS (
+          SELECT
+            v_try_avg.d,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_stk_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v_try_avg.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_simple i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                ) > 50
+            ) AS res
+          FROM v_try_avg
+        ),
+        eval_try_sum AS (
+          SELECT
+            v_try_sum.d,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_stk_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v_try_sum.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_simple i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                ) > 50
+            ) AS res
+          FROM v_try_sum
+        )
+        SELECT
+          (
+            SELECT COUNT(*) = 1 AND MIN(
+              (d = DATE '2024-07-15' AND res = 75) OR (d = DATE '2024-07-17' AND res = 600)
+            )
+            FROM eval_avg
+          ) AS avg_ok,
+          (
+            SELECT COUNT(*) = 1 AND MIN(
+              (d = DATE '2024-07-15' AND res = 75) OR (d = DATE '2024-07-17' AND res = 600)
+            )
+            FROM eval_try_avg
+          ) AS try_avg_ok,
+          (
+            SELECT COUNT(*) = 1 AND MIN(
+              (d = DATE '2024-07-15' AND res = 75) OR (d = DATE '2024-07-17' AND res = 600)
+            )
+            FROM eval_try_sum
+          ) AS try_sum_ok
+        """
+      Then query result
+        | avg_ok | try_avg_ok | try_sum_ok |
+        | true   | true       | true       |

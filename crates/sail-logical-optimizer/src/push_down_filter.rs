@@ -50,25 +50,40 @@ impl OptimizerRule for PushDownFilter {
 
     fn rewrite(
         &self,
-        plan: LogicalPlan,
+        mut plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if let LogicalPlan::Filter(filter) = &plan
-            && let LogicalPlan::Extension(ext) = filter.input.as_ref()
-            && let Some(shared) = ext.node.as_any().downcast_ref::<SharedSubplanNode>()
-        {
-            let next_input = LogicalPlan::Filter(Filter::try_new(
-                filter.predicate.clone(),
-                Arc::clone(shared.input()),
-            )?);
-            return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
-                node: Arc::new(SharedSubplanNode::new(
-                    shared.id(),
-                    shared.subplan_name().to_string(),
-                    Arc::new(next_input),
-                    Arc::clone(shared.subplan()),
-                )),
-            })));
+        let is_filter_chain_over_shared = if let LogicalPlan::Filter(top_filter) = &plan {
+            let mut cursor = top_filter.input.as_ref();
+            while let LogicalPlan::Filter(inner_filter) = cursor {
+                cursor = inner_filter.input.as_ref();
+            }
+            matches!(
+                cursor,
+                LogicalPlan::Extension(ext) if ext.node.as_any().is::<SharedSubplanNode>()
+            )
+        } else {
+            false
+        };
+        if is_filter_chain_over_shared && let LogicalPlan::Filter(filter) = plan {
+            let (collapsed_above, _) = collapse_stacked_filters(filter)?;
+            if let LogicalPlan::Extension(ext) = collapsed_above.input.as_ref()
+                && let Some(shared) = ext.node.as_any().downcast_ref::<SharedSubplanNode>()
+            {
+                let (next_filter, _) = collapse_stacked_filters(Filter::try_new(
+                    collapsed_above.predicate,
+                    Arc::clone(shared.input()),
+                )?)?;
+                return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                    node: Arc::new(SharedSubplanNode::new(
+                        shared.id(),
+                        shared.subplan_name().to_string(),
+                        Arc::new(LogicalPlan::Filter(next_filter)),
+                        Arc::clone(shared.subplan()),
+                    )),
+                })));
+            }
+            plan = LogicalPlan::Filter(collapsed_above);
         }
         let upstream = DataFusionPushDownFilter::new().rewrite(plan, config)?;
         let mut changed = upstream.transformed;
