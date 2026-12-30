@@ -269,7 +269,7 @@ data:
         SortPreservingMergeExec: [#34@1 DESC NULLS LAST]
           ProjectionExec: expr=[#0@0 as #33, sum(partsupp.#3 * partsupp.#2)@1 as #34]
             SortExec: expr=[sum(partsupp.#3 * partsupp.#2)@1 DESC NULLS LAST], preserve_partitioning=[true]
-              FilterExec: CAST(sum(partsupp.#3 * partsupp.#2)@1 AS Decimal128(38, 12)) > scalar_subquery(<pending>)
+              FilterExec: CAST(sum(partsupp.#3 * partsupp.#2)@1 AS Decimal128(38, 4)) > scalar_subquery(<pending>)
                 AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0], aggr=[sum(partsupp.#3 * partsupp.#2)]
                   RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=4
                     AggregateExec: mode=Partial, gby=[#0@0 as #0], aggr=[sum(partsupp.#3 * partsupp.#2)]
@@ -282,7 +282,7 @@ data:
                                   DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name], file_type=parquet, predicate=n_name@1 = ALGERIA, pruning_predicate=n_name_null_count@2 != row_count@3 AND n_name_min@0 <= ALGERIA AND ALGERIA <= n_name_max@1, required_guarantees=[n_name in (ALGERIA)]
                               DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                             DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey, ps_suppkey, ps_availqty, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-        ProjectionExec: expr=[sum(partsupp.#19 * partsupp.#18)@0 * 0.0001000000 as #32]
+        ProjectionExec: expr=[CAST(sum(partsupp.#19 * partsupp.#18)@0 * 0.0001000000 AS Decimal128(38, 4)) as #32]
           AggregateExec: mode=Final, gby=[], aggr=[sum(partsupp.#19 * partsupp.#18)]
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[sum(partsupp.#19 * partsupp.#18)]
