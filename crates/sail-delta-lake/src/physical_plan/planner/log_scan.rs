@@ -30,7 +30,9 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::schema::types::Type as ParquetType;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata};
+use sail_cache::scope::{
+    PageIndexCacheMode, ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata,
+};
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
@@ -232,7 +234,7 @@ fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) 
 /// default format options except the session's metadata size hint and coercing INT96 timestamps to
 /// microseconds (matching `checkpoint/mod.rs` so far-dated Spark stats do not overflow nanoseconds).
 /// It reads each footer once through [`fetch_scoped_parquet_metadata`] instead of the runtime's
-/// unscoped file metadata cache, skipping page indexes when no Parquet pushdown predicate is set.
+/// unscoped file metadata cache, leaving page index loading to the scan.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
@@ -240,7 +242,6 @@ async fn infer_parquet_checkpoint_schema(
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
     inspect_stats_parsed: bool,
-    page_index_policy: Option<PageIndexPolicy>,
 ) -> Result<(SchemaRef, ParquetCheckpointStatsInfo)> {
     let format = ParquetFormat::default()
         .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint)
@@ -266,7 +267,7 @@ async fn infer_parquet_checkpoint_schema(
                     file_metadata_cache.as_ref(),
                     object,
                     metadata_size_hint,
-                    page_index_policy,
+                    Some(PageIndexPolicy::Skip),
                     None,
                 )
                 .await?;
@@ -641,10 +642,6 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         .execution
         .parquet
         .metadata_size_hint;
-    let page_index_policy = options
-        .parquet_predicate
-        .is_none()
-        .then_some(PageIndexPolicy::Skip);
     let (
         parquet_schema,
         ParquetCheckpointStatsInfo {
@@ -661,7 +658,6 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
             &metadata_cache,
             &all_parquet_metas,
             options.inspect_stats_parsed,
-            page_index_policy,
         )
         .await?;
         (Some(schema), stats_info)
@@ -727,14 +723,22 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         let mut parquet_options = TableParquetOptions::default();
         parquet_options.global.metadata_size_hint = metadata_size_hint;
         parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
-        let mut source =
-            with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
-                    Arc::clone(&store),
-                    &object_store_url,
-                    ctx.session(),
-                    metadata_cache,
-                )));
+        let mut source = with_parquet_options(
+            ParquetSource::new(table_schema.clone()),
+            parquet_options.clone(),
+        )
+        .with_parquet_file_reader_factory(Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                Arc::clone(&store),
+                &object_store_url,
+                ctx.session(),
+                metadata_cache,
+            )
+            .with_page_index_mode(PageIndexCacheMode::for_scan(
+                parquet_options.global.enable_page_index,
+                options.parquet_predicate.is_some(),
+            )),
+        ));
         if let Some(predicate) = &options.parquet_predicate {
             source = source.with_predicate(Arc::clone(predicate));
         }
@@ -829,6 +833,7 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
     use datafusion::datasource::file_format::FileFormat;
+    use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
     use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
     use datafusion::prelude::SessionContext;
     use object_store::PutPayload;
@@ -898,22 +903,24 @@ mod tests {
         let shared =
             CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
         let url = ObjectStoreUrl::parse("memory://")?;
-        let (actual, _) = infer_parquet_checkpoint_schema(
-            &state,
-            &store,
-            &url,
-            &shared,
-            &objects,
-            false,
-            Some(PageIndexPolicy::Skip),
-        )
-        .await?;
+        let (actual, _) =
+            infer_parquet_checkpoint_schema(&state, &store, &url, &shared, &objects, false).await?;
 
         assert_eq!(actual, expected);
         for object in &objects {
             let scoped_key = sail_cache::scope::try_scoped_path(&url, &state, &object.location)
                 .ok_or_else(|| DataFusionError::Internal("expected scoped path".to_string()))?;
-            assert!(shared.contains_key(&scoped_key));
+            let entry = shared.get(&scoped_key).ok_or_else(|| {
+                DataFusionError::Internal("missing checkpoint footer".to_string())
+            })?;
+            let parquet = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedParquetMetaData>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("expected Parquet metadata".to_string())
+                })?;
+            assert!(parquet.parquet_metadata().page_index().is_none());
             assert!(!shared.contains_key(&object.location));
         }
         Ok(())

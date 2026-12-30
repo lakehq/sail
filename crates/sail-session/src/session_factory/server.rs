@@ -185,6 +185,7 @@ impl ServerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache,
             iceberg_metadata_cache,
@@ -198,6 +199,7 @@ impl ServerSessionFactory {
         if let Some(cache) = file_listing_cache {
             config.set_extension(cache);
         }
+        config.set_extension(file_metadata_single_flight);
         if let Some(cache) = file_range_cache {
             config.set_extension(cache);
         }
