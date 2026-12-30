@@ -4339,6 +4339,41 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | id | ds         | res  |
         | 2  | 2024-07-15 | 75   |
         | 3  | 2024-07-16 | NULL |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT o.id, CAST(o.parsed_d AS STRING) AS ds, lat.res
+        FROM (
+          SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+          FROM set_tz_lat_outer_pq
+        ) o
+        JOIN LATERAL (
+          SELECT SUM(CAST(m.bad_int AS INT)) AS res
+          FROM set_tz_lat_mid_pq m
+          WHERE m.flt > CAST(0.0 AS DOUBLE)
+            AND CAST(m.ts AS DATE) = o.parsed_d
+            AND (
+              SELECT SUM(i.v)
+              FROM i1_ny i
+              WHERE CAST(i.ts AS DATE) = m.d_key
+              GROUP BY i.ts
+              HAVING SUM(i.v) > m.min_v
+            ) > 50
+        ) lat ON o.flt > CAST(0.0 AS DOUBLE)
+        WHERE o.id > 0
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | ds         | res  |
+        | 2  | 2024-07-15 | 75   |
+        | 3  | 2024-07-16 | NULL |
 
     @spark-4
     Scenario: Volatile and seeded-random outer filters and projections with 2-level nested non-UTC scalar subqueries
@@ -4573,3 +4608,283 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 2  | true | 2024-07-15 | 75   |
         | 3  | true | 2024-07-16 | NULL |
         | 4  | true | 2024-07-17 | 600  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v AS (
+          SELECT id, flt, d, rand() AS r
+          FROM set_tz_rand_outer_pq
+          WHERE flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+        )
+        SELECT
+          v.id,
+          v.r >= CAST(0.0 AS DOUBLE) AS r_ok,
+          (
+            SELECT m.val
+            FROM set_tz_rand_mid_pq m
+            WHERE CAST(m.ts AS DATE) = v.d
+          ) AS res1,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_rand_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = v.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res2
+        FROM v
+        ORDER BY v.id
+        """
+      Then query result ordered
+        | id | r_ok | res1 | res2 |
+        | 2  | true | 75   | 75   |
+        | 3  | true | NULL | NULL |
+        | 4  | true | 600  | 600  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT s2.id, CAST(s2.d AS STRING) AS ds, s2.res
+        FROM (
+          SELECT /*+ REPARTITION(2) */ DISTINCT
+            o.id,
+            o.flt,
+            o.d,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_rand_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = o.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM set_tz_rand_outer_pq o
+        ) s2
+        WHERE rand(42) >= CAST(0.0 AS DOUBLE) AND s2.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY s2.id
+        """
+      Then query result ordered
+        | id | ds         | res  |
+        | 2  | 2024-07-15 | 75   |
+        | 3  | 2024-07-16 | NULL |
+        | 4  | 2024-07-17 | 600  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v_seed AS (
+          SELECT id, d, rand(42) AS rs
+          FROM set_tz_rand_outer_pq
+          WHERE flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+        ),
+        v_dist AS (
+          SELECT DISTINCT id, d
+          FROM set_tz_rand_outer_pq
+          WHERE flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+        )
+        SELECT
+          s.id,
+          s.rs >= CAST(0.0 AS DOUBLE) AS rs_ok,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_rand_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = s.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_seed,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_rand_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = u.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_join
+        FROM v_seed s
+        JOIN v_dist u ON s.id = u.id
+        ORDER BY s.id
+        """
+      Then query result ordered
+        | id | rs_ok | res_seed | res_join |
+        | 2  | true  | 75       | 75       |
+        | 3  | true  | NULL     | NULL     |
+        | 4  | true  | 600      | 600      |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v_lim AS (
+          SELECT id, d, rand() AS r
+          FROM set_tz_rand_outer_pq
+          WHERE flt > CAST(0.0 AS DOUBLE)
+          ORDER BY id
+          LIMIT 10
+        )
+        SELECT
+          v_lim.id,
+          v_lim.r >= CAST(0.0 AS DOUBLE) AS r_ok,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_rand_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = v_lim.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res
+        FROM v_lim
+        ORDER BY v_lim.id
+        """
+      Then query result ordered
+        | id | r_ok | res  |
+        | 2  | true | 75   |
+        | 3  | true | NULL |
+        | 4  | true | 600  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        helper AS (
+          SELECT * FROM VALUES (1), (2) AS h(id)
+        ),
+        rep_outer AS (
+          SELECT 2 AS id, CAST(1.5 AS DOUBLE) AS flt, DATE '2024-07-15' AS d
+          FROM range(0, 24)
+          UNION ALL
+          SELECT 1 AS id, CAST(-1.0 AS DOUBLE) AS flt, DATE '2024-07-14' AS d
+        ),
+        v1a AS (
+          SELECT o.id, o.d
+          FROM rep_outer o
+          WHERE o.flt > CAST(0.0 AS DOUBLE)
+            AND (
+              SELECT COUNT(*)
+              FROM helper h
+              WHERE h.id = o.id AND rand() < CAST(0.5 AS DOUBLE)
+            ) > 0
+        ),
+        eval1a AS (
+          SELECT
+            v.id,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_rand_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM v1a v
+        ),
+        v1b AS (
+          SELECT
+            2 AS id,
+            DATE_ADD(
+              DATE '2024-07-15',
+              2 * CAST((
+                SELECT COUNT(*)
+                FROM helper h
+                WHERE h.id = CAST(2 AS INT) + CAST(r.id * 0 AS INT)
+                  AND rand() < CAST(0.5 AS DOUBLE)
+              ) AS INT)
+            ) AS shifted_d
+          FROM range(0, 24) r
+        ),
+        eval1b AS (
+          SELECT
+            CAST(v.shifted_d AS STRING) AS ds,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_rand_mid_pq m
+              WHERE m.mid_id >= 20
+                AND CAST(m.ts AS DATE) = v.shifted_d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM v1b v
+        )
+        SELECT
+          (
+            SELECT COALESCE(SUM(CASE WHEN res IS DISTINCT FROM 75 THEN 1 ELSE 0 END), 0)
+            FROM eval1a
+          ) AS bad_1a,
+          (
+            SELECT COALESCE(SUM(
+              CASE
+                WHEN (ds = '2024-07-15' AND res = 75) OR (ds = '2024-07-17' AND res = 600)
+                THEN 0
+                ELSE 1
+              END
+            ), 0)
+            FROM eval1b
+          ) AS bad_1b
+        """
+      Then query result ordered
+        | bad_1a | bad_1b |
+        | 0      | 0      |

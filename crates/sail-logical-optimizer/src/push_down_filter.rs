@@ -7,16 +7,18 @@ use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDow
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result};
-use datafusion_expr::logical_plan::{Filter, Join};
+use datafusion_expr::logical_plan::{Aggregate, Filter, Join};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, JoinType, LogicalPlan};
 use sail_function::aggregate::first_last::FirstValue;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
+use sail_logical_plan::repartition::ExplicitRepartitionNode;
+use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
 use crate::scalar_subquery_keys::{
     expr_contains_any_subquery, extract_lateral_subquery_ref, has_grouping_set, strip_aliases,
 };
-use crate::scalar_subquery_to_join::contains_scalar_subquery_to_rewrite;
+use crate::scalar_subquery_to_join::{contains_scalar_subquery_to_rewrite, is_pure_scalar_target};
 
 /// Extends DataFusion's filter pushdown to push deterministic outer-row predicates
 /// through row-guarded scalar subquery `Aggregate`s keyed by an ephemeral
@@ -130,6 +132,29 @@ fn is_lateral_left_only_conjunct(conj: &Expr, join: &Join, left_len: usize) -> b
         })
 }
 
+fn extract_inner_lateral_left_on_conjuncts(join: &mut Join) -> Vec<Expr> {
+    if join.join_type != JoinType::Inner {
+        return Vec::new();
+    }
+    let Some(join_filter) = join.filter.take() else {
+        return Vec::new();
+    };
+    let left_len = join.left.schema().fields().len();
+    let mut left_push = Vec::new();
+    let mut keep = Vec::new();
+    for conj in split_conjunction_owned(join_filter) {
+        if is_lateral_left_only_conjunct(&conj, join, left_len) {
+            if !left_push.contains(&conj) {
+                left_push.push(conj);
+            }
+        } else {
+            keep.push(conj);
+        }
+    }
+    join.filter = conjunction(keep);
+    left_push
+}
+
 fn rewrite_scope_filter_node(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
@@ -139,28 +164,13 @@ fn rewrite_scope_filter_node(
         LogicalPlan::Join(mut join)
             if extract_lateral_subquery_ref(join.right.as_ref()).is_some() =>
         {
-            if join.join_type == JoinType::Inner
-                && let Some(join_filter) = join.filter.take()
-            {
-                let left_len = join.left.schema().fields().len();
-                let mut left_push = Vec::new();
-                let mut keep = Vec::new();
-                for conj in split_conjunction_owned(join_filter) {
-                    if is_lateral_left_only_conjunct(&conj, &join, left_len) {
-                        left_push.push(conj);
-                    } else {
-                        keep.push(conj);
-                    }
-                }
-                if let Some(pushed_pred) = conjunction(left_push) {
-                    join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
-                        pushed_pred,
-                        join.left,
-                    )?));
-                    join.filter = conjunction(keep);
-                    return Ok(Transformed::yes(LogicalPlan::Join(join)));
-                }
-                join.filter = conjunction(keep);
+            let left_push = extract_inner_lateral_left_on_conjuncts(&mut join);
+            if let Some(pushed_pred) = conjunction(left_push) {
+                join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                    pushed_pred,
+                    join.left,
+                )?));
+                return Ok(Transformed::yes(LogicalPlan::Join(join)));
             }
             Ok(Transformed::no(LogicalPlan::Join(join)))
         }
@@ -252,34 +262,18 @@ fn push_down_lateral_join_left_filter(
     mut filter: Filter,
     merged_changed: bool,
 ) -> Result<Transformed<LogicalPlan>> {
-    let LogicalPlan::Join(join) = filter.input.as_ref() else {
+    let LogicalPlan::Join(join_ref) = filter.input.as_ref() else {
         return Ok(Transformed::new_transformed(
             LogicalPlan::Filter(filter),
             merged_changed,
         ));
     };
-    if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
+    if !matches!(join_ref.join_type, JoinType::Inner | JoinType::Left) {
         return Ok(Transformed::new_transformed(
             LogicalPlan::Filter(filter),
             merged_changed,
         ));
     }
-    let left_len = join.left.schema().fields().len();
-    let mut left_push = Vec::new();
-    let mut keep = Vec::new();
-    for conj in split_conjunction_owned(filter.predicate.clone()) {
-        if is_lateral_left_only_conjunct(&conj, join, left_len) {
-            left_push.push(conj);
-        } else {
-            keep.push(conj);
-        }
-    }
-    let Some(pushed_pred) = conjunction(left_push) else {
-        return Ok(Transformed::new_transformed(
-            LogicalPlan::Filter(filter),
-            merged_changed,
-        ));
-    };
     let mut join = match Arc::unwrap_or_clone(filter.input) {
         LogicalPlan::Join(join) => join,
         other => {
@@ -289,6 +283,30 @@ fn push_down_lateral_join_left_filter(
                 merged_changed,
             ));
         }
+    };
+    let left_len = join.left.schema().fields().len();
+    let mut left_push = Vec::new();
+    let mut keep = Vec::new();
+    for conj in split_conjunction_owned(filter.predicate.clone()) {
+        if is_lateral_left_only_conjunct(&conj, &join, left_len) {
+            if !left_push.contains(&conj) {
+                left_push.push(conj);
+            }
+        } else {
+            keep.push(conj);
+        }
+    }
+    for conj in extract_inner_lateral_left_on_conjuncts(&mut join) {
+        if !left_push.contains(&conj) {
+            left_push.push(conj);
+        }
+    }
+    let Some(pushed_pred) = conjunction(left_push) else {
+        filter.input = Arc::new(LogicalPlan::Join(join));
+        return Ok(Transformed::new_transformed(
+            LogicalPlan::Filter(filter),
+            merged_changed,
+        ));
     };
     join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
         pushed_pred,
@@ -302,51 +320,57 @@ fn push_down_lateral_join_left_filter(
     Ok(Transformed::yes(out))
 }
 
-fn push_down_ephemeral_row_id_aggregate(keep_filter: Filter) -> Result<Transformed<LogicalPlan>> {
-    let LogicalPlan::Aggregate(agg) = keep_filter.input.as_ref() else {
-        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
-    };
+pub(crate) fn aggregate_pushable_targets(
+    agg: &Aggregate,
+    require_ephemeral_first_value: bool,
+) -> Option<Vec<Option<Expr>>> {
     if agg.group_expr.is_empty()
-        || agg.aggr_expr.is_empty()
+        || (require_ephemeral_first_value && agg.aggr_expr.is_empty())
         || has_grouping_set(&agg.group_expr)
         || agg.schema.fields().len() != agg.group_expr.len() + agg.aggr_expr.len()
     {
-        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
-    }
-
-    let Some((row_id_idx, preserved_indices)) = ephemeral_row_id_determinants(&agg.input) else {
-        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
-    };
-    let in_schema = agg.input.schema();
-    let groups_by_ephemeral_row_id = agg.group_expr.iter().any(|g| {
-        matches!(
-            strip_aliases(g),
-            Expr::Column(col) if in_schema.index_of_column(col).ok() == Some(row_id_idx)
-        )
-    });
-    if !groups_by_ephemeral_row_id {
-        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
+        return None;
     }
 
     let mut pushable_targets: Vec<Option<Expr>> = Vec::with_capacity(agg.schema.fields().len());
     for g_expr in &agg.group_expr {
-        if !g_expr.is_volatile() && !expr_contains_any_subquery(g_expr) && !g_expr.contains_outer()
-        {
-            pushable_targets.push(Some(strip_aliases(g_expr).clone()));
+        let inner = strip_aliases(g_expr);
+        if is_pure_scalar_target(inner) {
+            pushable_targets.push(Some(inner.clone()));
         } else {
             pushable_targets.push(None);
         }
     }
 
+    if agg.aggr_expr.is_empty() {
+        return (!require_ephemeral_first_value).then_some(pushable_targets);
+    }
+
+    let in_schema = agg.input.schema();
+    let ephemeral_preserved =
+        ephemeral_row_id_determinants(&agg.input).and_then(|(row_id_idx, preserved)| {
+            agg.group_expr
+                .iter()
+                .any(|g| {
+                    matches!(
+                        strip_aliases(g),
+                        Expr::Column(col) if in_schema.index_of_column(col).ok() == Some(row_id_idx)
+                    )
+                })
+                .then_some(preserved)
+        });
+
     let mut has_preserved_first_value = false;
     for a_expr in &agg.aggr_expr {
-        let target = if let Expr::AggregateFunction(agg_fn) = strip_aliases(a_expr)
+        let target = if let Some(ref preserved_indices) = ephemeral_preserved
+            && let Expr::AggregateFunction(agg_fn) = strip_aliases(a_expr)
             && agg_fn.func.inner().is::<FirstValue>()
             && agg_fn.params.filter.is_none()
             && agg_fn.params.order_by.is_empty()
             && let [arg] = agg_fn.params.args.as_slice()
             && let Expr::Column(col) = strip_aliases(arg)
             && let Ok(idx) = in_schema.index_of_column(col)
+            && idx < in_schema.fields().len()
             && preserved_indices.contains(&idx)
         {
             has_preserved_first_value = true;
@@ -361,9 +385,19 @@ fn push_down_ephemeral_row_id_aggregate(keep_filter: Filter) -> Result<Transform
         pushable_targets.push(target);
     }
 
-    if !has_preserved_first_value {
-        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
+    if require_ephemeral_first_value && !has_preserved_first_value {
+        return None;
     }
+    Some(pushable_targets)
+}
+
+fn push_down_ephemeral_row_id_aggregate(keep_filter: Filter) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Aggregate(agg) = keep_filter.input.as_ref() else {
+        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
+    };
+    let Some(pushable_targets) = aggregate_pushable_targets(agg, true) else {
+        return Ok(Transformed::no(LogicalPlan::Filter(keep_filter)));
+    };
 
     let mut push_predicates = Vec::new();
     let mut still_kept = Vec::new();
@@ -456,16 +490,26 @@ fn remap_aggregate_output_columns(
 fn ephemeral_row_id_determinants(plan: &LogicalPlan) -> Option<(usize, HashSet<usize>)> {
     match plan {
         LogicalPlan::Extension(ext) => {
-            let mono = ext.node.as_any().downcast_ref::<MonotonicIdNode>()?;
-            if !mono.is_ephemeral_row_id() {
-                return None;
+            let any = ext.node.as_any();
+            if let Some(mono) = any.downcast_ref::<MonotonicIdNode>() {
+                if !mono.is_ephemeral_row_id() {
+                    return None;
+                }
+                let schema = ext.node.schema();
+                let row_id_idx = schema
+                    .index_of_column(&Column::new_unqualified(mono.column_name()))
+                    .ok()?;
+                let preserved = (0..schema.fields().len()).collect();
+                return Some((row_id_idx, preserved));
             }
-            let schema = ext.node.schema();
-            let row_id_idx = schema
-                .index_of_column(&Column::new_unqualified(mono.column_name()))
-                .ok()?;
-            let preserved = (0..schema.fields().len()).collect();
-            Some((row_id_idx, preserved))
+            if (any.is::<ExplicitRepartitionNode>()
+                || any.is::<RequiredSortNode>()
+                || any.is::<SortWithinPartitionsNode>())
+                && let [input] = ext.node.inputs().as_slice()
+            {
+                return ephemeral_row_id_determinants(input);
+            }
+            None
         }
         LogicalPlan::Filter(filter) => ephemeral_row_id_determinants(&filter.input),
         LogicalPlan::Repartition(repartition) => ephemeral_row_id_determinants(&repartition.input),

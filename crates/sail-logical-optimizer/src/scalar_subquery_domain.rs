@@ -15,8 +15,10 @@ use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::scalar_subquery_keys::{
-    can_lift_scalar_subquery_keys, is_strict_cast_chain_equality_key, normalize_user_window_keys,
+    can_lift_scalar_subquery_keys, holds_scope_outer_reference, is_strict_cast_chain_equality_key,
+    normalize_user_window_keys,
 };
+use crate::scalar_subquery_to_join::plan_contains_scalar_subquery_to_rewrite;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
 /// Native decorrelation can then pull up equality on those values without
@@ -43,6 +45,10 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
             LogicalPlan::Filter(filter) => Arc::clone(&filter.input),
             _ => return Ok(Transformed::no(plan)),
         };
+        let physical_uncorrelated = config
+            .options()
+            .optimizer
+            .enable_physical_uncorrelated_scalar_subquery;
         let names = NamePreserver::new(&plan);
         plan.map_expressions(|expr| {
             let name = names.save(&expr);
@@ -64,14 +70,17 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                     .exists(|node| Ok(matches!(node, LogicalPlan::Window(_))))?;
                 let mut can_lift_keys = None;
                 if has_window {
-                    let needs_single_row_bind =
-                        if has_unreproducible_volatile_expression(&query.subquery, false)? {
-                            true
-                        } else {
-                            let liftable = can_lift_scalar_subquery_keys(&query.subquery)?;
-                            can_lift_keys = Some(liftable);
-                            !liftable
-                        };
+                    let needs_single_row_bind = if has_unreproducible_volatile_expression(
+                        &query.subquery,
+                        false,
+                        physical_uncorrelated,
+                    )? {
+                        true
+                    } else {
+                        let liftable = can_lift_scalar_subquery_keys(&query.subquery)?;
+                        can_lift_keys = Some(liftable);
+                        !liftable
+                    };
                     if needs_single_row_bind
                         && let Some(rewritten) = bind_single_outer_row(&query.subquery, &input)?
                     {
@@ -177,11 +186,15 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 // The domain reads the outer input again; do not duplicate volatile
                 // evaluations whose values must be shared with the original row.
                 // Only reproducible seeded calls may be replayed, including calls inside a node.
-                if has_unreproducible_volatile_expression(&input, false)? {
+                if has_unreproducible_volatile_expression(&input, false, physical_uncorrelated)? {
                     return Ok(Transformed::no(Expr::ScalarSubquery(query)));
                 }
                 // A node above the correlated filter is evaluated by a projection before this rule.
-                if has_unreproducible_volatile_expression(&query.subquery, volatile_correlation)? {
+                if has_unreproducible_volatile_expression(
+                    &query.subquery,
+                    volatile_correlation,
+                    physical_uncorrelated,
+                )? {
                     return datafusion_common::not_impl_err!(
                         "correlated scalar aggregate with volatile inner expressions"
                     );
@@ -698,16 +711,100 @@ pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     }
 }
 
-pub(crate) fn expr_has_unreproducible_volatile(expr: &Expr) -> bool {
-    expr.exists(|e| Ok(e.is_volatile_node())).unwrap_or(true)
+fn plan_contains_predicate_subquery(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            if expr
+                .exists(|sub| {
+                    Ok(matches!(
+                        sub,
+                        Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)
+                    ))
+                })
+                .unwrap_or(true)
+            {
+                found = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+fn is_shared_cached_uncorrelated_scalar_subquery(
+    sq: &datafusion_expr::logical_plan::Subquery,
+    physical_uncorrelated: bool,
+) -> bool {
+    physical_uncorrelated
+        && sq.outer_ref_columns.is_empty()
+        && !holds_scope_outer_reference(&sq.subquery)
+        && !plan_contains_scalar_subquery_to_rewrite(&sq.subquery, physical_uncorrelated)
+        && !plan_contains_predicate_subquery(&sq.subquery)
+}
+
+fn expr_has_unreproducible_volatile_inner(
+    expr: &Expr,
+    seeded_node: bool,
+    physical_uncorrelated: bool,
+) -> Result<bool> {
+    expr.exists(|e| {
+        if e.is_volatile_node() && !(seeded_node && is_reproducible_seeded_random_call(e)) {
+            return Ok(true);
+        }
+        match e {
+            Expr::ScalarSubquery(sq)
+                if !is_shared_cached_uncorrelated_scalar_subquery(sq, physical_uncorrelated) =>
+            {
+                has_unreproducible_volatile_expression(&sq.subquery, false, physical_uncorrelated)
+            }
+            Expr::Exists(ex) => has_unreproducible_volatile_expression(
+                &ex.subquery.subquery,
+                false,
+                physical_uncorrelated,
+            ),
+            Expr::InSubquery(insq) => has_unreproducible_volatile_expression(
+                &insq.subquery.subquery,
+                false,
+                physical_uncorrelated,
+            ),
+            Expr::SetComparison(sc) => has_unreproducible_volatile_expression(
+                &sc.subquery.subquery,
+                false,
+                physical_uncorrelated,
+            ),
+            _ => Ok(false),
+        }
+    })
+}
+
+pub(crate) fn expr_has_unreproducible_volatile(expr: &Expr, physical_uncorrelated: bool) -> bool {
+    expr_has_unreproducible_volatile_inner(expr, false, physical_uncorrelated).unwrap_or(true)
+}
+
+pub(crate) fn expr_has_unreproducible_volatile_in_seeded(
+    expr: &Expr,
+    physical_uncorrelated: bool,
+) -> bool {
+    expr_has_unreproducible_volatile_inner(expr, true, physical_uncorrelated).unwrap_or(true)
 }
 
 pub(crate) fn has_unreproducible_volatile_expression(
     plan: &LogicalPlan,
     allow_volatile_filter: bool,
+    physical_uncorrelated: bool,
 ) -> Result<bool> {
-    // Uncorrelated scalar subqueries are evaluated once and their results are shared by both
-    // copies of the plan. Inspect this plan's expressions, not those subquery bodies.
+    // Pure cached uncorrelated scalar subqueries are evaluated once by `ScalarSubqueryExec`
+    // and their results are shared by both copies of the plan; correlated or rewritten
+    // subqueries (`ScalarSubquery`, `Exists`, `InSubquery`, `SetComparison`) are decorrelated
+    // independently in each copy and must have their bodies inspected.
     plan.exists(|node| {
         if allow_volatile_filter
             && let LogicalPlan::Filter(filter) = node
@@ -715,7 +812,11 @@ pub(crate) fn has_unreproducible_volatile_expression(
         {
             for conjunct in split_conjunction(&filter.predicate) {
                 if !conjunct.contains_outer()
-                    && conjunct.exists(|expr| Ok(expr.is_volatile_node()))?
+                    && expr_has_unreproducible_volatile_inner(
+                        conjunct,
+                        false,
+                        physical_uncorrelated,
+                    )?
                 {
                     return Ok(true);
                 }
@@ -725,12 +826,7 @@ pub(crate) fn has_unreproducible_volatile_expression(
         let seeded = matches!(node, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<SeededRandomNode>());
         for expr in node.expressions() {
-            if expr.exists(|expr| {
-                Ok(
-                    expr.is_volatile_node()
-                        && !(seeded && is_reproducible_seeded_random_call(expr)),
-                )
-            })? {
+            if expr_has_unreproducible_volatile_inner(&expr, seeded, physical_uncorrelated)? {
                 return Ok(true);
             }
         }

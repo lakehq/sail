@@ -22,8 +22,8 @@ use crate::scalar_subquery_keys::{
     expr_contains_correlated_subquery, next_unique_name,
 };
 use crate::scalar_subquery_to_join::{
-    filter_outer_domain_with_guards, plan_contains_scalar_subquery_to_rewrite,
-    restrict_nested_subquery_hosts_to_outer_domain,
+    filter_outer_domain_with_guards, join_left_domain_guards,
+    plan_contains_scalar_subquery_to_rewrite, restrict_nested_subquery_hosts_to_outer_domain,
 };
 
 /// Optimizer rule for rewriting lateral joins to joins
@@ -149,7 +149,8 @@ fn rewrite_internal(
         collect_plan_schema_names(&mut used_names, &rewritten_subquery);
         collect_schema_names(&mut used_names, rewritten_subquery.schema());
     }
-    let domain_left = filter_outer_domain_with_guards(&join.left, domain_guards)?;
+    let effective_guards = join_left_domain_guards(&join, domain_guards);
+    let domain_left = filter_outer_domain_with_guards(&join.left, &effective_guards)?;
     let rewritten_subquery = restrict_nested_subquery_hosts_to_outer_domain(
         rewritten_subquery,
         &domain_left,
