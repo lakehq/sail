@@ -38,6 +38,8 @@ pub enum LakehouseCapability {
     RequireEmptyManagedLocation,
     CatalogCommit,
     DeltaRatifiedCommits,
+    /// A committed Delta log publishes a table before the catalog lists it.
+    DeltaLogDiscovery,
     IcebergRestCommit,
     IcebergRestScanPlanning,
     IcebergImportRegistration,

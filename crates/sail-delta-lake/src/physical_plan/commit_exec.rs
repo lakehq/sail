@@ -21,10 +21,12 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
+use sail_catalog::lakehouse::{LakehouseCapability, RegisterStagedDeltaTableRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
-use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableReplacement};
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, LakehouseOperation, TableReplacement,
+};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
@@ -888,6 +890,25 @@ impl ExecutionPlan for DeltaCommitExec {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let log_store = table.log_store();
 
+            let discover_existing = if !table_exists
+                && matches!(
+                    sink_mode,
+                    PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
+                )
+                && let Some(binding) = &lakehouse_table
+                && binding.operation == LakehouseOperation::Create
+            {
+                context
+                    .extension::<CatalogManager>()?
+                    .has_lakehouse_capability(
+                        &binding.catalog_table,
+                        LakehouseCapability::DeltaLogDiscovery,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            } else {
+                false
+            };
+
             if !table_exists
                 && staged_create.is_none()
                 && table_replacement.is_none()
@@ -903,6 +924,7 @@ impl ExecutionPlan for DeltaCommitExec {
             if !table_exists
                 && staged_create.is_none()
                 && table_replacement.is_none()
+                && !discover_existing
                 && is_create_bootstrap_only_commit(&final_actions)
                 && Self::existing_create_bootstrap_commit_matches(
                     &log_store,
@@ -1288,10 +1310,24 @@ impl ExecutionPlan for DeltaCommitExec {
                 if let Some(read_scope) = explicit_read_scope {
                     builder = builder.with_read_scope(read_scope);
                 }
-                let pre_commit = builder.build(reference.clone(), log_store.clone(), operation);
-                pre_commit
+                let Some(finalized) = builder
+                    .commit_or_discover(
+                        reference.clone(),
+                        log_store.clone(),
+                        operation,
+                        discover_existing,
+                    )
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
+                else {
+                    if matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists) {
+                        return output.empty_batch();
+                    }
+                    return Err(DataFusionError::Plan(format!(
+                        "Delta table already exists at path: {table_url}"
+                    )));
+                };
+                finalized
             };
             if let Some(staged_create) = &staged_create {
                 Self::register_staged_table(

@@ -294,8 +294,7 @@ impl OneLakeCatalogProvider {
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> CatalogResult<reqwest::Response> {
-        for attempt in 0..2 {
-            let token = self.credentials.retrieve().await?;
+        send_dfs_with_auth(self.credentials.as_ref(), &method, || {
             let mut req = self
                 .http_client
                 .request(method.clone(), url)
@@ -307,27 +306,9 @@ impl OneLakeCatalogProvider {
             for (name, value) in headers {
                 req = req.header(*name, *value);
             }
-            if let Some(ref token) = token {
-                req = req.bearer_auth(token);
-            }
-            let resp = req.send().await.map_err(|e| {
-                CatalogError::External(format!(
-                    "OneLake DFS {method} request failed: {}",
-                    e.without_url()
-                ))
-            })?;
-            if resp.status() == StatusCode::UNAUTHORIZED
-                && attempt == 0
-                && let Some(ref rejected) = token
-            {
-                self.credentials.invalidate(rejected).await;
-                continue;
-            }
-            return Ok(resp);
-        }
-        Err(CatalogError::Unauthorized(
-            "OneLake DFS authentication failed after token refresh".to_string(),
-        ))
+            req
+        })
+        .await
     }
 
     fn dfs_database_status(&self, schema: String) -> DatabaseStatus {
@@ -574,12 +555,7 @@ impl OneLakeCatalogProvider {
                 | CatalogObject::Namespace,
                 _,
             )) => {
-                if options.mode.replace_requires_existing() {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        quote_names_if_needed(&[schema, table]),
-                    ));
-                }
+                // REPLACE checks for a committed log after installing storage credentials.
                 if requested.is_some_and(|loc| !onelake_locations_match(loc, &canonical)) {
                     return Err(external_delta_location_error());
                 }
@@ -672,6 +648,38 @@ impl OneLakeCatalogProvider {
             },
             self.delta_storage_credentials_update(),
         ))
+    }
+}
+
+async fn send_dfs_with_auth(
+    credentials: &dyn CatalogCredentials,
+    method: &reqwest::Method,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> CatalogResult<reqwest::Response> {
+    let mut retried = false;
+    loop {
+        let token = credentials.retrieve().await?;
+        let mut req = request();
+        if let Some(ref token) = token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CatalogError::External(format!(
+                "OneLake DFS {method} request failed: {}",
+                e.without_url()
+            ))
+        })?;
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let Some(rejected) = token
+        {
+            // A rotating token file can still contain the rejected token on retry.
+            credentials.invalidate(&rejected).await;
+            if !retried {
+                retried = true;
+                continue;
+            }
+        }
+        return Ok(resp);
     }
 }
 
@@ -1247,11 +1255,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             // Use local table routes for a configured token. OneLake does not vend UC
             // credentials or support ratified commits.
-            return if self.delta_storage_token().is_some() {
-                vec![LakehouseCapability::CredentialVending]
-            } else {
-                vec![]
-            };
+            let mut capabilities = vec![LakehouseCapability::DeltaLogDiscovery];
+            if self.delta_storage_token().is_some() {
+                capabilities.push(LakehouseCapability::CredentialVending);
+            }
+            return capabilities;
         }
         self.inner.lakehouse_capabilities()
     }
@@ -1973,7 +1981,10 @@ mod tests {
         for enabled in [false, true] {
             let ambient = provider(None, enabled);
             assert!(!ambient.vended_credentials_enabled());
-            assert!(ambient.lakehouse_capabilities().is_empty());
+            assert_eq!(
+                ambient.lakehouse_capabilities(),
+                vec![LakehouseCapability::DeltaLogDiscovery]
+            );
             assert!(
                 ambient
                     .get_table_storage_credentials(
@@ -1989,7 +2000,10 @@ mod tests {
             assert!(configured.vended_credentials_enabled());
             assert_eq!(
                 configured.lakehouse_capabilities(),
-                vec![LakehouseCapability::CredentialVending]
+                vec![
+                    LakehouseCapability::DeltaLogDiscovery,
+                    LakehouseCapability::CredentialVending
+                ]
             );
             for access in [StorageAccess::Read, StorageAccess::ReadWrite] {
                 let credentials = configured
@@ -2404,38 +2418,53 @@ mod tests {
         })?))
     }
 
-    #[tokio::test]
-    async fn delta_managed_create_observes_the_log_before_catalog_discovery()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use datafusion::arrow::datatypes::{DataType, Field};
+    fn delta_test_session(
+        manager: Arc<sail_catalog::manager::CatalogManager>,
+    ) -> Result<datafusion::prelude::SessionContext, Box<dyn std::error::Error>> {
+        use datafusion::execution::SessionStateBuilder;
         use datafusion::prelude::{SessionConfig, SessionContext};
-        use object_store::ObjectStoreExt;
-        use object_store::memory::InMemory;
-        use object_store::path::Path;
-        use sail_catalog::command::CatalogCommand;
-        use sail_catalog::provider::CreateTableColumnOptions;
         use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
         use sail_common_datafusion::datasource::DataSourceRegistry;
         use sail_common_datafusion::session::plan::PlanService;
         use sail_delta_lake::DeltaLakeSource;
+        use sail_physical_optimizer::get_physical_optimizers;
         use sail_plan::catalog::SparkCatalogObjectDisplay;
         use sail_plan::formatter::SparkPlanFormatter;
 
-        let (provider, inner) = delta_replacement_provider();
-        let url = Url::parse(&provider.onelake_table_location("dbo", "orders"))?;
-        let manager = delta_test_manager(provider)?;
         let registry = Arc::new(DataSourceRegistry::new());
         registry.register_data_source(Arc::new(DeltaLakeSource))?;
         let service = PlanService::new(
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),
         );
-        let session = SessionContext::new_with_config(
-            SessionConfig::new()
-                .with_extension(manager.clone())
-                .with_extension(registry)
-                .with_extension(Arc::new(service)),
-        );
+        let config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_extension(manager)
+            .with_extension(registry)
+            .with_extension(Arc::new(service));
+        // Log replay relies on Sail's physical optimizer to lower explicit repartitions.
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .with_physical_optimizer_rules(get_physical_optimizers(Default::default()))
+            .build();
+        Ok(SessionContext::new_with_state(state))
+    }
+
+    #[tokio::test]
+    async fn delta_managed_create_observes_the_log_before_catalog_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use sail_catalog::command::CatalogCommand;
+        use sail_catalog::provider::CreateTableColumnOptions;
+
+        let (provider, inner) = delta_replacement_provider();
+        let url = Url::parse(&provider.onelake_table_location("dbo", "orders"))?;
+        let manager = delta_test_manager(provider)?;
+        let session = delta_test_session(manager.clone())?;
         let store = Arc::new(InMemory::new());
         session.register_object_store(&url, store.clone());
         let ctx = session.task_ctx();
@@ -2456,9 +2485,18 @@ mod tests {
             }
             .execute(&ctx, &manager)
         };
-        create(CreateTableMode::Create, "id", false).await?;
         let log = Path::from_url_path(url.path())?.join("_delta_log");
         let first = log.clone().join("00000000000000000000.json");
+        assert!(matches!(
+            create(CreateTableMode::Replace, "id", false).await,
+            Err(CatalogError::DataFusionError(datafusion::common::DataFusionError::Plan(message)))
+                if message == "[TABLE_OR_VIEW_NOT_FOUND] The table or view onelake.dbo.orders cannot be found"
+        ));
+        assert!(matches!(
+            store.head(&first).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        create(CreateTableMode::Create, "id", false).await?;
         let committed = store.get(&first).await?.bytes().await?;
         assert!(inner.tables.lock().unwrap().is_empty());
         assert!(matches!(
@@ -2472,10 +2510,133 @@ mod tests {
             Err(CatalogError::DataFusionError(_))
         ));
         assert_eq!(store.get(&first).await?.bytes().await?, committed);
+        let second = log.join("00000000000000000001.json");
         assert!(matches!(
-            store.head(&log.join("00000000000000000001.json")).await,
+            store.head(&second).await,
             Err(object_store::Error::NotFound { .. })
         ));
+        create(CreateTableMode::Replace, "other", false).await?;
+        let bytes = store.get(&second).await?.bytes().await?;
+        let actions = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<sail_delta_lake::spec::CommitAction>()
+            .collect::<Result<Vec<_>, _>>()?;
+        let metadata = sail_delta_lake::spec::CommitAction::last_metadata(&actions).unwrap();
+        assert_eq!(metadata.parse_schema_arrow()?.field(0).name(), "other");
+        assert!(inner.tables.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_as_select_observes_the_log_before_catalog_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::common::DataFusionError;
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use sail_common::spec;
+        use sail_delta_lake::physical::DeltaPhysicalPlanner;
+        use sail_delta_lake::spec::CommitAction;
+        use sail_plan::config::PlanConfig;
+        use sail_plan::resolver::PlanResolver;
+
+        let (provider, inner) = delta_replacement_provider();
+        let url = Url::parse(&provider.onelake_table_location("dbo", "orders"))?;
+        let session = delta_test_session(delta_test_manager(provider)?)?;
+        let store = Arc::new(InMemory::new());
+        session.register_object_store(&url, store.clone());
+        let log = Path::from_url_path(url.path())?.join("_delta_log");
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::new()?));
+        let planner =
+            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(DeltaPhysicalPlanner)]);
+        let plan = async |mode| -> Result<_, Box<dyn std::error::Error>> {
+            let command = spec::CommandNode::CreateTableAsSelect {
+                table: spec::ObjectName::from(["onelake", "dbo", "orders"]),
+                definition: spec::TableDefinition {
+                    external: false,
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    file_format: Some(spec::TableFileFormat::General {
+                        format: "delta".into(),
+                    }),
+                    row_format: None,
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode,
+                    options: vec![],
+                    properties: vec![],
+                },
+                query: Box::new(spec::QueryPlan::new(spec::QueryNode::Project {
+                    input: None,
+                    expressions: vec![spec::Expr::Alias {
+                        expr: Box::new(spec::Expr::Literal(spec::Literal::Int64 {
+                            value: Some(1),
+                        })),
+                        name: vec!["id".into()],
+                        metadata: None,
+                    }],
+                })),
+            };
+            let resolved = resolver
+                .resolve_named_plan(spec::Plan::Command(spec::CommandPlan::new(command)))
+                .await?;
+            // Execute the barrier's Delta write independently of the catalog precondition.
+            let writer = *resolved.plan.inputs().last().unwrap();
+            Ok(planner
+                .create_physical_plan(writer, &session.state())
+                .await?)
+        };
+
+        let err = plan(CreateTableMode::Replace).await.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<DataFusionError>(), Some(DataFusionError::Plan(message))
+            if message == "[TABLE_OR_VIEW_NOT_FOUND] The table or view onelake.dbo.orders cannot be found")
+        );
+        let first = log.clone().join("00000000000000000000.json");
+        assert!(matches!(
+            store.head(&first).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        // All three writes plan against an empty directory.
+        let winner = plan(CreateTableMode::Create).await?;
+        let loser = plan(CreateTableMode::Create).await?;
+        let ignored = plan(CreateTableMode::CreateIfNotExists).await?;
+        collect(winner, session.task_ctx()).await?;
+        let original = store.get(&first).await?.bytes().await?;
+        assert!(matches!(
+            collect(loser, session.task_ctx()).await,
+            Err(DataFusionError::Plan(_))
+        ));
+        collect(ignored, session.task_ctx()).await?;
+        assert_eq!(store.get(&first).await?.bytes().await?, original);
+        let second = log.join("00000000000000000001.json");
+        assert!(matches!(
+            store.head(&second).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        collect(plan(CreateTableMode::Replace).await?, session.task_ctx()).await?;
+        let bytes = store.get(&second).await?.bytes().await?;
+        let actions = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<CommitAction>()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Remove(_)))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Add(_)))
+        );
+        assert!(inner.tables.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -2640,14 +2801,13 @@ mod tests {
                     is_write_precondition,
                 ))
                 .await;
-                if existing {
-                    assert!(replace.unwrap().unwrap().replacement.require_existing);
-                } else {
-                    assert!(matches!(
-                        replace,
-                        Err(CatalogError::NotFound(CatalogObject::Table, _))
-                    ));
-                }
+                let replacement = replace.unwrap().unwrap().replacement;
+                assert!(replacement.require_existing);
+                assert_eq!(replacement.existing, existing);
+                assert_eq!(
+                    replacement.location,
+                    if existing { discovered } else { canonical }
+                );
             }
         }
         let create = |mode| LakehouseCreateRequest {
@@ -2919,6 +3079,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CatalogError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn dfs_invalidates_both_rejected_tokens_but_retries_only_once() {
+        #[derive(Debug, Default)]
+        struct Tokens(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl CatalogCredentials for Tokens {
+            async fn retrieve(&self) -> CatalogResult<Option<String>> {
+                Ok(Some(format!("token-{}", self.0.lock().unwrap().len())))
+            }
+
+            async fn invalidate(&self, rejected: &str) {
+                self.0.lock().unwrap().push(rejected.to_string());
+            }
+        }
+
+        let app = Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            if headers[reqwest::header::AUTHORIZATION] == "Bearer token-2" {
+                AxumStatusCode::OK
+            } else {
+                AxumStatusCode::UNAUTHORIZED
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let tokens = Tokens::default();
+        let client = reqwest::Client::new();
+        for expected in [StatusCode::UNAUTHORIZED, StatusCode::OK] {
+            let response =
+                send_dfs_with_auth(&tokens, &reqwest::Method::HEAD, || client.head(&url))
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(*tokens.0.lock().unwrap(), ["token-0", "token-1"]);
+        }
+        server.abort();
     }
 
     #[tokio::test]

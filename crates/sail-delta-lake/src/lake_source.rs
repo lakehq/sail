@@ -2342,12 +2342,18 @@ impl DeltaLakeSource {
             .await?;
             return Ok(LakeSourceCreateTableResult::default());
         }
-        let finalized =
+        let Some(finalized) =
             CommitBuilder::from(CommitProperties::from_session_config(ctx.session_config())?)
                 .with_actions(actions)
-                .build(replace_snapshot, log_store, operation)
+                .commit_or_discover(replace_snapshot, log_store, operation, discover_existing)
                 .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        else {
+            return Ok(LakeSourceCreateTableResult {
+                already_exists: true,
+                ..Default::default()
+            });
+        };
         let mut result = LakeSourceCreateTableResult::default();
         if report_create_commit {
             result.created_metadata = Some(finalized.created_commit.ok_or_else(|| {
@@ -2594,6 +2600,9 @@ async fn validate_missing_delta_replacement_location(
         return plan_err!(
             "[DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE] Table {name} exists in the catalog but no Delta metadata was found at {table_url}"
         );
+    }
+    if replacement.require_existing {
+        return plan_err!("[TABLE_OR_VIEW_NOT_FOUND] The table or view {name} cannot be found");
     }
     let contents = log_store
         .object_store(None)

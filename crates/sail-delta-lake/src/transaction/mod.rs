@@ -1622,6 +1622,29 @@ impl CommitBuilder {
         self
     }
 
+    /// In a discovery catalog the version-zero commit publishes the name. A
+    /// concurrent creator wins whether we see its log on refresh or on PUT.
+    pub(crate) async fn commit_or_discover(
+        self,
+        table_data: Option<Arc<DeltaSnapshot>>,
+        log_store: LogStoreRef,
+        operation: DeltaOperation,
+        discover_existing: bool,
+    ) -> DeltaResult<Option<FinalizedCommit>> {
+        let creating = discover_existing && table_data.is_none();
+        match self
+            .with_reject_concurrent_creation(creating)
+            .build(table_data, log_store, operation)
+            .await
+        {
+            Ok(commit) => Ok(Some(commit)),
+            Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                CommitConflictError::MetadataChanged,
+            ))) if creating => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     // /// Metadata for the operation performed like metrics, user, and notebook
     // pub fn with_app_metadata(mut self, app_metadata: HashMap<String, Value>) -> Self {
     //     self.app_metadata = app_metadata;
@@ -4052,6 +4075,58 @@ mod tests {
             assert!(store.gets.lock().unwrap().is_empty());
             assert!(store.deletes.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_create_reports_a_concurrent_version_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::lakesource::{
+            DeltaCreateOptions, LakeSource, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
+        };
+
+        use crate::DeltaLakeSource;
+
+        let (winner, _, commit) = commit_fault_fixture(CommitCase::Create).await;
+        commit.await?;
+        let bytes = winner.get(&commit_path(0)).await?.bytes().await?;
+        let store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 0));
+        store.arm(CommitPutFault::Collision(bytes.clone()), None);
+        let session = SessionContext::new();
+        let url = Url::parse("memory:///")?;
+        session.register_object_store(&url, store.clone());
+        let info = LakeSourceCreateTableInfo {
+            path: url.to_string(),
+            columns: vec![LakeSourceCreateTableColumn {
+                name: "other".into(),
+                data_type: DataType::Int64,
+                nullable: true,
+                metadata: Default::default(),
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            partition_by: vec![],
+            cluster_by: None,
+            properties: vec![],
+            replace: false,
+            lakehouse_table: None,
+            delta_create: Some(DeltaCreateOptions {
+                discover_existing: true,
+                ..Default::default()
+            }),
+        };
+        let result = DeltaLakeSource
+            .create_table_metadata(&session.task_ctx(), info)
+            .await?;
+        assert!(result.already_exists);
+        assert_eq!(store.commit_attempts(), vec![commit_path(0)]);
+        assert_eq!(store.get(&commit_path(0)).await?.bytes().await?, bytes);
+        assert_eq!(test_log_store(store).get_latest_version(-1).await?, 0);
+        Ok(())
     }
 
     #[tokio::test]
