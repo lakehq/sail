@@ -3086,9 +3086,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set",
  "regex-automata 0.4.19",
@@ -3209,7 +3209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0febbeb1118a9ecdee6e4520ead6b54882e843dd0592ad233247dbee84c53db8"
 dependencies = [
  "displaydoc",
- "smallvec",
+ "smallvec 1.16.7",
  "writeable 0.5.5",
 ]
 
@@ -3529,7 +3529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f05586d4d4df3d47123207826c40b252728b438a1a07bad3c01ee6bea401df"
 dependencies = [
  "arraydeque",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3830,7 +3830,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -4033,7 +4033,7 @@ dependencies = [
  "icu_normalizer 1.5.0",
  "icu_properties 1.5.1",
  "icu_provider 1.5.0",
- "smallvec",
+ "smallvec 1.16.7",
  "utf16_iter",
  "utf8_iter",
  "zerovec 0.10.4",
@@ -4089,7 +4089,7 @@ dependencies = [
  "icu_plurals",
  "icu_provider 1.5.0",
  "icu_timezone",
- "smallvec",
+ "smallvec 1.16.7",
  "tinystr 0.7.6",
  "writeable 0.5.5",
  "zerovec 0.10.4",
@@ -4143,7 +4143,7 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-rational",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.7",
  "tinystr 0.7.6",
  "writeable 0.5.5",
  "zerofrom",
@@ -4235,7 +4235,7 @@ dependencies = [
  "icu_normalizer_data 1.5.1",
  "icu_properties 1.5.1",
  "icu_provider 1.5.0",
- "smallvec",
+ "smallvec 1.16.7",
  "utf16_iter",
  "utf8_iter",
  "write16",
@@ -4252,7 +4252,7 @@ dependencies = [
  "icu_normalizer_data 2.3.0",
  "icu_properties 2.3.0",
  "icu_provider 2.3.1",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec 0.11.8",
 ]
 
@@ -4457,7 +4457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -4693,7 +4693,7 @@ checksum = "2560a0d5eb67ad11753d328045336583f42b40c55b57e8119bfeeb1dd2b364f9"
 dependencies = [
  "lexical-parse-float",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.7",
  "zmij",
 ]
 
@@ -5122,6 +5122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "marrow"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5210,7 +5219,7 @@ dependencies = [
  "futures-util",
  "parking_lot 0.12.5",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.7",
  "tagptr",
  "uuid",
 ]
@@ -5700,7 +5709,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link",
 ]
 
@@ -5712,7 +5721,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link",
 ]
 
@@ -6352,9 +6361,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -7187,7 +7196,7 @@ dependencies = [
  "crc32fast",
  "futures",
  "log",
- "lz4_flex 0.14.2",
+ "lz4_flex 1.0.1",
  "num_enum",
  "prost",
  "readonly",
@@ -7563,7 +7572,7 @@ dependencies = [
  "parquet-variant-json",
  "percent-encoding",
  "postcard",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rand_distr",
  "regex",
@@ -8133,7 +8142,7 @@ dependencies = [
  "sail-common-datafusion",
  "serde",
  "serde_yaml",
- "smallvec",
+ "smallvec 2.0.0",
  "syn 3.0.10",
  "tempfile",
  "thiserror",
@@ -8293,7 +8302,7 @@ dependencies = [
  "nohash-hasher",
  "num-traits",
  "serde_core",
- "smallvec",
+ "smallvec 1.16.7",
  "zmij",
 ]
 
@@ -8532,8 +8541,14 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -8781,7 +8796,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
