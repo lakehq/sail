@@ -7138,6 +7138,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-delta-lake",
  "sail-object-store",
+ "sail-plan",
  "serde_json",
  "tokio",
  "url",

@@ -1194,7 +1194,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 Ok(CreateTableMetadataRequirement::None)
             } else {
                 Ok(CreateTableMetadataRequirement::LakeSource {
-                    mode: LakeSourceCreateMetadataMode::PathManaged,
+                    mode: if options.is_external || options.mode.is_replace() {
+                        LakeSourceCreateMetadataMode::PathManaged
+                    } else {
+                        LakeSourceCreateMetadataMode::DeltaLogDiscovery
+                    },
                 })
             };
         }
@@ -1630,8 +1634,8 @@ mod tests {
             unreachable!()
         }
 
-        async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
-            unreachable!()
+        async fn get_view(&self, _: &Namespace, view: &str) -> CatalogResult<TableStatus> {
+            Err(CatalogError::NotFound(CatalogObject::View, view.into()))
         }
 
         async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
@@ -2255,7 +2259,7 @@ mod tests {
         assert!(matches!(
             plan.materialization,
             LakehouseCreateMaterialization::BeforeCatalogLakeSource {
-                mode: LakeSourceCreateMetadataMode::PathManaged,
+                mode: LakeSourceCreateMetadataMode::DeltaLogDiscovery,
                 ..
             }
         ));
@@ -2342,6 +2346,96 @@ mod tests {
         (provider, inner)
     }
 
+    fn delta_test_manager(
+        provider: OneLakeCatalogProvider,
+    ) -> CatalogResult<Arc<sail_catalog::manager::CatalogManager>> {
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+        Ok(Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "onelake".into(),
+                Arc::new(provider) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "onelake".into(),
+            default_database: vec!["dbo".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?))
+    }
+
+    #[tokio::test]
+    async fn delta_managed_create_observes_the_log_before_catalog_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use sail_catalog::command::CatalogCommand;
+        use sail_catalog::provider::CreateTableColumnOptions;
+        use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
+        use sail_common_datafusion::datasource::DataSourceRegistry;
+        use sail_common_datafusion::session::plan::PlanService;
+        use sail_delta_lake::DeltaLakeSource;
+        use sail_plan::catalog::SparkCatalogObjectDisplay;
+        use sail_plan::formatter::SparkPlanFormatter;
+
+        let (provider, inner) = delta_replacement_provider();
+        let url = Url::parse(&provider.onelake_table_location("dbo", "orders"))?;
+        let manager = delta_test_manager(provider)?;
+        let registry = Arc::new(DataSourceRegistry::new());
+        registry.register_data_source(Arc::new(DeltaLakeSource))?;
+        let service = PlanService::new(
+            Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
+            Box::new(SparkPlanFormatter),
+        );
+        let session = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_extension(manager.clone())
+                .with_extension(registry)
+                .with_extension(Arc::new(service)),
+        );
+        let store = Arc::new(InMemory::new());
+        session.register_object_store(&url, store.clone());
+        let ctx = session.task_ctx();
+        let create = |mode, column: &str, external| {
+            let mut options = delta_options(mode, false);
+            options.is_external = external;
+            options.location = external.then(|| url.to_string());
+            options
+                .columns
+                .push(CreateTableColumnOptions::from(&Field::new(
+                    column,
+                    DataType::Int64,
+                    true,
+                )));
+            CatalogCommand::CreateTable {
+                table: vec!["onelake".into(), "dbo".into(), "orders".into()],
+                options,
+            }
+            .execute(&ctx, &manager)
+        };
+        create(CreateTableMode::Create, "id", false).await?;
+        let log = Path::from_url_path(url.path())?.join("_delta_log");
+        let first = log.clone().join("00000000000000000000.json");
+        let committed = store.get(&first).await?.bytes().await?;
+        assert!(inner.tables.lock().unwrap().is_empty());
+        assert!(matches!(
+            create(CreateTableMode::Create, "id", false).await,
+            Err(CatalogError::AlreadyExists(CatalogObject::Table, _))
+        ));
+        create(CreateTableMode::CreateIfNotExists, "other", false).await?;
+        // Registering an explicit location still verifies the declared schema.
+        assert!(matches!(
+            create(CreateTableMode::CreateIfNotExists, "other", true).await,
+            Err(CatalogError::DataFusionError(_))
+        ));
+        assert_eq!(store.get(&first).await?.bytes().await?, committed);
+        assert!(matches!(
+            store.head(&log.join("00000000000000000001.json")).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn delta_replacement_truncates_before_catalog_discovery()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2350,22 +2444,13 @@ mod tests {
         use object_store::ObjectStoreExt;
         use object_store::memory::InMemory;
         use object_store::path::Path;
-        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
         use sail_catalog::provider::CreateTableColumnOptions;
         use sail_common_datafusion::lakesource::LakeSource;
         use sail_delta_lake::DeltaLakeSource;
         use sail_delta_lake::spec::CommitAction;
 
         let (provider, _) = delta_replacement_provider();
-        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
-            catalogs: HashMap::from([(
-                "onelake".into(),
-                Arc::new(provider) as Arc<dyn CatalogProvider>,
-            )]),
-            default_catalog: "onelake".into(),
-            default_database: vec!["dbo".into()],
-            global_temporary_database: vec!["global_temp".into()],
-        })?);
+        let manager = delta_test_manager(provider)?;
         let mut config = SessionConfig::new();
         config.set_extension(manager.clone());
         let session = SessionContext::new_with_config(config);

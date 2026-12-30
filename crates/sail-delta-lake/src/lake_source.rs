@@ -2045,6 +2045,7 @@ impl DeltaLakeSource {
             delta_create,
         } = info;
         let DeltaCreateOptions {
+            discover_existing,
             staging_table_id,
             staging_context: _,
             required_properties,
@@ -2137,6 +2138,12 @@ impl DeltaLakeSource {
             None,
         )
         .await?;
+        if discover_existing && existing_table.is_some() {
+            return Ok(LakeSourceCreateTableResult {
+                already_exists: true,
+                ..Default::default()
+            });
+        }
 
         if let Some((key, _)) = properties
             .iter()

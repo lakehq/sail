@@ -31,4 +31,5 @@ url = { workspace = true }
 axum = { workspace = true }
 datafusion = { workspace = true }
 sail-delta-lake = { path = "../sail-delta-lake" }
+sail-plan = { path = "../sail-plan" }
 serde_json = { workspace = true }
