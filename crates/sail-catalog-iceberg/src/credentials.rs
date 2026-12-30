@@ -300,15 +300,22 @@ pub(crate) fn parent_directory_location(location: &str) -> Option<String> {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EndpointRank {
+    PairedHost,
+    SameHost,
+    Exact,
+}
+
 /// Specificity rank for a covering prefix match:
-/// `(kind, raw_match_len, segment_len, exact_authority, exact_raw)`.
+/// `(kind, raw_match_len, segment_len, endpoint, exact_raw)`.
 ///
 /// Full URL prefixes (`kind = 1`) always outrank scheme-only prefixes (`kind = 0`).
 /// Among full URL prefixes, a longer verbatim-matching raw path prefix outranks a
-/// shorter one, longer decoded segment prefixes outrank shorter ancestors, exact-authority
-/// matches outrank Fabric `.dfs.`/`.blob.` endpoint aliases of the same length, and exact
+/// shorter one, longer decoded segment prefixes outrank shorter ancestors, and an exact
+/// endpoint outranks a same-host scheme alias followed by a paired Fabric host. Exact
 /// raw-segment matches outrank percent-decoded fallback matches.
-type PrefixRank = (u8, usize, usize, bool, bool);
+type PrefixRank = (u8, usize, usize, EndpointRank, bool);
 
 fn exact_raw_covers(prefix: &StorageLocationPrefix, target: &StorageLocationPrefix) -> bool {
     prefix.covers(target) && target.raw_segments().starts_with(prefix.raw_segments())
@@ -352,8 +359,18 @@ fn location_covers_rank(
     if !location_covers_with_fabric_alias(prefix, target) {
         return None;
     }
-    let exact_authority =
-        prefix.scheme() == target.scheme() && prefix.authority() == target.authority();
+    let endpoint = if prefix.scheme() == target.scheme() && prefix.authority() == target.authority()
+    {
+        EndpointRank::Exact
+    } else if prefix
+        .host()
+        .zip(target.host())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        EndpointRank::SameHost
+    } else {
+        EndpointRank::PairedHost
+    };
     let raw_match_len = prefix
         .raw_segments()
         .iter()
@@ -365,7 +382,7 @@ fn location_covers_rank(
         1,
         raw_match_len,
         prefix.decoded_segments().len(),
-        exact_authority,
+        endpoint,
         exact_raw,
     ))
 }
@@ -377,7 +394,7 @@ fn prefix_covers(
 ) -> Option<PrefixRank> {
     match prefix {
         IcebergCredentialPrefix::SchemeOnly(p_scheme) if target.scheme() == p_scheme => {
-            Some((0, 0, p_scheme.len(), false, false))
+            Some((0, 0, p_scheme.len(), EndpointRank::Exact, false))
         }
         IcebergCredentialPrefix::Location(p_loc) => location_covers_rank(p_loc, target),
         _ => None,
@@ -1438,6 +1455,53 @@ mod tests {
             .unwrap(),
             RefreshedStorageCredential::NotFound
         );
+    }
+
+    #[test]
+    fn onelake_wasbs_prefers_exact_then_same_host_for_load_and_refresh() {
+        let dfs = "onelake.dfs.fabric.microsoft.com";
+        let blob = "onelake.blob.fabric.microsoft.com";
+        let table = format!("wasbs://ws@{blob}/lh/t");
+        let entry = |prefix: String, host: &str, token: &str| crate::r#gen::StorageCredential {
+            prefix,
+            config: HashMap::from([(format!("adls.sas-token.{host}"), token.to_string())]),
+        };
+        let props = HashMap::new();
+        for exact in [false, true] {
+            let mut entries = vec![
+                entry(format!("https://{dfs}/ws/lh"), dfs, "paired"),
+                entry(format!("https://{blob}/ws/lh"), blob, "same-host"),
+            ];
+            if exact {
+                entries.push(entry(format!("wasbs://ws@{blob}/lh"), blob, "exact"));
+            }
+            for _ in 0..2 {
+                let routes = extract_table_storage_credentials_with_locations(
+                    &table,
+                    &[],
+                    &props,
+                    None,
+                    Some(&entries),
+                )
+                .unwrap();
+                assert_eq!(routes.len(), 1);
+                let ScopedStorageCredentials::Vended(selected) = &routes[0].credentials else {
+                    unreachable!("expected vended credentials");
+                };
+                assert_eq!(
+                    selected.credential,
+                    StorageCredential::AzureSas {
+                        token: if exact { "exact" } else { "same-host" }.to_string(),
+                    },
+                );
+                assert_eq!(
+                    select_refreshed_storage_credential(&table, &props, None, &entries, None)
+                        .unwrap(),
+                    RefreshedStorageCredential::Vended(selected.clone()),
+                );
+                entries.reverse();
+            }
+        }
     }
 
     #[test]

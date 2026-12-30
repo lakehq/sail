@@ -37,16 +37,31 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
     }
 }
 
-/// Returns the canonical `(scheme, authority)` key for `url`, normalizing scheme aliases
-/// via [`canonical_storage_scheme`] while preserving the exact authority.
-///
-/// Authority case is preserved verbatim so cache keys always match the bucket, container,
-/// or account name passed to the underlying object-store builders (for example S3, GCS,
-/// and Azure).
+/// Preserve the exact authority except for OneLake host case and workspace escaping.
+/// Its Azure client decodes the workspace once, so e.g. R&D and R%26D refer to
+/// the same store, while R%2526D and a differently cased name remain distinct.
+pub fn canonical_storage_authority(url: &Url) -> Cow<'_, str> {
+    let authority = url.authority();
+    let username = url.username();
+    if matches!(url.scheme(), "abfs" | "abfss" | "wasb" | "wasbs")
+        && !username.is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && let Some(host) = url.host_str()
+        && is_onelake_storage_host(host)
+        && let Ok(workspace) = percent_decode_str(username).decode_utf8()
+        && !workspace.contains(['/', '\\'])
+    {
+        let encoded = utf8_percent_encode(&workspace, PATH_SEGMENT_ENCODE_SET);
+        return Cow::Owned(format!("{encoded}@{}", host.to_ascii_lowercase()));
+    }
+    Cow::Borrowed(authority)
+}
+
+/// Returns the canonical scheme and authority used by object store and route lookups.
 pub fn canonical_storage_key(url: &Url) -> (String, String) {
     let scheme = canonical_storage_scheme(url.scheme()).into_owned();
-    let authority = url.authority().to_string();
-    (scheme, authority)
+    (scheme, canonical_storage_authority(url).into_owned())
 }
 
 /// Returns whether `host` is a Microsoft Fabric OneLake storage host:
@@ -766,6 +781,24 @@ mod tests {
         StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, onelake_paired_host,
         same_storage_location,
     };
+
+    #[test]
+    fn onelake_workspace_keys_decode_once_and_preserve_case() {
+        let key = |workspace: &str, domain: &str| {
+            let url =
+                url::Url::parse(&format!("abfss://{workspace}@onelake.dfs.{domain}/lh")).unwrap();
+            super::canonical_storage_key(&url)
+        };
+        let fabric = "fabric.microsoft.com";
+        let azure = "core.windows.net";
+        let plain = key("R&D+test", fabric);
+        assert_eq!(plain, key("R%26D%2btest", fabric));
+        assert_eq!(plain, key("R%26D%2Btest", "Fabric.Microsoft.com"));
+        for other in ["R%2526D+test", "R&D%20test", "r&D+test"] {
+            assert_ne!(plain, key(other, fabric));
+        }
+        assert_ne!(key("R&D", azure), key("R%26D", azure));
+    }
 
     #[test]
     fn onelake_host_pairs_preserve_the_account_and_private_link_zone() {

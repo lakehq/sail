@@ -11,8 +11,8 @@ use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
-    onelake_paired_host,
+    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_authority,
+    canonical_storage_scheme, onelake_paired_host,
 };
 use url::Url;
 
@@ -32,7 +32,7 @@ pub(super) type StoreKey = (String, String);
 pub(super) type SessionRouteKey = (TableOwnerKey, CanonicalPlace);
 
 /// Nested `(canonical_scheme -> authority -> PrefixRoutingObjectStore)` map enabling
-/// O(1) zero-allocation lookups directly from a [`Url`].
+/// O(1) lookups directly from a [`Url`].
 #[derive(Default)]
 pub(super) struct StoreMap {
     by_scheme: HashMap<String, HashMap<String, Arc<PrefixRoutingObjectStore>>>,
@@ -41,8 +41,8 @@ pub(super) struct StoreMap {
 impl StoreMap {
     pub(super) fn get_by_url(&self, location: &Url) -> Option<&Arc<PrefixRoutingObjectStore>> {
         let scheme = canonical_storage_scheme(location.scheme());
-        let authority = location.authority();
-        self.by_scheme.get(scheme.as_ref())?.get(authority)
+        let authority = canonical_storage_authority(location);
+        self.by_scheme.get(scheme.as_ref())?.get(authority.as_ref())
     }
 
     pub(super) fn get(&self, key: &StoreKey) -> Option<&Arc<PrefixRoutingObjectStore>> {

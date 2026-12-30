@@ -91,10 +91,12 @@ async fn onelake_sas_routes_cover_equivalent_manifest_paths_on_workers() {
         let path = crate::iceberg_url_to_object_path(&url).unwrap();
         StorageRouteTarget::from_url_and_prefix(&url, path).unwrap()
     }
-    let abfs = "abfss://My%20WS%40%3A%2520@onelake.dfs.fabric.microsoft.com/lh/Tables/t%3D1";
-    let https = "https://onelake.dfs.fabric.microsoft.com/My%20WS@:%2520/lh/Tables/t%3D1";
-    let abfs_blob = "abfss://My%20WS%40%3A%2520@onelake.blob.fabric.microsoft.com/lh/Tables/t%3D1";
-    let https_blob = "https://onelake.blob.fabric.microsoft.com/My%20WS@:%2520/lh/Tables/t%3D1";
+    let abfs = "abfss://My%20WS%40%3A%2520%26%2B@onelake.dfs.fabric.microsoft.com/lh/Tables/t%3D1";
+    let https = "https://onelake.dfs.fabric.microsoft.com/My%20WS@:%2520&+/lh/Tables/t%3D1";
+    let abfs_blob =
+        "abfss://My%20WS%40%3A%2520%26%2B@onelake.blob.fabric.microsoft.com/lh/Tables/t%3D1";
+    let https_blob = "https://onelake.blob.fabric.microsoft.com/My%20WS@:%2520&+/lh/Tables/t%3D1";
+    let raw_abfs = abfs.replace("%26%2B", "&+");
     let wasb = abfs.replace("abfss:", "wasbs:");
     let wasb_blob = abfs_blob.replace("abfss:", "wasbs:");
     for root in [abfs, https_blob, &wasb_blob] {
@@ -131,7 +133,9 @@ async fn onelake_sas_routes_cover_equivalent_manifest_paths_on_workers() {
             target: target(location),
             access: StorageAccess::Read,
         };
-        for alias in [abfs, https, abfs_blob, https_blob, &wasb, &wasb_blob] {
+        for alias in [
+            abfs, &raw_abfs, https, abfs_blob, https_blob, &wasb, &wasb_blob,
+        ] {
             assert!(worker.contains_access(&table, &target(alias), StorageAccess::Read));
             for (path, expected) in [("data/a.parquet", "fresh"), ("private/a.parquet", "child")] {
                 let file = format!("{alias}/{path}");

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +48,16 @@ pub fn is_onelake_url(url: &Url) -> bool {
     url.host_str().is_some_and(is_onelake_storage_host)
 }
 
+pub(crate) fn validate_onelake_port(port: Option<u16>) -> object_store::Result<()> {
+    // Url already normalizes default HTTP(S) ports away.
+    if port.is_some() {
+        return Err(object_store::Error::NotSupported {
+            source: "OneLake storage URLs do not support custom ports".into(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ParsedOneLakeUrl {
     pub(crate) account_name: String,
@@ -74,6 +84,7 @@ fn percent_decode_component(raw: &str) -> object_store::Result<String> {
 /// workspace names containing `.`. Setting decoded `account_name` and `container_name` directly
 /// avoids double-encoding and supports friendly Fabric workspace names.
 pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLakeUrl> {
+    validate_onelake_port(url.port())?;
     let host = url.host_str().ok_or_else(|| object_store::Error::Generic {
         store: "MicrosoftAzure",
         source: "OneLake URL missing host".into(),
@@ -241,6 +252,21 @@ struct AcquiredToken {
     ttl: Option<Duration>,
     /// Whether this token can be refreshed when expired or invalidated.
     refreshable: bool,
+}
+
+impl AcquiredToken {
+    fn into_cached(self, refresh_margin: Duration) -> object_store::Result<CachedToken> {
+        if self.ttl == Some(Duration::ZERO) {
+            return Err(token_request_error(
+                "OneLake token is already expired".into(),
+                true,
+            ));
+        }
+        let lifetime = self
+            .refreshable
+            .then(|| TokenLifetime::new(Instant::now(), self.ttl, refresh_margin));
+        Ok(CachedToken::new(self.token, lifetime))
+    }
 }
 
 #[derive(Clone)]
@@ -832,12 +858,6 @@ impl OneLakeCredentialProvider {
         })
     }
 
-    #[cfg(test)]
-    fn with_refresh_margin(mut self, margin: Duration) -> Self {
-        self.refresh_margin = margin;
-        self
-    }
-
     /// Invalidates any cached bearer token so the next request fetches a fresh token.
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.cache.lock() {
@@ -883,8 +903,12 @@ impl OneLakeCredentialProvider {
             return Ok(cached.clone());
         }
 
-        let acquired = match self.acquire_token().await {
-            Ok(acquired) => acquired,
+        let refreshed = self
+            .acquire_token()
+            .await
+            .and_then(|token| token.into_cached(self.refresh_margin));
+        let entry = match refreshed {
+            Ok(entry) => entry,
             Err(err) => {
                 // A 401 may have evicted the token while the refresh was in flight.
                 if is_transient_token_error(&err)
@@ -899,10 +923,6 @@ impl OneLakeCredentialProvider {
                 return Err(err);
             }
         };
-        let lifetime = acquired
-            .refreshable
-            .then(|| TokenLifetime::new(Instant::now(), acquired.ttl, self.refresh_margin));
-        let entry = CachedToken::new(acquired.token, lifetime);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(entry.clone());
         }
@@ -1091,20 +1111,23 @@ fn extract_oauth_ttl(resp: &OAuthTokenResponse, now: SystemTime) -> Option<Durat
     jwt_remaining_ttl(&resp.access_token, now)
 }
 
-async fn acquire_token_from_file(path: &PathBuf) -> object_store::Result<AcquiredToken> {
-    let raw = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!("failed to read OneLake token file: {}", e.kind()).into(),
-        })?;
-    let token = raw.trim().to_string();
+async fn read_token_file(path: &Path, description: &str) -> object_store::Result<String> {
+    // Rotation can briefly leave the file missing or empty.
+    let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
+        token_request_error(
+            format!("failed to read {description}: {}", e.kind()),
+            e.kind() == std::io::ErrorKind::NotFound,
+        )
+    })?;
+    let token = raw.trim();
     if token.is_empty() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: "OneLake token file is empty".into(),
-        });
+        return Err(token_request_error(format!("{description} is empty"), true));
     }
+    Ok(token.to_owned())
+}
+
+async fn acquire_token_from_file(path: &Path) -> object_store::Result<AcquiredToken> {
+    let token = read_token_file(path, "OneLake token file").await?;
     let ttl = jwt_remaining_ttl(&token, SystemTime::now()).or(Some(DEFAULT_OPAQUE_FILE_TOKEN_TTL));
     Ok(AcquiredToken {
         token,
@@ -1151,15 +1174,9 @@ async fn acquire_workload_identity_token(
     authority_host: &str,
     tenant_id: &str,
     client_id: &str,
-    federated_token_file: &PathBuf,
+    federated_token_file: &Path,
 ) -> object_store::Result<AcquiredToken> {
-    let assertion = tokio::fs::read_to_string(federated_token_file)
-        .await
-        .map_err(|e| object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!("failed to read Azure federated token file: {}", e.kind()).into(),
-        })?;
-    let assertion = assertion.trim();
+    let assertion = read_token_file(federated_token_file, "Azure federated token file").await?;
     let url = format!("{authority_host}/{tenant_id}/oauth2/v2.0/token");
     let form = [
         ("grant_type", "client_credentials"),
@@ -1168,7 +1185,7 @@ async fn acquire_workload_identity_token(
             "client_assertion_type",
             "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
         ),
-        ("client_assertion", assertion),
+        ("client_assertion", assertion.as_str()),
         ("scope", ONELAKE_STORAGE_SCOPE),
     ];
     let body = send_token_request_with_retry(
@@ -1580,6 +1597,32 @@ mod tests {
         format!("{header}.{payload}.sig")
     }
 
+    fn make_refresh_due(provider: &OneLakeCredentialProvider) {
+        let mut guard = provider.cache.lock().unwrap();
+        let cached = guard.as_mut().unwrap();
+        cached.lifetime.as_mut().unwrap().refresh_at = Instant::now();
+    }
+
+    #[test]
+    fn onelake_urls_reject_custom_ports() {
+        for raw in [
+            "https://onelake.dfs.fabric.microsoft.com:8443/workspace",
+            "abfs://workspace@onelake.dfs.fabric.microsoft.com:8443/",
+            "abfss://workspace@ws.z28.onelake.fabric.microsoft.com:8443/",
+            "wasb://workspace@onelake.blob.fabric.microsoft.com:8443/",
+            "wasbs://workspace@onelake.blob.fabric.microsoft.com:8443/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(is_onelake_url(&url));
+            assert!(matches!(
+                parse_onelake_url(&url),
+                Err(object_store::Error::NotSupported { .. })
+            ));
+        }
+        let url = Url::parse("https://onelake.dfs.fabric.microsoft.com:443/workspace").unwrap();
+        assert_eq!(parse_onelake_url(&url).unwrap().container_name, "workspace");
+    }
+
     #[test]
     fn test_is_onelake_url_and_percent_decoded_parsing() {
         let spaced = Url::parse(
@@ -1750,25 +1793,30 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let short_jwt = make_jwt_with_exp(now_secs + 1);
-        std::fs::write(&path, &short_jwt).unwrap();
+        let initial_jwt = make_jwt_with_exp(now_secs + 1800);
+        std::fs::write(&path, &initial_jwt).unwrap();
 
         let mut env = HashMap::from([("AZURE_STORAGE_TOKEN".to_string(), "static".to_string())]);
         env.insert(
             "AZURE_STORAGE_TOKEN_FILE".to_string(),
             path.to_string_lossy().to_string(),
         );
-        let provider = OneLakeCredentialProvider::from_env_map(&env)
-            .unwrap()
-            .with_refresh_margin(Duration::from_secs(1));
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
 
         let first = provider.get_bearer_token().await.unwrap();
-        assert_eq!(first, short_jwt);
+        assert_eq!(first, initial_jwt);
+
+        {
+            let mut guard = provider.cache.lock().unwrap();
+            let lifetime = guard.as_mut().unwrap().lifetime.as_mut().unwrap();
+            lifetime.refresh_at = Instant::now();
+            lifetime.expires_at = lifetime.refresh_at;
+        }
+        std::fs::write(&path, make_jwt_with_exp(0)).unwrap();
+        assert!(provider.get_bearer_token().await.is_err());
 
         let next_jwt = make_jwt_with_exp(now_secs + 3600);
         std::fs::write(&path, &next_jwt).unwrap();
-        tokio::time::sleep(Duration::from_millis(650)).await;
-
         let second = provider.get_bearer_token().await.unwrap();
         assert_eq!(second, next_jwt);
 
@@ -1779,6 +1827,34 @@ mod tests {
         // Explicit invalidation forces immediate refresh
         provider.invalidate();
         assert_eq!(provider.get_bearer_token().await.unwrap(), third_jwt);
+    }
+
+    #[tokio::test]
+    async fn proactive_refresh_keeps_valid_token_during_file_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let env = HashMap::from([(
+            "AZURE_STORAGE_TOKEN_FILE".into(),
+            path.to_string_lossy().into_owned(),
+        )]);
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        for replacement in [None, Some("  \n".into()), Some(make_jwt_with_exp(0))] {
+            std::fs::write(&path, "cached").unwrap();
+            let initial = provider.get_credential().await.unwrap();
+            match replacement {
+                Some(contents) => std::fs::write(&path, contents).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            make_refresh_due(&provider);
+            let fallback = provider.get_credential().await.unwrap();
+            assert!(Arc::ptr_eq(&initial, &fallback));
+            provider.invalidate();
+            let err = provider.get_bearer_token().await.unwrap_err();
+            assert!(is_transient_token_error(&err));
+            assert!(provider.cache.lock().unwrap().is_none());
+        }
+        std::fs::write(&path, "rotated").unwrap();
+        assert_eq!(provider.get_bearer_token().await.unwrap(), "rotated");
     }
 
     #[test]
@@ -1979,7 +2055,7 @@ mod tests {
                         .duration_since(UNIX_EPOCH)
                         .unwrap()
                         .as_secs();
-                    let expires_on = if n == 1 { now_secs + 1 } else { now_secs + 3600 };
+                    let expires_on = now_secs + 3600;
                     format!(
                         r#"{{"access_token":"msi-tok-{n}","expires_on":"{expires_on}","expires_in":"1"}}"#
                     )
@@ -1997,11 +2073,7 @@ mod tests {
             "AZURE_MSI_ENDPOINT".to_string(),
             format!("http://{addr}/metadata/identity/oauth2/token"),
         );
-        let provider = Arc::new(
-            OneLakeCredentialProvider::from_env_map(&env)
-                .unwrap()
-                .with_refresh_margin(Duration::from_secs(1)),
-        );
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
 
         // Concurrent callers share a single flight
         let (t1, t2, t3) = tokio::join!(
@@ -2014,8 +2086,7 @@ mod tests {
         assert_eq!(t3.unwrap(), "msi-tok-1");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // After proactive refresh window passes, token refreshes automatically
-        tokio::time::sleep(Duration::from_millis(650)).await;
+        make_refresh_due(&provider);
         assert_eq!(provider.get_bearer_token().await.unwrap(), "msi-tok-2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -2049,7 +2120,11 @@ mod tests {
                             r#"{"access_token":"cached","expires_in":3600}"#,
                         ),
                         1 => (StatusCode::SERVICE_UNAVAILABLE, ""),
-                        2 => (StatusCode::FORBIDDEN, ""),
+                        2 => (
+                            StatusCode::OK,
+                            r#"{"access_token":"expired","expires_in":0}"#,
+                        ),
+                        3 => (StatusCode::FORBIDDEN, ""),
                         _ => {
                             // Simulate a storage 401 during the token service request.
                             invalidator.invalidate_if_matching("cached");
@@ -2064,24 +2139,21 @@ mod tests {
         });
 
         let initial = provider.get_credential().await.unwrap();
-        let make_refresh_due = || {
-            let mut guard = provider.cache.lock().unwrap();
-            let cached = guard.as_mut().unwrap();
-            cached.lifetime.as_mut().unwrap().refresh_at = Instant::now();
-        };
-        make_refresh_due();
-        let (catalog, storage) =
-            tokio::join!(provider.get_bearer_token(), provider.get_credential());
-        assert_eq!(catalog.unwrap(), "cached");
-        assert!(Arc::ptr_eq(&storage.unwrap(), &initial));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for expected_calls in [2, 3] {
+            make_refresh_due(&provider);
+            let (catalog, storage) =
+                tokio::join!(provider.get_bearer_token(), provider.get_credential());
+            assert_eq!(catalog.unwrap(), "cached");
+            assert!(Arc::ptr_eq(&storage.unwrap(), &initial));
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
 
-        make_refresh_due();
+        make_refresh_due(&provider);
         // A permanent error must be surfaced even before hard expiry.
         assert!(provider.get_bearer_token().await.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(provider.get_bearer_token().await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(provider.get_bearer_token().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         assert!(provider.cache.lock().unwrap().is_none());
     }
 

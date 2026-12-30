@@ -17,6 +17,7 @@ use object_store::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
+use crate::azure::validate_onelake_port;
 use crate::layers::lazy::StorePairObjectStore;
 use crate::registry::with_multipart;
 
@@ -36,9 +37,11 @@ impl OneLakeHttpsStore {
         build: impl Fn(&Url) -> Result<S> + Send + Sync + 'static,
     ) -> Self {
         let host = url.host_str().unwrap_or_default().to_string();
+        let port = url.port();
         Self {
             stores: Arc::new(DashMap::new()),
             build: Arc::new(move |workspace| {
+                validate_onelake_port(port)?;
                 // Use the same workspace-scoped client, including SAS deletes, as ABFSS.
                 let user = utf8_percent_encode(workspace, NON_ALPHANUMERIC);
                 let url =
@@ -224,6 +227,17 @@ mod tests {
 
     use super::*;
     use crate::azure::parse_onelake_url;
+
+    #[test]
+    fn https_rejects_custom_port_before_building_workspace_store() {
+        let host = Url::parse("https://onelake.dfs.fabric.microsoft.com:8443/").unwrap();
+        let store = OneLakeHttpsStore::new(&host, |_| Ok(InMemory::new()));
+        assert!(matches!(
+            store.resolve(&Path::from("workspace/item")),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(store.stores.is_empty());
+    }
 
     #[tokio::test]
     async fn https_routes_workspaces_and_preserves_listing_paths()
