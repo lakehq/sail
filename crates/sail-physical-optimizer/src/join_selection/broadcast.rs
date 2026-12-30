@@ -3,26 +3,31 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::OptimizerOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::{JoinType, Result, Statistics};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec,
 };
-use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
+use sail_common_datafusion::scan::ParquetScanMetadata;
 use sail_data_source::formats::parquet::ParquetPayloadSizes;
+use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::range::RangeExec;
+use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
 use crate::select_semi_join_build_side::grouped_on_keys;
@@ -144,11 +149,11 @@ fn parquet_build_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             .checked_add(usize::from(field.is_nullable()))?;
     }
 
-    let bound = parquet_payload(plan, payloads)?;
+    let bound = parquet_payload(plan, payloads, &mut HashMap::new())?;
     width.checked_mul(bound.rows)?.checked_add(bound.bytes)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PayloadBound {
     rows: usize,
     // Decoded payload only. The final projection determines the fixed bytes
@@ -159,18 +164,46 @@ struct PayloadBound {
 fn parquet_payload(
     mut plan: &Arc<dyn ExecutionPlan>,
     mut payloads: Vec<usize>,
+    ctes: &mut HashMap<(usize, Vec<usize>), PayloadBound>,
 ) -> Option<PayloadBound> {
-    let project = |indices: &mut [usize], expressions: &[ProjectionExpr]| {
+    let project = |indices: &mut [usize], expressions: &[ProjectionExpr], input: &Schema| {
         for index in indices {
-            let expr = &expressions.get(*index)?.expr;
+            let mut expr = &expressions.get(*index)?.expr;
+            // UNION can insert a cast to reconcile string representations
+            // or nullability. Only a string-to-string cast preserves bytes.
+            if let Some(cast) = expr.downcast_ref::<CastExpr>()
+                && cast.cast_type().is_string()
+                && cast.expr().data_type(input).ok()?.is_string()
+            {
+                expr = cast.expr();
+            }
             *index = expr.downcast_ref::<Column>()?.index();
         }
         Some(())
     };
     loop {
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-            project(&mut payloads, projection.expr())?;
+            project(
+                &mut payloads,
+                projection.expr(),
+                &projection.input().schema(),
+            )?;
             plan = projection.input();
+        } else if let Some(scan) = plan.downcast_ref::<SharedCteScanExec>() {
+            if let Some(projection) = scan.projection() {
+                for index in &mut payloads {
+                    *index = *projection.get(*index)?;
+                }
+            }
+            // A producer can be read many times with different projections.
+            // Memoize the work, but charge each reference its own payload.
+            let key = (scan.cte().id(), payloads);
+            if let Some(bound) = ctes.get(&key) {
+                return Some(*bound);
+            }
+            let bound = parquet_payload(scan.cte().plan()?, key.1.clone(), ctes)?;
+            ctes.insert(key, bound);
+            return Some(bound);
         } else if let Some(selection) = row_selection(plan.as_ref()) {
             if let Some(projection) = selection.projection {
                 for index in &mut payloads {
@@ -178,9 +211,29 @@ fn parquet_payload(
                 }
             }
             plan = selection.input;
+        } else if plan.is::<SortExec>()
+            || plan.is::<SortPreservingMergeExec>()
+            || plan.is::<ExplicitRepartitionExec>()
+            || plan.is::<CoalesceExec>()
+            || plan.is::<RepartitionExec>()
+            || plan.is::<CoalescePartitionsExec>()
+            || plan.is::<GlobalLimitExec>()
+            || plan.is::<LocalLimitExec>()
+        {
+            // A sort or limit can keep the largest values. Use the entire input.
+            plan = *plan.children().first()?;
         } else {
             break;
         }
+    }
+    if plan.is::<UnionExec>() || plan.is::<InterleaveExec>() {
+        let mut total = PayloadBound::default();
+        for input in plan.children() {
+            let bound = parquet_payload(input, payloads.clone(), ctes)?;
+            total.rows = total.rows.checked_add(bound.rows)?;
+            total.bytes = total.bytes.checked_add(bound.bytes)?;
+        }
+        return Some(total);
     }
     if let Some((kind, projection)) = join_projection(plan.as_ref()) {
         let children = plan.children();
@@ -201,33 +254,50 @@ fn parquet_payload(
                 right_columns.push(index - split);
             }
         }
-        let left = parquet_payload(left, left_columns)?;
-        let right = parquet_payload(right, right_columns)?;
+        let left = parquet_payload(left, left_columns, ctes)?;
+        let right = parquet_payload(right, right_columns, ctes)?;
         return joined_payload(kind, left, right);
     }
     let source = plan.downcast_ref::<DataSourceExec>()?;
     let scan = source.data_source().downcast_ref::<FileScanConfig>()?;
     if let Some(projection) = scan.file_source.projection() {
-        project(&mut payloads, projection.as_ref())?;
+        project(
+            &mut payloads,
+            projection.as_ref(),
+            scan.file_source.table_schema().table_schema(),
+        )?;
     }
     let mut bound = PayloadBound::default();
     for file in scan.file_groups.iter().flat_map(|group| group.iter()) {
-        let Some(sizes) = file.extensions.get::<ParquetPayloadSizes>() else {
-            // An input supplying only join keys can still repeat the other
-            // side's strings. Require an exact row count for every such file.
-            if !payloads.is_empty() {
-                return None;
-            }
+        let sizes = file.extensions.get::<ParquetPayloadSizes>();
+        let rows = if let Some(sizes) = sizes {
+            sizes.rows
+        } else if let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() {
+            metadata.row_groups.iter().try_fold(0usize, |sum, group| {
+                sum.checked_add(usize::try_from(group.num_rows).ok()?)
+            })?
+        } else {
+            // A key-only input can still repeat the other side's strings.
             let Precision::Exact(rows) = file.statistics.as_ref()?.num_rows else {
                 return None;
             };
-            bound.rows = bound.rows.checked_add(rows)?;
-            continue;
+            rows
         };
-        bound.rows = bound.rows.checked_add(sizes.rows)?;
+        bound.rows = bound.rows.checked_add(rows)?;
         for &index in &payloads {
-            let field = scan.file_schema().fields().get(index)?;
-            bound.bytes = bound.bytes.checked_add(*sizes.bytes.get(field.name())?)?;
+            let fields = scan.file_schema().fields();
+            let bytes = if let Some(field) = fields.get(index) {
+                *sizes?.bytes.get(field.name())?
+            } else {
+                // Partition values are stored once per file but emitted on every row.
+                let value = file.partition_values.get(index - fields.len())?;
+                value
+                    .try_as_str()?
+                    .unwrap_or_default()
+                    .len()
+                    .checked_mul(rows)?
+            };
+            bound.bytes = bound.bytes.checked_add(bytes)?;
         }
     }
     Some(bound)
@@ -388,10 +458,21 @@ fn reduction_bytes(
     }
 
     let mut propagate_bytes = variable_fetch;
-    let (copies, added_width) = if width.is_none() {
-        projection_growth(node.as_ref())?
-    } else {
+    let (copies, added_width) = if width.is_some() {
         (1, 0)
+    } else if let Some(source) = node.downcast_ref::<DataSourceExec>()
+        && let Some(scan) = source.data_source().downcast_ref::<FileScanConfig>()
+        && fixed_row_width(&node.schema()).is_none()
+        && scan.file_source.file_type() == "parquet"
+    {
+        // A missing column or a non-Parquet UNION branch can prevent a
+        // complete trace from the root. Encoded file bytes cannot bound
+        // decoded strings, including partition values absent from the file.
+        result.bytes = parquet_build_bytes(node)?;
+        propagate_bytes = true;
+        (1, 0)
+    } else {
+        projection_growth(node.as_ref())?
     };
     if copies > 1 || added_width > 0 {
         // A pushed projection has no separate input node. The scan's byte

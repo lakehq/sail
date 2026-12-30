@@ -200,6 +200,77 @@ def test_shared_cte_scan_projection(tmp_path, remote, fmt):
         assert tuple(spark.sql(mixed).first()) == (length, *(2 * sum(range(i, i + 512)) for i in range(1, 9)))
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
+def test_union_parquet_build_size(tmp_path, remote, fmt):
+    # Each dictionary-encoded string column occupies 128 KiB when decoded.
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        path = str(tmp_path / "items")
+        data = spark.range(32, numPartitions=1).selectExpr("id AS k", "'x' AS label", "repeat('y', 4096) AS v")
+        data.write.format(fmt).save(path)
+        spark.read.format(fmt).load(path).createOrReplaceTempView("items")
+        query = """
+            {cte}
+            SELECT sum(length(b.v)) FROM range(0, 1000000, 1, 4) a
+            JOIN ({build}) b ON a.id = b.k
+        """
+        shared = "WITH t AS (SELECT k, label, v FROM items ORDER BY k LIMIT 32)"
+        repartitioned = "WITH t AS (SELECT /*+ REPARTITION(2, k) */ v, k FROM items LIMIT 32)"
+        for cte, build, length in [
+            ("", "SELECT k, v FROM items", 32 * 4096),
+            ("", "SELECT k, v FROM items UNION ALL SELECT k, v FROM items", 64 * 4096),
+            (shared, "SELECT k, v FROM t UNION ALL SELECT k, v FROM t", 64 * 4096),
+            (repartitioned, "SELECT k, v FROM t UNION ALL SELECT k, v FROM t", 64 * 4096),
+            # The two readers of the same producer retain different columns.
+            (shared, "SELECT k, label AS v FROM t UNION ALL SELECT k, v FROM t", 32 * (1 + 4096)),
+        ]:
+            sql = query.format(cte=cte, build=build)
+            for threshold, fits in [("64k", False), ("192k", length < 192 * 1024), ("320k", True)]:
+                spark.conf.set(KEY, threshold)
+                assert join_modes(spark, sql) == ["CollectLeft" if fits else "Partitioned"]
+                assert spark.sql(sql).first()[0] == length
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_union_with_missing_file_column(tmp_path, remote, fmt):
+    # Older files have no payload metadata for a newly added column.
+    # Reading it must not discard the known size of the existing strings.
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"CREATE TABLE evolved_items (k BIGINT, v STRING) USING {fmt} LOCATION '{tmp_path / 'items'}'")
+        try:
+            spark.sql("INSERT INTO evolved_items SELECT id, repeat('x', 4096) FROM range(0, 32, 1, 1)")
+            spark.sql("ALTER TABLE evolved_items ADD COLUMN tag STRING")
+            query = """
+                WITH t AS (SELECT k, v, tag FROM evolved_items ORDER BY k LIMIT 32)
+                SELECT sum(length(v) + coalesce(length(tag), 0)) FROM range(0, 1000000, 1, 4) a
+                JOIN (SELECT * FROM t UNION ALL SELECT * FROM t) b ON a.id = b.k
+            """
+            spark.conf.set(KEY, "64k")
+            assert join_modes(spark, query) == ["Partitioned"]
+            assert spark.sql(query).first()[0] == 64 * 4096
+        finally:
+            spark.sql("DROP TABLE IF EXISTS evolved_items")
+
+
+def test_union_with_string_partition_key(tmp_path, remote):
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        path = str(tmp_path / "items")
+        data = spark.range(1024, numPartitions=1).selectExpr("id AS k", "repeat('z', 128) AS tag")
+        data.write.format("delta").partitionBy("tag").save(path)
+        spark.read.format("delta").load(path).createOrReplaceTempView("items")
+        query = """
+            WITH t AS (SELECT k, tag FROM items ORDER BY k LIMIT 1024)
+            SELECT sum(length(b.tag)) FROM range(0, 1000000, 1, 4) a
+            JOIN (SELECT * FROM t UNION ALL SELECT * FROM t) b ON a.id = b.k
+        """
+        for threshold, mode in [("64k", "Partitioned"), ("320k", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            assert join_modes(spark, query) == [mode]
+            assert spark.sql(query).first()[0] == 2048 * 128
+
+
 def test_mixed_projection_build_size(remote):
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
