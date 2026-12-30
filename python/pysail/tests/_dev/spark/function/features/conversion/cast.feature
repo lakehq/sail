@@ -145,21 +145,23 @@ Feature: CAST expressions
         | <tinyint> | <smallint> | <int> | <bigint> |
 
       Examples:
-        | value                      | tinyint | smallint | int         | bigint               |
-        | 3000000000D                | -1      | -1       | 2147483647  | 3000000000           |
-        | -3000000000D               | 0       | 0        | -2147483648 | -3000000000          |
-        | 1e30D                      | -1      | -1       | 2147483647  | 9223372036854775807  |
-        | CAST('NaN' AS DOUBLE)      | 0       | 0        | 0           | 0                    |
-        | CAST('Infinity' AS DOUBLE) | -1      | -1       | 2147483647  | 9223372036854775807  |
-        | CAST('-Infinity' AS FLOAT) | 0       | 0        | -2147483648 | -9223372036854775808 |
-        | -1.9D                      | -1      | -1       | -1          | -1                   |
-        | 70000F                     | 112     | 4464     | 70000       | 70000                |
-        | 4294967308L                | 12      | 12       | 12          | 4294967308           |
-        | 300                        | 44      | 300      | 300         | 300                  |
-        | 4294967308.5BD             | 12      | 12       | 12          | 4294967308           |
-        | -1.9BD                     | -1      | -1       | -1          | -1                   |
-        | 99999999999999999999BD     | -1      | -1       | 1661992959  | 7766279631452241919  |
-        | CAST(NULL AS DOUBLE)       | NULL    | NULL     | NULL        | NULL                 |
+        | value                                    | tinyint | smallint | int         | bigint               |
+        | 3000000000D                              | -1      | -1       | 2147483647  | 3000000000           |
+        | -3000000000D                             | 0       | 0        | -2147483648 | -3000000000          |
+        | 1e30D                                    | -1      | -1       | 2147483647  | 9223372036854775807  |
+        | CAST('NaN' AS DOUBLE)                    | 0       | 0        | 0           | 0                    |
+        | CAST('Infinity' AS DOUBLE)               | -1      | -1       | 2147483647  | 9223372036854775807  |
+        | CAST('-Infinity' AS FLOAT)               | 0       | 0        | -2147483648 | -9223372036854775808 |
+        | -1.9D                                    | -1      | -1       | -1          | -1                   |
+        | 70000F                                   | 112     | 4464     | 70000       | 70000                |
+        | 4294967308L                              | 12      | 12       | 12          | 4294967308           |
+        | 300                                      | 44      | 300      | 300         | 300                  |
+        | 4294967308.5BD                           | 12      | 12       | 12          | 4294967308           |
+        | -1.9BD                                   | -1      | -1       | -1          | -1                   |
+        | 99999999999999999999BD                   | -1      | -1       | 1661992959  | 7766279631452241919  |
+        | 99999999999999999999999999999999999999BD | -1      | -1       | -1          | 687399551400673279   |
+        | -0.0D                                    | 0       | 0        | 0           | 0                    |
+        | CAST(NULL AS DOUBLE)                     | NULL    | NULL     | NULL        | NULL                 |
 
     Scenario Outline: numbers in array <value> convert like scalars
       Given config spark.sql.ansi.enabled = false
@@ -222,6 +224,49 @@ Feature: CAST expressions
       Then query result
         | double     | float | decimal | function   | bigint | array        |
         | 2147483647 | 1     | 12      | 2147483647 | 12     | [2147483647] |
+
+    Scenario: rows group by a clamped integer cast
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT CAST(value AS INT) AS k, count(*) AS c
+        FROM VALUES (3e9D), (4e9D), (1D), (CAST(NULL AS DOUBLE)) AS data(value)
+        GROUP BY CAST(value AS INT)
+        ORDER BY k
+        """
+      Then query result ordered
+        | k          | c |
+        | NULL       | 1 |
+        | 1          | 1 |
+        | 2147483647 | 2 |
+
+    Scenario: a wrapping integer cast filters rows
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT value
+        FROM VALUES (4294967308L), (12L), (13L) AS data(value)
+        WHERE CAST(value AS INT) = 12
+        ORDER BY value
+        """
+      Then query result ordered
+        | value      |
+        | 12         |
+        | 4294967308 |
+
+    Scenario: a wrapping integer cast joins rows
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT a.value, b.k
+        FROM VALUES (4294967308L), (12L), (13L) AS a(value)
+        JOIN VALUES (12), (14) AS b(k) ON CAST(a.value AS INT) = b.k
+        ORDER BY a.value
+        """
+      Then query result ordered
+        | value      | k  |
+        | 12         | 12 |
+        | 4294967308 | 12 |
 
     Scenario: a wrapping integer cast correlates a subquery
       Given config spark.sql.ansi.enabled = false
