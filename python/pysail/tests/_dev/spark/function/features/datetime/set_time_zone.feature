@@ -1182,16 +1182,16 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
           unix_timestamp('2024-07-15 00:30:00') AS ut_s,
           unix_timestamp(DATE '2024-01-15') AS ut_dw,
           (
-            SELECT CAST(c AS STRING)
+            SELECT c
             FROM (
               SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS c
-              UNION ALL
-              SELECT 2 AS id, '2024-1-5' AS c
+              UNION
+              SELECT 2 AS id, 'bad' AS c
             )
-            WHERE id = 2
-          ) AS u_single_digit,
+            WHERE id = 1
+          ) AS u_ts_display_non_ansi,
           (
-            SELECT CAST(c AS STRING)
+            SELECT c
             FROM (
               SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS c
               UNION
@@ -1201,8 +1201,24 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
           ) AS u_bad_non_ansi
         """
       Then query result
-        | ut_w   | ut_s   | ut_dw   | u_single_digit      | u_bad_non_ansi |
-        | <ut_w> | <ut_s> | <ut_dw> | 2024-01-05 00:00:00 | NULL           |
+        | ut_w   | ut_s   | ut_dw   | u_ts_display_non_ansi | u_bad_non_ansi |
+        | <ut_w> | <ut_s> | <ut_dw> | 2024-01-15 00:30:00   | bad            |
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          unix_seconds(c) - unix_seconds(TIMESTAMP '2024-01-05 00:00:00') AS u_offset,
+          CAST(c AS STRING) AS u_single_digit
+        FROM (
+          SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS c
+          UNION ALL
+          SELECT 2 AS id, '2024-1-5' AS c
+        )
+        WHERE id = 2
+        """
+      Then query result
+        | u_offset | u_single_digit      |
+        | 0        | 2024-01-05 00:00:00 |
 
       Examples:
         | zone             | ut_w       | ut_s       | ut_dw      |
@@ -5842,3 +5858,281 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | k    | rollup_coalesce | cube_null_safe | gsets_null_safe | left_join_nullable_rhs |
         | NULL | NULL            | 30             | 30              | NULL                   |
         | 99   | 30              | NULL           | NULL            | 20                     |
+
+    @spark-4
+    Scenario: Uncast DATE and TIMESTAMP coercion across UNION, UNION ALL, conditionals, and GREATEST/LEAST preserves session midnight and midnight DST gaps
+      Given variable loc_ny_du for temporary directory set_tz_ny_date_union_pq
+      Given variable loc_hav_du for temporary directory set_tz_havana_date_union_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_ny_date_union_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_havana_date_union_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_ny_date_union_pq (id INT, d DATE)
+        USING parquet LOCATION {{ loc_ny_du.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_ny_date_union_pq VALUES
+          (1, DATE '2024-07-15'),
+          (2, DATE '2024-07-16')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_havana_date_union_pq (id INT, d DATE)
+        USING parquet LOCATION {{ loc_hav_du.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_havana_date_union_pq VALUES
+          (1, DATE '2024-03-09'),
+          (2, DATE '2024-03-10'),
+          (3, DATE '2024-03-11'),
+          (4, DATE '2105-03-07'),
+          (5, DATE '2105-03-08'),
+          (6, DATE '2105-03-09')
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        SELECT
+          (
+            SELECT collect_list(concat(CAST(id AS STRING), ':', typeof(u_ts), ':', CAST(u_ts AS STRING)))
+            FROM (
+              SELECT id, u_ts
+              FROM (
+                SELECT id, d AS u_ts FROM set_tz_ny_date_union_pq WHERE id = 1
+                UNION ALL
+                SELECT 10 AS id, TIMESTAMP '2024-07-15 12:00:00' AS u_ts
+                UNION ALL
+                SELECT id, d AS u_ts FROM set_tz_ny_date_union_pq WHERE id = 2
+              ) u
+              ORDER BY id
+            )
+          ) AS ny_union_all,
+          (
+            SELECT collect_list(id)
+            FROM (
+              SELECT id
+              FROM (
+                SELECT id, d AS u_ts FROM set_tz_ny_date_union_pq
+                UNION ALL
+                SELECT 10 AS id, TIMESTAMP '2024-07-15 12:00:00' AS u_ts
+              ) u
+              WHERE u_ts = TIMESTAMP '2024-07-15 12:00:00'
+              ORDER BY id
+            )
+          ) AS ny_union_filtered,
+          (
+            SELECT collect_list(CAST(u_ts AS STRING))
+            FROM (
+              SELECT u_ts
+              FROM (
+                SELECT d AS u_ts FROM set_tz_ny_date_union_pq WHERE id = 1
+                UNION
+                SELECT TIMESTAMP '2024-07-15 00:00:00' AS u_ts
+              ) u
+              ORDER BY u_ts
+            )
+          ) AS ny_union_distinct,
+          (
+            SELECT collect_list(concat(typeof(s), ':', CAST(s.x AS STRING)))
+            FROM (
+              SELECT id, s
+              FROM (
+                SELECT id, named_struct('x', d) AS s FROM set_tz_ny_date_union_pq WHERE id = 1
+                UNION ALL
+                SELECT 10 AS id, named_struct('x', TIMESTAMP '2024-07-15 12:00:00') AS s
+              ) u
+              ORDER BY id
+            )
+          ) AS ny_union_struct,
+          (
+            SELECT collect_list(concat(typeof(a), ':', CAST(a[0] AS STRING)))
+            FROM (
+              SELECT id, a
+              FROM (
+                SELECT id, array(d) AS a FROM set_tz_ny_date_union_pq WHERE id = 1
+                UNION ALL
+                SELECT 10 AS id, array(TIMESTAMP '2024-07-15 12:00:00') AS a
+              ) u
+              ORDER BY id
+            )
+          ) AS ny_union_array,
+          (
+            SELECT collect_list(concat(typeof(m), ':', CAST(m[TIMESTAMP '2024-07-15 00:00:00'] AS STRING)))
+            FROM (
+              SELECT id, m
+              FROM (
+                SELECT id, map(d, d) AS m FROM set_tz_ny_date_union_pq WHERE id = 1
+                UNION ALL
+                SELECT 10 AS id, map(TIMESTAMP '2024-07-15 00:00:00', TIMESTAMP '2024-07-15 12:00:00') AS m
+              ) u
+              ORDER BY id
+            )
+          ) AS ny_union_map,
+          concat(
+            typeof(GREATEST(DATE '2024-07-15', TIMESTAMP '2024-07-14 21:00:00')),
+            ':',
+            CAST(GREATEST(DATE '2024-07-15', TIMESTAMP '2024-07-14 21:00:00') AS STRING),
+            ':',
+            CAST(LEAST(DATE '2024-07-15', TIMESTAMP '2024-07-14 21:00:00') AS STRING)
+          ) AS ny_greatest_least
+        """
+      Then query result
+        | ny_union_all                                                                                             | ny_union_filtered | ny_union_distinct     | ny_union_struct                                                                | ny_union_array                                                               | ny_union_map                                                                               | ny_greatest_least                                  |
+        | [1:timestamp:2024-07-15 00:00:00, 2:timestamp:2024-07-16 00:00:00, 10:timestamp:2024-07-15 12:00:00]     | [10]              | [2024-07-15 00:00:00] | [struct<x:timestamp>:2024-07-15 00:00:00, struct<x:timestamp>:2024-07-15 12:00:00] | [array<timestamp>:2024-07-15 00:00:00, array<timestamp>:2024-07-15 12:00:00] | [map<timestamp,timestamp>:2024-07-15 00:00:00, map<timestamp,timestamp>:2024-07-15 12:00:00] | timestamp:2024-07-15 00:00:00:2024-07-14 21:00:00 |
+      Given statement
+        """
+        SET TIME ZONE 'America/Havana'
+        """
+      When query
+        """
+        SELECT
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id FROM (
+                SELECT id, d AS u_ts FROM set_tz_havana_date_union_pq WHERE id <= 2
+                UNION ALL
+                SELECT id, d AS u_ts FROM set_tz_havana_date_union_pq WHERE id = 3
+                UNION ALL
+                SELECT 99 AS id, TIMESTAMP '2024-03-10 01:00:00' AS u_ts
+              ) u
+              WHERE u_ts = TIMESTAMP '2024-03-10 01:00:00'
+              ORDER BY id
+            )
+          ) AS union_all_2024,
+          (
+            SELECT collect_list(CAST(u_ts AS STRING)) FROM (
+              SELECT u_ts FROM (
+                SELECT d AS u_ts FROM set_tz_havana_date_union_pq WHERE id = 2
+                UNION
+                SELECT TIMESTAMP '2024-03-10 01:00:00' AS u_ts
+              ) u
+              ORDER BY u_ts
+            )
+          ) AS union_distinct_2024,
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id FROM (
+                SELECT id, d AS u_ts FROM set_tz_havana_date_union_pq WHERE id >= 4
+                UNION ALL
+                SELECT 199 AS id, CAST(DATE '2105-03-08' AS TIMESTAMP) AS u_ts
+              ) u
+              WHERE u_ts = CAST(DATE '2105-03-08' AS TIMESTAMP)
+              ORDER BY id
+            )
+          ) AS union_all_2105,
+          (
+            SELECT collect_list(CAST(u_ts AS STRING)) FROM (
+              SELECT u_ts FROM (
+                SELECT d AS u_ts FROM set_tz_havana_date_union_pq WHERE id = 5
+                UNION
+                SELECT CAST(DATE '2105-03-08' AS TIMESTAMP) AS u_ts
+              ) u
+              ORDER BY u_ts
+            )
+          ) AS union_distinct_2105
+        """
+      Then query result
+        | union_all_2024 | union_distinct_2024   | union_all_2105 | union_distinct_2105   |
+        | [2, 99]        | [2024-03-10 01:00:00] | [5, 199]       | [2105-03-08 01:00:00] |
+      When query
+        """
+        SELECT
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND NULLIF(d, CAST(DATE '2024-03-10' AS TIMESTAMP)) IS NULL ORDER BY id)) AS nullif_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND IF(true, d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS if_const_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND IF(id > 0, d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS if_col_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND CASE WHEN true THEN d ELSE TIMESTAMP '2000-01-01 00:00:00' END = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS case_const_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND CASE WHEN id > 0 THEN d ELSE TIMESTAMP '2000-01-01 00:00:00' END = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS case_col_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND COALESCE(d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS coalesce_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND GREATEST(d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS greatest_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id <= 3 AND LEAST(d, TIMESTAMP '2200-01-01 00:00:00') = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS least_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND NULLIF(d, CAST(DATE '2105-03-08' AS TIMESTAMP)) IS NULL ORDER BY id)) AS nullif_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND IF(true, d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS if_const_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND IF(id > 0, d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS if_col_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND CASE WHEN true THEN d ELSE TIMESTAMP '2000-01-01 00:00:00' END = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS case_const_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND CASE WHEN id > 0 THEN d ELSE TIMESTAMP '2000-01-01 00:00:00' END = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS case_col_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND COALESCE(d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS coalesce_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND GREATEST(d, TIMESTAMP '2000-01-01 00:00:00') = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS greatest_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_union_pq WHERE id >= 4 AND LEAST(d, TIMESTAMP '2200-01-01 00:00:00') = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS least_2105
+        """
+      Then query result
+        | nullif_2024 | if_const_2024 | if_col_2024 | case_const_2024 | case_col_2024 | coalesce_2024 | greatest_2024 | least_2024 | nullif_2105 | if_const_2105 | if_col_2105 | case_const_2105 | case_col_2105 | coalesce_2105 | greatest_2105 | least_2105 |
+        | [2]         | [2]           | [2]         | [2]             | [2]           | [2]           | [2]           | [2]        | [5]         | [5]           | [5]         | [5]             | [5]           | [5]           | [5]           | [5]        |
+
+    @sail-only
+    Scenario: SQL UNION BY NAME coerces uncast DATE and TIMESTAMP in the session time zone across midnight DST gaps
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        SELECT id, typeof(u_ts) AS ty, CAST(u_ts AS STRING) AS s
+        FROM (
+          SELECT 1 AS id, DATE '2024-07-15' AS u_ts
+          UNION BY NAME
+          SELECT TIMESTAMP '2024-07-15 12:00:00' AS u_ts, 2 AS id
+        ) u
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ty        | s                   |
+        | 1  | timestamp | 2024-07-15 00:00:00 |
+        | 2  | timestamp | 2024-07-15 12:00:00 |
+      Given statement
+        """
+        SET TIME ZONE 'America/Havana'
+        """
+      When query
+        """
+        SELECT
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id FROM (
+                SELECT 1 AS id, DATE '2024-03-09' AS u_ts
+                UNION BY NAME
+                SELECT DATE '2024-03-10' AS u_ts, 2 AS id
+                UNION BY NAME
+                SELECT TIMESTAMP '2024-03-10 01:00:00' AS u_ts, 99 AS id
+              ) u
+              WHERE u_ts = TIMESTAMP '2024-03-10 01:00:00'
+              ORDER BY id
+            )
+          ) AS hav_2024,
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id FROM (
+                SELECT 4 AS id, DATE '2105-03-07' AS u_ts
+                UNION BY NAME
+                SELECT DATE '2105-03-08' AS u_ts, 5 AS id
+                UNION BY NAME
+                SELECT CAST(DATE '2105-03-08' AS TIMESTAMP) AS u_ts, 199 AS id
+              ) u
+              WHERE u_ts = CAST(DATE '2105-03-08' AS TIMESTAMP)
+              ORDER BY id
+            )
+          ) AS hav_2105
+        """
+      Then query result
+        | hav_2024 | hav_2105 |
+        | [2, 99]  | [5, 199] |

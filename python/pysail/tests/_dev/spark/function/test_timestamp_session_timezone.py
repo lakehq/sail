@@ -120,3 +120,64 @@ def test_fixed_offset_date_cast_parquet_nullability(spark, session_timezone, tmp
     expected = {"required_date": False, "optional_date": True, "try_date": True}
     assert {field.name: field.nullable for field in dates.schema} == expected
     assert {field.name: field.nullable for field in pq.read_schema(next(path.glob("*.parquet")))} == expected
+
+
+def test_union_by_name_date_and_timestamp_coercion(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df_date = spark.sql("SELECT 1 AS id, DATE '2024-07-15' AS u_ts, named_struct('d', DATE '2024-07-15', 'a', 10) AS s")
+        df_ts = spark.sql(
+            "SELECT TIMESTAMP '2024-07-15 12:00:00' AS u_ts, 2 AS id, named_struct('d', TIMESTAMP '2024-07-15 12:00:00', 'b', 'x') AS s, 99 AS extra"
+        )
+        df_date2 = spark.sql("SELECT DATE '2024-07-16' AS u_ts, 3 AS id")
+
+        strict_rows = (
+            df_date.select("id", "u_ts")
+            .unionByName(df_ts.select("u_ts", "id"))
+            .where("u_ts = TIMESTAMP '2024-07-15 12:00:00'")
+            .selectExpr("id", "typeof(u_ts) AS ty", "CAST(u_ts AS STRING) AS s")
+            .collect()
+        )
+        assert [tuple(r) for r in strict_rows] == [(2, "timestamp", "2024-07-15 12:00:00")]
+
+        missing_unioned = df_date.unionByName(df_ts, allowMissingColumns=True).unionByName(
+            df_date2, allowMissingColumns=True
+        )
+        missing_rows = (
+            missing_unioned.selectExpr(
+                "id",
+                "typeof(u_ts) AS ty",
+                "CAST(u_ts AS STRING) AS u_s",
+                "typeof(s) AS s_ty",
+                "CAST(s.d AS STRING) AS sd_s",
+                "s.a AS sa",
+                "s.b AS sb",
+                "extra",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert [tuple(r) for r in missing_rows] == [
+            (1, "timestamp", "2024-07-15 00:00:00", "struct<d:timestamp,a:int,b:string>", "2024-07-15 00:00:00", 10, None, None),
+            (2, "timestamp", "2024-07-15 12:00:00", "struct<d:timestamp,a:int,b:string>", "2024-07-15 12:00:00", None, "x", 99),
+            (3, "timestamp", "2024-07-16 00:00:00", "struct<d:timestamp,a:int,b:string>", None, None, None, None),
+        ]
+
+        spark.conf.set("spark.sql.session.timeZone", "America/Havana")
+        for dt_str in ("2024-03-10", "2105-03-08"):
+            hav_d = spark.sql(f"SELECT 1 AS id, DATE '{dt_str}' AS u_ts, 'left' AS tag")
+            hav_ts = spark.sql(f"SELECT CAST(DATE '{dt_str}' AS TIMESTAMP) AS u_ts, 2 AS id, 7 AS r_only")
+            hav_rows = (
+                hav_d.unionByName(hav_ts, allowMissingColumns=True)
+                .where(f"u_ts = CAST(DATE '{dt_str}' AS TIMESTAMP)")
+                .selectExpr("id", "CAST(u_ts AS STRING) AS s", "tag", "r_only")
+                .orderBy("id")
+                .collect()
+            )
+            assert [tuple(r) for r in hav_rows] == [
+                (1, f"{dt_str} 01:00:00", "left", None),
+                (2, f"{dt_str} 01:00:00", None, 7),
+            ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

@@ -23,8 +23,8 @@ use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    cast_to_session_timestamp, coerce_time_comparison_operands, coerce_timestamp_ntz_values,
-    is_timestamp_ntz_mix,
+    cast_to_session_timestamp, coerce_date_timestamp_values, coerce_time_comparison_operands,
+    coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -47,7 +47,11 @@ fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             }
         }
     }
-    let branch_values = coerce_date_timestamp_values(branch_values, &function_context)?;
+    let branch_values = coerce_date_timestamp_values(
+        branch_values,
+        function_context.schema,
+        &function_context.plan_config.session_timezone,
+    )?;
     let branch_values = coerce_string_temporal_values(branch_values, &function_context)?;
     let mut values = branch_values.into_iter();
     let when_then_expr = conditions
@@ -68,7 +72,11 @@ fn if_expr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let (when_expr, then_expr, else_expr) = arguments.three()?;
-    let values = coerce_date_timestamp_values(vec![then_expr, else_expr], &function_context)?;
+    let values = coerce_date_timestamp_values(
+        vec![then_expr, else_expr],
+        function_context.schema,
+        &function_context.plan_config.session_timezone,
+    )?;
     let (then_expr, else_expr) = coerce_string_temporal_values(values, &function_context)?.two()?;
     Ok(expr::Expr::Case(expr::Case {
         expr: None,
@@ -91,7 +99,11 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         arguments.into_iter().filter(|x| !is_null(x)).collect()
     };
-    let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
+    let arguments = coerce_date_timestamp_values(
+        arguments,
+        function_context.schema,
+        &function_context.plan_config.session_timezone,
+    )?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
     let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
@@ -166,7 +178,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
     // Other values compare as they are, without a time zone.
     let (left_value, right_value) =
-        coerce_date_timestamp_values(vec![left.clone(), right], &function_context)?.two()?;
+        coerce_date_timestamp_values(vec![left.clone(), right], schema, timezone)?.two()?;
     let (left_value, right_value) = coerce_time_comparison_operands(
         left_value,
         right_value,
@@ -198,57 +210,6 @@ fn nvl(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         arguments: vec![left, right],
         function_context,
     })
-}
-
-/// Casts DATE values to TIMESTAMP if other values are timestamps without string values.
-///
-/// Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
-/// zone labels the other values, but the common type of DATE and TIMESTAMP in type coercion
-/// does not keep the time zone. The other values are cast to TIMESTAMP in the session time zone
-/// as well, so that the common type is TIMESTAMP in the session time zone.
-// TODO: Cast DATE values nested in arrays, maps, and structs as well.
-fn coerce_date_timestamp_values(
-    values: Vec<expr::Expr>,
-    function_context: &FunctionContextInput<'_>,
-) -> PlanResult<Vec<expr::Expr>> {
-    let data_types = values
-        .iter()
-        .map(|value| value.get_type(function_context.schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    if data_types.iter().any(is_string_type) || !data_types.iter().any(is_date_type) {
-        return Ok(values);
-    }
-    let local = if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        true
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        false
-    } else {
-        return Ok(values);
-    };
-    let timezone = &function_context.plan_config.session_timezone;
-    Ok(values
-        .into_iter()
-        .zip(data_types)
-        .map(|(value, data_type)| {
-            let (value, data_type) = if is_date_type(&data_type) {
-                let data_type = DataType::Timestamp(TimeUnit::Microsecond, None);
-                (cast(value, data_type.clone()), data_type)
-            } else {
-                (value, data_type)
-            };
-            if local {
-                cast_to_session_timestamp(value, &data_type, timezone)
-            } else {
-                value
-            }
-        })
-        .collect())
 }
 
 fn coerce_string_temporal_values(
@@ -365,6 +326,9 @@ fn coerce_to_temporal(
             }
             _ => Ok(cast(arg, target_type.clone())),
         }
+    } else if is_temporal_type(data_type) && matches!(target_type, DataType::Timestamp(_, Some(_)))
+    {
+        Ok(cast_to_session_timestamp(arg, data_type, session_timezone))
     } else if is_temporal_type(data_type) {
         Ok(cast(arg, target_type.clone()))
     } else {

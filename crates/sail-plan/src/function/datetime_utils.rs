@@ -18,7 +18,7 @@ use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_ne
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion_with_session_timezone;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ntz_to_ltz, session_wall_clock,
+    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
 use sail_function::scalar::r#struct::struct_rename::can_cast_struct_for_coercion;
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
@@ -209,15 +209,72 @@ pub(crate) fn is_timestamp_ntz_mix(types: &[DataType]) -> bool {
             .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
 }
 
-/// Casts a TIMESTAMP_NTZ or TIMESTAMP value to TIMESTAMP in the session time zone, leaving other
-/// values to type coercion.
+/// Casts DATE values to TIMESTAMP or TIMESTAMP_NTZ when combined with timestamp values and no
+/// string values are present.
+///
+/// Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
+/// zone labels the other values, and labels the result with the session time zone.
+pub(crate) fn coerce_date_timestamp_values(
+    values: Vec<expr::Expr>,
+    schema: &DFSchema,
+    session_timezone: &Arc<str>,
+) -> PlanResult<Vec<expr::Expr>> {
+    let data_types = values
+        .iter()
+        .map(|value| value.get_type(schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let is_date = |dt: &DataType| {
+        matches!(
+            unwrap_dictionary_and_ree(dt),
+            DataType::Date32 | DataType::Date64
+        )
+    };
+    let is_string = |dt: &DataType| unwrap_dictionary_and_ree(dt).is_string();
+    if data_types.iter().any(is_string) || !data_types.iter().any(is_date) {
+        return Ok(values);
+    }
+    let local = if data_types.iter().any(|dt| {
+        matches!(
+            unwrap_dictionary_and_ree(dt),
+            DataType::Timestamp(_, Some(_))
+        )
+    }) {
+        true
+    } else if data_types
+        .iter()
+        .any(|dt| matches!(unwrap_dictionary_and_ree(dt), DataType::Timestamp(_, None)))
+    {
+        false
+    } else {
+        return Ok(values);
+    };
+    Ok(values
+        .into_iter()
+        .zip(data_types)
+        .map(|(value, data_type)| {
+            if local {
+                cast_to_session_timestamp(value, &data_type, session_timezone)
+            } else if is_date(&data_type) {
+                cast(value, DataType::Timestamp(TimeUnit::Microsecond, None))
+            } else {
+                value
+            }
+        })
+        .collect())
+}
+
+/// Casts a DATE, TIMESTAMP_NTZ, or TIMESTAMP value to TIMESTAMP in the session time zone, leaving
+/// other values to type coercion.
 pub(crate) fn cast_to_session_timestamp(
     value: expr::Expr,
     data_type: &DataType,
     session_timezone: &Arc<str>,
 ) -> expr::Expr {
     let target = session_timestamp_type(session_timezone);
-    match data_type {
+    match unwrap_dictionary_and_ree(data_type) {
+        DataType::Date32 | DataType::Date64 => {
+            cast_local_to_ltz_bijective(value, session_timezone, false)
+        }
         DataType::Timestamp(_, None) => cast_timestamp_ntz_to_ltz(value, session_timezone, false),
         DataType::Timestamp(_, Some(_)) if data_type != &target => cast(value, target),
         _ => value,
@@ -229,7 +286,8 @@ fn session_timestamp_type(session_timezone: &str) -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(label.as_ref())))
 }
 
-/// A variadic function whose TIMESTAMP_NTZ and TIMESTAMP arguments are cast to their common type.
+/// A variadic function whose DATE, TIMESTAMP_NTZ, and TIMESTAMP arguments are cast to their common
+/// type without string promotion.
 pub(crate) fn with_timestamp_ntz_coercion<F>(
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
@@ -240,10 +298,12 @@ where
               arguments,
               function_context,
           }| {
+        let timezone = &function_context.plan_config.session_timezone;
+        let arguments = coerce_date_timestamp_values(arguments, function_context.schema, timezone)?;
         Ok(f(coerce_timestamp_ntz_values(
             arguments,
             function_context.schema,
-            &function_context.plan_config.session_timezone,
+            timezone,
         )?))
     }
 }
@@ -472,8 +532,13 @@ pub(crate) fn cast_to_common_timestamp_type(
     target: &DataType,
     session_timezone: &Arc<str>,
 ) -> expr::Expr {
-    match data_type {
+    match unwrap_dictionary_and_ree(data_type) {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
+        DataType::Date32 | DataType::Date64
+            if matches!(target, DataType::Timestamp(_, Some(_))) =>
+        {
+            cast_to_session_timestamp(value, data_type, session_timezone)
+        }
         _ if data_type == target => value,
         _ => cast(value, target.clone()),
     }
