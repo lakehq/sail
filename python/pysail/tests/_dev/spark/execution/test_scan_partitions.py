@@ -69,6 +69,16 @@ def test_parquet_partitions_follow_row_groups(spark, tmp_path, sizes, scan_setti
         assert len(Counter(row.pid for row in rows)) == len(sizes)
 
 
+def test_many_small_parquet_row_groups(spark, tmp_path):
+    path = tmp_path / "dense.parquet"
+    sizes = [64] * 512
+    write_row_groups(path, sizes)
+    query = spark.read.parquet(str(path)).filter("id % 7 = 0").select("id", "payload")
+    rows = query.collect()
+    assert sorted(row.id for row in rows) == list(range(0, sum(sizes), 7))
+    assert all(row.payload == "x" * 128 for row in rows)
+
+
 @pytest.mark.parametrize("sizes", [[300], [20_000], [12_000, 9_000, 20_000]])
 @pytest.mark.yamlsnapshot(group="plan")
 def test_small_filtered_build_is_materialized_once(spark, tmp_path, sizes, snapshot):
