@@ -2,6 +2,8 @@
 
 """Tests for the DataFrame ``inputFiles`` snapshot of constituent files."""
 
+from urllib.parse import unquote
+
 import pytest
 from pyspark.sql.utils import AnalysisException
 
@@ -19,23 +21,30 @@ def test_input_files_single_file(spark, tmp_path):
     assert files[0].endswith(".json")
 
 
-def test_input_files_multiple_files(spark, tmp_path):
-    """Return one entry per file when the dataset spans multiple partitions."""
-    partitions = 3
-    spark.range(0, 10, 1, partitions).write.json(str(tmp_path), mode="overwrite")
-    df = spark.read.format("json").load(str(tmp_path))
+@pytest.fixture
+def multiple_json_files(spark, tmp_path):
+    # A distributed JSON sink can coalesce input partitions. Write one row per
+    # directory so that the scan always includes three distinct physical files.
+    spark.range(0, 3, 1, 3).selectExpr("id", "id AS p").write.partitionBy("p").json(str(tmp_path), mode="overwrite")
+    files = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.glob("p=*/*.json"))
+    assert len(files) == 3
+    return spark.read.json(str(tmp_path)), files
 
-    assert len(df.inputFiles()) == partitions
+
+def _partition_files(df):
+    return sorted("/".join(unquote(path).rsplit("/", 2)[-2:]) for path in df.inputFiles())
 
 
-def test_input_files_union_is_deduplicated(spark, tmp_path):
+def test_input_files_multiple_files(multiple_json_files):
+    """Return one entry for every physical file in the dataset."""
+    df, files = multiple_json_files
+    assert _partition_files(df) == files
+
+
+def test_input_files_union_is_deduplicated(multiple_json_files):
     """Files shared by both sides of a union are reported only once."""
-    partitions = 3
-    spark.range(0, 10, 1, partitions).write.json(str(tmp_path), mode="overwrite")
-    df = spark.read.format("json").load(str(tmp_path))
-
-    # The union references the same source twice; the files must not be double-counted.
-    assert len(df.union(df).inputFiles()) == partitions
+    df, files = multiple_json_files
+    assert _partition_files(df.union(df)) == files
 
 
 def test_input_files_excludes_hidden_markers(spark, tmp_path):
