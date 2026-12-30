@@ -60,7 +60,8 @@ pub(super) fn cast_array(array: &ArrayRef, target_type: &DataType) -> Result<Arr
             }
         }
         DataType::Decimal128(_, scale) => {
-            let factor = 10_i128.pow(u32::from(scale.unsigned_abs()));
+            // Wraps only for scale below -38. Low bits stay exact.
+            let factor = 10_i128.wrapping_pow(u32::from(scale.unsigned_abs()));
             let values = array.as_primitive::<Decimal128Type>();
             if *scale < 0 {
                 values.unary::<_, Int64Type>(|value| value.wrapping_mul(factor) as i64)
@@ -121,4 +122,24 @@ fn cast_list<O: OffsetSizeTrait>(array: &ArrayRef, item: &FieldRef) -> Result<Ar
         cast_array(list.values(), item.data_type())?,
         list.nulls().cloned(),
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Decimal128Array, Int64Array};
+
+    use super::*;
+
+    #[test]
+    fn test_large_negative_scale_keeps_low_bits() -> Result<()> {
+        // 10^39 does not fit in `i128`.
+        let array = Decimal128Array::from(vec![1, -7]).with_precision_and_scale(1, -39)?;
+        let result = cast_array(&(Arc::new(array) as ArrayRef), &DataType::Int64)?;
+        let factor = (0..39).fold(1_i64, |value, _| value.wrapping_mul(10));
+        assert_eq!(
+            result.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![factor, factor.wrapping_mul(-7)])
+        );
+        Ok(())
+    }
 }
