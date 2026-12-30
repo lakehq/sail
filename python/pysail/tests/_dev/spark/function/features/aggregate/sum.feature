@@ -192,3 +192,85 @@ Feature: sum
       Then query result
         | result_type | total |
         | bigint      | 6     |
+
+  Rule: Decimal totals that exceed the result precision follow Spark
+
+    Scenario: decimal sum near the maximum precision is exact
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT typeof(sum(v)) AS result_type, sum(v) AS total
+        FROM (SELECT CAST('49999999999999999999999999999999999999' AS DECIMAL(38,0)) AS v FROM range(2))
+        """
+      Then query result
+        | result_type    | total                                  |
+        | decimal(38,0)  | 99999999999999999999999999999999999998 |
+
+    Scenario: decimal sum that overflows returns null when ANSI mode is disabled
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT sum(v) AS total, sum(DISTINCT v) AS distinct_total
+        FROM (SELECT CAST(x AS DECIMAL(38,0)) AS v
+              FROM VALUES ('50000000000000000000000000000000000000'), ('50000000000000000000000000000000000001') AS t(x))
+        """
+      Then query result
+        | total | distinct_total |
+        | NULL  | NULL           |
+
+    Scenario: decimal sum that overflows fails when ANSI mode is enabled
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT sum(v) AS total
+        FROM (SELECT CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0)) AS v FROM range(2))
+        """
+      Then query error .*
+
+    Scenario: grouped decimal sum that overflows returns null when ANSI mode is disabled
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT g, sum(v) AS total
+        FROM (SELECT id % 2 AS g, CAST(IF(id % 2 = 0, '50000000000000000000000000000000000000', '1') AS DECIMAL(38,0)) AS v
+              FROM range(4))
+        GROUP BY g
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | total |
+        | 0 | NULL  |
+        | 1 | 2     |
+
+    Scenario: a filter on a decimal sum that overflows sees null
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT g
+        FROM (SELECT id % 2 AS g, CAST(IF(id % 2 = 0, '50000000000000000000000000000000000000', '1') AS DECIMAL(38,0)) AS v
+              FROM range(4))
+        GROUP BY g
+        HAVING sum(v) > 0
+        """
+      Then query result
+        | g |
+        | 1 |
+
+    Scenario: window decimal sum returns null for rows whose total overflows
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT o, sum(v) OVER (ORDER BY o) AS total
+        FROM (SELECT o, CAST(x AS DECIMAL(38,0)) AS v
+              FROM VALUES
+                ('85070591730234615865843651857942052864', 1),
+                ('85070591730234615865843651857942052864', 2),
+                ('-85070591730234615865843651857942052864', 3) AS t(x, o))
+        ORDER BY o
+        """
+      Then query result ordered
+        | o | total                                  |
+        | 1 | 85070591730234615865843651857942052864 |
+        | 2 | NULL                                   |
+        | 3 | 85070591730234615865843651857942052864 |
+
