@@ -144,6 +144,37 @@ fn normalize_subqueries(
     })
 }
 
+// ARRAY<FLOAT/DOUBLE> to ARRAY<STRING> formats each element with Spark's
+// string conversion. Group the formatted arrays so colliding NaNs share a key.
+pub(super) fn array_string_cast_column(cast: &Cast) -> Option<&Column> {
+    let Expr::HigherOrderFunction(function) = cast.expr.as_ref() else {
+        return None;
+    };
+    if !cast.field.data_type().is_list() || function.name() != "transform" {
+        return None;
+    }
+    let [Expr::Column(column), Expr::Lambda(lambda)] = function.args.as_slice() else {
+        return None;
+    };
+    let body = match lambda.body.as_ref() {
+        Expr::Cast(cast) if cast.field.data_type().is_string() => cast.expr.as_ref(),
+        body => body,
+    };
+    let Expr::ScalarFunction(format) = body else {
+        return None;
+    };
+    string_cast_target(format)?;
+    let [Expr::LambdaVariable(variable)] = format.args.as_slice() else {
+        return None;
+    };
+    variable
+        .field
+        .as_ref()?
+        .data_type()
+        .is_floating()
+        .then_some(column)
+}
+
 // Some Spark casts expand into expressions before decorrelation. Keep their
 // single-column computation intact when a window or aggregate lifts the key.
 fn expanded_cast(expr: &Expr) -> Option<(&Column, FieldRef)> {
@@ -155,6 +186,7 @@ fn expanded_cast(expr: &Expr) -> Option<(&Column, FieldRef)> {
             };
             return Some((column, Arc::new(Field::new("", target, true))));
         }
+        Expr::Cast(cast) if array_string_cast_column(cast).is_some() => Arc::clone(&cast.field),
         Expr::Cast(cast)
             if matches!(cast.expr.as_ref(), Expr::BinaryExpr(binary)
             if binary.op == Operator::BitwiseShiftRight) =>
