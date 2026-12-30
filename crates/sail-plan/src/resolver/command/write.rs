@@ -30,7 +30,8 @@ use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
-    TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus, same_storage_location,
+    TableAccessCleanup, TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus,
+    canonical_storage_scheme, same_storage_location,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -569,7 +570,7 @@ impl PlanResolver<'_> {
         let mut existing_table_columns: Option<Vec<TableColumnStatus>> = None;
         let mut listing_static_values = vec![];
         let mut static_overwrite = false;
-        let mut deferred_replace_table_json: Option<String> = None;
+        let mut deferred_create_table_json: Option<String> = None;
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -1172,6 +1173,51 @@ impl PlanResolver<'_> {
                             None => manager.resolve_fully_qualified_object_name(table.parts())?,
                         };
                     target_catalog_table = Some(catalog_table.clone());
+                    let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                    let data_source = registry.get_data_source_if_registered(&write_format)?;
+                    // Append to an unregistered location still needs the existing-file
+                    // checks in the regular partition commit path.
+                    let registered_file_create = !matches!(mode, WriteMode::Append { .. })
+                        && data_source
+                            .as_ref()
+                            .is_some_and(|source| source.supports_registered_partitions())
+                        && manager.tracks_file_partitions(&catalog_table)?;
+                    // A name conflict takes precedence over any managed-location checks.
+                    if registered_file_create {
+                        if let Some(existing) = &resolved_info {
+                            if !is_replace {
+                                return Err(CatalogError::AlreadyExists(
+                                    CatalogObject::Table,
+                                    existing.status.name.clone(),
+                                )
+                                .into());
+                            }
+                            if !registry
+                                .get_data_source_if_registered(&existing.info.format)?
+                                .is_some_and(|source| source.supports_registered_partitions())
+                            {
+                                return Err(PlanError::unsupported(format!(
+                                    "replacing existing '{}' table with '{}' format",
+                                    existing.info.format, write_format
+                                )));
+                            }
+                        } else {
+                            match manager.get_view(&catalog_table).await {
+                                Ok(_) if matches!(mode, WriteMode::IgnoreIfExists) => {
+                                    return Ok(LogicalPlanBuilder::empty(false).build()?);
+                                }
+                                Ok(view) => {
+                                    return Err(CatalogError::AlreadyExists(
+                                        CatalogObject::View,
+                                        view.name,
+                                    )
+                                    .into());
+                                }
+                                Err(CatalogError::NotFound(CatalogObject::View, _)) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    }
                     let is_delta = write_format.eq_ignore_ascii_case("delta");
                     let has_delta_ratified_commits = is_delta
                         && manager.has_lakehouse_capability(
@@ -1326,10 +1372,6 @@ impl PlanResolver<'_> {
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
                     };
-                    let data_source = self
-                        .ctx
-                        .extension::<DataSourceRegistry>()?
-                        .get_data_source_if_registered(&write_format)?;
                     if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),
@@ -1726,45 +1768,34 @@ impl PlanResolver<'_> {
                                     staged,
                                 )?);
                             } else if !existing_append && table_replacement.is_none() {
-                                let registry = self.ctx.extension::<DataSourceRegistry>()?;
-                                let defer_file_table_replace = create_mode.is_replace()
-                                    && manager.tracks_file_partitions(&catalog_table)?
-                                    && registry
-                                        .get_data_source_if_registered(&write_format)?
-                                        .is_some_and(|source| {
-                                            source.supports_registered_partitions()
-                                        });
-                                if defer_file_table_replace {
-                                    if let Some(existing) = info.as_ref() {
-                                        let existing_supports_registered_partitions = registry
-                                            .get_data_source_if_registered(&existing.format)?
-                                            .is_some_and(|source| {
-                                                source.supports_registered_partitions()
-                                            });
-                                        if !existing_supports_registered_partitions {
-                                            return Err(PlanError::unsupported(format!(
-                                                "replacing existing '{}' table with '{}' format",
-                                                existing.format, write_format
-                                            )));
-                                        }
+                                let defer_file_table = registered_file_create
+                                    // A new S3 table may need to exist before the catalog
+                                    // can issue the credentials used to write its files.
+                                    && (create_mode.is_replace()
+                                        || !manager.catalog_vended_credentials_enabled(
+                                            &create_plan.table.execution.catalog_provider_id.0,
+                                        )?
+                                        || create_options.location.as_ref().is_some_and(|path| {
+                                            resolve_catalog_writer_url(path.clone())
+                                                .is_ok_and(|url| canonical_storage_scheme(url.scheme()) != "s3")
+                                        }));
+                                if defer_file_table {
+                                    is_existing_catalog_table = resolved_info.is_some();
+                                    // IF NOT EXISTS applies to the catalog name, not the directory.
+                                    // A concurrent creator must not inherit this write's partitions.
+                                    if matches!(mode, WriteMode::IgnoreIfExists) {
+                                        mode = WriteMode::ErrorIfExists;
+                                        create_options.mode = CreateTableMode::Create;
                                     }
-                                    if info.is_none()
-                                        && manager.get_view(&catalog_table).await.is_ok()
-                                    {
-                                        let name = catalog_table
-                                            .last()
-                                            .cloned()
-                                            .unwrap_or_else(|| catalog_table.join("."));
-                                        return Err(CatalogError::AlreadyExists(
-                                            CatalogObject::View,
-                                            name,
-                                        )
-                                        .into());
+                                    if let Some(reservation) = location_reservation.take() {
+                                        access_cleanups.push(TableAccessCleanup::new(move || {
+                                            drop(reservation)
+                                        }));
                                     }
-                                    deferred_replace_table_json = Some(
+                                    deferred_create_table_json = Some(
                                         serde_json::to_string(&create_options).map_err(|e| {
                                             PlanError::internal(format!(
-                                                "failed to serialize table replacement options: {e}"
+                                                "failed to serialize table creation options: {e}"
                                             ))
                                         })?,
                                     );
@@ -1991,7 +2022,7 @@ impl PlanResolver<'_> {
         if let Some(catalog_table) = target_catalog_table
             && data_source.supports_registered_partitions()
             && (!sink_info.partition_by.is_empty()
-                || deferred_replace_table_json.is_some()
+                || deferred_create_table_json.is_some()
                 || is_existing_catalog_table)
             && self
                 .ctx
@@ -2018,7 +2049,7 @@ impl PlanResolver<'_> {
                 is_existing_table: is_existing_catalog_table,
                 partition_columns,
                 static_partition: static_partition_filter,
-                replace_table_json: deferred_replace_table_json,
+                replace_table_json: deferred_create_table_json,
                 path_glob_filter: None,
             });
         }

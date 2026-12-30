@@ -155,6 +155,7 @@ def test_shuffle_producer_stops_after_all_readers_leave_without_opening(spark, t
     assert len(list(tmp_path.iterdir())) < total // 2
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("join_type", ["inner", "left_semi"])
 def test_shuffle_finishes_when_producer_starts_after_its_readers_are_done(spark, join_type):

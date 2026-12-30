@@ -169,7 +169,9 @@ fn murmur3_x64_128_low64(bytes: &[u8]) -> u64 {
     finalize_murmur3_low64(h1, h2, len as u64)
 }
 
-// [CREDIT]: https://github.com/apache/datasketches-java/blob/6.2.0/src/main/java/org/apache/datasketches/theta/HeapAlphaSketch.java
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datasketches-java/blob/6.2.0/src/main/java/org/apache/datasketches/theta/HeapAlphaSketch.java
 // Puffin requires the Alpha update family. The serialized blob is an ordered compact
 // Theta sketch, which can be read and unioned by other DataSketches implementations.
 pub(crate) struct AlphaSketch {
@@ -288,6 +290,7 @@ impl AlphaSketch {
         serialize_compact(hashes, theta)
     }
 }
+// SPDX-SnippetEnd
 
 const EMPTY_FLAG: u8 = 0x04;
 const BIG_ENDIAN_FLAG: u8 = 0x01;

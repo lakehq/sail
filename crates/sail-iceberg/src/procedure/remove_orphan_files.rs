@@ -30,9 +30,12 @@ use crate::table::metadata_loader::{
     is_pending_hint, load_registered_metadata, parse_metadata_file_name,
 };
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
 const STREAM_RESULT_SAMPLE_SIZE: usize = 20_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+// SPDX-SnippetEnd
 
 pub(super) fn project_file_list(input: LogicalPlan) -> Result<LogicalPlan> {
     let schema = input.schema();

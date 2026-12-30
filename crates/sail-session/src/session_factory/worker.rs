@@ -9,6 +9,7 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::file_range_cache::MokaFileRangeCache;
+use sail_cache::scope::ParquetMetadataSingleFlight;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
@@ -44,6 +45,7 @@ impl WorkerSessionFactory {
         runtime: &RuntimeHandle,
         base_runtime: &Arc<RuntimeEnv>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
+        file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
         iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
     ) -> Result<SessionContext> {
@@ -63,18 +65,21 @@ impl WorkerSessionFactory {
             runtime_env,
             Some(multipart),
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             iceberg_metadata_cache,
             VendedRegistryTarget::Dynamic(registry),
         ))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build_session(
         app_config: &AppConfig,
         runtime: &RuntimeHandle,
         runtime_env: Arc<RuntimeEnv>,
         multipart: Option<Arc<MultipartStoreProvider>>,
         file_listing_cache: Option<Arc<MokaFileListingCache>>,
+        file_metadata_single_flight: Arc<ParquetMetadataSingleFlight>,
         file_range_cache: Option<Arc<MokaFileRangeCache>>,
         iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
         registry_target: VendedRegistryTarget,
@@ -101,6 +106,7 @@ impl WorkerSessionFactory {
         if let Some(cache) = file_listing_cache {
             config.set_extension(cache);
         }
+        config.set_extension(file_metadata_single_flight);
         if let Some(cache) = file_range_cache {
             config.set_extension(cache);
         }
@@ -131,6 +137,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             delta_snapshot_cache: _,
             iceberg_metadata_cache,
@@ -142,6 +149,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_metadata_single_flight,
             file_range_cache,
             iceberg_metadata_cache,
             registry_target,

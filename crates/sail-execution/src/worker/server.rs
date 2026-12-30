@@ -133,19 +133,23 @@ impl WorkerService for WorkerServer {
         let job_id = job_id.into();
         let stage = stage.map(|x| x as usize);
         if stage.is_none() {
+            let (drained, rx) = tokio::sync::oneshot::channel();
             self.task_runner
-                .send(TaskRunnerMessage::CloseJob { job_id })
+                .send(TaskRunnerMessage::CloseJob { job_id, drained })
+                .await
+                .map_err(ExecutionError::from)?;
+            rx.await
+                .map_err(|_| Status::unavailable("task runner stopped before job drained"))?;
+        } else {
+            self.task_runner
+                .send(TaskRunnerMessage::CleanUpLocalStreams { job_id, stage })
+                .await
+                .map_err(ExecutionError::from)?;
+            self.task_runner
+                .send(TaskRunnerMessage::CleanUpCelebornStreams { job_id, stage })
                 .await
                 .map_err(ExecutionError::from)?;
         }
-        self.task_runner
-            .send(TaskRunnerMessage::CleanUpLocalStreams { job_id, stage })
-            .await
-            .map_err(ExecutionError::from)?;
-        self.task_runner
-            .send(TaskRunnerMessage::CleanUpCelebornStreams { job_id, stage })
-            .await
-            .map_err(ExecutionError::from)?;
         let response = CleanUpJobResponse {};
         debug!("{response:?}");
         Ok(Response::new(response))

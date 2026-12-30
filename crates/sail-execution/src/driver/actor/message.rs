@@ -23,6 +23,14 @@ use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
 use crate::stream::reader::TaskStreamSource;
 
+#[cfg(test)]
+pub(crate) type DriverInspectCallback = Box<
+    dyn FnOnce(
+            &mut crate::driver::DriverActor,
+            &mut sail_common::actor::ActorContext<crate::driver::DriverActor>,
+        ) + Send,
+>;
+
 pub enum DriverMessage {
     Activate {
         result: oneshot::Sender<ExecutionResult<()>>,
@@ -72,6 +80,16 @@ pub enum DriverMessage {
         job_id: JobId,
         outcome: JobOutputOutcome,
     },
+    FinishWorkerWrites {
+        job_id: JobId,
+        worker_id: WorkerId,
+        /// Present when the worker confirmed all its task monitors have exited.
+        drained: Option<oneshot::Sender<()>>,
+    },
+    ExpireWorkerWrites {
+        job_id: JobId,
+        worker_id: WorkerId,
+    },
     UpdateTask {
         key: TaskKey,
         status: TaskStatus,
@@ -106,6 +124,10 @@ pub enum DriverMessage {
     },
     Shutdown {
         result: Option<oneshot::Sender<()>>,
+    },
+    #[cfg(test)]
+    Inspect {
+        callback: DriverInspectCallback,
     },
 }
 
@@ -166,6 +188,8 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
+            DriverMessage::FinishWorkerWrites { .. } => "FinishWorkerWrites",
+            DriverMessage::ExpireWorkerWrites { .. } => "ExpireWorkerWrites",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
             DriverMessage::RangeSplitPointsRead { .. } => "RangeSplitPointsRead",
@@ -173,6 +197,8 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
             DriverMessage::Shutdown { .. } => "Shutdown",
+            #[cfg(test)]
+            DriverMessage::Inspect { .. } => "Inspect",
         };
         name.into()
     }
@@ -226,6 +252,13 @@ impl SpanAssociation for DriverMessage {
             } => {}
             DriverMessage::CleanUpJob { job_id, .. } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+            }
+            DriverMessage::FinishWorkerWrites {
+                job_id, worker_id, ..
+            }
+            | DriverMessage::ExpireWorkerWrites { job_id, worker_id } => {
+                p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                p.push((SpanAttribute::CLUSTER_WORKER_ID, worker_id.to_string()));
             }
             DriverMessage::UpdateTask {
                 key:
@@ -305,6 +338,8 @@ impl SpanAssociation for DriverMessage {
             }
             DriverMessage::CelebornGetLifecycleManager { result: _ } => {}
             DriverMessage::Shutdown { .. } => {}
+            #[cfg(test)]
+            DriverMessage::Inspect { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))
     }

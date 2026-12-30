@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use options::LocalStreamManagerOptions;
+use sail_common::actor::ActorTimer;
 use sail_common_datafusion::error::CommonErrorCause;
 
 use crate::id::{JobId, TaskKey, TaskStreamKey};
@@ -34,6 +35,7 @@ pub enum LocalStreamState {
         /// readers that arrive after all earlier readers have left wait for the
         /// whole creation timeout.
         probes: usize,
+        timer: ActorTimer,
     },
     Created {
         stream: memory::MemoryStream,

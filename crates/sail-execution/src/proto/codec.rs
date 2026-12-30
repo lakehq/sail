@@ -106,7 +106,7 @@ use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode;
 use prost::Message;
-use sail_cache::scope::ScopedParquetFileReaderFactory;
+use sail_cache::scope::{PageIndexCacheMode, ScopedParquetFileReaderFactory};
 use sail_catalog_system::physical_plan::SystemTableExec;
 use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
@@ -897,7 +897,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         ctx,
                         metadata_cache,
                     )
-                    .with_immutable_files(immutable_files),
+                    .with_immutable_files(immutable_files)
+                    .with_page_index_mode(PageIndexCacheMode::for_scan(
+                        options.global.enable_page_index,
+                        predicate.is_some(),
+                    )),
                 );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {

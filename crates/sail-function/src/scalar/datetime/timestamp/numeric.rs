@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala
 
 use std::sync::Arc;
 
@@ -13,7 +14,6 @@ use arrow::datatypes::{
 use datafusion_common::{Result, exec_err};
 use sail_common::utils::datetime::MICROS_PER_SECOND;
 
-// [CREDIT]: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala
 pub(super) fn timestamp_from_seconds(
     seconds: &ArrayRef,
     zone: &Arc<str>,

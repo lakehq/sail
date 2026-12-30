@@ -4,8 +4,8 @@
 // The listing table planner is adapted from the DataFusion `ListingTable` implementation,
 // specifically the `TableProvider::scan_with_args` trait method.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
@@ -43,6 +43,7 @@ use sail_cache::scope::{
 };
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
+use sail_common_datafusion::scan::ParquetScanMetadata;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
@@ -80,7 +81,82 @@ struct ListFilesResult {
 ///
 /// Plans `ListingTableSource` table scans directly without an intermediate `TableProvider`.
 #[derive(Debug, Default)]
-pub struct ListingPhysicalPlanner;
+pub struct ListingPhysicalPlanner {
+    // One candidate per root for this physical plan. Never keep a scan alive.
+    scans: Mutex<HashMap<ListingTableUrl, Weak<DataSourceExec>>>,
+}
+
+impl ListingPhysicalPlanner {
+    fn build_scan(
+        &self,
+        root: &ListingTableUrl,
+        mut config: FileScanConfig,
+    ) -> Arc<DataSourceExec> {
+        let mut scans = self.scans.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = scans.entry(root.clone()).or_default();
+        let Some(previous) = entry.upgrade() else {
+            let plan = DataSourceExec::from_data_source(config);
+            *entry = Arc::downgrade(&plan);
+            return plan;
+        };
+        drop(scans);
+        if let Some(scan) = previous.data_source().downcast_ref::<FileScanConfig>()
+            && scan.file_source.table_schema().table_schema()
+                == config.file_source.table_schema().table_schema()
+        {
+            share_file_metadata(&scan.file_groups, &mut config.file_groups);
+        }
+        DataSourceExec::from_data_source(config)
+    }
+}
+
+// Both listings have already resolved their own read routes, validated footers
+// and collected statistics. Share only equal immutable values. File order,
+// pruning, ranges and execution state remain independent for each scan.
+fn share_file_metadata(previous: &[FileGroup], current: &mut [FileGroup]) {
+    // split_files sorts by path. Compare in lockstep without allocating a
+    // per-file index. Different groupings or filtered lists may miss sharing.
+    let mut files = previous.iter().flat_map(FileGroup::iter);
+    for group in current {
+        for (i, other) in (0..group.len()).zip(&mut files) {
+            let file = &mut group[i];
+            if file.object_meta != other.object_meta {
+                continue;
+            }
+            if let (Some(stats), Some(candidate)) = (&mut file.statistics, &other.statistics)
+                && !Arc::ptr_eq(stats, candidate)
+                && stats.as_ref() == candidate.as_ref()
+                && same_statistic_types(stats, candidate)
+            {
+                *stats = Arc::clone(candidate);
+            }
+            if let Some(metadata) = other.extensions.get_arc::<ParquetScanMetadata>()
+                && file.extensions.get::<ParquetScanMetadata>() == Some(metadata.as_ref())
+            {
+                file.extensions.insert_arc(metadata);
+            }
+        }
+    }
+}
+
+// ScalarValue equality ignores timestamp time zones. Keep the exact scalar
+// types as well as values when replacing statistics.
+fn same_statistic_types(left: &Statistics, right: &Statistics) -> bool {
+    left.column_statistics
+        .iter()
+        .zip(&right.column_statistics)
+        .all(|(a, b)| {
+            [
+                (&a.min_value, &b.min_value),
+                (&a.max_value, &b.max_value),
+                (&a.sum_value, &b.sum_value),
+            ]
+            .into_iter()
+            .all(|(x, y)| {
+                x.get_value().map(|v| v.data_type()) == y.get_value().map(|v| v.data_type())
+            })
+        })
+}
 
 #[async_trait]
 impl ExtensionPlanner for ListingPhysicalPlanner {
@@ -193,12 +269,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
 
         // If user specified ordering, that's already handled in `try_create_output_ordering`.
         // When no ordering is specified and we derived ordering from files, keep it.
-        let Some(object_store_url) = source
-            .config()
-            .table_paths
-            .first()
-            .map(|(root, _)| root.url.object_store())
-        else {
+        let Some((root, _)) = source.config().table_paths.first() else {
             return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
                 datafusion::arrow::datatypes::Schema::empty(),
             )))));
@@ -210,7 +281,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             .scan(
                 session,
                 ListingScanInput {
-                    object_store_url,
+                    object_store_url: root.url.object_store(),
                     file_groups,
                     constraints: source.config().constraints.clone(),
                     projection,
@@ -225,7 +296,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             )
             .await?;
 
-        let plan = DataSourceExec::from_data_source(config);
+        let plan = self.build_scan(&root.url, config);
         let names = scan.projected_schema.fields();
         if prepared.is_some()
             && !plan
@@ -661,25 +732,29 @@ async fn list_files_for_scan<'a>(
         future::ready(!deduplicate || seen.insert(file.object_meta.location.clone()))
     });
 
+    let file_schema = source.config().schema.file_schema();
+    let statistics = if source.config().collect_stat {
+        ScanStatistics::Collect(Arc::new(SchemaFingerprint::from_schema(file_schema)))
+    } else {
+        ScanStatistics::Unknown(Arc::new(Statistics::new_unknown(file_schema)))
+    };
     let files = file_list
         .map(|part_file| async {
             let part_file = part_file?;
-            let (statistics, ordering) = if source.config().collect_stat {
-                do_collect_statistics_and_ordering(
-                    source,
-                    ctx,
-                    &store,
-                    &object_store_url,
-                    &part_file,
-                )
-                .await?
-            } else {
-                (
-                    Arc::new(Statistics::new_unknown(
-                        source.config().schema.file_schema(),
-                    )),
-                    None,
-                )
+            let (statistics, ordering) = match &statistics {
+                ScanStatistics::Collect(fingerprint) => {
+                    do_collect_statistics_and_ordering(
+                        source,
+                        ctx,
+                        &store,
+                        &object_store_url,
+                        &part_file,
+                        fingerprint,
+                    )
+                    .await?
+                }
+                // with_statistics adds partition values using copy-on-write.
+                ScanStatistics::Unknown(stats) => (Arc::clone(stats), None),
             };
             Ok(part_file
                 .with_statistics(statistics)
@@ -726,16 +801,21 @@ async fn list_files_for_scan<'a>(
     })
 }
 
+enum ScanStatistics {
+    Collect(Arc<SchemaFingerprint>),
+    Unknown(Arc<Statistics>),
+}
+
 async fn do_collect_statistics_and_ordering(
     source: &ListingTableSource,
     ctx: &dyn Session,
     store: &Arc<dyn ObjectStore>,
     object_store_url: &ObjectStoreUrl,
-    part_file: &datafusion_datasource::PartitionedFile,
+    part_file: &PartitionedFile,
+    schema_fingerprint: &Arc<SchemaFingerprint>,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
-    let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
     let stats_table = file_statistic_cache.as_ref().map(|_| {
         statistics_cache_table_ref(
@@ -759,7 +839,7 @@ async fn do_collect_statistics_and_ordering(
             };
             if let Some(cached) = cache.get(&pre_key) {
                 // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-                if cached.is_valid_for(meta, &schema_fingerprint)
+                if cached.is_valid_for(meta, schema_fingerprint)
                     && object_meta_matches_cached(&cached.meta, meta)
                     && cached.statistics.column_statistics.len() == file_schema.fields().len()
                 {
@@ -800,7 +880,7 @@ async fn do_collect_statistics_and_ordering(
                 &post_key,
                 CachedFileMetadata::new(
                     meta.clone(),
-                    schema_fingerprint,
+                    Arc::clone(schema_fingerprint),
                     Arc::clone(&statistics),
                     file_meta.ordering.clone(),
                 ),
@@ -943,6 +1023,94 @@ mod tests {
     use crate::listing::source::FormatFactory;
     use crate::listing::table::ListingTableSourceConfig;
 
+    #[test]
+    fn repeated_scans_share_metadata_without_retaining_plans() -> datafusion_common::Result<()> {
+        use datafusion::datasource::physical_plan::ParquetSource;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use sail_common_datafusion::scan::ParquetRowGroup;
+
+        let planner = ListingPhysicalPlanner::default();
+        let root = ListingTableUrl::parse("memory:///table/")?;
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let build = |value, offset, version: &str| {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].min_value =
+                Precision::Exact(ScalarValue::Int64(Some(value)));
+            let mut file =
+                PartitionedFile::new("table/a.parquet", 100).with_statistics(Arc::new(stats));
+            file.object_meta.version = Some(version.into());
+            file.extensions.insert(ParquetScanMetadata {
+                row_groups: vec![ParquetRowGroup {
+                    offset,
+                    compressed_size: 10,
+                    num_rows: 1,
+                }],
+            });
+            let source = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            let config = FileScanConfigBuilder::new(root.object_store(), Arc::new(source))
+                .with_file_group(FileGroup::new(vec![file]))
+                .build();
+            planner.build_scan(&root, config)
+        };
+        fn file(plan: &DataSourceExec) -> &PartitionedFile {
+            &plan
+                .data_source()
+                .downcast_ref::<FileScanConfig>()
+                .unwrap()
+                .file_groups[0][0]
+        }
+        let first = build(1, 4, "a");
+        let weak = Arc::downgrade(&first);
+        for (plan, same_stats, same_groups) in [
+            (build(1, 4, "a"), true, true),
+            (build(9, 4, "a"), false, true),
+            (build(1, 5, "a"), true, false),
+            (build(1, 4, "b"), false, false),
+        ] {
+            assert!(!Arc::ptr_eq(&first, &plan));
+            let a = file(&first);
+            let b = file(&plan);
+            assert_eq!(
+                Arc::ptr_eq(
+                    a.statistics.as_ref().unwrap(),
+                    b.statistics.as_ref().unwrap()
+                ),
+                same_stats
+            );
+            assert_eq!(
+                std::ptr::eq(
+                    a.extensions.get::<ParquetScanMetadata>().unwrap(),
+                    b.extensions.get::<ParquetScanMetadata>().unwrap()
+                ),
+                same_groups
+            );
+        }
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        let fresh = build(9, 5, "b");
+        assert_eq!(
+            file(&fresh).statistics.as_ref().unwrap().column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(9)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn statistics_preserve_timestamp_time_zones() {
+        let schema = Schema::new(vec![Field::new("t", DataType::Int64, true)]);
+        let make_stats = |zone: &str| {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].max_value = Precision::Exact(
+                ScalarValue::TimestampMicrosecond(Some(0), Some(zone.into())),
+            );
+            stats
+        };
+        assert!(!same_statistic_types(
+            &make_stats("UTC"),
+            &make_stats("Asia/Tokyo")
+        ));
+    }
+
     fn parquet_single_int64(value: i64) -> Vec<u8> {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(
@@ -977,6 +1145,7 @@ mod tests {
         let state = ctx.state();
 
         let file_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let fingerprint = Arc::new(SchemaFingerprint::from_schema(&file_schema));
         let table_schema = TableSchema::from(file_schema);
         let read_format = Arc::new(ParquetFormatFactory::read(&state, Vec::new())?);
         let config = ListingTableSourceConfig {
@@ -1019,6 +1188,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_e1.clone()),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1040,6 +1210,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_e2),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1063,6 +1234,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_v1),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1085,6 +1257,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_v2),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1106,6 +1279,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_unvalidated.clone()),
+            &fingerprint,
         )
         .await?;
         assert_eq!(
@@ -1121,6 +1295,7 @@ mod tests {
             &store,
             &url,
             &PartitionedFile::from(meta_unvalidated),
+            &fingerprint,
         )
         .await?;
         assert_eq!(

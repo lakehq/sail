@@ -308,7 +308,8 @@ def _write_checkpoint_with_compacted_tail(
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaLogMinorCompactionSuite.scala
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaLogMinorCompactionSuite.scala
 @pytest.mark.parametrize("metadata_as_data", ["false", "true"])
 @pytest.mark.parametrize(
     "tail",
@@ -333,8 +334,9 @@ def test_checkpoint_replays_compacted_and_ordinary_tail(spark, tmp_path: Path, t
 
 
 # SPDX-SnippetBegin
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaTimeTravelSuite.scala
-# SPDX-SnippetAttributionText: Adapted from https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/InCommitTimestampSuite.scala
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/DeltaTimeTravelSuite.scala
+# SPDX-SnippetAttributionText: Credit: https://github.com/delta-io/delta/blob/88c008d55b38fb8f49a9a80982004cb5b06a2b59/spark/src/test/scala/org/apache/spark/sql/delta/InCommitTimestampSuite.scala
 @pytest.mark.parametrize("metadata_as_data", ["false", "true"])
 @pytest.mark.parametrize("tail", ["compaction-then-commit", "commit-then-compaction"])
 @pytest.mark.parametrize(
@@ -889,7 +891,9 @@ def _reopen_both(spark, delta_jvm_spark, path, destination, expected):
             assert session.read.format("delta").load(str(destination)).orderBy("id").collect() == expected
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L305-L408
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L305-L408
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("action_kind", "property_name"),
@@ -942,13 +946,18 @@ def test_checkpoint_retention_filters_expired_actions(spark, delta_jvm_spark, tm
     _reopen_both(spark, delta_jvm_spark, path, tmp_path / "reopened", expected_rows)
 
 
+# SPDX-SnippetEnd
+
+
 def _age_logs(path, through):
     for file in (path / "_delta_log").iterdir():
         if file.name[:20].isdigit() and int(file.name[:20]) <= through:
             os.utime(file, (1_600_000_000, 1_600_000_000))
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L606-L826
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L606-L826
 @pytest.mark.integration
 @pytest.mark.parametrize("incomplete", [False, True], ids=["live-version-base", "incomplete-base"])
 def test_cleanup_preserves_history_needed_by_live_versions(spark, delta_jvm_spark, tmp_path, incomplete):
@@ -982,7 +991,12 @@ def test_cleanup_preserves_history_needed_by_live_versions(spark, delta_jvm_spar
                 ).orderBy("id").collect() == [Row(id=i) for i in range(1, version + 1)]
 
 
-# [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L421-L537
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DeltaRetentionSuite.scala#L421-L537
 @pytest.mark.integration
 def test_v2_cleanup_retains_live_sidecars_and_removes_expired_orphans(spark, delta_jvm_spark, tmp_path):
     path = tmp_path / "sidecars"
@@ -1012,6 +1026,9 @@ def test_v2_cleanup_retains_live_sidecars_and_removes_expired_orphans(spark, del
     sidecars[4] = _v2_checkpoint_sidecar(path, 4)
     assert set(sidecar_dir.glob("*.parquet")) == {sidecars[2], sidecars[3], sidecars[4], recent}
     _reopen_both(spark, delta_jvm_spark, path, tmp_path / "reopened", [Row(id=i) for i in range(1, 5)])
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("metadata_as_data", ["false", "true"])

@@ -5,7 +5,6 @@ mod handler;
 mod message;
 mod options;
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use message::{DriverMessage, TaskStatus};
@@ -19,7 +18,6 @@ use crate::driver::job_scheduler::JobScheduler;
 use crate::driver::task_assigner::TaskAssigner;
 use crate::driver::worker_pool::WorkerPool;
 use crate::driver::worker_scaler::WorkerScaler;
-use crate::id::TaskKey;
 use crate::task_runner::TaskRunnerActor;
 
 #[derive(Default)]
@@ -40,9 +38,6 @@ pub struct DriverActor {
     /// `ClusterJobRunner` tests).
     vended_object_stores: Arc<OnceLock<Arc<VendedObjectStores>>>,
     activated: bool,
-    /// The sequence number corresponding to the last task status update from the worker.
-    /// A different sequence number is tracked for each attempt.
-    task_sequences: HashMap<TaskKey, u64>,
     /// An optional channel to signal that the driver has stopped.
     shutdown_notifier: Option<oneshot::Sender<()>>,
 }

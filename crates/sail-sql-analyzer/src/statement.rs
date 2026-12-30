@@ -3271,7 +3271,9 @@ fn lakehouse_string(value: String) -> spec::Expr {
 const DELTA_FORMAT: &str = "delta";
 const RESTORE_PROCEDURE: &str = "restore";
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaAnalysis.scala#L527-L533
 pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
     match &command.node {
         spec::CommandNode::WithRelations { root, .. } => omit_schema_on_empty_result(root),
@@ -3281,6 +3283,7 @@ pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
         _ => false,
     }
 }
+// SPDX-SnippetEnd
 
 fn delta_table_procedure(
     procedure: &str,

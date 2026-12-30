@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sail_common::datetime::get_system_timezone;
 use sail_common::datetime::timezone::SparkTimeZone;
@@ -39,6 +40,34 @@ impl From<ConfigKeyValue> for connect::KeyValue {
             value: kv.value,
         }
     }
+}
+
+/// Spark uses binary units even for MB. Negative thresholds disable automatic broadcast.
+pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<usize> {
+    let (sign, input) = value.strip_prefix('-').map_or((1, value), |v| (-1, v));
+    let input = input.trim();
+    let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = input.split_at(digits);
+    let invalid = || {
+        SparkError::invalid(format!(
+            "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"spark.sql.autoBroadcastJoinThreshold\" is invalid. It should be a/an 'bytes in BYTE' value. SQLSTATE: 22022"
+        ))
+    };
+    let unit = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "ki" | "kb" | "kib" => 1 << 10,
+        "m" | "mi" | "mb" | "mib" => 1 << 20,
+        "g" | "gi" | "gb" | "gib" => 1 << 30,
+        "t" | "ti" | "tb" | "tib" => 1 << 40,
+        "p" | "pi" | "pb" | "pib" => 1 << 50,
+        _ => return Err(invalid()),
+    };
+    let bytes = number
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(invalid)?;
+    usize::try_from((sign * bytes).max(0)).map_err(|_| invalid())
 }
 
 pub(crate) struct SparkRuntimeConfig {
@@ -80,6 +109,17 @@ impl SparkRuntimeConfig {
             config: HashMap::new(),
             default_session_timezone,
         })
+    }
+
+    /// Read a Spark timeout whose default unit is milliseconds.
+    pub(crate) fn get_timeout(&self, key: &str) -> SparkResult<Duration> {
+        let value = self
+            .get_option(key)
+            .ok_or_else(|| SparkError::missing(key))?;
+        let millis = parse_time_millis(value)
+            .ok_or_else(|| SparkError::invalid(format!("invalid duration for {key}: {value}")))?;
+        // A non-positive timeout makes the execution eligible for immediate cleanup.
+        Ok(Duration::from_millis(millis.max(0) as u64))
     }
 
     fn validate_removed_key(&self, key: &str, value: &str) -> SparkResult<()> {
@@ -157,8 +197,21 @@ impl SparkRuntimeConfig {
         default
     }
 
+    fn check_static_config(key: &str) -> SparkResult<()> {
+        if key == SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT {
+            return Err(SparkError::AnalysisError(format!(
+                "[CANNOT_MODIFY_STATIC_CONFIG] Cannot modify the value of the static Spark config: \"{key}\". SQLSTATE: 46110"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
+        Self::check_static_config(&key)?;
         self.validate_removed_key(key.as_str(), value.as_str())?;
+        if key == SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD {
+            parse_broadcast_threshold(&value)?;
+        }
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
         if key == SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS {
@@ -208,8 +261,13 @@ impl SparkRuntimeConfig {
         Ok(())
     }
 
-    pub(crate) fn unset(&mut self, key: &str) -> SparkResult<()> {
-        self.config.remove(key);
+    pub(crate) fn unset(&mut self, keys: &[String]) -> SparkResult<()> {
+        for key in keys {
+            Self::check_static_config(key)?;
+        }
+        for key in keys {
+            self.config.remove(key);
+        }
         Ok(())
     }
 
@@ -257,6 +315,26 @@ impl SparkRuntimeConfig {
             .map(|x| x.to_string())
             .collect()
     }
+}
+
+// Spark timeConf with MILLISECONDS as its default unit.
+fn parse_time_millis(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if number.starts_with('+') {
+        return None;
+    }
+    let n = number.parse::<i64>().ok()?;
+    let multiplier = match value[number.len()..].to_ascii_lowercase().as_str() {
+        "us" => return Some(n / 1_000),
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "m" | "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(n.saturating_mul(multiplier))
 }
 
 pub(crate) fn get_pyspark_version() -> SparkResult<String> {
@@ -394,6 +472,21 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .transpose()?
         {
             output.merge_nested_type_coercion = value;
+        }
+
+        for (key, option) in [
+            (
+                SparkConfigKey::SPARK_SQL_LEGACY_CHAR_VARCHAR_AS_STRING,
+                &mut output.legacy_char_varchar_as_string,
+            ),
+            (
+                SparkConfigKey::SPARK_SQL_LEGACY_SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION,
+                &mut output.legacy_skip_type_validation_on_alter_partition,
+            ),
+        ] {
+            if let Some(value) = config.get_option(key) {
+                *option = value.trim().to_ascii_lowercase().parse()?;
+            }
         }
 
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_STORE_ASSIGNMENT_POLICY) {

@@ -65,6 +65,13 @@ impl PlanResolver<'_> {
             .as_ref()
             .ok_or_else(|| PlanError::internal("missing catalog schema"))?;
         if partitions.is_empty() {
+            log::warn!(
+                "reading partitioned catalog table '{}' (partitioned by [{}]) with 0 registered partitions; \
+                 query will return 0 rows even if data files exist under the table location. \
+                 Run SHOW PARTITIONS to inspect registered partitions or register partitions in the catalog.",
+                reference.join("."),
+                info.partition_by.join(", "),
+            );
             return Ok(vec![Arc::new(RegisteredTableSource::try_new(
                 format.to_string(),
                 info,

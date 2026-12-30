@@ -15,7 +15,7 @@ use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
 use datafusion::parquet::file::metadata::{
-    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
 use datafusion_common::{DataFusionError, Result};
 use futures::future::BoxFuture;
@@ -105,12 +105,12 @@ pub fn with_parquet_options(source: ParquetSource, options: TableParquetOptions)
 /// File repartitioning clones these extensions. The optimizer uses the offsets
 /// to replace byte splits with whole row groups, then emits ordinary file ranges.
 /// Workers do not need this metadata or a custom scan codec.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParquetRowGroup {
     /// The first column's dictionary/data page offset, as used by Parquet range pruning.
     pub offset: i64,
@@ -182,7 +182,7 @@ pub async fn load_parquet_scan_metadata_with_validation(
     metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
-    validate: impl Fn(&mut PartitionedFile, &FileMetaData) -> Result<()> + Sync,
+    validate: impl Fn(&mut PartitionedFile, &ParquetMetaData) -> Result<()> + Sync,
 ) -> Result<Vec<FileGroup>> {
     let validate = &validate;
     let (mut files, statistics): (Vec<_>, Vec<_>) = file_groups
@@ -200,10 +200,11 @@ pub async fn load_parquet_scan_metadata_with_validation(
                     store,
                     &file.object_meta,
                     file.metadata_size_hint.or(metadata_size_hint),
-                    None,
+                    // Row group offsets come from the footer. The scan loads indexes on demand.
+                    Some(PageIndexPolicy::Skip),
                 )
                 .await?;
-            validate(file, metadata.file_metadata())?;
+            validate(file, &metadata)?;
             let row_groups = metadata
                 .row_groups()
                 .iter()

@@ -6999,6 +6999,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-object-store",
  "thiserror",
+ "tokio",
  "url",
 ]
 
@@ -7043,6 +7044,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-glue",
  "aws-sdk-lakeformation",
+ "datafusion-common",
  "regex",
  "sail-catalog",
  "sail-common",
@@ -7744,6 +7746,7 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-proto",
  "log",
+ "sail-cache",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
