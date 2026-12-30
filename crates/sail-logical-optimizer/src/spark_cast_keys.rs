@@ -53,9 +53,20 @@ fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transfor
                 if !is_spark_cast(&side) || side.contains_outer() {
                     return Ok(Transformed::no(side));
                 }
-                let name = config
-                    .alias_generator()
-                    .next(OPTIMIZER_CORRELATION_KEY_PREFIX);
+                let name = loop {
+                    let name = config
+                        .alias_generator()
+                        .next(OPTIMIZER_CORRELATION_KEY_PREFIX);
+                    if !filter
+                        .input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| field.name() == &name)
+                    {
+                        break name;
+                    }
+                };
                 keys.push(side.alias(&name));
                 Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
                     name,
@@ -84,4 +95,30 @@ fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transfor
 
 fn is_spark_cast(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(function) if function.func.inner().is::<SparkCast>())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::optimizer::OptimizerContext;
+    use datafusion_expr::logical_plan::table_scan;
+    use datafusion_expr::{ScalarUDF, col, out_ref_col};
+
+    use super::*;
+
+    #[test]
+    fn key_name_skips_input_columns() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("b", DataType::Int64, true),
+            Field::new("__sail_correlation_key_1", DataType::Int64, true),
+        ]);
+        let key = ScalarUDF::from(SparkCast::new(DataType::Int32, false)).call(vec![col("i.b")]);
+        let plan = table_scan(Some("i"), &schema, None)?
+            .filter(key.eq(out_ref_col(DataType::Int32, "o.k")))?
+            .build()?;
+        let result = ProjectSparkCastKeys.rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(result.transformed);
+        assert_eq!(result.data.schema(), plan.schema());
+        Ok(())
+    }
 }
