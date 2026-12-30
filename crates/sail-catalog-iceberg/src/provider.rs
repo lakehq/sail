@@ -42,9 +42,9 @@ use tokio::sync::OnceCell;
 
 use crate::credentials::{
     RefreshedStorageCredential, ambient_s3_endpoint_configured, extract_table_s3_defaults,
-    extract_table_s3_environment_route_from_endpoint, extract_table_s3_environment_routes,
-    extract_table_storage_credentials_with_locations, is_secret_config_key, is_url_config_key,
-    parent_directory_location, remote_signing_enabled as credentials_remote_signing_enabled,
+    extract_table_s3_environment_routes, extract_table_storage_credentials_with_locations,
+    is_secret_config_key, is_url_config_key, parent_directory_location,
+    remote_signing_enabled as credentials_remote_signing_enabled,
     select_refreshed_storage_credential,
 };
 use crate::r#gen::{ApiClient, ApiError, PageToken};
@@ -104,7 +104,6 @@ type TableS3DefaultsKey = (Vec<String>, String);
 struct TableS3DefaultsCacheInner {
     entries: HashMap<TableS3DefaultsKey, CachedTableS3Defaults>,
     order: VecDeque<TableS3DefaultsKey>,
-    last_valid_endpoint: Option<S3Endpoint>,
 }
 
 /// Bounded per-table cache of non-secret `LoadTableResult.config` S3 transport defaults,
@@ -157,31 +156,6 @@ impl TableS3DefaultsCache {
         }
         guard.order.push_back(key.clone());
         guard.entries.insert(key, value);
-    }
-
-    fn record_catalog_endpoint(&self, table_config: Option<&HashMap<String, String>>) {
-        let Some(endpoint) = extract_table_s3_defaults(table_config) else {
-            return;
-        };
-        if endpoint
-            .url
-            .as_deref()
-            .is_some_and(|url| S3Endpoint::validate_url(url).is_ok())
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.last_valid_endpoint = Some(endpoint);
-        }
-    }
-
-    fn last_valid_endpoint(&self) -> Option<S3Endpoint> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.last_valid_endpoint.clone()
     }
 
     fn remove_table(&self, database: &Namespace, table: &str) {
@@ -237,14 +211,10 @@ fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
 }
 
 fn strip_header_property_name(key: &str) -> Option<&str> {
-    let prefix_len = REST_CATALOG_PROP_HEADER_PREFIX.len();
-    if key.len() >= prefix_len
-        && key[..prefix_len].eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_PREFIX)
-    {
-        Some(&key[prefix_len..])
-    } else {
-        None
-    }
+    let (prefix, name) = key.split_at_checked(REST_CATALOG_PROP_HEADER_PREFIX.len())?;
+    prefix
+        .eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_PREFIX)
+        .then_some(name)
 }
 
 pub(crate) fn is_reserved_custom_header(name: &str) -> bool {
@@ -256,6 +226,7 @@ pub(crate) fn is_reserved_custom_header(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("content-type")
         || trimmed.eq_ignore_ascii_case("transfer-encoding")
         || trimmed.eq_ignore_ascii_case("connection")
+        || trimmed.eq_ignore_ascii_case("idempotency-key")
         || trimmed.eq_ignore_ascii_case("user-agent")
         || trimmed.eq_ignore_ascii_case("accept")
         || trimmed.eq_ignore_ascii_case("x-iceberg-access-delegation")
@@ -287,9 +258,7 @@ pub(crate) fn validate_custom_header(
             "Invalid Iceberg REST catalog custom header value for '{trimmed_name}': {e}"
         ))
     })?;
-    if is_secret_config_key(&format!("{REST_CATALOG_PROP_HEADER_PREFIX}{trimmed_name}")) {
-        header_value.set_sensitive(true);
-    }
+    header_value.set_sensitive(true);
     Ok((header_name, header_value))
 }
 
@@ -494,6 +463,14 @@ impl CatalogConfig<'_> {
             result.push_str(s.as_ref());
         }
         Ok(result)
+    }
+
+    // The shared scrubber skips short standalone secrets and non-ASCII HeaderValues.
+    fn suppress_error_details(&self) -> bool {
+        self.properties.iter().any(|(key, value)| {
+            strip_header_property_name(key).is_some_and(|name| !is_reserved_custom_header(name))
+                && (!value.is_ascii() || !crate::oauth::can_safely_scrub_raw_secret(value))
+        })
     }
 
     /// Custom HTTP headers derived from non-reserved `header.<name>` properties.
@@ -710,7 +687,18 @@ impl IcebergRestCatalogProvider {
                 self.sigv4_state().await?,
             )
             .await?;
-            let result = call(client).await;
+            let mut result = call(client).await;
+            // ApiError displays the response message even during bootstrap.
+            // Keep the type for internal classification (e.g. NoSuchTableException).
+            if let Err(error) = &mut result
+                && config.suppress_error_details()
+            {
+                match error {
+                    ApiError::Response(response) => response.message = None,
+                    ApiError::Unknown(response) => response.message = None,
+                    ApiError::Sign(_) | ApiError::Request(_) => {}
+                }
+            }
             if !matches!(
                 &result,
                 Err(e) if matches!(
@@ -1272,14 +1260,14 @@ impl IcebergRestCatalogProvider {
 
     fn format_http_error(
         status: reqwest::StatusCode,
-        sigv4_enabled: bool,
+        suppress_details: bool,
         error_type: Option<&str>,
         message: Option<&str>,
     ) -> String {
         if status.is_success() {
             return format!("HTTP {status}: invalid response body");
         }
-        if sigv4_enabled {
+        if suppress_details {
             return format!("HTTP {status}");
         }
         let error_type = error_type.map(str::trim).unwrap_or("");
@@ -1298,18 +1286,23 @@ impl IcebergRestCatalogProvider {
     /// Uses the scrubbed structured `error_type` and `message` extracted by `sail_catalog::openapi`
     /// across all Iceberg operations while keeping SigV4 responses strictly redacted to status code.
     fn sanitized_api_error<E>(&self, error: &ApiError<E>) -> String {
+        let suppress_details = self.options.sigv4.is_some()
+            || self
+                .resolved_catalog_config
+                .get()
+                .is_some_and(CatalogConfig::suppress_error_details);
         match error {
             ApiError::Sign(error) => format!("request signing error: {error}"),
             ApiError::Request(error) => format!("request error: {error}"),
             ApiError::Response(response) => Self::format_http_error(
                 response.status,
-                self.options.sigv4.is_some(),
+                suppress_details,
                 response.error_type.as_deref(),
                 response.message.as_deref(),
             ),
             ApiError::Unknown(response) => Self::format_http_error(
                 response.status,
-                self.options.sigv4.is_some(),
+                suppress_details,
                 response.error_type.as_deref(),
                 response.message.as_deref(),
             ),
@@ -1475,8 +1468,6 @@ impl IcebergRestCatalogProvider {
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
     ) -> CatalogResult<TableStorageCredentialsUpdate> {
-        self.table_s3_defaults
-            .record_catalog_endpoint(result.config.as_ref());
         let Some(table_location) = result.metadata.location.as_deref() else {
             return Ok(if self.options.vended_credentials {
                 TableStorageCredentialsUpdate::NoneIssued
@@ -1566,16 +1557,46 @@ impl IcebergRestCatalogProvider {
         Ok(())
     }
 
-    fn validate_create_table_write_schema(
-        expected: &crate::r#gen::Schema,
+    fn validate_created_table(
+        request: &crate::r#gen::CreateTableRequest,
         result: &crate::r#gen::LoadTableResult,
+        minimum: FormatVersion,
+        check_writer_schema: bool,
     ) -> CatalogResult<()> {
-        let schema = find_by_id_or_last(
-            result.metadata.schemas.as_ref(),
-            result.metadata.current_schema_id,
-            |schema| schema.schema_id,
-        )
-        .ok_or_else(|| CatalogError::External("Created Iceberg table has no schema".to_string()))?;
+        let incompatible = |reason: String| {
+            if request.stage_create == Some(true) {
+                CatalogError::NotSupported(format!("Staged Iceberg REST table {reason}"))
+            } else {
+                CatalogError::UnsupportedCapability(format!(
+                    "Created Iceberg REST table {reason}. The table may already exist. Check its metadata before retrying"
+                ))
+            }
+        };
+        if result.metadata.format_version < minimum as i32 {
+            return Err(incompatible(format!(
+                "has format-version {} but requires at least {}",
+                result.metadata.format_version, minimum as i32
+            )));
+        }
+        let expected = &request.schema;
+        if !check_writer_schema
+            && !expected
+                .fields
+                .iter()
+                .any(|field| field.initial_default.is_some() || field.write_default.is_some())
+        {
+            return Ok(());
+        }
+        let schema = result
+            .metadata
+            .schemas
+            .as_ref()
+            .and_then(|schemas| match result.metadata.current_schema_id {
+                Some(id) => schemas.iter().find(|schema| schema.schema_id == Some(id)),
+                None => schemas.last(),
+            })
+            .ok_or_else(|| incompatible("has no current schema".to_string()))?;
+        // Normalize collection element names and type spellings before comparison.
         let parse_schema =
             |schema: &crate::r#gen::Schema| -> CatalogResult<sail_iceberg::spec::Schema> {
                 serde_json::to_value(schema)
@@ -1586,9 +1607,22 @@ impl IcebergRestCatalogProvider {
             };
         let actual = parse_schema(schema)?;
         let expected = parse_schema(expected)?;
-        // CTAS writers are planned before the catalog creates the table.
-        // Parse both REST schemas to normalize collection element names and type spellings.
-        if actual.fields() != expected.fields() {
+        // Catalogs may reassign field IDs on create. Defaults belong to the named column.
+        for field in expected.fields() {
+            if (field.initial_default.is_some() || field.write_default.is_some())
+                && !actual.field_by_name(&field.name).is_some_and(|candidate| {
+                    candidate.initial_default == field.initial_default
+                        && candidate.write_default == field.write_default
+                })
+            {
+                return Err(incompatible(format!(
+                    "did not preserve the defaults for column '{}'",
+                    field.name
+                )));
+            }
+        }
+        // Non-staged CTAS writers are already bound to the requested field IDs.
+        if check_writer_schema && actual.fields() != expected.fields() {
             return Err(CatalogError::UnsupportedCapability(
                 "Iceberg REST catalog changed the schema or field IDs for create+write; create the table first and then insert into it".to_string(),
             ));
@@ -2234,20 +2268,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             && let Some(location) = plan.table.status.location.as_deref()
         {
             let catalog_config = self.resolved_catalog_config().await?;
-            let mut routes = extract_table_s3_environment_routes(
+            let routes = extract_table_s3_environment_routes(
                 location,
                 &[],
                 catalog_config.properties.as_ref(),
                 None,
             );
-            if routes.is_empty()
-                && !Self::remote_signing_enabled(None, catalog_config)
-                && let Some(endpoint) = self.table_s3_defaults.last_valid_endpoint()
-                && let Some(route) =
-                    extract_table_s3_environment_route_from_endpoint(location, &endpoint)
-            {
-                routes.push(route);
-            }
             if !routes.is_empty() {
                 plan.table.initial_credentials = TableStorageCredentialsUpdate::Provided(routes);
             }
@@ -3224,14 +3250,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             })
             .await?;
         let result = match response {
-            Ok(response) => {
-                let result = response.inner;
-                if self.options.vended_credentials && access_delegation.is_some() {
-                    self.table_s3_defaults
-                        .record(database, table, result.config.as_ref());
-                }
-                result
-            }
+            Ok(response) => response.inner,
             Err(error) => {
                 if self
                     .is_table_already_exists_conflict(catalog_config, database, table, &error)
@@ -3258,8 +3277,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         };
 
+        Self::validate_created_table(
+            &request,
+            &result,
+            minimum.max(format_version),
+            is_write_precondition,
+        )?;
+        if self.options.vended_credentials && access_delegation.is_some() {
+            self.table_s3_defaults
+                .record(database, table, result.config.as_ref());
+        }
         if is_write_precondition {
-            Self::validate_create_table_write_schema(&request.schema, &result)?;
             Self::validate_create_table_access_session_requirements(
                 &self.name,
                 database,
@@ -3386,14 +3414,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     })
                     .await?;
                 let staged_result = match response {
-                    Ok(response) => {
-                        let result = response.inner;
-                        if self.options.vended_credentials && access_delegation.is_some() {
-                            self.table_s3_defaults
-                                .record(database, table, result.config.as_ref());
-                        }
-                        result
-                    }
+                    Ok(response) => response.inner,
                     Err(error) => {
                         if self
                             .is_table_already_exists_conflict(config, database, table, &error)
@@ -3426,6 +3447,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                         ));
                     }
                 };
+                Self::validate_created_table(
+                    &request,
+                    &staged_result,
+                    minimum.max(version),
+                    false,
+                )?;
+                if self.options.vended_credentials && access_delegation.is_some() {
+                    self.table_s3_defaults
+                        .record(database, table, staged_result.config.as_ref());
+                }
                 (staged_result, false)
             }
             Err(error) => return Err(error),
@@ -4902,7 +4933,8 @@ fn requested_iceberg_format_version(
                 | "metadata.formatversion"
         )
     }) else {
-        return Ok(FormatVersion::default());
+        // Without an explicit version the service chooses its default.
+        return Ok(FormatVersion::V1);
     };
 
     match value.trim().to_ascii_lowercase().as_str() {
@@ -7466,6 +7498,39 @@ mod tests {
             .unwrap();
 
         assert_eq!(status.name, "table1");
+    }
+
+    #[tokio::test]
+    async fn create_plan_does_not_inherit_another_tables_endpoint() {
+        let ctx = TestContext::new(Some("test")).await;
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let mut response = create_table_response_with_access_session_hints();
+        response["config"] = serde_json::json!({"s3.endpoint":"http://127.0.0.1:9000"});
+        ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+            .await;
+        ctx.catalog
+            .create_table(&ns, "first", simple_create_table_options())
+            .await
+            .unwrap();
+
+        let mut options = simple_create_table_options();
+        options.is_write_precondition = false;
+        options.is_external = true;
+        options.columns.clear();
+        options.location = Some("s3://other-bucket/table".into());
+        let plan = ctx
+            .catalog
+            .plan_lakehouse_create(
+                &ns,
+                "other",
+                LakehouseCreateRequest {
+                    catalog_table: vec!["test".into(), "db1".into(), "other".into()],
+                    options,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!plan.table.initial_credentials.has_credentials());
     }
 
     #[tokio::test]
@@ -10100,6 +10165,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_checks_an_explicit_version_even_without_defaults() {
+        let ctx = TestContext::new(None).await;
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        ctx.mock_post_json(
+            &ctx.path("/namespaces/db1/tables"),
+            create_table_response_with_access_session_hints(),
+        )
+        .await;
+        let mut options = simple_create_table_options();
+        options.is_write_precondition = false;
+        options
+            .properties
+            .push(("format-version".into(), "3".into()));
+        let error = ctx
+            .catalog
+            .create_table(&ns, "t", options)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("format-version 2 but requires at least 3")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_downgraded_version_and_changed_defaults() {
+        for staged in [false, true] {
+            for (version, write_default, reason) in [(2, 42, "format-version"), (3, 43, "defaults")]
+            {
+                let ctx = TestContext::new(None).await;
+                let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+                let mut response = create_table_response_with_access_session_hints();
+                response["metadata"]["format-version"] = serde_json::json!(version);
+                let field = &mut response["metadata"]["schemas"][0]["fields"][0];
+                field["initial-default"] = serde_json::json!(42);
+                field["write-default"] = serde_json::json!(write_default);
+                ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+                    .await;
+                let mut options = simple_create_table_options();
+                options.is_write_precondition = false;
+                options.columns[0].default = Some("42".into());
+                let error = if staged {
+                    Mock::given(method("GET"))
+                        .and(path(ctx.path("/namespaces/db1/tables/t")))
+                        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                            "error": {"type": "NoSuchTableException", "code":404,"message":"missing"}
+                        })))
+                        .mount(&ctx.server).await;
+                    ctx.catalog
+                        .stage_table_replacement(&ns, "t", options.into())
+                        .await
+                        .unwrap_err()
+                } else {
+                    ctx.catalog
+                        .create_table(&ns, "t", options)
+                        .await
+                        .unwrap_err()
+                };
+                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(error.to_string().contains("may already exist"), !staged);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_create_table_auto_promotes_v3_format_version() {
         let ctx = TestContext::new(None).await;
         let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
@@ -12062,7 +12193,9 @@ mod tests {
                 },
                 "overrides": {
                     "header.X-From-Overrides": "override-val",
-                    "header.Authorization": "Bearer spoofed"
+                    "header.Authorization": "Bearer spoofed",
+                    "header.Idempotency-Key": "static",
+                    "属性配置": "value"
                 }
             })))
             .expect(1)
@@ -12074,6 +12207,7 @@ mod tests {
             .and(header("polaris-realm", "REALM_B"))
             .and(header("x-from-defaults", "default-val"))
             .and(header("x-from-overrides", "override-val"))
+            .and(|req: &wiremock::Request| !req.headers.contains_key("idempotency-key"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "namespace": ["db1"],
                 "properties": {}
@@ -12114,12 +12248,72 @@ mod tests {
         assert_eq!(status.database, vec!["db1".to_string()]);
     }
 
+    #[tokio::test]
+    async fn custom_headers_are_sensitive_even_with_unrecognized_names() {
+        for secret in ["custom-auth-value", "Q9x"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/config"))
+                .and(header("x-auth", secret))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {"code":400, "type":"BadRequest", "message":format!("invalid {secret}")}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let options = test_options(HashMap::from([
+                ("uri".into(), server.uri()),
+                ("Header.X-Auth".into(), secret.into()),
+                ("属性配置".into(), "ignored".into()),
+            ]));
+            assert!(!format!("{options:?}").contains(secret));
+            assert!(
+                validate_custom_header("X-Auth", secret)
+                    .unwrap()
+                    .1
+                    .is_sensitive()
+            );
+            let catalog = IcebergRestCatalogProvider::new("test".into(), options).unwrap();
+            let error = catalog.resolved_catalog_config().await.unwrap_err();
+            assert!(!error.to_string().contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_custom_headers_preserve_typed_catalog_errors() {
+        let ctx = TestContext::new_with_properties(
+            None,
+            HashMap::from([("header.X-Auth".into(), "Q9x".into())]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1/tables/t"))
+            .and(header("x-auth", "Q9x"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {"code":404, "type":"NoSuchTableException", "message":"missing for Q9x"}
+            })))
+            .mount(&ctx.server)
+            .await;
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let error = ctx
+            .catalog
+            .load_table_result(&ns, "t", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CatalogError::NotFound(CatalogObject::Table, _)
+        ));
+        assert!(!error.to_string().contains("Q9x"));
+    }
+
     #[test]
     fn custom_header_validation_rejects_reserved_invalid_and_duplicate_names() {
         for (key, value) in [
             ("header.Authorization", "Bearer tok"),
             ("header.Host", "evil.example.com"),
             ("header.User-Agent", "spoof"),
+            ("header.IdEmPoTeNcY-Key", "static"),
             ("header.", "empty"),
             ("header.Bad Name", "val"),
             ("header.X-Good", "line1\r\nInjected: 1"),

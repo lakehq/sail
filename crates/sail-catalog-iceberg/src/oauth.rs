@@ -333,7 +333,14 @@ impl OAuthCatalogCredentials {
 
     async fn fetch_token(&self) -> Result<(String, Option<Instant>), TokenFetchError> {
         let secret = self.options.client_secret.expose_secret();
-        let secrets = [secret];
+        let secrets = std::iter::once(secret)
+            .chain(
+                self.options
+                    .headers
+                    .values()
+                    .map(|value| value.expose_secret()),
+            )
+            .collect::<Vec<_>>();
         let mut params = vec![("grant_type", "client_credentials")];
         if let Some(client_id) = self.options.client_id.as_deref() {
             params.push(("client_id", client_id));
@@ -476,7 +483,7 @@ fn can_safely_scrub_raw_and_decoded(raw: &str) -> bool {
     true
 }
 
-fn can_safely_scrub_raw_secret(raw: &str) -> bool {
+pub(crate) fn can_safely_scrub_raw_secret(raw: &str) -> bool {
     let trimmed = raw.trim();
     can_safely_scrub_raw_and_decoded(raw)
         && (trimmed == raw || can_safely_scrub_raw_and_decoded(trimmed))
@@ -1297,6 +1304,32 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn redacts_custom_headers_in_token_errors() {
+        let server = MockServer::start().await;
+        for (name, value) in [("X-Api-Key", "Q9x"), ("X-Auth", "private-header-value")] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::header(name, value))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": "invalid_client",
+                    "error_description": format!("Rejected {value}")
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut options = test_options(server.uri());
+            options
+                .headers
+                .insert(name.into(), SecretString::from(value.to_string()));
+            let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+            let err = credentials.retrieve().await.unwrap_err();
+            assert!(matches!(err, CatalogError::InvalidArgument(_)));
+            let msg = err.to_string();
+            assert!(!msg.contains(value));
+            assert_eq!(msg.contains("Rejected"), value.len() > 3);
+        }
     }
 
     #[tokio::test]

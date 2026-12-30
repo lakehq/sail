@@ -324,3 +324,35 @@ def test_lakekeeper_rest_catalog_ddl_and_unsupported_unregister(
         assert _s3_objects(table_resp.json()["metadata"]["location"]) == objects_before
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ddl_ns} CASCADE")
+
+
+@pytest.mark.parametrize("ctas", [False, True])
+def test_same_table_name_in_nested_namespaces(spark: SparkSession, lakekeeper_endpoint: str, *, ctas: bool) -> None:
+    from pyiceberg.catalog.rest import RestCatalog
+
+    left_ns = f"{NAMESPACE}.left_{int(ctas)}"
+    right_ns = f"{NAMESPACE}.right_{int(ctas)}"
+    left, right = (f"sail.{ns}.t" for ns in (left_ns, right_ns))
+    try:
+        for ns in (left_ns, right_ns):
+            spark.sql(f"CREATE NAMESPACE sail.{ns}")
+        if ctas:
+            spark.sql(f"CREATE TABLE {left} USING iceberg AS SELECT 1 AS a, 0 AS omit")
+            spark.sql(f"CREATE TABLE {right} USING iceberg AS SELECT 2 AS b")
+        else:
+            spark.sql(f"CREATE TABLE {left} (a INT, omit INT) USING iceberg")
+            spark.sql(f"CREATE TABLE {right} (b INT) USING iceberg")
+            spark.sql(f"INSERT INTO {left} VALUES (1, 0)")  # noqa: S608
+            spark.sql(f"INSERT INTO {right} VALUES (2)")  # noqa: S608
+
+        catalog = RestCatalog("reference", uri=f"{lakekeeper_endpoint}/catalog", warehouse="demo")
+        locations = [catalog.load_table(f"{ns}.t").location() for ns in (left_ns, right_ns)]
+        assert locations[0] != locations[1]
+        joined = spark.sql(f"SELECT t.* EXCEPT (omit) FROM {left} CROSS JOIN {right}")  # noqa: S608
+        assert joined.columns == ["a", "b"]
+        assert joined.collect() == [(1, 2)]
+        local = spark.sql(f"SELECT (SELECT t.* FROM (SELECT 9 AS local_value) AS t) FROM {left}")  # noqa: S608
+        assert local.collect() == [(9,)]
+    finally:
+        for ns in (left_ns, right_ns):
+            spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")

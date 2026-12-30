@@ -32,7 +32,7 @@ An Iceberg REST catalog can be configured using the following options.
 - `sigv4_enabled` (optional): Whether to sign every request with [AWS Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html) (SigV4). Use this option for Iceberg REST endpoints that verify SigV4, such as Amazon S3 Tables and RustFS. The default is `false`.
 - `signing_region` (optional): The AWS region used for signing, such as `us-east-1`. If this option is not set, Sail resolves the region from the AWS default region provider chain, such as the `AWS_REGION` environment variable or the AWS profile.
 - `signing_name` (optional): The service name used for signing. The default is `execute-api`. Use `s3tables` for Amazon S3 Tables and `s3` for RustFS.
-- `headers` (optional): A map of custom HTTP headers to send on catalog requests, including `/v1/config` and same-origin OAuth 2.0 token requests (for example `Polaris-Realm` for multi-realm or `polaris.realm-context.require-header=true` Apache Polaris deployments). Reserved headers managed by Sail (`Authorization`, `Proxy-Authorization`, `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Accept`, and `X-Iceberg-Access-Delegation`) cannot be set here.
+- `headers` (optional): A map of custom HTTP headers to send on catalog requests, including `/v1/config` and same-origin OAuth 2.0 token requests (for example `Polaris-Realm` for multi-realm or `polaris.realm-context.require-header=true` Apache Polaris deployments). Reserved headers (`Authorization`, `Proxy-Authorization`, `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Accept`, `Idempotency-Key`, and `X-Iceberg-Access-Delegation`) cannot be set here.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
@@ -45,6 +45,12 @@ Sail calls `GET /v1/config` before catalog operations. The final Iceberg REST ca
 3. Server `overrides`.
 
 Server overrides take precedence over matching values configured in Sail (except `access-delegation`, which is ignored from `/v1/config` when `vended_credentials=false`). For example, if the REST server returns `namespace-separator` in `overrides`, Sail uses that value to encode multipart namespaces even when `namespace_separator` is configured locally. Configuring `namespace_separator` in Sail does not configure the REST server. The server must already decode the same separator, usually by advertising it from `/v1/config`.
+
+## Table Creation
+
+For `CREATE TABLE` without an explicit `LOCATION`, Sail lets the REST catalog choose the table directory. Staged writes also use the location returned by the catalog. A non-staged `CREATE TABLE AS SELECT` needs a path before it can plan the write, so Sail generates a unique directory to avoid collisions between namespaces that share a warehouse root.
+
+Sail checks the format version and column defaults returned by the catalog. If a catalog accepts a create request but returns a lower version than required or changes the requested defaults, Sail reports an error. For a non-staged create, check the table metadata before retrying. The catalog may already have persisted the table.
 
 ## Examples
 

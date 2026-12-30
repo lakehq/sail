@@ -47,15 +47,8 @@ pub(crate) fn is_secret_config_key(key: &str) -> bool {
             | GCS_OAUTH2_TOKEN_EXPIRES_AT_MS_KEY
             | "token"
             | "credential"
-            | "header.authorization"
-            | "header.proxy-authorization"
-            | "header.cookie"
-            | "header.x-api-key"
-            | "header.x-amz-security-token"
-            | "header.original-authorization"
-            | "header.original-x-amz-security-token"
-            | "header.x-identity-header"
-    ) || lower.starts_with(ADLS_SAS_TOKEN_PREFIX)
+    ) || lower.starts_with(crate::REST_CATALOG_PROP_HEADER_PREFIX)
+        || lower.starts_with(ADLS_SAS_TOKEN_PREFIX)
         || lower.starts_with(ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX)
         || lower.starts_with("urn:ietf:params:oauth:token-type:")
         || lower.contains("secret")
@@ -1067,40 +1060,6 @@ pub(crate) fn extract_table_s3_environment_routes(
         ));
     }
     result
-}
-
-/// Builds a single `StorageCredential::S3Environment` route for `table_location` from a
-/// previously observed catalog S3 endpoint default when `table_location` is a routable S3 URL.
-pub(crate) fn extract_table_s3_environment_route_from_endpoint(
-    table_location: &str,
-    endpoint: &S3Endpoint,
-) -> Option<ScopedTableStorageCredentials> {
-    let url = endpoint.url.as_deref()?.trim();
-    if url.is_empty() || S3Endpoint::validate_url(url).is_err() {
-        return None;
-    }
-    let trimmed_table_location = table_location.trim();
-    let table_prefix =
-        StorageLocationPrefix::parse_credential_prefix(trimmed_table_location).ok()?;
-    if !is_routable_cloud_location(&table_prefix)
-        || canonical_storage_scheme(table_prefix.scheme()) != "s3"
-    {
-        return None;
-    }
-    Some(ScopedTableStorageCredentials::vended(
-        trimmed_table_location,
-        TableStorageCredentials {
-            credential: StorageCredential::S3Environment {
-                endpoint: S3EnvironmentEndpoint {
-                    url: url.to_string(),
-                    region: endpoint.region.clone(),
-                    path_style_access: endpoint.path_style_access,
-                },
-            },
-            expires_at_ms: None,
-            access: StorageAccess::ReadWrite,
-        },
-    ))
 }
 
 /// Selects the best refreshed credential covering `target_location` from either
