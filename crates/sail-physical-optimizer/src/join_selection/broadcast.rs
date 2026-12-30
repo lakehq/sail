@@ -461,7 +461,9 @@ fn replayed_join_bytes(
     let [left, right] = children.as_slice() else {
         return None;
     };
-    if rows > 0 {
+    // An estimated zero does not prove an empty join. Disjoint non-null
+    // ranges can still match repeated nulls on a null-safe composite key.
+    if before.num_rows != Precision::Exact(0) {
         rows = rows.max(join_row_bound(
             join_type,
             on,
@@ -487,6 +489,19 @@ fn replayed_join_bytes(
     Some(size)
 }
 
+/// Follow aliases of a range ID. A computed expression or a subsequent
+/// join can repeat a value even when its source was unique.
+fn is_range_id(plan: &Arc<dyn ExecutionPlan>, index: usize) -> bool {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return projection
+            .expr()
+            .get(index)
+            .and_then(|expr| expr.expr.downcast_ref::<Column>())
+            .is_some_and(|column| is_range_id(projection.input(), column.index()));
+    }
+    plan.is::<RangeExec>()
+}
+
 /// Missing key statistics can make DataFusion assume distinct keys. Even
 /// a wide min/max range can contain just two values. For d distinct values
 /// at least d - 1 rows must have a different key from the most frequent one.
@@ -496,9 +511,7 @@ fn max_key_frequency(
     rows: usize,
     keys: &[usize],
 ) -> usize {
-    // A direct range ID is unique across partitions. Keep that proof local
-    // to this join since a later join may repeat the same ID.
-    if (!keys.is_empty() && plan.is::<RangeExec>()) || grouped_on_keys(plan, keys) {
+    if keys.iter().any(|&index| is_range_id(plan, index)) || grouped_on_keys(plan, keys) {
         return 1;
     }
     if !matches!(stats.num_rows, Precision::Exact(_)) {

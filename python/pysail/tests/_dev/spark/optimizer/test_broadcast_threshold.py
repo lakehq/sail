@@ -323,22 +323,30 @@ def test_skewed_join_build_size(tmp_path):
     ):
         spark = sessions.create()
         # Even a range as wide as the row count can hide 127 copies of a key.
-        for name, last, stats in [("skewed", 2, True), ("wide", 128, True), ("unknown_keys", 1, False)]:
+        for name, keys, stats in [
+            ("skewed", [1] * 127 + [2], True),
+            ("wide", [1] * 127 + [128], True),
+            ("unknown_keys", [1] * 128, False),
+            ("null_left", [None] * 127 + [1], True),
+            ("null_right", [None] * 127 + [2], True),
+        ]:
             path = tmp_path / f"{name}.parquet"
-            data = pa.table({"id": range(128), "k": [1] * 127 + [last], "k2": [1] * 128})
+            data = pa.table({"id": range(128), "k": keys, "k2": [1] * 128})
             pq.write_table(data, path, write_statistics=stats)
             spark.read.parquet(str(path)).createOrReplaceTempView(name)
         query = """
-            WITH pairs AS (SELECT a.id FROM {left} a JOIN {right} b ON a.k = b.k {extra})
+            WITH pairs AS (SELECT a.id FROM {left} a JOIN {right} b ON {predicate})
             SELECT count(*) FROM range(0, 100000, 1, 4) r JOIN pairs p ON r.id = p.id
         """
-        for left, right, extra, rows in [
-            ("skewed", "unknown_keys", "", 127 * 128),
-            ("unknown_keys", "wide", "AND a.k2 = b.k2", 127 * 128),
-            ("wide", "wide", "", 127 * 127 + 1),
+        for left, right, predicate, rows, max_matches in [
+            ("skewed", "unknown_keys", "a.k = b.k", 127 * 128, 127),
+            ("unknown_keys", "wide", "a.k = b.k AND a.k2 = b.k2", 127 * 128, 127),
+            ("wide", "wide", "a.k = b.k", 127 * 127 + 1, 127),
+            # Disjoint non-null ranges still match on both null-safe keys.
+            ("null_left", "null_right", "a.k <=> b.k AND a.k2 <=> b.k2", 127 * 127, 128),
         ]:
-            sql = query.format(left=left, right=right, extra=extra)
-            bound = 127 * 128 * 8
+            sql = query.format(left=left, right=right, predicate=predicate)
+            bound = max_matches * 128 * 8
             for threshold, mode in [(65536, "Partitioned"), (bound - 1, "Partitioned"), (bound, "CollectLeft")]:
                 spark.conf.set(KEY, str(threshold))
                 assert join_modes(spark, sql) == [mode, "CollectLeft"]
