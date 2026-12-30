@@ -28,8 +28,8 @@ use crate::scalar_subquery_keys::{
     collect_schema_names, expr_contains_any_subquery, expr_contains_correlated_subquery,
     extract_lateral_subquery_ref, holds_scope_outer_reference, next_unique_name, normalize_keys,
     normalize_lateral_subquery, plan_has_scope_aggregate, plan_has_volatile_expr,
-    prepare_row_guarded_scalar_subquery, reserve_key_names, scalar_subquery_guarantees_single_row,
-    scope_out_ref_exprs,
+    prepare_row_guarded_scalar_subquery, push_local_filters_below_scalar_subquery_projections,
+    reserve_key_names, scalar_subquery_guarantees_single_row, scope_out_ref_exprs,
 };
 use crate::type_coercion::TypeCoercionRewriter;
 
@@ -47,6 +47,16 @@ pub struct ScalarSubqueryToJoin {}
 impl ScalarSubqueryToJoin {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn rewrite_subplan(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+        physical_uncorrelated: bool,
+    ) -> Result<Transformed<LogicalPlan>> {
+        push_local_filters_below_scalar_subquery_projections(plan)?
+            .transform_data(|plan| self.rewrite_plan(plan, config, physical_uncorrelated))
     }
 
     fn rewrite_plan(
@@ -265,7 +275,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_plan(
+                    let inner = self.rewrite_subplan(
                         Arc::unwrap_or_clone(Arc::clone(&sq.subquery)),
                         config,
                         physical_uncorrelated,
@@ -294,7 +304,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_plan(
+                    let inner = self.rewrite_subplan(
                         Arc::unwrap_or_clone(Arc::clone(&ex.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -325,7 +335,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_plan(
+                    let inner = self.rewrite_subplan(
                         Arc::unwrap_or_clone(Arc::clone(&insq.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -357,7 +367,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_plan(
+                    let inner = self.rewrite_subplan(
                         Arc::unwrap_or_clone(Arc::clone(&sc.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -404,7 +414,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
         if !plan_contains_scalar_subquery_to_rewrite(&plan, physical_uncorrelated) {
             return Ok(Transformed::no(plan));
         }
-        self.rewrite_plan(plan, config, physical_uncorrelated)
+        self.rewrite_subplan(plan, config, physical_uncorrelated)
     }
 
     fn name(&self) -> &str {
@@ -437,7 +447,14 @@ fn rewrite_single_scalar_subquery(
             || !scalar_subquery_guarantees_single_row(&candidate_plan)?;
         (candidate_plan, needs_guard)
     } else {
-        (Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)), false)
+        let raw = Arc::unwrap_or_clone(Arc::clone(&subquery.subquery));
+        let candidate_plan =
+            if plan_contains_scalar_subquery_to_rewrite(&raw, physical_uncorrelated) {
+                push_local_filters_below_scalar_subquery_projections(raw)?.data
+            } else {
+                raw
+            };
+        (candidate_plan, false)
     };
 
     let all_outer_refs_in_scope = scope_out_ref_exprs(&candidate_plan).iter().all(|e| {

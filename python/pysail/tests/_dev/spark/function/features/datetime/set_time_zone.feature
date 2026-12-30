@@ -3510,6 +3510,7 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 1  | 10              | 10               | 200          | 200                  |
         | 2  | NULL            | NULL             | NULL         | NULL                 |
 
+    @sail-only
     @spark-4
     Scenario: Correlated scalar subqueries with single-set GROUPING SETS and non-UTC CAST(ts AS DATE)
       Given config spark.sql.session.timeZone = UTC
@@ -3586,3 +3587,133 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM VALUES (DATE '2024-07-14') AS o(d)
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    @spark-4
+    Scenario: Stacked DISTINCT and top-level DOUBLE guards over row-guarded non-UTC scalar subqueries
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH o_t AS (
+          SELECT * FROM VALUES
+            (1, 100),
+            (2, 999)
+          AS t(id, k)
+        ),
+        mid_raw AS (
+          SELECT * FROM VALUES
+            (100, 'bad-date-1', 0, 0, CAST(-1.0 AS DOUBLE), DATE '2024-07-14', 50),
+            (100, 'bad-date-2', 1, 0, CAST(-2.0 AS DOUBLE), DATE '2024-07-14', 50),
+            (100, 'bad-date-3', 1, 1, CAST(-3.0 AS DOUBLE), DATE '2024-07-14', 50),
+            (100, '2024-07-15', 1, 1, CAST( 1.5 AS DOUBLE), DATE '2024-07-14', 120),
+            (100, '2024-07-15', 1, 1, CAST( 1.5 AS DOUBLE), DATE '2024-07-14', 120)
+          AS t(k, bad_date, f1, f2, flt, d_key, min_v)
+        ),
+        i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT MAX(CAST(s2.d AS STRING))
+            FROM (
+              SELECT DISTINCT s1.f1, s1.flt, s1.d, s1.iv
+              FROM (
+                SELECT
+                  m.f1,
+                  m.flt,
+                  CAST(m.bad_date AS DATE) AS d,
+                  (
+                    SELECT SUM(i.v)
+                    FROM i_tz i
+                    WHERE CAST(i.ts AS DATE) = m.d_key
+                    GROUP BY i.ts
+                    HAVING SUM(i.v) > m.min_v
+                  ) AS iv
+                FROM mid_raw m
+                WHERE m.k = o.k
+              ) s1
+              WHERE s1.f1 = 1
+            ) s2
+            WHERE s2.flt > CAST(0.0 AS DOUBLE)
+          ) AS distinct_res,
+          (
+            SELECT COUNT(*) || ':' || COALESCE(MAX(CAST(s3.d AS STRING) || ':' || CAST(s3.iv AS STRING)), 'NULL')
+            FROM (
+              SELECT *
+              FROM (
+                SELECT DISTINCT s1.f1, s1.f2, s1.flt, s1.d, s1.iv
+                FROM (
+                  SELECT
+                    m.f1,
+                    m.f2,
+                    m.flt,
+                    CAST(m.bad_date AS DATE) AS d,
+                    (
+                      SELECT SUM(i.v)
+                      FROM i_tz i
+                      WHERE CAST(i.ts AS DATE) = m.d_key
+                      GROUP BY i.ts
+                      HAVING SUM(i.v) > m.min_v
+                    ) AS iv
+                  FROM mid_raw m
+                  WHERE m.k = o.k
+                ) s1
+                WHERE s1.f1 = 1
+              ) s2
+              WHERE s2.f2 = 1
+            ) s3
+            WHERE s3.flt > CAST(0.0 AS DOUBLE)
+          ) AS stacked_res
+        FROM o_t o
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | distinct_res | stacked_res      |
+        | 1  | 2024-07-15   | 1:2024-07-15:150 |
+        | 2  | NULL         | 0:NULL           |
+      When query
+        """
+        WITH outer_raw AS (
+          SELECT * FROM VALUES
+            (1, CAST(-1.0 AS DOUBLE), 'not-a-date', 120),
+            (2, CAST( 1.5 AS DOUBLE), '2024-07-14', 120)
+          AS t(id, flt, raw_date, min_v)
+        ),
+        i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        )
+        SELECT sub.id, sub.iv
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            (
+              SELECT SUM(i.v)
+              FROM i_tz i
+              WHERE CAST(i.ts AS DATE) = CAST(o.raw_date AS DATE)
+              GROUP BY i.ts
+              HAVING SUM(i.v) > o.min_v
+            ) AS iv
+          FROM outer_raw o
+        ) sub
+        WHERE sub.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY sub.id
+        """
+      Then query result ordered
+        | id | iv  |
+        | 2  | 150 |
