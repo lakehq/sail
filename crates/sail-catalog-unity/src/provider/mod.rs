@@ -99,7 +99,7 @@ pub struct UnityCatalogProvider {
     /// Whether this provider is fixed to the legacy `/api/2.1/unity-catalog` surface
     /// (used by Unity-compatible endpoints such as OneLake that do not expose `/delta/v1`).
     use_legacy_delta_api: bool,
-    report_missing_schema_on_drop: bool,
+    classify_schema_drop_errors: bool,
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
     location_normalizer: Option<fn(&str) -> Option<String>>,
@@ -149,7 +149,7 @@ impl UnityCatalogProvider {
             http_client,
             user_agent,
             use_legacy_delta_api: false,
-            report_missing_schema_on_drop: false,
+            classify_schema_drop_errors: false,
             location_normalizer: None,
             delta_commit_apis: Mutex::new(HashMap::new()),
             external_delta_sync_unsupported: Mutex::new(HashSet::new()),
@@ -177,10 +177,10 @@ impl UnityCatalogProvider {
         self
     }
 
-    /// Let a wrapping catalog check storage when the schema is not yet discoverable.
+    /// Distinguish missing and non-empty schemas for catalogs with a storage fallback.
     /// Standalone Unity clients keep the original request error for a failed DROP.
-    pub fn with_schema_drop_not_found(mut self) -> Self {
-        self.report_missing_schema_on_drop = true;
+    pub fn with_schema_drop_error_classification(mut self) -> Self {
+        self.classify_schema_drop_errors = true;
         self
     }
 
@@ -772,7 +772,7 @@ impl CatalogProvider for UnityCatalogProvider {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
             Err(e)
-                if self.report_missing_schema_on_drop
+                if self.classify_schema_drop_errors
                     && e.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
             {
                 Err(CatalogError::NotFound(
@@ -780,9 +780,9 @@ impl CatalogProvider for UnityCatalogProvider {
                     quote_names_if_needed(&[&catalog_name, &schema_name]),
                 ))
             }
-            Err(e) if is_nonempty_schema_error(&e) => Err(CatalogError::Conflict(format!(
-                "Failed to drop non-empty schema: {e}"
-            ))),
+            Err(e) if self.classify_schema_drop_errors && is_nonempty_schema_error(&e) => Err(
+                CatalogError::Conflict(format!("Failed to drop non-empty schema: {e}")),
+            ),
             Err(e) => Err(request_error(
                 e.status(),
                 legacy_error_code(&e).as_deref(),
