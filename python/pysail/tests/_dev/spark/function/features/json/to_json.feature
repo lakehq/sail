@@ -101,6 +101,18 @@ Feature: to_json
         | result                     |
         | {"zeta":"z","mid":"m"}     |
 
+    Scenario: to_json writes every field of a struct with repeated field names
+      When query
+        """
+        SELECT
+          to_json(named_struct('a', 1, 'a', 2)) AS top_level,
+          to_json(array(named_struct('k', 1, 'k', 2))) AS in_array,
+          to_json(named_struct('a', 1, 'a', CAST(NULL AS INT)), map('ignoreNullFields', 'false')) AS with_null
+        """
+      Then query result
+        | top_level     | in_array        | with_null        |
+        | {"a":1,"a":2} | [{"k":1,"k":2}] | {"a":1,"a":null} |
+
   Rule: Null struct fields
 
     Scenario Outline: to_json omits typed and untyped null literal fields equally
@@ -283,6 +295,16 @@ Feature: to_json
         | result                                                                                         |
         | {"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}} |
 
+    @spark-4.2
+    Scenario: sortKeys keeps repeated struct field names in declaration order
+      When query
+        """
+        SELECT to_json(named_struct('b', 1, 'a', 2, 'a', 3), map('sortKeys', 'true')) AS result
+        """
+      Then query result
+        | result              |
+        | {"a":2,"a":3,"b":1} |
+
   Rule: Decimal serialization
 
     Scenario: to_json preserves sign, trailing zeros, and full precision for DECIMAL values
@@ -310,6 +332,18 @@ Feature: to_json
       Then query result
         | arr_result     | map_result               |
         | [-0.50,12.50]  | {"-0.50":12.500000000}   |
+
+    @sail-only
+    Scenario: to_json writes DECIMAL values with a precision above 38
+      When query
+        """
+        SELECT
+          to_json(named_struct('d', CAST(-0.5 AS DECIMAL(40, 2)), 'e', CAST('12345678901234567890123456789012345678.90' AS DECIMAL(40, 2)))) AS struct_result,
+          to_json(array(CAST(1.5 AS DECIMAL(39, 1)), CAST(NULL AS DECIMAL(39, 1)))) AS array_result
+        """
+      Then query result
+        | struct_result                                             | array_result |
+        | {"d":-0.50,"e":12345678901234567890123456789012345678.90} | [1.5,null]   |
 
     Scenario: to_json uses Spark scientific notation for small DECIMAL values
       When query
