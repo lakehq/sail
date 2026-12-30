@@ -620,6 +620,21 @@ async fn listed_candidates(
     } else {
         &url[..url::Position::BeforePath]
     };
+    let onelake_workspace_prefix = if url.scheme() == "https" && is_onelake_location(url) {
+        let decoded = sail_object_store::onelake_workspace(url)?;
+        let raw = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .ok_or_else(|| {
+                DataFusionError::Plan("OneLake HTTPS URL missing workspace segment".into())
+            })?;
+        Some((Path::parse(&decoded)?, raw))
+    } else {
+        None
+    };
     let mut candidates = vec![];
     let mut listing = store.base.list(Some(prefix));
     while let Some(object) = listing.try_next().await? {
@@ -644,17 +659,19 @@ async fn listed_candidates(
                     "Orphan file scan exceeds the coordinator limit of {MAX_PATHS} candidates"
                 );
             }
-            let location = if url.scheme() == "https" && is_onelake_location(url) {
-                // The workspace in the listing is already decoded. Preserve its original URI spelling.
-                let root = url[..url::Position::AfterPath].trim_end_matches('/');
-                let relative = object
-                    .location
-                    .as_ref()
-                    .strip_prefix(store.prefix_path.as_ref())
-                    .ok_or_else(|| {
-                        DataFusionError::Plan("OneLake listing outside the table directory".into())
-                    })?;
-                format!("{root}{relative}")
+            let location = if let Some((workspace_prefix, raw_workspace)) = &onelake_workspace_prefix
+            {
+                // The workspace in the listing is already decoded. Strip only that
+                // workspace segment and preserve its original URI spelling.
+                let Some(parts) = object.location.prefix_match(workspace_prefix) else {
+                    return plan_err!("OneLake listing outside the table workspace");
+                };
+                let relative: Path = parts.collect();
+                if relative.as_ref().is_empty() {
+                    format!("{authority}/{raw_workspace}")
+                } else {
+                    format!("{authority}/{raw_workspace}/{relative}")
+                }
             } else {
                 format!("{authority}/{}", object.location)
             };
@@ -1579,6 +1596,139 @@ mod tests {
                 store.inner.head(&orphan).await,
                 Err(object_store::Error::NotFound { .. })
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_orphan_files_https_onelake_handles_sibling_and_explicit_locations() {
+        let root = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";
+        let (store, ctx, table, url, cutoff_us) =
+            setup_pointer_orphan_fixture(root, root, "table_type", None).await;
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(5);
+        let decoded_ws = "My Workspace%20";
+        let store_ctx =
+            StoreContext::new(Arc::clone(&store) as Arc<dyn ObjectStore>, &url).expect("store");
+        let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000099",
+            "location": root,
+            "last-sequence-number": 0,
+            "last-updated-ms": 1000,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}]
+        }))
+        .expect("metadata");
+
+        // Populate sibling directory (`other_data`), prefix-colliding sibling (`table_data`),
+        // and a workspace-prefix-colliding directory (`My Workspace%20_other`).
+        for rel in [
+            "lake/other_data/live.parquet",
+            "lake/other_data/orphan.parquet",
+            "lake/table_data/live.parquet",
+            "lake/table_data/orphan.parquet",
+        ] {
+            let key = Path::parse(format!("{decoded_ws}/{rel}")).expect("sibling key");
+            store
+                .timestamps
+                .lock()
+                .expect("timestamps")
+                .insert(key.clone(), old_ts);
+            store
+                .inner
+                .put(&key, b"payload".to_vec().into())
+                .await
+                .expect("put sibling");
+        }
+        let other_ws_key =
+            Path::parse("My Workspace%20_other/lake/table/orphan.parquet").expect("other ws key");
+        store
+            .timestamps
+            .lock()
+            .expect("timestamps")
+            .insert(other_ws_key.clone(), old_ts);
+        store
+            .inner
+            .put(&other_ws_key, b"payload".to_vec().into())
+            .await
+            .expect("put other ws");
+
+        let cutoff_ms = cutoff_us.div_euclid(1000);
+        for (dir, expected_uri) in [
+            (
+                "lake/other_data",
+                "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/other_data/orphan.parquet",
+            ),
+            (
+                "lake/table_data",
+                "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table_data/orphan.parquet",
+            ),
+        ] {
+            let prefix = Path::parse(format!("{decoded_ws}/{dir}")).expect("prefix");
+            let reachable = HashSet::from([
+                Path::parse(format!("{decoded_ws}/{dir}/live.parquet")).expect("live"),
+            ]);
+            let candidates =
+                listed_candidates(&url, &store_ctx, &metadata, &prefix, &reachable, cutoff_ms)
+                    .await
+                    .expect("sibling listing");
+            let locations: Vec<&str> = candidates.iter().map(|c| c.location.as_str()).collect();
+            assert_eq!(locations, vec![expected_uri]);
+        }
+
+        // Segment-boundary check rejects workspace-prefix collisions.
+        let colliding_ws_prefix =
+            Path::parse("My Workspace%20_other/lake/table").expect("colliding prefix");
+        let err = listed_candidates(
+            &url,
+            &store_ctx,
+            &metadata,
+            &colliding_ws_prefix,
+            &HashSet::new(),
+            cutoff_ms,
+        )
+        .await
+        .err()
+        .expect("workspace prefix collision must fail");
+        assert!(
+            matches!(err, DataFusionError::Plan(ref msg) if msg.contains("workspace")),
+            "{err}"
+        );
+
+        // Explicit `location` inside the table directory deletes only matching orphans,
+        // preserves original workspace encoding, and leaves live files and other dirs intact.
+        let mut invocation = orphan_invocation(cutoff_us, false);
+        invocation.arguments[2] = LakeProcedureValue::Utf8(format!("{root}/data"));
+        let deleted = execute(&ctx, &table, &url, &invocation, None)
+            .await
+            .expect("explicit location orphan cleanup");
+        assert_eq!(orphan_paths(&deleted), vec![format!("{root}/data/orphan.parquet")]);
+        assert!(matches!(
+            store
+                .inner
+                .head(
+                    &Path::parse(format!("{decoded_ws}/lake/table/data/orphan.parquet"))
+                        .expect("orphan key")
+                )
+                .await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        for kept in [
+            "lake/table/data/live.parquet",
+            "lake/table/metadata/orphan.metadata.json",
+            "lake/other_data/live.parquet",
+            "lake/table_data/live.parquet",
+        ] {
+            store
+                .inner
+                .head(&Path::parse(format!("{decoded_ws}/{kept}")).expect("kept key"))
+                .await
+                .expect("kept file");
         }
     }
 

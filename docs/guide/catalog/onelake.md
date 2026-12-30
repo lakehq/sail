@@ -22,6 +22,7 @@ See [Common Options](./index.md#common-options) for caching and other common opt
 The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>, or in GUID form as <code><SyntaxText raw="<workspace-id>'/'<item-id>" /></code> without `.<item-type>`.
 
 With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint).
+When using `vended_credentials` without ambient Azure storage credentials or running Iceberg garbage-collection procedures (`expire_snapshots`, `remove_orphan_files`), prefer the GUID `url` format (`<workspace-id>/<item-id>`).
 
 With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Delta tables directly to OneLake.
 Sail creates schema directories under `Tables/<schema>` and stores each Delta table under `Tables/<schema>/<table>`.

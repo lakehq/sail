@@ -123,15 +123,9 @@ impl OneLakeCatalogProvider {
                     e.without_url()
                 ))
             })?;
-        // `<workspace>/<item>.<type>` for friendly names, or
-        // `<workspaceId>/<itemId>`(no type segment) for GUIDs
-        let item_path = onelake_item_path(&workspace, &item_name, item_type.as_deref());
         let inner: Arc<dyn CatalogProvider> = match api {
             OneLakeApiKind::Delta => {
-                let uri = format!(
-                    "{}/{}/api/2.1/unity-catalog",
-                    ONE_LAKE_DELTA_ENDPOINT, item_path
-                );
+                let uri = onelake_delta_unity_uri(&workspace, &item_name, item_type.as_deref());
                 let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
                 Arc::new(
                     UnityCatalogProvider::new(
@@ -157,6 +151,10 @@ impl OneLakeCatalogProvider {
                 )
             }
             OneLakeApiKind::Iceberg => {
+                // `<workspace>/<item>.<type>` for friendly names, or
+                // `<workspaceId>/<itemId>` (no type segment) for GUIDs.
+                // Iceberg REST query-encodes `warehouse` itself, so keep it raw.
+                let item_path = onelake_item_path(&workspace, &item_name, item_type.as_deref());
                 let uri = ONE_LAKE_ICEBERG_ENDPOINT.to_string();
                 let mut properties = HashMap::new();
                 properties.insert(REST_CATALOG_PROP_URI.to_string(), uri);
@@ -410,6 +408,7 @@ impl OneLakeCatalogProvider {
         &self,
         schema: &str,
         recursive: bool,
+        ignore_not_found: bool,
     ) -> CatalogResult<()> {
         const MAX_CONTINUATION_PAGES: usize = 10_000;
         let url = self.onelake_schema_dfs_url(schema);
@@ -425,7 +424,14 @@ impl OneLakeCatalogProvider {
                 .await?;
             let status = resp.status();
             if status == StatusCode::NOT_FOUND {
-                return Ok(());
+                return if ignore_not_found || continuation.is_some() {
+                    Ok(())
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        schema.to_string(),
+                    ))
+                };
             }
             if status.is_success() {
                 let next_token = match resp.headers().get("x-ms-continuation") {
@@ -699,10 +705,16 @@ fn normalize_onelake_https_location(location: &str) -> Option<String> {
         return None;
     }
     let (workspace, rest) = path.split_once('/')?;
-    if workspace.is_empty() || workspace == "." || workspace == ".." || rest.is_empty() {
+    let encoded_ws = encode_onelake_segment_idempotent(workspace);
+    if encoded_ws.is_empty() || encoded_ws == "." || encoded_ws == ".." || rest.is_empty() {
         return None;
     }
-    Some(format!("abfss://{workspace}@{host}/{rest}"))
+    let encoded_rest = rest
+        .split('/')
+        .map(encode_onelake_segment_idempotent)
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!("abfss://{encoded_ws}@{host}/{encoded_rest}"))
 }
 
 fn validate_onelake_path_segment(kind: &str, name: &str) -> CatalogResult<()> {
@@ -781,10 +793,10 @@ fn normalize_onelake_location(location: &str) -> Option<String> {
         return None;
     }
     let (workspace, rest) = trimmed.split_once('/')?;
-    if workspace.is_empty() || workspace == "." || workspace == ".." || rest.is_empty() {
+    let encoded_ws = encode_onelake_segment_idempotent(workspace);
+    if encoded_ws.is_empty() || encoded_ws == "." || encoded_ws == ".." || rest.is_empty() {
         return None;
     }
-    let encoded_ws = encode_onelake_segment_idempotent(workspace);
     let encoded_rest = rest
         .split('/')
         .map(encode_onelake_segment_idempotent)
@@ -793,6 +805,12 @@ fn normalize_onelake_location(location: &str) -> Option<String> {
     Some(format!(
         "abfss://{encoded_ws}@onelake.dfs.fabric.microsoft.com/{encoded_rest}"
     ))
+}
+
+fn onelake_delta_unity_uri(workspace: &str, item_name: &str, item_type: Option<&str>) -> String {
+    let ws = OneLakeCatalogProvider::encode_segment(workspace);
+    let item = OneLakeCatalogProvider::encode_segment(&onelake_catalog_name(item_name, item_type));
+    format!("{ONE_LAKE_DELTA_ENDPOINT}/{ws}/{item}/api/2.1/unity-catalog")
 }
 
 // `<workspace>/<item>.<type>` for friendly names, or `<workspaceId>/<itemId>` for GUIDs.
@@ -836,8 +854,12 @@ impl CatalogProvider for OneLakeCatalogProvider {
     }
 
     fn vended_credentials_enabled(&self) -> bool {
-        // A configured token uses the same session routes even when server vending is off.
-        self.delta_storage_token().is_some() || self.inner.vended_credentials_enabled()
+        match self.config.api {
+            // A configured token uses the same session routes even when server vending is off,
+            // while OneLake Delta does not vend Unity Catalog credentials otherwise.
+            OneLakeApiKind::Delta => self.delta_storage_token().is_some(),
+            OneLakeApiKind::Iceberg => self.inner.vended_credentials_enabled(),
+        }
     }
 
     async fn create_database(
@@ -910,11 +932,27 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<()> {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             let schema = self.extract_delta_schema_name(database)?;
+            if !options.cascade {
+                // OneLake's Unity Catalog DELETE /schemas/{full_name}?force=false ignores
+                // `force=false` and recursively deletes non-empty schemas. Use the atomic
+                // non-recursive DFS delete instead, which returns HTTP 409 on non-empty
+                // schema directories and preserves all tables.
+                if !self.dfs_schema_directory_exists(&schema).await? {
+                    return if options.if_exists {
+                        Ok(())
+                    } else {
+                        Err(CatalogError::NotFound(CatalogObject::Database, schema))
+                    };
+                }
+                return self
+                    .delete_dfs_schema_directory(&schema, false, options.if_exists)
+                    .await;
+            }
             let schema_ns = Self::single_level_namespace(&schema);
             // Preserve Unity's 404 until DFS has also confirmed the schema is missing.
             let drop_options = DropDatabaseOptions {
                 if_exists: false,
-                cascade: options.cascade,
+                cascade: true,
             };
             match self.inner.drop_database(&schema_ns, drop_options).await {
                 Ok(()) => return Ok(()),
@@ -923,13 +961,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
                     @ CatalogError::NotFound(CatalogObject::Schema | CatalogObject::Database, _),
                 ) => {
                     if self.dfs_schema_directory_exists(&schema).await? {
-                        return self
-                            .delete_dfs_schema_directory(&schema, options.cascade)
-                            .await;
+                        return self.delete_dfs_schema_directory(&schema, true, true).await;
                     }
                     return if options.if_exists { Ok(()) } else { Err(err) };
                 }
-                Err(err @ CatalogError::Conflict(_)) if options.cascade => {
+                Err(err @ CatalogError::Conflict(_)) => {
                     // If OneLake's UC DELETE /schemas/{full_name}?force=true fails on a
                     // non-empty schema, drop tables in the schema first and remove the
                     // schema directory via OneLake DFS.
@@ -951,7 +987,8 @@ impl CatalogProvider for OneLakeCatalogProvider {
                             )
                             .await?;
                     }
-                    self.delete_dfs_schema_directory(&schema, true).await?;
+                    self.delete_dfs_schema_directory(&schema, true, true)
+                        .await?;
                     return Ok(());
                 }
                 Err(err) => return Err(err),
@@ -1880,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn vended_credentials_enabled_forwards_from_inner_without_delta_token() {
+    fn vended_credentials_enabled_matches_api_and_token_configuration() {
         for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
             for enabled in [false, true] {
                 let provider = OneLakeCatalogProvider::new(
@@ -1893,7 +1930,11 @@ mod tests {
                     enabled,
                 )
                 .unwrap();
-                assert_eq!(provider.vended_credentials_enabled(), enabled);
+                let expected = match api {
+                    OneLakeApiKind::Delta => false,
+                    OneLakeApiKind::Iceberg => enabled,
+                };
+                assert_eq!(provider.vended_credentials_enabled(), expected);
                 assert!(!provider.case_insensitive_identifiers());
                 assert_eq!(
                     Vec::<String>::from(provider.default_namespace()),
@@ -1931,6 +1972,7 @@ mod tests {
         };
         for enabled in [false, true] {
             let ambient = provider(None, enabled);
+            assert!(!ambient.vended_credentials_enabled());
             assert!(ambient.lakehouse_capabilities().is_empty());
             assert!(
                 ambient
@@ -2899,7 +2941,9 @@ mod tests {
         let schema = "private-sentinel-schema";
         for result in [
             provider.create_dfs_schema_directory(schema, false).await,
-            provider.delete_dfs_schema_directory(schema, true).await,
+            provider
+                .delete_dfs_schema_directory(schema, true, true)
+                .await,
         ] {
             let err = result.unwrap_err();
             assert!(matches!(&err, CatalogError::Forbidden(msg) if msg.contains("HTTP 403")));
@@ -2907,7 +2951,7 @@ mod tests {
         }
         provider.dfs_endpoint = "invalid://private-sentinel-host".into();
         let err = provider
-            .delete_dfs_schema_directory(schema, true)
+            .delete_dfs_schema_directory(schema, true, true)
             .await
             .unwrap_err();
         assert!(matches!(err, CatalogError::External(_)));
@@ -3281,12 +3325,276 @@ mod tests {
             inner,
         );
         provider
-            .delete_dfs_schema_directory("analytics", true)
+            .delete_dfs_schema_directory("analytics", true, true)
             .await
             .unwrap();
         assert_eq!(
             *seen_tokens.lock().unwrap(),
             vec![None, Some("page-2".to_string()), Some("page-3".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_restrict_drop_database_uses_dfs_and_never_calls_unity_delete() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::Path;
+        use axum::routing::{delete, head};
+
+        let unity_deletes = Arc::new(AtomicUsize::new(0));
+        let unity_seen = Arc::clone(&unity_deletes);
+        let dfs_deletes = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let dfs_seen = Arc::clone(&dfs_deletes);
+
+        let app = Router::new()
+            .route(
+                "/schemas/{name}",
+                delete(move || {
+                    let unity_seen = Arc::clone(&unity_seen);
+                    async move {
+                        unity_seen.fetch_add(1, Ordering::SeqCst);
+                        // Live OneLake UC returns 204 and recursively deletes even with force=false.
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/ws/lh.Lakehouse/Tables/{schema}",
+                head(
+                    |Path(schema): Path<String>, Query(params): Query<HashMap<String, String>>| async move {
+                        assert_eq!(params["action"], "getStatus");
+                        let (status, kind) = match schema.as_str() {
+                            "missing" => (StatusCode::NOT_FOUND, ""),
+                            "file" => (StatusCode::OK, "file"),
+                            "denied" => (StatusCode::FORBIDDEN, ""),
+                            _ => (StatusCode::OK, "directory"),
+                        };
+                        (status, [("x-ms-resource-type", kind)])
+                    },
+                )
+                .delete(
+                    move |Path(schema): Path<String>,
+                          Query(params): Query<HashMap<String, String>>| {
+                        let dfs_seen = Arc::clone(&dfs_seen);
+                        async move {
+                            let recursive = params["recursive"].parse::<bool>().unwrap();
+                            dfs_seen.lock().unwrap().push((schema.clone(), recursive));
+                            match schema.as_str() {
+                                "empty" => StatusCode::OK,
+                                "nonempty" => StatusCode::CONFLICT,
+                                "raced_missing" => StatusCode::NOT_FOUND,
+                                _ => unreachable!("unexpected DFS DELETE for {schema}"),
+                            }
+                        }
+                    },
+                ),
+            );
+        let (provider, task) = mock_delta_provider(app).await;
+
+        for if_exists in [false, true] {
+            // Empty schema succeeds via non-recursive DFS delete.
+            provider
+                .drop_database(
+                    &OneLakeCatalogProvider::single_level_namespace("empty"),
+                    DropDatabaseOptions {
+                        if_exists,
+                        cascade: false,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Non-empty schema fails with Conflict and preserves tables.
+            let err = provider
+                .drop_database(
+                    &OneLakeCatalogProvider::single_level_namespace("nonempty"),
+                    DropDatabaseOptions {
+                        if_exists,
+                        cascade: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CatalogError::Conflict(_)), "{err:?}");
+
+            // Missing schema, non-directory file, and concurrent delete race honor if_exists.
+            for schema in ["missing", "file", "raced_missing"] {
+                let result = provider
+                    .drop_database(
+                        &OneLakeCatalogProvider::single_level_namespace(schema),
+                        DropDatabaseOptions {
+                            if_exists,
+                            cascade: false,
+                        },
+                    )
+                    .await;
+                if if_exists {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(CatalogError::NotFound(CatalogObject::Database, ref name)) if name == schema),
+                        "schema={schema}: {result:?}"
+                    );
+                }
+            }
+
+            // Permission error propagates.
+            let err = provider
+                .drop_database(
+                    &OneLakeCatalogProvider::single_level_namespace("denied"),
+                    DropDatabaseOptions {
+                        if_exists,
+                        cascade: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CatalogError::Forbidden(_)), "{err:?}");
+
+            assert_eq!(unity_deletes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                *dfs_deletes.lock().unwrap(),
+                vec![
+                    ("empty".to_string(), false),
+                    ("nonempty".to_string(), false),
+                    ("raced_missing".to_string(), false),
+                ]
+            );
+            dfs_deletes.lock().unwrap().clear();
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn normalize_onelake_https_location_encodes_special_characters_and_round_trips() {
+        use sail_common_datafusion::catalog::StorageAccess;
+
+        let cases = [
+            (
+                "My Workspace",
+                "https://onelake.dfs.fabric.microsoft.com/My Workspace/lh.Lakehouse/Tables/dbo/t",
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+            ),
+            (
+                "My Workspace",
+                "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lh.Lakehouse/Tables/dbo/t",
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+            ),
+            (
+                "My%20Workspace",
+                "https://onelake.dfs.fabric.microsoft.com/My%2520Workspace/lh.Lakehouse/Tables/dbo/t",
+                "abfss://My%2520Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+            ),
+            (
+                "Team:A@B#1?x",
+                "https://onelake.dfs.fabric.microsoft.com/Team:A@B#1?x/lh.Lakehouse/Tables/dbo/t",
+                "abfss://Team%3AA%40B%231%3Fx@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+            ),
+            (
+                "Team:A@B#1?x",
+                "https://westus-onelake.dfs.fabric.microsoft.com/Team%3AA%40B%231%3Fx/lh.Lakehouse/Tables/dbo/t",
+                "abfss://Team%3AA%40B%231%3Fx@westus-onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+            ),
+        ];
+
+        let ns = OneLakeCatalogProvider::single_level_namespace("dbo");
+        for (workspace, https, expected_abfss) in cases {
+            let normalized = normalize_onelake_https_location(https).unwrap();
+            assert_eq!(normalized, expected_abfss, "input={https}");
+
+            let parsed = Url::parse(&normalized).unwrap();
+            assert_eq!(
+                sail_object_store::onelake_workspace(&parsed).unwrap(),
+                workspace
+            );
+            assert!(onelake_locations_match(https, &normalized));
+
+            let provider = OneLakeCatalogProvider::new(
+                "catalog".into(),
+                workspace.into(),
+                "lh".into(),
+                Some("Lakehouse".into()),
+                OneLakeApiKind::Delta,
+                Some("test-token".into()),
+                false,
+            )
+            .unwrap();
+            let canonical = provider.onelake_table_location("dbo", "t");
+            if normalized.contains("@onelake.dfs.fabric.microsoft.com/") {
+                assert_eq!(normalized, canonical);
+                assert!(onelake_locations_match(https, &canonical));
+            }
+            let creds = provider
+                .get_table_storage_credentials(
+                    &ns,
+                    "t",
+                    TableStorageCredentialsRequest {
+                        location: normalized,
+                        access: StorageAccess::ReadWrite,
+                        format: LakehouseFormat::Delta,
+                        table_id: None,
+                        staging_table_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(creds.is_some());
+        }
+
+        // Segments after the workspace (including spaces and special chars) are also encoded.
+        assert_eq!(
+            normalize_onelake_https_location(
+                "https://onelake.dfs.fabric.microsoft.com/My Workspace/my lh#1.Lakehouse/Tables/dbo/t?1/"
+            )
+            .as_deref(),
+            Some(
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/my%20lh%231.Lakehouse/Tables/dbo/t%3F1/"
+            )
+        );
+        // Dot workspace segments (literal or percent-encoded) are rejected.
+        assert_eq!(
+            normalize_onelake_https_location(
+                "https://onelake.dfs.fabric.microsoft.com/%2e%2e/lh.Lakehouse/Tables/dbo/t"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn onelake_delta_unity_uri_percent_encodes_workspace_and_item_segments() {
+        let uri = onelake_delta_unity_uri("My#Workspace?1 100%", "my#lh?1", Some("Lakehouse"));
+        assert_eq!(
+            uri,
+            "https://onelake.table.fabric.microsoft.com/delta/My%23Workspace%3F1%20100%25/my%23lh%3F1.Lakehouse/api/2.1/unity-catalog"
+        );
+        let parsed = Url::parse(&uri).unwrap();
+        assert!(parsed.query().is_none());
+        assert!(parsed.fragment().is_none());
+        let decoded_segments: Vec<String> = parsed
+            .path_segments()
+            .unwrap()
+            .map(|s| percent_decode_str(s).decode_utf8().unwrap().into_owned())
+            .collect();
+        assert_eq!(
+            decoded_segments,
+            vec![
+                "delta",
+                "My#Workspace?1 100%",
+                "my#lh?1.Lakehouse",
+                "api",
+                "2.1",
+                "unity-catalog",
+            ]
+        );
+
+        let guid_uri = onelake_delta_unity_uri(
+            "11111111-2222-3333-4444-555555555555",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            None,
+        );
+        assert_eq!(
+            guid_uri,
+            "https://onelake.table.fabric.microsoft.com/delta/11111111-2222-3333-4444-555555555555/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/api/2.1/unity-catalog"
         );
     }
 }

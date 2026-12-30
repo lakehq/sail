@@ -769,11 +769,9 @@ impl OneLakeCredentialProvider {
                         initial_token = Some(CachedToken::new(token, Some(lifetime)));
                     }
                     fabric
-                } else if let Some(token) = bearer_token
-                    && token_file.is_none()
-                {
-                    // Preserve Azure's bearer-token precedence unless a rotating
-                    // token file is configured.
+                } else if let Some(path) = token_file {
+                    OneLakeTokenSource::TokenFile(path)
+                } else if let Some(token) = bearer_token {
                     OneLakeTokenSource::StaticBearer(token)
                 } else if let (Some(client_id), Some(tenant_id), Some(federated_token_file)) =
                     (client_id.clone(), tenant_id.clone(), federated_token_file)
@@ -793,8 +791,6 @@ impl OneLakeCredentialProvider {
                         tenant_id,
                         authority_host,
                     }
-                } else if let Some(path) = token_file {
-                    OneLakeTokenSource::TokenFile(path)
                 } else if use_azure_cli == Some(true) {
                     OneLakeTokenSource::AzureCli(AzureCliConfig {
                         tenant_id,
@@ -1733,6 +1729,16 @@ mod tests {
         assert!(matches!(
             forced.source,
             OneLakeTokenSource::ClientSecret { .. }
+        ));
+
+        // Rotating token file takes precedence over static bearer, workload identity,
+        // client secret, and Azure CLI in auto mode.
+        env.remove("AZURE_CREDENTIAL_TYPE");
+        env.insert("AZURE_STORAGE_TOKEN_FILE".into(), "/tmp/token".into());
+        let with_token_file = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(matches!(
+            with_token_file.source,
+            OneLakeTokenSource::TokenFile(ref path) if path == std::path::Path::new("/tmp/token")
         ));
     }
 
