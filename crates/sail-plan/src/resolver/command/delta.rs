@@ -35,8 +35,7 @@ use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -1827,8 +1826,8 @@ impl PlanResolver<'_> {
                     cast(seconds, to.clone())
                 }
             }
-            (DataType::Float32 | DataType::Float64, DataType::Decimal128(p, s)) => {
-                ScalarUDF::from(FloatToDecimal::new(*p, *s, legacy)).call(vec![value])
+            (DataType::Float32 | DataType::Float64, DataType::Decimal128(..)) => {
+                ScalarUDF::from(SparkCast::new(to.clone(), !legacy)).call(vec![value])
             }
             (DataType::Decimal128(_, scale), _) if legacy && *scale > 6 && to.is_string() => {
                 legacy_decimal_string(value, *scale)?
@@ -1874,7 +1873,7 @@ impl PlanResolver<'_> {
                 && to.is_signed_integer()
                 && (from.is_signed_integer() || from.is_floating() || from.is_decimal()) =>
             {
-                // Arrow-only types: `NumericToInteger` rejects them, so convert first.
+                // Arrow-only types: `SparkCast` rejects them, so convert first.
                 let value = match from {
                     DataType::Float16 => cast(value, DataType::Float64),
                     DataType::Decimal32(..)
@@ -1882,7 +1881,7 @@ impl PlanResolver<'_> {
                     | DataType::Decimal256(..) => cast(value, DataType::Int64),
                     _ => value,
                 };
-                ScalarUDF::from(NumericToInteger::new(to.clone())).call(vec![value])
+                ScalarUDF::from(SparkCast::new(to.clone(), false)).call(vec![value])
             }
             _ => return Ok(None),
         };

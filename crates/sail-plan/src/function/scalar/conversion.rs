@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_expr::{ExprSchemable, ScalarUDF, expr};
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::time::Time;
@@ -73,9 +73,9 @@ fn cast_to_integer(input: ScalarFunctionInput, target_type: DataType) -> PlanRes
     let value = input.arguments.one()?;
     let data_type = value.get_type(input.function_context.schema)?;
     if !input.function_context.plan_config.ansi_mode
-        && NumericToInteger::is_overflow_possible(&data_type, &target_type)
+        && SparkCast::is_integer_overflow_possible(&data_type, &target_type)
     {
-        Ok(ScalarUDF::from(NumericToInteger::new(target_type)).call(vec![value]))
+        Ok(ScalarUDF::from(SparkCast::new(target_type, false)).call(vec![value]))
     } else {
         Ok(datafusion_expr::cast(value, target_type))
     }

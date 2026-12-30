@@ -9,7 +9,7 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result, ScalarValue};
-use datafusion_expr::expr::{BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
+use datafusion_expr::expr::{BinaryExpr, Cast, GroupingSet, TryCast};
 use datafusion_expr::expr_rewriter::{NamePreserver, strip_outer_reference};
 use datafusion_expr::logical_plan::{Aggregate, Filter, Projection, Subquery};
 use datafusion_expr::utils::{
@@ -21,11 +21,7 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::numeric_to_integer::NumericToInteger;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
-
-use crate::float_decimal_keys::restore_cast_keys;
 
 mod projection;
 
@@ -131,11 +127,7 @@ fn normalize_subqueries(
                     config.alias_generator(),
                     &mut reserved,
                     kind,
-                )?
-                .transform_data(|plan| match kind {
-                    SubqueryKind::Scalar => restore_cast_keys(&plan),
-                    SubqueryKind::Predicate => Ok(Transformed::no(plan)),
-                })?;
+                )?;
                 if result.transformed {
                     query.subquery = Arc::new(result.data);
                 }
@@ -156,10 +148,6 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
         matches!(expression, Expr::Column(_))
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
-            || matches!(expression, Expr::ScalarFunction(function)
-                if (function.func.inner().is::<FloatToDecimal>()
-                    || function.func.inner().is::<NumericToInteger>())
-                    && matches!(function.args.as_slice(), [Expr::Column(_)]))
     };
     let (left, right) = (
         strip_identity_cast(&binary.left),
@@ -574,14 +562,12 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// Numeric cast planned as a function with Spark semantics.
-    Function(FieldRef, Arc<ScalarUDF>),
 }
 
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::Function(field, _) => field,
+            Self::Cast(field) | Self::TryCast(field) => field,
         }
     }
 
@@ -590,9 +576,6 @@ impl KeyCast {
             Self::Cast(field) => Expr::Cast(Cast::new_from_field(Box::new(expression), field)),
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
-            }
-            Self::Function(_, function) => {
-                Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
             }
         }
     }
@@ -626,31 +609,6 @@ fn lifted_key<'a>(
                 column,
                 outer,
             ))
-        }
-        Expr::ScalarFunction(function) => {
-            let inner = function.func.inner();
-            // Never-failing form: key like TRY_CAST. Strict form: key like CAST.
-            let (data_type, strict) = match inner.downcast_ref::<FloatToDecimal>() {
-                Some(decimal) => (
-                    DataType::Decimal128(decimal.precision(), decimal.scale()),
-                    !decimal.null_on_overflow(),
-                ),
-                None => {
-                    let integer = inner.downcast_ref::<NumericToInteger>()?;
-                    (integer.target_type().clone(), false)
-                }
-            };
-            let [Expr::Column(column)] = function.args.as_slice() else {
-                return None;
-            };
-            let field = Arc::new(Field::new("", data_type, true));
-            (!strict || !pinned.contains(&column.name)).then(|| {
-                (
-                    Some(KeyCast::Function(field, Arc::clone(&function.func))),
-                    column,
-                    outer,
-                )
-            })
         }
         _ => None,
     }

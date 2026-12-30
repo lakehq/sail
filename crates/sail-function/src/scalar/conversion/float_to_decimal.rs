@@ -5,15 +5,11 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{
-    DataType, Decimal128Type, DecimalType, Field, FieldRef, Float32Type, Float64Type,
+    DataType, Decimal128Type, DecimalType, Float32Type, Float64Type,
 };
 use datafusion_common::{Result, exec_err, internal_err};
-use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
-};
-use datafusion_functions::utils::make_scalar_function;
 
-use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::error::unsupported_data_type_exec_err;
 
 /// Casts FLOAT and DOUBLE values to DECIMAL the way Spark does.
 ///
@@ -23,114 +19,49 @@ use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 /// below `0.145`. Arrow multiplies the value by a power of ten in floating point and
 /// rounds the product, which gives `0.14` here and adds noise to the low digits of
 /// large values. NaN and infinity are NULL even in ANSI mode, as in Spark.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct FloatToDecimal {
-    signature: Signature,
+pub(super) fn cast_array(
+    array: &ArrayRef,
     precision: u8,
     scale: i8,
-    null_on_overflow: bool,
-}
-
-impl FloatToDecimal {
-    pub fn new(precision: u8, scale: i8, null_on_overflow: bool) -> Self {
-        Self {
-            signature: Signature::uniform(
-                1,
-                vec![DataType::Float32, DataType::Float64],
-                Volatility::Immutable,
-            ),
+    ansi_mode: bool,
+) -> Result<ArrayRef> {
+    let Some(&maximum) = Decimal128Type::MAX_FOR_EACH_PRECISION.get(usize::from(precision)) else {
+        return internal_err!("invalid decimal precision: {}", precision);
+    };
+    let values = match array.data_type() {
+        DataType::Float64 => array.as_primitive::<Float64Type>().clone(),
+        DataType::Float32 => array
+            .as_primitive::<Float32Type>()
+            .unary::<_, Float64Type>(f64::from),
+        other => {
+            return Err(unsupported_data_type_exec_err(
+                "spark_cast",
+                "FLOAT or DOUBLE",
+                other,
+            ));
+        }
+    };
+    let overflow = Cell::new(None);
+    let output = values.unary_opt::<_, Decimal128Type>(|value| {
+        if !value.is_finite() {
+            return None;
+        }
+        let unscaled = float_to_decimal128(value, scale, maximum);
+        if unscaled.is_none() && overflow.get().is_none() {
+            overflow.set(Some(value));
+        }
+        unscaled
+    });
+    if let Some(value) = overflow.get()
+        && ansi_mode
+    {
+        return exec_err!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] {value} cannot be represented as Decimal({}, {}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
             precision,
-            scale,
-            null_on_overflow,
-        }
+            scale
+        );
     }
-
-    pub fn precision(&self) -> u8 {
-        self.precision
-    }
-
-    pub fn scale(&self) -> i8 {
-        self.scale
-    }
-
-    pub fn null_on_overflow(&self) -> bool {
-        self.null_on_overflow
-    }
-
-    fn cast(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
-        let [array] = args else {
-            return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));
-        };
-        let Some(&maximum) =
-            Decimal128Type::MAX_FOR_EACH_PRECISION.get(usize::from(self.precision))
-        else {
-            return internal_err!("invalid decimal precision: {}", self.precision);
-        };
-        let values = match array.data_type() {
-            DataType::Float64 => array.as_primitive::<Float64Type>().clone(),
-            DataType::Float32 => array
-                .as_primitive::<Float32Type>()
-                .unary::<_, Float64Type>(f64::from),
-            other => {
-                return Err(unsupported_data_type_exec_err(
-                    self.name(),
-                    "FLOAT or DOUBLE",
-                    other,
-                ));
-            }
-        };
-        let overflow = Cell::new(None);
-        let output = values.unary_opt::<_, Decimal128Type>(|value| {
-            if !value.is_finite() {
-                return None;
-            }
-            let unscaled = float_to_decimal128(value, self.scale, maximum);
-            if unscaled.is_none() && overflow.get().is_none() {
-                overflow.set(Some(value));
-            }
-            unscaled
-        });
-        if let Some(value) = overflow.get()
-            && !self.null_on_overflow
-        {
-            return exec_err!(
-                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] {value} cannot be represented as Decimal({}, {}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
-                self.precision,
-                self.scale
-            );
-        }
-        Ok(Arc::new(
-            output.with_precision_and_scale(self.precision, self.scale)?,
-        ))
-    }
-}
-
-impl ScalarUDFImpl for FloatToDecimal {
-    fn name(&self) -> &str {
-        "spark_float_to_decimal"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::Decimal128(self.precision, self.scale),
-            true,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(|args| self.cast(args), vec![])(&args.args)
-    }
+    Ok(Arc::new(output.with_precision_and_scale(precision, scale)?))
 }
 
 /// Powers of ten that are exact in `f64`.
@@ -278,12 +209,14 @@ mod tests {
 
     use super::*;
 
-    fn cast(udf: &FloatToDecimal, input: ArrayRef) -> Result<Vec<Option<i128>>> {
-        let output = udf.cast(&[input])?;
-        assert_eq!(
-            output.data_type(),
-            &DataType::Decimal128(udf.precision, udf.scale)
-        );
+    fn cast(
+        input: &ArrayRef,
+        precision: u8,
+        scale: i8,
+        ansi_mode: bool,
+    ) -> Result<Vec<Option<i128>>> {
+        let output = cast_array(input, precision, scale, ansi_mode)?;
+        assert_eq!(output.data_type(), &DataType::Decimal128(precision, scale));
         let Some(output) = output.as_any().downcast_ref::<Decimal128Array>() else {
             return internal_err!("expected Decimal128Array");
         };
@@ -333,9 +266,12 @@ mod tests {
             (1e300, 38, 22, None),
         ];
         for (value, precision, scale, expected) in cases {
-            let udf = FloatToDecimal::new(precision, scale, true);
             let input = Arc::new(Float64Array::from(vec![value])) as ArrayRef;
-            assert_eq!(cast(&udf, input)?, vec![expected], "value: {value:e}");
+            assert_eq!(
+                cast(&input, precision, scale, false)?,
+                vec![expected],
+                "value: {value:e}"
+            );
         }
         Ok(())
     }
@@ -372,12 +308,13 @@ mod tests {
 
     #[test]
     fn test_float_is_widened_to_double_first() -> Result<()> {
-        let udf = FloatToDecimal::new(38, 18, true);
         let input = Arc::new(Float32Array::from(vec![0.1_f32])) as ArrayRef;
-        assert_eq!(cast(&udf, input)?, vec![Some(100_000_001_490_116_120)]);
-        let udf = FloatToDecimal::new(10, 2, true);
+        assert_eq!(
+            cast(&input, 38, 18, false)?,
+            vec![Some(100_000_001_490_116_120)]
+        );
         let input = Arc::new(Float32Array::from(vec![0.145_f32, 0.125_f32])) as ArrayRef;
-        assert_eq!(cast(&udf, input)?, vec![Some(14), Some(13)]);
+        assert_eq!(cast(&input, 10, 2, false)?, vec![Some(14), Some(13)]);
         Ok(())
     }
 
@@ -389,14 +326,12 @@ mod tests {
             Some(f64::NEG_INFINITY),
             None,
         ];
-        for null_on_overflow in [true, false] {
-            let udf = FloatToDecimal::new(10, 2, null_on_overflow);
+        for ansi_mode in [false, true] {
             let input = Arc::new(Float64Array::from(values.clone())) as ArrayRef;
-            assert_eq!(cast(&udf, input)?, vec![None; 4]);
+            assert_eq!(cast(&input, 10, 2, ansi_mode)?, vec![None; 4]);
         }
-        let udf = FloatToDecimal::new(4, 3, false);
         let input = Arc::new(Float64Array::from(vec![1.0, 83.14])) as ArrayRef;
-        match udf.cast(&[input]) {
+        match cast(&input, 4, 3, true) {
             Ok(_) => internal_err!("expected an overflow error"),
             Err(e) => {
                 assert!(

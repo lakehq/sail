@@ -5,109 +5,44 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    DataType, Decimal128Type, Field, FieldRef, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type,
+    DataType, Decimal128Type, FieldRef, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
 };
 use datafusion_common::{Result, internal_err};
-use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
-};
-use datafusion_functions::utils::make_scalar_function;
 
-use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::error::unsupported_data_type_exec_err;
+
+/// True if cast is supported and source type can hold out-of-range values.
+/// Other supported types: ordinary cast gives same result.
+pub(super) fn is_overflow_possible(from: &DataType, to: &DataType) -> bool {
+    let (bytes, digits) = match (from, to) {
+        (from, DataType::List(to) | DataType::LargeList(to)) => {
+            return list_item(from)
+                .is_some_and(|from| is_overflow_possible(from.data_type(), to.data_type()));
+        }
+        (_, DataType::Int8) => (1, 3),
+        (_, DataType::Int16) => (2, 5),
+        (_, DataType::Int32) => (4, 10),
+        (_, DataType::Int64) => (8, 19),
+        _ => return false,
+    };
+    match from {
+        DataType::Float32 | DataType::Float64 => true,
+        DataType::Decimal128(precision, scale) => {
+            i16::from(*precision) - i16::from(*scale) >= digits
+        }
+        from if from.is_signed_integer() => {
+            from.primitive_width().is_some_and(|width| width > bytes)
+        }
+        _ => false,
+    }
+}
 
 /// Spark non-ANSI cast of numbers, or arrays of numbers, to an integer type. Overflow never fails.
 ///
 /// - Integers and decimals: drop fraction, keep low bits.
 /// - FLOAT and DOUBLE: clamp to BIGINT for a BIGINT target, else to INT. Narrower targets keep
 ///   low bits of that INT. NaN becomes 0.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct NumericToInteger {
-    signature: Signature,
-    target_type: DataType,
-}
-
-impl NumericToInteger {
-    pub fn new(target_type: DataType) -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-            target_type,
-        }
-    }
-
-    pub fn target_type(&self) -> &DataType {
-        &self.target_type
-    }
-
-    /// True if cast is supported and source type can hold out-of-range values.
-    /// Other supported types: ordinary cast gives same result.
-    pub fn is_overflow_possible(from: &DataType, to: &DataType) -> bool {
-        let (bytes, digits) = match (from, to) {
-            (from, DataType::List(to) | DataType::LargeList(to)) => {
-                return list_item(from).is_some_and(|from| {
-                    Self::is_overflow_possible(from.data_type(), to.data_type())
-                });
-            }
-            (_, DataType::Int8) => (1, 3),
-            (_, DataType::Int16) => (2, 5),
-            (_, DataType::Int32) => (4, 10),
-            (_, DataType::Int64) => (8, 19),
-            _ => return false,
-        };
-        match from {
-            DataType::Float32 | DataType::Float64 => true,
-            DataType::Decimal128(precision, scale) => {
-                i16::from(*precision) - i16::from(*scale) >= digits
-            }
-            from if from.is_signed_integer() => {
-                from.primitive_width().is_some_and(|width| width > bytes)
-            }
-            _ => false,
-        }
-    }
-}
-
-impl ScalarUDFImpl for NumericToInteger {
-    fn name(&self) -> &str {
-        "spark_numeric_to_integer"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!(
-            "`return_type` should not be called; `return_field_from_args` is used instead"
-        )
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        // Spark `Cast.forceNullable`: FLOAT, DOUBLE and DECIMAL to integer is always nullable.
-        let nullable = args.arg_fields.iter().any(|field| {
-            field.is_nullable() || field.data_type().is_floating() || field.data_type().is_decimal()
-        });
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.target_type.clone(),
-            nullable,
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(
-            |args| {
-                let [array] = args else {
-                    return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));
-                };
-                cast_array(array, &self.target_type)
-            },
-            vec![],
-        )(&args.args)
-    }
-}
-
-fn cast_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
+pub(super) fn cast_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     match target_type {
         DataType::List(item) => return cast_list::<i32>(array, item),
         DataType::LargeList(item) => return cast_list::<i64>(array, item),
@@ -138,7 +73,7 @@ fn cast_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
             .clone(),
         other => {
             return Err(unsupported_data_type_exec_err(
-                "spark_numeric_to_integer",
+                "spark_cast",
                 "numeric",
                 other,
             ));
@@ -170,7 +105,7 @@ fn list_item(data_type: &DataType) -> Option<&FieldRef> {
 fn cast_list<O: OffsetSizeTrait>(array: &ArrayRef, item: &FieldRef) -> Result<ArrayRef> {
     let Some(source_item) = list_item(array.data_type()) else {
         return Err(unsupported_data_type_exec_err(
-            "spark_numeric_to_integer",
+            "spark_cast",
             "ARRAY",
             array.data_type(),
         ));

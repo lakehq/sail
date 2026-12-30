@@ -11,7 +11,6 @@ use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;
-mod float_decimal_keys;
 mod grouped_scalar_subquery;
 mod input_file_metadata;
 mod lateral_join;
@@ -25,13 +24,13 @@ mod scalar_subquery_domain;
 mod scalar_subquery_keys;
 mod session_timestamp;
 mod simplify_expressions;
+mod spark_cast_keys;
 mod subquery_aliases;
 pub mod type_coercion;
 
 pub use correlated_limit::exists_by_count;
 use eliminate_sorts::EliminateSorts;
 pub use eliminate_sorts::{is_order_irrelevant_aggregate, push_down_left_semi_anti_join};
-use float_decimal_keys::RestorePredicateSubqueryCastKeys;
 use input_file_metadata::PushDownLimit;
 use lateral_join::DecorrelateLateralProjection;
 pub use nested_cast::rewrite_nested_nullability_casts;
@@ -41,6 +40,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+use spark_cast_keys::ProjectSparkCastKeys;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -93,6 +93,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(
                 partition_sensitive_subquery::PullUpCorrelatedFiltersAbovePartitionSensitiveNodes,
             ));
+            custom.push(Arc::new(ProjectSparkCastKeys));
             // The top-level sort of a correlated subquery prevents its decorrelation.
             custom.push(Arc::new(EliminateSorts));
             // SimplifyExpressions must first fold LIMIT/OFFSET casts into
@@ -102,7 +103,6 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(correlated_limit::RemoveExistsLimit));
             custom.push(Arc::new(correlated_limit::DecorrelateLimit));
             custom.push(Arc::new(NormalizePredicateSubqueryKeys));
-            custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
             custom.push(rule);
             continue;
         }

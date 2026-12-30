@@ -836,6 +836,90 @@ def test_floating_window_keys_share_completed_volatile_values(spark, correlated,
         spark.catalog.dropTempView("scalar_window_volatile_keys")
 
 
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        pytest.param(
+            "SELECT count(u) FROM (SELECT uuid() AS u FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k)",
+            [4, 4, 4, 0],
+            id="uuid-above-filter",
+        ),
+        pytest.param(
+            "SELECT count(u) FROM (SELECT b, uuid() AS u FROM wrapping_keys) i WHERE o.k = CAST(i.b AS INT)",
+            [4, 4, 4, 0],
+            id="uuid-below-filter",
+        ),
+        pytest.param(
+            "SELECT round(sum(r), 6) FROM (SELECT rand(1) AS r FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k)",
+            [2.378026, 2.378026, 1.621546, None],
+            id="rand-above-filter",
+        ),
+        pytest.param(
+            "SELECT count(*) FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k AND rand(1) < 2",
+            [4, 4, 4, 0],
+            id="rand-in-filter",
+        ),
+        pytest.param(
+            "SELECT count(*) FROM wrapping_keys i WHERE CAST(i.b AS INT) = o.k AND i.id IN (SELECT id FROM range(5))",
+            [3, 3, 2, 0],
+            id="nested-subquery",
+        ),
+        pytest.param(
+            "EXISTS (SELECT count(u) FROM (SELECT b, uuid() AS u FROM wrapping_keys) i"
+            " WHERE CAST(i.b AS INT) = o.k HAVING count(*) > 2)",
+            [0, 0, 1],
+            id="uuid-in-exists",
+        ),
+    ],
+)
+def test_wrapping_integer_cast_correlation(spark, subquery, expected):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    # The BIGINT keys wrap to `id % 2` as INT. Grouping by the BIGINT keys would split each
+    # count and repeat the outer rows.
+    spark.sql(
+        "CREATE OR REPLACE TEMP VIEW wrapping_keys AS"
+        " SELECT id, (id % 2) + 4294967296L * (id % 3) AS b FROM range(0, 8, 1, 4)"
+    )
+    outer = "FROM VALUES (0), (0), (1), (2) AS o(k)"
+    try:
+        if subquery.startswith("EXISTS"):
+            query = f"SELECT o.k {outer} WHERE {subquery} ORDER BY o.k"
+        else:
+            query = f"SELECT ({subquery}) AS n {outer} ORDER BY o.k"
+        assert [row[0] for row in spark.sql(query).collect()] == expected
+    finally:
+        spark.catalog.dropTempView("wrapping_keys")
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+
+
+@pytest.mark.parametrize(
+    ("ansi", "key"),
+    [("true", "i.id < 7 AND CAST"), ("false", "CAST"), ("true", "TRY_CAST")],
+    ids=["ansi_filtered", "legacy", "try"],
+)
+def test_overflowing_decimal_correlation_key(spark, ansi, key):
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    try:
+        # The cast of the last value overflows. ANSI CAST must not see it after the other predicate.
+        rows = spark.sql(
+            f"""
+            SELECT (
+              SELECT count(v) FROM (
+                SELECT uuid() AS v
+                FROM (SELECT id, IF(id = 7, 1e20D, id % 2 + 0.145D) AS d FROM range(8)) i
+                WHERE {key}(i.d AS DECIMAL(10, 2)) = o.k
+              )
+            ) AS n
+            FROM VALUES (0.14BD), (0.15BD), (1.15BD) AS o(k) ORDER BY o.k
+        """  # noqa: S608
+        ).collect()
+        assert [row.n for row in rows] == [0, 4, 3]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
+
+
 @pytest.mark.parametrize("shape", ["volatile-order", "volatile-filter", "scalar-order"])
 def test_window_correlation_domains_survive_unrelated_expressions(spark, shape):
     order = {"volatile-order": "uuid()", "scalar-order": "(SELECT max(id) FROM range(2))"}.get(shape)

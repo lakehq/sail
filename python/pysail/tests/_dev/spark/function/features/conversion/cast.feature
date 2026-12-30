@@ -276,15 +276,35 @@ Feature: CAST expressions
           k,
           (SELECT max(v) FROM VALUES (4294967308L, 1), (12L, 2), (13L, 3) AS i(b, v)
            WHERE CAST(b AS INT) = k) AS scalar,
+          (SELECT count(*) FROM VALUES (4294967308L), (12L), (13L) AS i(b)
+           WHERE CAST(b AS INT) = k) AS count,
           EXISTS (SELECT 1 FROM VALUES (4294967308L) AS i(b) WHERE CAST(b AS INT) = k) AS found
-        FROM VALUES (12), (13), (14) AS o(k)
+        FROM VALUES (12), (13), (14), (CAST(NULL AS INT)) AS o(k)
         ORDER BY k
         """
       Then query result ordered
-        | k  | scalar | found |
-        | 12 | 2      | true  |
-        | 13 | 3      | false |
-        | 14 | NULL   | false |
+        | k    | scalar | count | found |
+        | NULL | NULL   | 0     | false |
+        | 12   | 2      | 2     | true  |
+        | 13   | 3      | 1     | false |
+        | 14   | NULL   | 0     | false |
+
+    @sail-bug
+    Scenario Outline: numbers in <type> convert like scalars
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT CAST(<value> AS <type>).a AS result
+        FROM VALUES (3000000000D) AS data(d)
+        """
+      Then query result
+        | result     |
+        | 2147483647 |
+
+      Examples:
+        | value                | type             |
+        | map('a', d)          | MAP<STRING, INT> |
+        | named_struct('a', d) | STRUCT<a: INT>   |
 
   Rule: ANSI and TRY casts stay strict
 
