@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use log::{error, info};
@@ -62,7 +61,6 @@ impl Actor for DriverActor {
             extensions: Default::default(),
             vended_object_stores,
             activated: false,
-            task_sequences: HashMap::new(),
             shutdown_notifier: None,
         }
     }
@@ -182,6 +180,14 @@ impl Actor for DriverActor {
             } => self.handle_execute_job(ctx, plan, context, access_cleanups, result),
             DriverMessage::CleanUpJob { job_id, outcome } => {
                 self.handle_clean_up_job(ctx, job_id, outcome)
+            }
+            DriverMessage::FinishWorkerWrites {
+                job_id,
+                worker_id,
+                drained,
+            } => self.handle_finish_worker_writes(ctx, job_id, worker_id, drained),
+            DriverMessage::ExpireWorkerWrites { job_id, worker_id } => {
+                self.handle_expire_worker_writes(job_id, worker_id)
             }
             DriverMessage::UpdateTask {
                 key,

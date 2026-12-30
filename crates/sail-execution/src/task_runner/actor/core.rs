@@ -32,7 +32,7 @@ impl Actor for TaskRunnerActor {
         Self {
             session_id,
             runtime,
-            signals: Default::default(),
+            running: Default::default(),
             deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
@@ -138,7 +138,13 @@ impl Actor for TaskRunnerActor {
             TaskRunnerMessage::CleanUpCelebornStreams { job_id, stage } => {
                 self.handle_clean_up_celeborn_streams(ctx, job_id, stage)
             }
-            TaskRunnerMessage::CloseJob { job_id } => self.handle_close_job(job_id),
+            TaskRunnerMessage::CloseJob { job_id, drained } => {
+                // The cleanup RPC may be canceled while waiting for task monitors.
+                if matches!(self.placement, TaskRunnerPlacement::Worker { .. }) {
+                    self.handle_clean_up_celeborn_streams(ctx, job_id, None);
+                }
+                self.handle_close_job(job_id, drained)
+            }
             TaskRunnerMessage::Shutdown => self.handle_shutdown(),
         }
     }

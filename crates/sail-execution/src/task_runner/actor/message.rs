@@ -133,6 +133,7 @@ pub enum TaskRunnerMessage {
     },
     CloseJob {
         job_id: JobId,
+        drained: oneshot::Sender<()>,
     },
     Shutdown,
 }
@@ -170,7 +171,7 @@ impl SpanAssociation for TaskRunnerMessage {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
             }
-            Self::CloseJob { job_id } => {
+            Self::CloseJob { job_id, .. } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
             }
             Self::StopTask {

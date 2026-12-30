@@ -6,7 +6,8 @@ mod state;
 mod topology;
 
 #[cfg(test)]
-pub(crate) use core::tests::{event_reporter, test_driver_args};
+pub(crate) use core::tests::{event_reporter, test_driver_args, test_driver_args_with_config};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -20,7 +21,7 @@ use sail_data_source::listing::commit::AbortedWriteCleanup;
 use sail_telemetry::events::SystemEventReporter;
 pub use state::{JobState, TaskState};
 
-use crate::driver::job_scheduler::state::JobDescriptor;
+use crate::driver::job_scheduler::state::{AbortedJobWrites, JobDescriptor};
 use crate::driver::output::JobOutputHandle;
 use crate::id::{IdGenerator, JobId, TaskKey, TaskStreamKey};
 use crate::proto::RemoteExecutionCodec;
@@ -30,6 +31,8 @@ pub struct JobScheduler {
     shutdown: Arc<QueryCancellation>,
     options: JobSchedulerOptions,
     jobs: IndexMap<JobId, JobDescriptor>,
+    /// A canceled writer may finish staging files after the initial cleanup.
+    aborted_writes: HashMap<JobId, AbortedJobWrites>,
     job_id_generator: IdGenerator<JobId>,
     codec: Box<dyn PhysicalExtensionCodec>,
     event_reporter: SystemEventReporter,
@@ -41,6 +44,7 @@ impl JobScheduler {
             options,
             shutdown: Arc::new(QueryCancellation::default()),
             jobs: IndexMap::new(),
+            aborted_writes: HashMap::new(),
             job_id_generator: IdGenerator::new(),
             codec: Box::new(RemoteExecutionCodec),
             event_reporter,
