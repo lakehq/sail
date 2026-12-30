@@ -266,45 +266,41 @@ where
     if values.is_empty() {
         return Ok(SketchUpdateOutcome::Updated);
     }
-    let keys = dict.keys();
-    let mut referenced = vec![false; values.len()];
-    let mut any_referenced = false;
-    let key_values = keys.values();
-    match nulls {
-        None => {
-            for &key in key_values.iter() {
-                if let Ok(idx) = usize::try_from(key)
-                    && let Some(slot) = referenced.get_mut(idx)
-                {
-                    *slot = true;
-                    any_referenced = true;
-                }
+    let keys = dict.keys().values();
+    let valid_keys = keys.len() - nulls.map_or(0, NullBuffer::null_count);
+    let indices = keys.iter().enumerate().filter_map(|(row, &key)| {
+        if nulls.is_some_and(|n| n.is_null(row)) {
+            return None;
+        }
+        usize::try_from(key).ok().filter(|&idx| idx < values.len())
+    });
+
+    // A small slice can retain a large dictionary. When the indices fit in
+    // less space than the dense mask, visit only the referenced values.
+    if valid_keys < values.len() / size_of::<usize>() {
+        let mut referenced = Vec::with_capacity(valid_keys);
+        referenced.extend(indices);
+        // Preserve dictionary order and avoid copying variable-width values.
+        referenced.sort_unstable();
+        referenced.dedup();
+        for idx in referenced {
+            let outcome = update_sketch_from_array_with_limit(
+                sketch,
+                primitive,
+                &values.slice(idx, 1),
+                None,
+                max_value_bytes,
+            )?;
+            if outcome == SketchUpdateOutcome::ValueTooLarge {
+                return Ok(outcome);
             }
         }
-        Some(n) if n.null_count() == 0 => {
-            for &key in key_values.iter() {
-                if let Ok(idx) = usize::try_from(key)
-                    && let Some(slot) = referenced.get_mut(idx)
-                {
-                    *slot = true;
-                    any_referenced = true;
-                }
-            }
-        }
-        Some(n) => {
-            for (row, &key) in key_values.iter().enumerate() {
-                if n.is_valid(row)
-                    && let Ok(idx) = usize::try_from(key)
-                    && let Some(slot) = referenced.get_mut(idx)
-                {
-                    *slot = true;
-                    any_referenced = true;
-                }
-            }
-        }
-    }
-    if !any_referenced {
         return Ok(SketchUpdateOutcome::Updated);
+    }
+
+    let mut referenced = vec![false; values.len()];
+    for idx in indices {
+        referenced[idx] = true;
     }
     let referenced_mask = NullBuffer::new(BooleanBuffer::from(referenced));
     update_sketch_from_array_with_limit(
@@ -3983,6 +3979,53 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dictionary_slice_skips_null_and_unreferenced_values() -> Result<()> {
+        let mut values = vec![Some("too large to hash"); 100_000];
+        values[99_999] = Some("last");
+        values[42] = None;
+        values[7] = Some("first");
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(99_999),
+            None,
+            Some(42),
+            Some(7),
+            Some(99_999),
+            Some(1),
+        ]);
+        let dict = DictionaryArray::try_new(keys, Arc::new(StringArray::from(values)))?;
+        let slice = Arc::new(dict.slice(1, 6)) as ArrayRef;
+        let parent = NullBuffer::from(vec![true, true, true, true, true, false]);
+        let mut sketch = AlphaSketch::default();
+        assert_eq!(
+            update_sketch_from_array_with_limit(
+                &mut sketch,
+                &PrimitiveType::String,
+                &slice,
+                Some(&parent),
+                Some(5),
+            )?,
+            SketchUpdateOutcome::Updated
+        );
+        let expected = Arc::new(StringArray::from(vec!["last", "first"])) as ArrayRef;
+        assert_eq!(
+            sketch.compact(),
+            reference_compact(&expected, &PrimitiveType::String)
+        );
+        assert_eq!(
+            update_sketch_from_array_with_limit(
+                &mut AlphaSketch::default(),
+                &PrimitiveType::String,
+                &slice,
+                None,
+                Some(5),
+            )?,
+            SketchUpdateOutcome::ValueTooLarge
         );
         Ok(())
     }
