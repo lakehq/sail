@@ -2,7 +2,7 @@
 
 """End-to-end Iceberg REST vended credentials tests against Apache Polaris + Silo STS.
 
-Apache Polaris 1.9.1 runs with its in-memory metastore, OAuth2 client-credentials
+Apache Polaris runs with its in-memory metastore, OAuth2 client-credentials
 bootstrap, and an INTERNAL S3 catalog configured with separate client-visible
 ``endpoint`` and Docker-internal ``endpointInternal`` / ``stsEndpoint`` pointing at
 Silo. Sail runs in an isolated child process with zero ambient AWS credentials in
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.timeout(600)
 
-_POLARIS_IMAGE = "apache/polaris:1.9.1"
+_POLARIS_IMAGE = "apache/polaris:1.10.0"
 _POLARIS_REALM = "POLARIS"
 _POLARIS_ALT_REALM = "ALT_REALM"
 _POLARIS_CLIENT_ID = "root"
@@ -193,7 +193,7 @@ def _bootstrap_polaris_catalog(
 @pytest.fixture(scope="module")
 @resource(name="iceberg-polaris", weight=10)
 def polaris_vended_stack() -> Generator[_PolarisVendedStack, None, None]:
-    """Start Silo (STS + audit webhook) and Apache Polaris 1.9.1 with STS vending enabled."""
+    """Start Silo (STS + audit webhook) and Apache Polaris with STS vending enabled."""
     pull_image(_POLARIS_IMAGE)
     network = Network()
     network.create()
