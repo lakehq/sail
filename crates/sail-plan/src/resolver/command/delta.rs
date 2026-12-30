@@ -1874,6 +1874,14 @@ impl PlanResolver<'_> {
                 && to.is_signed_integer()
                 && (from.is_signed_integer() || from.is_floating() || from.is_decimal()) =>
             {
+                // Arrow-only types: `NumericToInteger` rejects them, so convert first.
+                let value = match from {
+                    DataType::Float16 => cast(value, DataType::Float64),
+                    DataType::Decimal32(..)
+                    | DataType::Decimal64(..)
+                    | DataType::Decimal256(..) => cast(value, DataType::Int64),
+                    _ => value,
+                };
                 ScalarUDF::from(NumericToInteger::new(to.clone())).call(vec![value])
             }
             _ => return Ok(None),
