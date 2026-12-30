@@ -817,13 +817,15 @@ impl IcebergScan {
         files: Vec<(DataFile, i64)>,
     ) -> Result<Vec<ObjectStoreFileGroup>> {
         let mut groups: Vec<ObjectStoreFileGroup> = Vec::new();
+        let mut indices = HashMap::new();
         for item in files {
-            let (_, osu) = crate::io::object_store_url_for_path(table_url, &item.0.file_path)?;
-            if let Some((_, group)) = groups.iter_mut().find(|(url, _)| *url == osu) {
-                group.push(item);
-            } else {
-                groups.push((osu, vec![item]));
-            }
+            let (_, url) = crate::io::object_store_url_for_path(table_url, &item.0.file_path)?;
+            let index = *indices.entry(url).or_insert_with_key(|url| {
+                let index = groups.len();
+                groups.push((url.clone(), Vec::new()));
+                index
+            });
+            groups[index].1.push(item);
         }
         Ok(groups)
     }
@@ -2420,6 +2422,40 @@ mod tests {
         file.upper_bounds = file.lower_bounds.clone();
         file.null_value_counts = HashMap::from([(1, 0), (2, 0)]);
         Ok((read_scan, file))
+    }
+
+    #[test]
+    fn store_groups_preserve_first_seen_and_file_order() -> Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("s3://warehouse/table")?;
+        let (_, template) = statistics_fixture()?;
+        let files = ["z", "a", "z", "b", "a"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, bucket)| {
+                let mut file = template.clone();
+                file.file_path = format!("s3://{bucket}/data/{i}.parquet");
+                (file, i as i64)
+            })
+            .collect();
+        let groups = IcebergScan::group_files_by_object_store_url(&table, files)?;
+        let actual = groups
+            .iter()
+            .map(|(url, files)| {
+                (
+                    url.as_str(),
+                    files.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                ("s3://z/", vec![0, 2]),
+                ("s3://a/", vec![1, 4]),
+                ("s3://b/", vec![3]),
+            ]
+        );
+        Ok(())
     }
 
     /// Serves the scan's table from an in-memory store whose single snapshot holds `files`,

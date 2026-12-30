@@ -19,11 +19,13 @@ use sail_object_store::onelake_workspace;
 use url::Url;
 
 use super::arguments::{optional_bool, optional_i32};
-use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, is_onelake_location};
+use crate::io::{
+    DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, is_onelake_location,
+    load_manifest_list_with_version,
+};
 use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
 use crate::spec::{
-    DataContentType, Manifest, ManifestList, ManifestStatus, TableMetadata, TableRequirement,
-    TableUpdate,
+    DataContentType, Manifest, ManifestStatus, TableMetadata, TableRequirement, TableUpdate,
 };
 
 // The coordinator holds path inventories, not file contents. Bound both inventory and fan-out.
@@ -531,7 +533,11 @@ pub(super) fn onelake_orphan_path(
     file: &Url,
     raw: &str,
 ) -> Result<Option<Path>> {
-    if (table.scheme() == file.scheme() && table.authority() == file.authority())
+    // HTTPS workspaces share an authority. A name and a GUID may identify the
+    // same workspace, so different decoded segments cannot be treated as disjoint.
+    if (table.scheme() != "https"
+        && table.scheme() == file.scheme()
+        && table.authority() == file.authority())
         || !is_onelake_location(table)
         || !is_onelake_location(file)
     {
@@ -701,7 +707,8 @@ async fn scan_inventory(
             InventoryScope::Expiration(Some(ids)) => ids.contains(&id),
             _ => true,
         };
-        let mut lists_to_fetch: Vec<Path> = Vec::new();
+        // Deduplicate by listing key, but read through each original URI's store.
+        let mut lists_to_fetch = Vec::new();
         let mut queued_lists: HashSet<Path> = HashSet::new();
         let mut inline_manifests: Vec<&str> = Vec::new();
         for snapshot in metadata
@@ -732,7 +739,7 @@ async fn scan_inventory(
                         continue;
                     }
                     if queued_lists.insert(path.clone()) {
-                        lists_to_fetch.push(path);
+                        lists_to_fetch.push((path, snapshot.manifest_list.clone()));
                     }
                 }
                 _ => return plan_err!("Invalid or unsupported inline Iceberg manifests"),
@@ -740,20 +747,18 @@ async fn scan_inventory(
         }
 
         let format_version = metadata.format_version;
-        let list_futures = lists_to_fetch.into_iter().map(|path| async move {
-            let bytes = store.base.get(&path).await?.bytes().await?;
-            let list = ManifestList::parse_with_version(&bytes, format_version)
-                .map_err(DataFusionError::Execution)?;
+        let list_futures = lists_to_fetch.into_iter().map(|(path, raw)| async move {
+            let list = load_manifest_list_with_version(store, &raw, format_version).await?;
             Ok::<_, DataFusionError>((path, list))
         });
         // Consume each list before fetching more. Successive snapshots can share
         // most descriptors, so collecting all lists retains a quadratic history.
         let mut fetched_lists =
             stream::iter(list_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
-        let mut manifests_to_fetch: Vec<Path> = Vec::new();
+        let mut manifests_to_fetch = Vec::new();
         while let Some((list_path, manifest_list)) = fetched_lists.try_next().await? {
             let mut specs = HashSet::new();
-            for descriptor in manifest_list.entries() {
+            for descriptor in manifest_list.into_entries() {
                 if descriptor.key_metadata.is_some() {
                     return plan_err!(
                         "Iceberg garbage collection does not support encrypted manifests"
@@ -768,8 +773,8 @@ async fn scan_inventory(
                     InventoryEntry { kind: 3, selected },
                     max_paths,
                 )?;
-                if manifests.insert(path.clone()) {
-                    manifests_to_fetch.push(path);
+                if manifests.insert(path) {
+                    manifests_to_fetch.push(descriptor.manifest_path);
                 }
             }
             if !selected {
@@ -786,13 +791,14 @@ async fn scan_inventory(
                 InventoryEntry { kind: 3, selected },
                 max_paths,
             )?;
-            if manifests.insert(path.clone()) {
-                manifests_to_fetch.push(path);
+            if manifests.insert(path) {
+                manifests_to_fetch.push(manifest_path.to_owned());
             }
         }
 
-        let manifest_futures = manifests_to_fetch.into_iter().map(|path| async move {
-            let bytes = store.base.get(&path).await?.bytes().await?;
+        let manifest_futures = manifests_to_fetch.into_iter().map(|raw| async move {
+            let (storage, path) = store.resolve_object(&raw)?;
+            let bytes = storage.get(&path).await?.bytes().await?;
             Manifest::decode_inventory_entries(&bytes).map_err(DataFusionError::Execution)
         });
         let mut decoded_manifests =

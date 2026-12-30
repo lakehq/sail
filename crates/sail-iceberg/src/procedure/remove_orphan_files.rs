@@ -659,22 +659,22 @@ async fn listed_candidates(
                     "Orphan file scan exceeds the coordinator limit of {MAX_PATHS} candidates"
                 );
             }
-            let location = if let Some((workspace_prefix, raw_workspace)) = &onelake_workspace_prefix
-            {
-                // The workspace in the listing is already decoded. Strip only that
-                // workspace segment and preserve its original URI spelling.
-                let Some(parts) = object.location.prefix_match(workspace_prefix) else {
-                    return plan_err!("OneLake listing outside the table workspace");
-                };
-                let relative: Path = parts.collect();
-                if relative.as_ref().is_empty() {
-                    format!("{authority}/{raw_workspace}")
+            let location =
+                if let Some((workspace_prefix, raw_workspace)) = &onelake_workspace_prefix {
+                    // The workspace in the listing is already decoded. Strip only that
+                    // workspace segment and preserve its original URI spelling.
+                    let Some(parts) = object.location.prefix_match(workspace_prefix) else {
+                        return plan_err!("OneLake listing outside the table workspace");
+                    };
+                    let relative: Path = parts.collect();
+                    if relative.as_ref().is_empty() {
+                        format!("{authority}/{raw_workspace}")
+                    } else {
+                        format!("{authority}/{raw_workspace}/{relative}")
+                    }
                 } else {
-                    format!("{authority}/{raw_workspace}/{relative}")
-                }
-            } else {
-                format!("{authority}/{}", object.location)
-            };
+                    format!("{authority}/{}", object.location)
+                };
             candidates.push(Candidate {
                 path: object.location.clone(),
                 location,
@@ -1557,13 +1557,36 @@ mod tests {
         let abfs = "abfss://My%20Workspace%2520@onelake.dfs.fabric.microsoft.com/lake/table";
         let https = "https://onelake.blob.fabric.microsoft.com/My%20Workspace%2520/lake/table";
         let wasb = "wasbs://My%20Workspace%2520@onelake.blob.fabric.microsoft.com/lake/table";
-        for (root, references, prefix) in [
-            (abfs, https, "lake/table"),
-            (https, abfs, "My Workspace%20/lake/table"),
-            (abfs, wasb, "lake/table"),
+        let azure_prefix = "lake/table";
+        let https_prefix = "My Workspace%20/lake/table";
+        for (root, references, prefix, read_prefix) in [
+            (abfs, https, azure_prefix, https_prefix),
+            (https, abfs, https_prefix, azure_prefix),
+            (abfs, wasb, azure_prefix, azure_prefix),
         ] {
             let (store, ctx, table, url, cutoff_us) =
                 setup_pointer_orphan_fixture(root, references, "table_type", None).await;
+            // The listing and reference clients see the same files under their own keys.
+            let reader = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
+                InMemory::new(),
+            )));
+            for rel in ["metadata/list-1.avro", "metadata/m1.avro"] {
+                let listed = Path::parse(format!("{prefix}/{rel}")).expect("listed key");
+                let referenced = Path::parse(format!("{read_prefix}/{rel}")).expect("read key");
+                let bytes = store
+                    .inner
+                    .get(&listed)
+                    .await
+                    .expect("get")
+                    .bytes()
+                    .await
+                    .expect("bytes");
+                reader.put(&referenced, bytes.into()).await.expect("put");
+            }
+            ctx.runtime_env().register_object_store(
+                &Url::parse(references).expect("reference URL"),
+                reader.clone(),
+            );
             let deleted = execute(
                 &ctx,
                 &table,
@@ -1573,6 +1596,13 @@ mod tests {
             )
             .await
             .expect("remove only orphans");
+            assert_eq!(
+                *reader.gets.lock().expect("read counts"),
+                std::collections::HashMap::from([
+                    (format!("{read_prefix}/metadata/list-1.avro"), 1),
+                    (format!("{read_prefix}/metadata/m1.avro"), 1),
+                ])
+            );
             assert_eq!(
                 orphan_paths(&deleted),
                 vec![
@@ -1670,9 +1700,10 @@ mod tests {
             ),
         ] {
             let prefix = Path::parse(format!("{decoded_ws}/{dir}")).expect("prefix");
-            let reachable = HashSet::from([
-                Path::parse(format!("{decoded_ws}/{dir}/live.parquet")).expect("live"),
-            ]);
+            let reachable =
+                HashSet::from([
+                    Path::parse(format!("{decoded_ws}/{dir}/live.parquet")).expect("live")
+                ]);
             let candidates =
                 listed_candidates(&url, &store_ctx, &metadata, &prefix, &reachable, cutoff_ms)
                     .await
@@ -1707,7 +1738,10 @@ mod tests {
         let deleted = execute(&ctx, &table, &url, &invocation, None)
             .await
             .expect("explicit location orphan cleanup");
-        assert_eq!(orphan_paths(&deleted), vec![format!("{root}/data/orphan.parquet")]);
+        assert_eq!(
+            orphan_paths(&deleted),
+            vec![format!("{root}/data/orphan.parquet")]
+        );
         assert!(matches!(
             store
                 .inner
@@ -1729,6 +1763,47 @@ mod tests {
                 .head(&Path::parse(format!("{decoded_ws}/{kept}")).expect("kept key"))
                 .await
                 .expect("kept file");
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_orphan_files_rejects_same_host_onelake_workspace_aliases() {
+        let root = "https://onelake.blob.fabric.microsoft.com/My%20Workspace/lake/table";
+        let id = "00000000-0000-0000-0000-000000000001";
+        let references = format!("https://onelake.blob.fabric.microsoft.com/{id}/lake/table");
+        let (store, ctx, table, url, cutoff_us) =
+            setup_pointer_orphan_fixture(root, &references, "table_type", None).await;
+        // Both spellings can be readable even though listing uses only the friendly name.
+        for rel in [
+            "metadata/list-1.avro",
+            "metadata/m1.avro",
+            "data/live.parquet",
+        ] {
+            let source = Path::parse(format!("My Workspace/lake/table/{rel}")).expect("source");
+            let alias = Path::parse(format!("{id}/lake/table/{rel}")).expect("alias");
+            store.inner.copy(&source, &alias).await.expect("copy");
+        }
+        let error = execute(
+            &ctx,
+            &table,
+            &url,
+            &orphan_invocation(cutoff_us, false),
+            None,
+        )
+        .await
+        .expect_err("workspace equivalence is unknown");
+        assert!(
+            matches!(error, DataFusionError::Plan(ref msg) if msg.contains("workspace")),
+            "{error}"
+        );
+        for rel in [
+            "metadata/list-1.avro",
+            "metadata/m1.avro",
+            "data/live.parquet",
+            "data/orphan.parquet",
+        ] {
+            let key = Path::parse(format!("My Workspace/lake/table/{rel}")).expect("key");
+            store.inner.head(&key).await.expect("no files removed");
         }
     }
 
