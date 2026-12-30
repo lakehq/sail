@@ -317,6 +317,12 @@ pub(crate) fn expr_contains_any_subquery(expression: &Expr) -> bool {
         .unwrap_or(true)
 }
 
+fn expr_contains_scalar_subquery(expression: &Expr) -> bool {
+    expression
+        .exists(|expr| Ok(matches!(expr, Expr::ScalarSubquery(_))))
+        .unwrap_or(false)
+}
+
 pub(crate) fn expr_contains_correlated_subquery(expression: &Expr) -> bool {
     expression
         .exists(|expr| {
@@ -339,7 +345,7 @@ pub(crate) fn plan_has_scope_aggregate(plan: &LogicalPlan) -> bool {
     let _ = plan.apply(|node| {
         Ok(match node {
             LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
-            LogicalPlan::Aggregate(_) => {
+            LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(_) | LogicalPlan::Window(_) => {
                 found = true;
                 TreeNodeRecursion::Stop
             }
@@ -1620,7 +1626,7 @@ fn lift_keys(
         plan: carried,
         pending,
         ..
-    } = lift.carry(plan.clone(), false, false)?;
+    } = lift.carry(plan.clone(), false, false, false)?;
     // Every lifted equality has an aggregate or window above it, which consumes its key.
     debug_assert!(pending.is_empty());
     // Native pull-up cannot decorrelate a masked grouping ID compared with the outer query,
@@ -2692,10 +2698,16 @@ fn no_projection_above_agg(mut node: &LogicalPlan) -> bool {
 /// Returns `true` when `plan` is guaranteed to return at most one row per outer binding
 /// in its own scope (ignoring outer references inside nested subqueries).
 pub(crate) fn scalar_subquery_guarantees_single_row(plan: &LogicalPlan) -> Result<bool> {
+    let stripped = strip_scalar_outer_nodes(plan);
+    if let LogicalPlan::Aggregate(agg) = stripped
+        && has_multi_row_grouping_set(&agg.group_expr)
+    {
+        return Ok(false);
+    }
     if plan.max_rows().is_some_and(|max_row| max_row <= 1) {
         return Ok(true);
     }
-    let LogicalPlan::Aggregate(agg) = strip_scalar_outer_nodes(plan) else {
+    let LogicalPlan::Aggregate(agg) = stripped else {
         return Ok(false);
     };
     if agg.aggr_expr.is_empty() {
@@ -2799,6 +2811,7 @@ impl Lift<'_> {
         plan: LogicalPlan,
         below_agg: bool,
         below_win: bool,
+        nearest_consumer_is_window: bool,
     ) -> Result<CarryResult> {
         if matches!(plan, LogicalPlan::Subquery(_)) {
             return Ok(CarryResult {
@@ -2821,13 +2834,23 @@ impl Lift<'_> {
         };
         let next_below_agg = below_agg || matches!(plan, LogicalPlan::Aggregate(_));
         let next_below_win = below_win || matches!(plan, LogicalPlan::Window(_));
+        let next_nearest_consumer_is_window = match &plan {
+            LogicalPlan::Aggregate(_) => false,
+            LogicalPlan::Window(_) => true,
+            _ => nearest_consumer_is_window,
+        };
         let grouping = matches!(&plan, LogicalPlan::Aggregate(aggregate) if has_grouping_set(&aggregate.group_expr));
         self.grouping_set_ancestors += usize::from(grouping);
         let mut masks = Vec::new();
         let plan = plan
             .map_children(|input| {
                 let schema = Arc::clone(input.schema());
-                let child = self.carry(input, next_below_agg, next_below_win)?;
+                let child = self.carry(
+                    input,
+                    next_below_agg,
+                    next_below_win,
+                    next_nearest_consumer_is_window,
+                )?;
                 changed |= &schema != child.plan.schema();
                 pending.extend(child.pending);
                 keys.extend(child.keys);
@@ -2854,7 +2877,7 @@ impl Lift<'_> {
         let mut opened = None;
         let names = NamePreserver::new(&plan);
         let plan = match plan {
-            LogicalPlan::Filter(filter) => {
+            LogicalPlan::Filter(mut filter) => {
                 // Only an aggregate or window above can consume a lifted equality; filters
                 // above every aggregate/window keep their predicates for native pull-up.
                 let input_schema = filter.input.schema();
@@ -2868,6 +2891,16 @@ impl Lift<'_> {
                 );
                 keys.extend(collect_subquery_cols(&correlations, input_schema)?);
                 if lifted.is_empty() {
+                    if !pending.is_empty() && expr_contains_scalar_subquery(&filter.predicate) {
+                        filter.input = self.materialize(
+                            filter.input,
+                            &mut pending,
+                            &mut keys,
+                            &mut group_keys,
+                            nearest_consumer_is_window,
+                        )?;
+                        changed = true;
+                    }
                     LogicalPlan::Filter(filter)
                 } else {
                     for (cast, column, outer) in lifted {
@@ -2881,15 +2914,49 @@ impl Lift<'_> {
                             outer: outer.clone(),
                         });
                     }
-                    match conjunction(retained.into_iter().cloned()) {
-                        Some(predicate) => {
-                            LogicalPlan::Filter(Filter::try_new(predicate, filter.input)?)
+                    let (subquery_retained, local_retained): (Vec<Expr>, Vec<Expr>) = retained
+                        .into_iter()
+                        .cloned()
+                        .partition(expr_contains_scalar_subquery);
+                    let local_input = match conjunction(local_retained) {
+                        Some(predicate) => Arc::new(LogicalPlan::Filter(Filter::try_new(
+                            predicate,
+                            filter.input,
+                        )?)),
+                        None => filter.input,
+                    };
+                    if subquery_retained.is_empty() {
+                        Arc::unwrap_or_clone(local_input)
+                    } else {
+                        let mat_input = self.materialize(
+                            local_input,
+                            &mut pending,
+                            &mut keys,
+                            &mut group_keys,
+                            nearest_consumer_is_window,
+                        )?;
+                        changed = true;
+                        match conjunction(subquery_retained) {
+                            Some(predicate) => {
+                                LogicalPlan::Filter(Filter::try_new(predicate, mat_input)?)
+                            }
+                            None => Arc::unwrap_or_clone(mat_input),
                         }
-                        None => Arc::unwrap_or_clone(filter.input),
                     }
                 }
             }
             LogicalPlan::Projection(mut projection) => {
+                if !pending.is_empty() && projection.expr.iter().any(expr_contains_scalar_subquery)
+                {
+                    projection.input = self.materialize(
+                        projection.input,
+                        &mut pending,
+                        &mut keys,
+                        &mut group_keys,
+                        nearest_consumer_is_window,
+                    )?;
+                    changed = true;
+                }
                 let carried = keys
                     .iter()
                     .chain(pending.iter().map(|pending| &pending.column))

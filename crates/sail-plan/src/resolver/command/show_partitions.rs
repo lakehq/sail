@@ -363,3 +363,45 @@ fn normalize_partition_string(field: &Field, mut text: String) -> PlanResult<Str
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::ScalarValue;
+    use sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY;
+
+    use crate::config::PlanConfig;
+    use crate::error::PlanResult;
+    use crate::resolver::PlanResolver;
+
+    #[test]
+    fn normalize_show_partition_value_truncates_sub_unit_time_precision() -> PlanResult<()> {
+        let ctx = SessionContext::new();
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+        for (unit, prec, input, expected) in [
+            (TimeUnit::Microsecond, "2", "12:34:56.789123", "12:34:56.78"),
+            (
+                TimeUnit::Nanosecond,
+                "7",
+                "12:34:56.123456789",
+                "12:34:56.1234567",
+            ),
+        ] {
+            let field =
+                Field::new("pt", DataType::Time64(unit), true).with_metadata(HashMap::from([(
+                    SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                    prec.to_string(),
+                )]));
+            let formatted = resolver.normalize_show_partition_value(
+                &field,
+                ScalarValue::Utf8(Some(input.to_string())),
+            )?;
+            assert_eq!(formatted, expected);
+        }
+        Ok(())
+    }
+}

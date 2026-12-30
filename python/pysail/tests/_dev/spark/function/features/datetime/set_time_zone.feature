@@ -3106,6 +3106,7 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         ),
         mid_dist AS (
           SELECT * FROM VALUES
+            (TIMESTAMP '2024-06-01 08:00:00', DATE '2024-06-01', 50,  99),
             (TIMESTAMP '2024-07-15 08:00:00', DATE '2024-07-15', 150, 10),
             (TIMESTAMP '2024-07-15 16:00:00', DATE '2024-07-15', 150, 10),
             (TIMESTAMP '2024-11-03 01:00:00', DATE '2024-11-03', 50,  30)
@@ -3113,6 +3114,8 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         ),
         i_multi AS (
           SELECT * FROM VALUES
+            (TIMESTAMP '2024-06-01 06:00:00', 100),
+            (TIMESTAMP '2024-06-01 18:00:00', 200),
             (TIMESTAMP '2024-07-15 06:00:00', 100),
             (TIMESTAMP '2024-07-15 18:00:00', 200),
             (TIMESTAMP '2024-11-03 12:00:00', 80)
@@ -3185,7 +3188,8 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
             ) d_sub
           ) AS distinct_scalar_m,
           lat.w AS distinct_lat_w,
-          lat.iv AS distinct_lat_iv
+          lat.iv AS distinct_lat_iv,
+          lat_grp.sw AS grp_lat_sw
         FROM o_t o
         LEFT JOIN LATERAL (
           SELECT DISTINCT
@@ -3200,13 +3204,90 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
           FROM mid_dist m
           WHERE CAST(m.m_ts AS DATE) = o.d
         ) lat ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.w) AS sw
+          FROM mid_dist m
+          WHERE CAST(m.m_ts AS DATE) = o.d
+          GROUP BY m.d, m.min_v
+          HAVING (
+            SELECT SUM(i.v)
+            FROM i_multi i
+            WHERE CAST(i.ts AS DATE) = m.d
+            GROUP BY i.ts
+            HAVING SUM(i.v) > m.min_v
+          ) > 50
+        ) lat_grp ON TRUE
         ORDER BY o.id
         """
       Then query result
-        | id | grp_ts_having_i | agg_corr_having_i | agg_no_having_i | distinct_scalar_m | distinct_lat_w | distinct_lat_iv |
-        | 1  | 10              | 200               | 200             | 10                | 10             | 200             |
-        | 2  | 30              | 80                | 80              | 30                | 30             | 80              |
-        | 3  | NULL            | NULL              | NULL            | NULL              | NULL           | NULL            |
+        | id | grp_ts_having_i | agg_corr_having_i | agg_no_having_i | distinct_scalar_m | distinct_lat_w | distinct_lat_iv | grp_lat_sw |
+        | 1  | 10              | 200               | 200             | 10                | 10             | 200             | 20         |
+        | 2  | 30              | 80                | 80              | 30                | 30             | 80              | 30         |
+        | 3  | NULL            | NULL              | NULL            | NULL              | NULL           | NULL            | NULL       |
+      Given statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      When query
+        """
+        WITH o_t AS (
+          SELECT * FROM VALUES (2, DATE '2024-11-03') AS t(id, d)
+        ),
+        mid_dist AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 08:00:00', DATE '2024-07-15', 50, 10),
+            (TIMESTAMP '2024-11-03 01:00:00', DATE '2024-11-03', 50, 30)
+          AS t(m_ts, d, min_v, w)
+        ),
+        i_multi AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 06:00:00', 100),
+            (TIMESTAMP '2024-07-15 18:00:00', 200),
+            (TIMESTAMP '2024-11-03 12:00:00', 80)
+          AS t(ts, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT d_sub.w
+            FROM (
+              SELECT DISTINCT
+                m.w,
+                (
+                  SELECT SUM(i.v)
+                  FROM i_multi i
+                  WHERE CAST(i.ts AS DATE) = m.d
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) AS iv
+              FROM mid_dist m
+              WHERE CAST(m.m_ts AS DATE) = o.d
+            ) d_sub
+          ) AS distinct_scalar_res,
+          lat.w AS lat_w,
+          lat.iv AS lat_iv
+        FROM o_t o
+        LEFT JOIN LATERAL (
+          SELECT DISTINCT
+            m.w,
+            (
+              SELECT SUM(i.v)
+              FROM i_multi i
+              WHERE CAST(i.ts AS DATE) = m.d
+              GROUP BY i.ts
+              HAVING SUM(i.v) > m.min_v
+            ) AS iv
+          FROM mid_dist m
+          WHERE CAST(m.m_ts AS DATE) = o.d
+        ) lat ON TRUE
+        """
+      Then query result
+        | id | distinct_scalar_res | lat_w | lat_iv |
+        | 2  | 30                  | 30    | 80     |
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
       When query
         """
         WITH m_t AS (

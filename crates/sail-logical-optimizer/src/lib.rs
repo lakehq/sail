@@ -8,6 +8,7 @@ use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownL
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 mod correlated_limit;
+mod decorrelate_lateral_join;
 mod deduplicate;
 mod eliminate_sorts;
 mod float_decimal_keys;
@@ -29,6 +30,7 @@ mod subquery_aliases;
 pub mod type_coercion;
 
 pub use correlated_limit::exists_by_count;
+use decorrelate_lateral_join::DecorrelateLateralJoin;
 use eliminate_sorts::EliminateSorts;
 pub use eliminate_sorts::{is_order_irrelevant_aggregate, push_down_left_semi_anti_join};
 use float_decimal_keys::RestorePredicateSubqueryCastKeys;
@@ -113,6 +115,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
             custom.push(Arc::new(ScalarSubqueryToJoin::new()));
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(DecorrelateLateralJoin::new()));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {

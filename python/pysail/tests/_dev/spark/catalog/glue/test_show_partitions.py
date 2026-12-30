@@ -525,3 +525,28 @@ def test_unregistered_partition_read_logs_warning(moto_endpoint: str, tmp_path: 
     assert "WARN" in warn_lines[0]
     assert f"{db}.events" in warn_lines[0]
     assert "SHOW PARTITIONS" in warn_lines[0]
+
+
+def test_show_partitions_timestamp_with_session_time_zone(spark: SparkSession, tmp_path: Path) -> None:
+    table = _table_name("show_part_ts_tz")
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.sql("SET TIME ZONE 'America/New_York'")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, ts TIMESTAMP) USING parquet "
+            f"PARTITIONED BY (ts) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-07-15 12:30:00'), "
+            "(2, TIMESTAMP '2024-11-03 08:00:00')"
+        )
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (ts = '2024-07-15 12:30:00')").collect() == [
+            Row(partition="ts=2024-07-15 12%3A30%3A00"),
+        ]
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (ts = TIMESTAMP '2024-11-03 08:00:00')").collect() == [
+            Row(partition="ts=2024-11-03 08%3A00%3A00"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

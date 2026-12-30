@@ -7,7 +7,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate::{PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR};
-use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::utils::evaluates_to_null;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
@@ -22,6 +21,7 @@ use datafusion_expr::utils::{conjunction, find_out_reference_exprs, split_conjun
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, lit, not, when};
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 
+use crate::decorrelate_lateral_join::DecorrelateLateralJoin;
 use crate::float_decimal_keys::restore_cast_keys;
 use crate::scalar_subquery_keys::{
     SubqueryKind, apply_row_guarded_scalar_subquery, collect_plan_schema_names,
@@ -416,6 +416,104 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     }
 }
 
+fn rewrite_single_scalar_subquery(
+    subquery: datafusion_expr::logical_plan::Subquery,
+    has_cardinality_wrapper: bool,
+    cur_input: &mut LogicalPlan,
+    config: &dyn OptimizerConfig,
+    physical_uncorrelated: bool,
+    used_names: &mut HashSet<String>,
+    reserved: &mut BTreeSet<String>,
+) -> Result<Result<Expr, datafusion_expr::logical_plan::Subquery>> {
+    let (candidate_plan, needs_guard) = if !subquery.outer_ref_columns.is_empty() {
+        let outcome = normalize_keys(
+            &subquery.subquery,
+            config.alias_generator(),
+            reserved,
+            SubqueryKind::Scalar,
+        )?;
+        let candidate_plan = outcome.plan.transform_data(|p| restore_cast_keys(&p))?.data;
+        let needs_guard = outcome.needs_cardinality_guard
+            || !scalar_subquery_guarantees_single_row(&candidate_plan)?;
+        (candidate_plan, needs_guard)
+    } else {
+        (Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)), false)
+    };
+
+    let all_outer_refs_in_scope = scope_out_ref_exprs(&candidate_plan).iter().all(|e| {
+        matches!(
+            e,
+            Expr::OuterReferenceColumn(_, col) if cur_input.schema().has_column(col)
+        )
+    });
+    if !all_outer_refs_in_scope {
+        return Ok(Err(subquery));
+    }
+
+    if needs_guard {
+        if holds_scope_outer_reference(cur_input) {
+            return Ok(Err(subquery));
+        }
+        let outer_snapshot = cur_input.clone();
+        let Some(prepared) = prepare_row_guarded_scalar_subquery(
+            candidate_plan,
+            cur_input.schema(),
+            config.alias_generator(),
+            used_names,
+            |decorrelated, join_filters, aliases, names| {
+                restrict_nested_subquery_hosts_to_outer_domain(
+                    decorrelated,
+                    &outer_snapshot,
+                    join_filters,
+                    physical_uncorrelated,
+                    has_cardinality_wrapper,
+                    aliases,
+                    names,
+                )
+            },
+        )?
+        else {
+            return Ok(Err(subquery));
+        };
+        let packed_col = Column::new_unqualified(prepared.packed_name.clone());
+        *cur_input = apply_row_guarded_scalar_subquery(
+            cur_input.clone(),
+            prepared,
+            config.alias_generator(),
+            used_names,
+        )?;
+        collect_schema_names(used_names, cur_input.schema());
+        let wrapped =
+            ScalarUDF::from(ScalarSubqueryResult::new()).call(vec![Expr::Column(packed_col)]);
+        Ok(Ok(wrapped))
+    } else {
+        let scalar_expr = candidate_plan
+            .head_output_expr()?
+            .map_or(plan_err!("single expression required."), Ok)?;
+        let subqry_alias = next_unique_name(config.alias_generator(), used_names, "__scalar_sq");
+        let col = create_col_from_scalar_expr(&scalar_expr, subqry_alias.clone())?;
+        let Some((optimized_subquery, compensation_exprs)) = build_join(
+            &candidate_plan,
+            cur_input,
+            &subqry_alias,
+            physical_uncorrelated,
+            has_cardinality_wrapper,
+            config.alias_generator(),
+            used_names,
+        )?
+        else {
+            return Ok(Err(subquery));
+        };
+        *cur_input = optimized_subquery;
+        collect_schema_names(used_names, cur_input.schema());
+        let replacement = compensation_exprs
+            .get(&col)
+            .cloned()
+            .unwrap_or_else(|| Expr::Column(col));
+        Ok(Ok(replacement))
+    }
+}
+
 fn rewrite_expr_scalar_subqueries(
     expr: Expr,
     cur_input: &mut LogicalPlan,
@@ -431,6 +529,47 @@ fn rewrite_expr_scalar_subqueries(
             return Ok(Transformed::new(sub_expr, false, TreeNodeRecursion::Stop));
         }
         match sub_expr {
+            Expr::ScalarFunction(mut func)
+                if func.func.inner().is::<ScalarSubqueryResult>()
+                    && func.args.len() == 1
+                    && matches!(
+                        func.args.first(),
+                        Some(Expr::ScalarSubquery(sq))
+                            if !physical_uncorrelated || !sq.outer_ref_columns.is_empty()
+                    ) =>
+            {
+                let Some(Expr::ScalarSubquery(subquery)) = func.args.pop() else {
+                    return Ok(Transformed::no(Expr::ScalarFunction(func)));
+                };
+                match rewrite_single_scalar_subquery(
+                    subquery,
+                    true,
+                    cur_input,
+                    config,
+                    physical_uncorrelated,
+                    used_names,
+                    reserved,
+                )? {
+                    Ok(replacement) => {
+                        rewrote_any = true;
+                        func.args.push(replacement);
+                        Ok(Transformed::new(
+                            Expr::ScalarFunction(func),
+                            true,
+                            TreeNodeRecursion::Jump,
+                        ))
+                    }
+                    Err(subquery) => {
+                        bail = true;
+                        func.args.push(Expr::ScalarSubquery(subquery));
+                        Ok(Transformed::new(
+                            Expr::ScalarFunction(func),
+                            false,
+                            TreeNodeRecursion::Stop,
+                        ))
+                    }
+                }
+            }
             // Match scalar subqueries this rule should rewrite to a join. When
             // `physical_uncorrelated` is true, only correlated subqueries are
             // rewritten — uncorrelated ones are handled later by the physical
@@ -438,115 +577,27 @@ fn rewrite_expr_scalar_subqueries(
             Expr::ScalarSubquery(subquery)
                 if !physical_uncorrelated || !subquery.outer_ref_columns.is_empty() =>
             {
-                let (candidate_plan, needs_guard) = if !subquery.outer_ref_columns.is_empty() {
-                    let outcome = normalize_keys(
-                        &subquery.subquery,
-                        config.alias_generator(),
-                        reserved,
-                        SubqueryKind::Scalar,
-                    )?;
-                    let candidate_plan =
-                        outcome.plan.transform_data(|p| restore_cast_keys(&p))?.data;
-                    let needs_guard = outcome.needs_cardinality_guard
-                        || !scalar_subquery_guarantees_single_row(&candidate_plan)?;
-                    (candidate_plan, needs_guard)
-                } else {
-                    (Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)), false)
-                };
-
-                let all_outer_refs_in_scope =
-                    scope_out_ref_exprs(&candidate_plan).iter().all(|e| {
-                        matches!(
-                            e,
-                            Expr::OuterReferenceColumn(_, col) if cur_input.schema().has_column(col)
-                        )
-                    });
-                if !all_outer_refs_in_scope {
-                    bail = true;
-                    return Ok(Transformed::new(
-                        Expr::ScalarSubquery(subquery),
-                        false,
-                        TreeNodeRecursion::Stop,
-                    ));
-                }
-
-                if needs_guard {
-                    if holds_scope_outer_reference(cur_input) {
-                        bail = true;
-                        return Ok(Transformed::new(
-                            Expr::ScalarSubquery(subquery),
-                            false,
-                            TreeNodeRecursion::Stop,
-                        ));
+                match rewrite_single_scalar_subquery(
+                    subquery,
+                    false,
+                    cur_input,
+                    config,
+                    physical_uncorrelated,
+                    used_names,
+                    reserved,
+                )? {
+                    Ok(replacement) => {
+                        rewrote_any = true;
+                        Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump))
                     }
-                    let outer_snapshot = cur_input.clone();
-                    let Some(prepared) = prepare_row_guarded_scalar_subquery(
-                        candidate_plan,
-                        cur_input.schema(),
-                        config.alias_generator(),
-                        used_names,
-                        |decorrelated, join_filters, aliases, names| {
-                            restrict_nested_subquery_hosts_to_outer_domain(
-                                decorrelated,
-                                &outer_snapshot,
-                                join_filters,
-                                physical_uncorrelated,
-                                aliases,
-                                names,
-                            )
-                        },
-                    )?
-                    else {
+                    Err(subquery) => {
                         bail = true;
-                        return Ok(Transformed::new(
+                        Ok(Transformed::new(
                             Expr::ScalarSubquery(subquery),
                             false,
                             TreeNodeRecursion::Stop,
-                        ));
-                    };
-                    let packed_col = Column::new_unqualified(prepared.packed_name.clone());
-                    *cur_input = apply_row_guarded_scalar_subquery(
-                        cur_input.clone(),
-                        prepared,
-                        config.alias_generator(),
-                        used_names,
-                    )?;
-                    collect_schema_names(used_names, cur_input.schema());
-                    rewrote_any = true;
-                    let wrapped = ScalarUDF::from(ScalarSubqueryResult::new())
-                        .call(vec![Expr::Column(packed_col)]);
-                    Ok(Transformed::new(wrapped, true, TreeNodeRecursion::Jump))
-                } else {
-                    let scalar_expr = candidate_plan
-                        .head_output_expr()?
-                        .map_or(plan_err!("single expression required."), Ok)?;
-                    let subqry_alias =
-                        next_unique_name(config.alias_generator(), used_names, "__scalar_sq");
-                    let col = create_col_from_scalar_expr(&scalar_expr, subqry_alias.clone())?;
-                    let Some((optimized_subquery, compensation_exprs)) = build_join(
-                        &candidate_plan,
-                        cur_input,
-                        &subqry_alias,
-                        physical_uncorrelated,
-                        config.alias_generator(),
-                        used_names,
-                    )?
-                    else {
-                        bail = true;
-                        return Ok(Transformed::new(
-                            Expr::ScalarSubquery(subquery),
-                            false,
-                            TreeNodeRecursion::Stop,
-                        ));
-                    };
-                    *cur_input = optimized_subquery;
-                    collect_schema_names(used_names, cur_input.schema());
-                    rewrote_any = true;
-                    let replacement = compensation_exprs
-                        .get(&col)
-                        .cloned()
-                        .unwrap_or_else(|| Expr::Column(col));
-                    Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump))
+                        ))
+                    }
                 }
             }
             other => Ok(Transformed::no(other)),
@@ -558,19 +609,37 @@ fn rewrite_expr_scalar_subqueries(
     Ok(Some(rewritten.data))
 }
 
-fn restrict_nested_subquery_hosts_to_outer_domain(
+pub(crate) fn restrict_nested_subquery_hosts_to_outer_domain(
     decorrelated: LogicalPlan,
     outer_input: &LogicalPlan,
     join_filters: &[Expr],
     physical_uncorrelated: bool,
+    peel_cardinality_wrapper: bool,
     aliases: &AliasGenerator,
     used_names: &mut HashSet<String>,
 ) -> Result<LogicalPlan> {
+    let scope_body = if peel_cardinality_wrapper
+        && let LogicalPlan::Projection(proj) = &decorrelated
+        && let LogicalPlan::Aggregate(agg) = proj.input.as_ref()
+    {
+        agg.input.as_ref()
+    } else {
+        &decorrelated
+    };
     if join_filters.is_empty()
-        || !plan_contains_scalar_subquery_to_rewrite(&decorrelated, physical_uncorrelated)
+        || !plan_contains_scalar_subquery_to_rewrite(scope_body, physical_uncorrelated)
+        || !plan_has_scope_aggregate(scope_body)
         || holds_scope_outer_reference(outer_input)
         || plan_has_volatile_expr(outer_input)
     {
+        return Ok(decorrelated);
+    }
+    let total_outer_conjuncts = join_filters
+        .iter()
+        .flat_map(split_conjunction)
+        .filter(|c| !find_out_reference_exprs(c).is_empty())
+        .count();
+    if total_outer_conjuncts == 0 {
         return Ok(decorrelated);
     }
 
@@ -578,6 +647,7 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
         node: LogicalPlan,
         outer_input: &LogicalPlan,
         join_filters: &[Expr],
+        total_outer_conjuncts: usize,
         physical_uncorrelated: bool,
         aliases: &AliasGenerator,
         used_names: &mut HashSet<String>,
@@ -585,25 +655,33 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
         if matches!(node, LogicalPlan::Subquery(_)) {
             return Ok((node, false));
         }
-        let mut child_restricted = false;
+        let mut checked_children = 0usize;
+        let mut all_checked_fully_restricted = true;
+        let mut any_child_transformed = false;
         let node = node
             .map_children(|child| {
                 if !plan_contains_scalar_subquery_to_rewrite(&child, physical_uncorrelated) {
                     return Ok(Transformed::no(child));
                 }
-                let (new_child, restricted) = restrict_lowest(
+                checked_children += 1;
+                let old_schema = Arc::clone(child.schema());
+                let (new_child, fully_restricted) = restrict_lowest(
                     child,
                     outer_input,
                     join_filters,
+                    total_outer_conjuncts,
                     physical_uncorrelated,
                     aliases,
                     used_names,
                 )?;
-                child_restricted |= restricted;
-                Ok(Transformed::new_transformed(new_child, restricted))
+                let child_changed = fully_restricted || &old_schema != new_child.schema();
+                any_child_transformed |= child_changed;
+                all_checked_fully_restricted &= fully_restricted;
+                Ok(Transformed::new_transformed(new_child, child_changed))
             })?
             .data;
-        if child_restricted {
+        let child_fully_restricted = checked_children > 0 && all_checked_fully_restricted;
+        if child_fully_restricted {
             return Ok((node, true));
         }
         match node {
@@ -611,9 +689,9 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
                 if contains_scalar_subquery_to_rewrite(
                     &filter.predicate,
                     physical_uncorrelated,
-                ) && plan_has_scope_aggregate(&filter.input) =>
+                ) =>
             {
-                let restricted = build_outer_domain_semi_join(
+                let (restricted, applied) = build_outer_domain_semi_join(
                     Arc::unwrap_or_clone(filter.input),
                     outer_input,
                     join_filters,
@@ -621,16 +699,18 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
                     used_names,
                 )?;
                 filter.input = Arc::new(restricted);
-                Ok((LogicalPlan::Filter(filter), true))
+                Ok((
+                    LogicalPlan::Filter(filter),
+                    applied >= total_outer_conjuncts,
+                ))
             }
             LogicalPlan::Projection(mut proj)
                 if proj
                     .expr
                     .iter()
-                    .any(|e| contains_scalar_subquery_to_rewrite(e, physical_uncorrelated))
-                    && plan_has_scope_aggregate(&proj.input) =>
+                    .any(|e| contains_scalar_subquery_to_rewrite(e, physical_uncorrelated)) =>
             {
-                let restricted = build_outer_domain_semi_join(
+                let (restricted, applied) = build_outer_domain_semi_join(
                     Arc::unwrap_or_clone(proj.input),
                     outer_input,
                     join_filters,
@@ -638,9 +718,12 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
                     used_names,
                 )?;
                 proj.input = Arc::new(restricted);
-                Ok((LogicalPlan::Projection(proj), true))
+                Ok((
+                    LogicalPlan::Projection(proj),
+                    applied >= total_outer_conjuncts,
+                ))
             }
-            other => Ok((other, false)),
+            other => Ok((other, any_child_transformed && child_fully_restricted)),
         }
     }
 
@@ -648,6 +731,7 @@ fn restrict_nested_subquery_hosts_to_outer_domain(
         decorrelated,
         outer_input,
         join_filters,
+        total_outer_conjuncts,
         physical_uncorrelated,
         aliases,
         used_names,
@@ -661,7 +745,7 @@ fn build_outer_domain_semi_join(
     join_filters: &[Expr],
     aliases: &AliasGenerator,
     used_names: &mut HashSet<String>,
-) -> Result<LogicalPlan> {
+) -> Result<(LogicalPlan, usize)> {
     let host_schema = host_input.schema();
     let outer_schema = outer_input.schema();
     let mut candidate_conjuncts = Vec::new();
@@ -719,7 +803,7 @@ fn build_outer_domain_semi_join(
     }
 
     if candidate_conjuncts.is_empty() || outer_cols.is_empty() {
-        return Ok(host_input);
+        return Ok((host_input, 0));
     }
 
     let domain_alias = next_unique_name(aliases, used_names, "__sail_domain_sq");
@@ -780,16 +864,18 @@ fn build_outer_domain_semi_join(
         }
     }
 
+    let applied_count = semi_conjuncts.len();
     let Some(semi_filter) = conjunction(semi_conjuncts) else {
-        return Ok(host_input);
+        return Ok((host_input, 0));
     };
 
-    LogicalPlanBuilder::from(host_input)
+    let joined = LogicalPlanBuilder::from(host_input)
         .join_on(domain_plan, JoinType::LeftSemi, Some(semi_filter))?
-        .build()
+        .build()?;
+    Ok((joined, applied_count))
 }
 
-fn plan_contains_scalar_subquery_to_rewrite(
+pub(crate) fn plan_contains_scalar_subquery_to_rewrite(
     plan: &LogicalPlan,
     physical_uncorrelated: bool,
 ) -> bool {
@@ -872,6 +958,7 @@ fn build_join(
     outer_input: &LogicalPlan,
     subquery_alias: &str,
     physical_uncorrelated: bool,
+    peel_cardinality_wrapper: bool,
     alias_gen: &AliasGenerator,
     used_names: &mut HashSet<String>,
 ) -> Result<Option<(LogicalPlan, HashMap<Column, Expr>)>> {
@@ -895,6 +982,7 @@ fn build_join(
         outer_input,
         &pull_up.join_filters,
         physical_uncorrelated,
+        peel_cardinality_wrapper,
         alias_gen,
         used_names,
     )?;
