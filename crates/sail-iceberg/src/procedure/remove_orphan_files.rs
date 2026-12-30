@@ -30,9 +30,12 @@ use crate::table::metadata_loader::{
     is_pending_hint, load_registered_metadata, parse_metadata_file_name,
 };
 
-// [CREDIT]: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java#L94-L112
 const STREAM_RESULT_SAMPLE_SIZE: usize = 20_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+// SPDX-SnippetEnd
 
 pub(super) fn project_file_list(input: LogicalPlan) -> Result<LogicalPlan> {
     let schema = input.schema();
@@ -316,17 +319,27 @@ fn filter_local_aliases(
         }
     }
     let mut files = Vec::new();
+    let mut verified_dirs: HashSet<std::path::PathBuf> = HashSet::new();
     'candidates: for object in candidates {
         let path = fs.path_to_filesystem(&object.path)?;
         let relative = path
             .strip_prefix(&directory)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let mut cursor = directory.clone();
-        for component in relative.components() {
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let is_dir = components.peek().is_some();
             cursor.push(component);
+            if is_dir && verified_dirs.contains(&cursor) {
+                continue;
+            }
             match cursor.symlink_metadata() {
                 Ok(meta) if meta.file_type().is_symlink() => continue 'candidates,
-                Ok(_) => {}
+                Ok(_) => {
+                    if is_dir {
+                        verified_dirs.insert(cursor.clone());
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if object.listed.is_none() {
                         files.push(object);
@@ -595,6 +608,11 @@ async fn listed_candidates(
         .map(|field| field.name.as_str())
         .collect();
 
+    let authority = if url.scheme() == "file" && url.host_str().is_none() {
+        "file:"
+    } else {
+        &url[..url::Position::BeforePath]
+    };
     let mut candidates = vec![];
     let mut listing = store.base.list(Some(prefix));
     while let Some(object) = listing.try_next().await? {
@@ -619,11 +637,6 @@ async fn listed_candidates(
                     "Orphan file scan exceeds the coordinator limit of {MAX_PATHS} candidates"
                 );
             }
-            let authority = if url.scheme() == "file" && url.host_str().is_none() {
-                "file:"
-            } else {
-                &url[..url::Position::BeforePath]
-            };
             candidates.push(Candidate {
                 path: object.location.clone(),
                 location: format!("{authority}/{}", object.location),

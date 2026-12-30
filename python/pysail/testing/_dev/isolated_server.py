@@ -25,6 +25,7 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
+    from pathlib import Path
 
 SailMode = Literal["local", "local-cluster"]
 
@@ -160,6 +161,7 @@ def isolated_spark_connect_server(
     disable_aws_default_sources: bool = True,
     startup_timeout: float = 30.0,
     shutdown_timeout: float = 15.0,
+    stderr_path: Path | None = None,
 ) -> Iterator[IsolatedServerHandle]:
     """Start a Sail Spark Connect server in an isolated child subprocess.
 
@@ -184,13 +186,20 @@ def isolated_spark_connect_server(
     if envs:
         child_env.update(envs)
 
-    with subprocess.Popen(
-        [sys.executable, "-c", _SUBPROCESS_SERVER_SCRIPT],
-        env=child_env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as process:
+    with (
+        contextlib.ExitStack() as stack,
+    ):
+        stderr_file = stack.enter_context(stderr_path.open("w", encoding="utf-8")) if stderr_path is not None else None
+        process = stack.enter_context(
+            subprocess.Popen(
+                [sys.executable, "-c", _SUBPROCESS_SERVER_SCRIPT],
+                env=child_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+            )
+        )
         try:
             port = _read_server_port(process, timeout=startup_timeout)
             yield IsolatedServerHandle(remote=f"sc://localhost:{port}", port=port, pid=process.pid)

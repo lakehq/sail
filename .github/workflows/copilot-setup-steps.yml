@@ -33,11 +33,12 @@ jobs:
           rustup toolchain install stable --profile default --component llvm-tools-preview
           rustup toolchain install nightly --profile default
 
-      - name: Install grcov
-        uses: taiki-e/install-action@grcov
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+      - name: Install Rust testing tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: |
+            grcov
+            cargo-nextest
 
       - name: Install Hatch
         uses: pypa/hatch@install

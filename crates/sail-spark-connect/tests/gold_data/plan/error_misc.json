@@ -4,7 +4,7 @@
       "input": "\nALTER DATABASE my-database\nSET DBPROPERTIES ('p1'='v1')",
       "exception": "\n[INVALID_IDENTIFIER] The unquoted identifier my-database is invalid and must be back quoted as: `my-database`.\nUnquoted identifiers can only contain ASCII letters ('a' - 'z', 'A' - 'Z'), digits ('0' - '9'), and underbar ('_').\nUnquoted identifiers must also not start with a digit.\nDifferent data sources and meta stores may impose additional restrictions on valid identifiers. SQLSTATE: 42602 (line 2, pos 17)\n\n== SQL ==\n\nALTER DATABASE my-database\n-----------------^^^\nSET DBPROPERTIES ('p1'='v1')\n",
       "output": {
-        "failure": "invalid argument: found - at 18:19 expected '.', or 'SET'"
+        "failure": "invalid argument: found - at 18:19 expected '.', 'SET', or 'UNSET'"
       }
     },
     {

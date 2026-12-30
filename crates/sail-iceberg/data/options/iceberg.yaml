@@ -157,6 +157,24 @@
         - option.metadataAsDataRead
       parser: crate::options::parsers::parse_bool
 
+- key: identifier_fields_rely
+  description: |
+    Rely on Iceberg identifier fields as a primary key constraint for query
+    optimization. Not enforced at write time. Overridden by session setting
+    spark.sql.iceberg.identifier-fields-rely.
+  default:
+    value: "false"
+    parser: crate::options::parse_lenient_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: table_property
+      keys: [identifier-fields.rely]
+      case_sensitive: true
+      parser: crate::options::parse_lenient_bool
+
 ### Write-Only Options ###
 
 - key: snapshot_properties
@@ -507,14 +525,22 @@
       parser: crate::options::parsers::parse_optional_string
 
 - key: target_delete_file_size_bytes
-  description: Override delete file target size.
-  supported: false
+  description: Override delete file target size in bytes.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
   rust_type: "Option<u64>"
   scopes: [write]
+  # Catalog-encoded `option.*` fallbacks are resolved in `IcebergWriteOptions::resolve`
+  # with strict lowercase `option.` prefix matching and only when not overridden by `OptionList`.
   origins:
     - type: option
-      keys: [target-delete-file-size-bytes]
-      parser: crate::options::parsers::parse_optional_u64
+      keys:
+        - target-delete-file-size-bytes
+        - target_delete_file_size_bytes
+        - targetDeleteFileSizeBytes
+      parser: crate::options::parse_target_delete_file_size_bytes
 
 - key: check_nullability
   description: Control nullability checks.
@@ -673,14 +699,22 @@
       parser: crate::options::parsers::parse_optional_string
 
 - key: delete_granularity
-  description: Override delete granularity.
-  supported: false
+  description: Override delete file granularity (`file` or `partition`).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
   rust_type: "Option<String>"
   scopes: [write]
+  # Catalog-encoded `option.*` fallbacks are resolved in `IcebergWriteOptions::resolve`
+  # with strict lowercase `option.` prefix matching and only when not overridden by `OptionList`.
   origins:
     - type: option
-      keys: [delete-granularity]
-      parser: crate::options::parsers::parse_optional_string
+      keys:
+        - delete-granularity
+        - delete_granularity
+        - deleteGranularity
+      parser: crate::options::parse_delete_granularity
 
 ### Iceberg Table Properties ###
 
@@ -1072,17 +1106,6 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
-- key: identifier_fields_rely
-  description: Iceberg table property marking identifier fields as reliable for optimization.
-  supported: false
-  rust_type: bool
-  scopes: [read]
-  origins:
-    - type: table_property
-      keys: [identifier-fields.rely]
-      case_sensitive: true
-      parser: crate::options::parsers::parse_bool
-
 - key: write_object_storage_properties
   description: Iceberg table properties controlling object-storage write layout.
   supported: false
@@ -1266,15 +1289,18 @@
       parser: crate::options::parsers::parse_bool
 
 - key: write_delete_target_file_size_bytes
-  description: Iceberg table property controlling delete file target size.
-  supported: false
-  rust_type: u64
+  description: Iceberg table property controlling delete file target size in bytes.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes: [write]
   origins:
     - type: table_property
       keys: [write.delete.target-file-size-bytes]
       case_sensitive: true
-      parser: crate::options::parsers::parse_u64
+      parser: crate::options::parsers::parse_optional_string
 
 - key: write_engine_properties
   description: Iceberg table properties controlling engine-specific write behavior.
@@ -1382,6 +1408,20 @@
       case_sensitive: true
       parser: crate::options::parsers::parse_string
 
+- key: write_delete_granularity
+  description: Iceberg table property controlling position delete file granularity (`file` or `partition`).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.delete.granularity]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
 - key: row_level_delete_properties
   description: Iceberg table properties controlling row-level delete behavior.
   supported: false
@@ -1390,7 +1430,6 @@
   origins:
     - type: table_property
       keys:
-        - write.delete.granularity
         - write.delete.isolation-level
         - write.delete.mode
         - write.delete.distribution-mode

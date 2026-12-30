@@ -33,6 +33,9 @@ pub enum LakehouseCapability {
     TableAccessSessions,
     CredentialVending,
     CatalogManagedCreate,
+    /// Renaming preserves storage at the old default path. A new managed table
+    /// must never adopt files left at that path.
+    RequireEmptyManagedLocation,
     CatalogCommit,
     DeltaRatifiedCommits,
     IcebergRestCommit,

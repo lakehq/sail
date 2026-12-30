@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sail_plan_analyzer::analysis::ExternalSourceDescription;
+use sail_plan_core::error::{PlanError, PlanResult};
+use sail_plan_core::graph::{ExpressionId, Origin, PlanGraph, RelationId, SiteId};
+use sail_plan_optimizer::physical::FilterPushdownStatus;
+
+use crate::computation::Runtime;
+
+/// Monotonic identifier unique to one request within an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
+
+/// Resource scope identifier for speculative attempts and cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopeId(pub u32);
+
+/// Classification of an external planning request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    ResolveSource,
+    PlanScanRead,
+}
+
+/// Decoded key-value source option sent to the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedSourceOption {
+    pub key: String,
+    pub value: String,
+}
+
+/// Decoded source syntax sent to the service for asynchronous catalog or provider lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceLookupSyntax {
+    NamedTable {
+        name: Vec<String>,
+        options: Vec<DecodedSourceOption>,
+    },
+    DataSource {
+        format: Option<String>,
+        paths: Vec<String>,
+        options: Vec<DecodedSourceOption>,
+    },
+}
+
+/// Decoded snapshot selector sent to the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotLookupSelector {
+    Latest,
+    Version(i64),
+    TimestampMicroseconds(i64),
+    BranchOrTag(String),
+}
+
+/// Request payload asking the service to resolve a table or data source and pin its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLookupRequest {
+    pub site: SiteId,
+    pub syntax: SourceLookupSyntax,
+    pub selector: SnapshotLookupSelector,
+}
+
+/// Request payload asking the service to negotiate filter pushdown and partitioning for one scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReadLookupRequest {
+    pub site: SiteId,
+    pub scan_relation: RelationId,
+    pub source_format: String,
+    pub source_identifier: String,
+    pub snapshot_version: Option<String>,
+    pub candidate_filters: Vec<ExpressionId>,
+    pub graph_snapshot: Box<PlanGraph>,
+}
+
+/// Request payload issued by the engine to the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPayload {
+    ResolveSource(SourceLookupRequest),
+    PlanScanRead(ScanReadLookupRequest),
+}
+
+/// One external request emitted by the engine on suspension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: RequestId,
+    pub operation_id: u64,
+    pub scope: ScopeId,
+    pub kind: RequestKind,
+    pub payload: RequestPayload,
+}
+
+/// Provider response for a `PlanScanRead` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReadLookupResponse {
+    pub filter_statuses: Vec<FilterPushdownStatus>,
+    pub partition_count: u32,
+}
+
+/// Typed payload returned by the service for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponsePayload {
+    SourceResolved(ExternalSourceDescription),
+    ScanReadPlanned(ScanReadLookupResponse),
+}
+
+/// One external response delivered back to the engine on resumption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub id: RequestId,
+    pub operation_id: u64,
+    pub scope: ScopeId,
+    pub kind: RequestKind,
+    pub payload: ResponsePayload,
+}
+
+/// Single-use ticket connecting a suspended child to its expected response.
+/// Private fields and no `Clone` or `Copy` prevent forging or reusing a slot.
+pub(crate) struct RequestSlot {
+    index: usize,
+    id: RequestId,
+}
+
+/// Validated, immutable batch of responses for one resume step.
+pub(crate) struct ResponseBatch(Vec<Response>);
+
+impl ResponseBatch {
+    pub(crate) fn get(&self, slot: RequestSlot) -> PlanResult<&Response> {
+        let Some(response) = self.0.get(slot.index) else {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        };
+        if response.id == slot.id {
+            Ok(response)
+        } else {
+            Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            })
+        }
+    }
+}
+
+/// Expected metadata recorded by the engine for each issued request in the pending batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestExpectation {
+    pub(crate) id: RequestId,
+    pub(crate) scope: ScopeId,
+    pub(crate) kind: RequestKind,
+}
+
+/// Shared planning runtime owning budgets, request sequence numbers, scopes, and pending batches.
+pub(crate) struct PlanningRuntime {
+    operation_id: u64,
+    current_scope: ScopeId,
+    next_request_id: u64,
+    remaining_rewrite_steps: u32,
+    remaining_requests: u32,
+    pending_requests: Vec<Request>,
+    expectations: Vec<RequestExpectation>,
+    retired_scopes: Vec<ScopeId>,
+}
+
+impl PlanningRuntime {
+    pub(crate) fn new(operation_id: u64, max_rewrite_steps: u32, max_requests: u32) -> Self {
+        Self {
+            operation_id,
+            current_scope: ScopeId(0),
+            next_request_id: 1,
+            remaining_rewrite_steps: max_rewrite_steps,
+            remaining_requests: max_requests,
+            pending_requests: Vec::new(),
+            expectations: Vec::new(),
+            retired_scopes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn charge_rewrite(&mut self) -> PlanResult<()> {
+        match self.remaining_rewrite_steps.checked_sub(1) {
+            Some(next) => {
+                self.remaining_rewrite_steps = next;
+                Ok(())
+            }
+            None => Err(PlanError::ResourceLimit {
+                origin: Origin::none(),
+            }),
+        }
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        kind: RequestKind,
+        payload: RequestPayload,
+    ) -> PlanResult<RequestSlot> {
+        let Some(next_budget) = self.remaining_requests.checked_sub(1) else {
+            return Err(PlanError::ResourceLimit {
+                origin: Origin::none(),
+            });
+        };
+        let Some(next_id) = self.next_request_id.checked_add(1) else {
+            return Err(PlanError::ResourceLimit {
+                origin: Origin::none(),
+            });
+        };
+        let id = RequestId(self.next_request_id);
+        self.remaining_requests = next_budget;
+        self.next_request_id = next_id;
+        let index = self.pending_requests.len();
+        self.pending_requests.push(Request {
+            id,
+            operation_id: self.operation_id,
+            scope: self.current_scope,
+            kind,
+            payload,
+        });
+        self.expectations.push(RequestExpectation {
+            id,
+            scope: self.current_scope,
+            kind,
+        });
+        Ok(RequestSlot { index, id })
+    }
+
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        !self.pending_requests.is_empty()
+    }
+
+    pub(crate) fn take_pending_batch(&mut self) -> (Vec<Request>, Vec<ScopeId>) {
+        #[expect(clippy::mem_replace_with_default)]
+        let requests = core::mem::replace(&mut self.pending_requests, Vec::new());
+        #[expect(clippy::mem_replace_with_default)]
+        let retired = core::mem::replace(&mut self.retired_scopes, Vec::new());
+        (requests, retired)
+    }
+
+    pub(crate) fn validate_responses(
+        &mut self,
+        responses: Vec<Response>,
+    ) -> PlanResult<ResponseBatch> {
+        #[expect(clippy::mem_replace_with_default)]
+        let expectations = core::mem::replace(&mut self.expectations, Vec::new());
+        if !are_responses_matching(
+            expectations.as_slice(),
+            responses.as_slice(),
+            self.operation_id,
+        ) {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        }
+        Ok(ResponseBatch(responses))
+    }
+}
+
+fn are_responses_matching(
+    expectations: &[RequestExpectation],
+    responses: &[Response],
+    operation_id: u64,
+) -> bool {
+    if responses.len() != expectations.len() {
+        return false;
+    }
+    for (i, expectation) in expectations.iter().enumerate() {
+        if !is_matching_response(expectation, &responses[i], operation_id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_matching_response(
+    expectation: &RequestExpectation,
+    response: &Response,
+    operation_id: u64,
+) -> bool {
+    if response.id != expectation.id
+        || response.operation_id != operation_id
+        || response.scope != expectation.scope
+        || response.kind != expectation.kind
+    {
+        return false;
+    }
+    matches!(
+        (expectation.kind, &response.payload),
+        (
+            RequestKind::ResolveSource,
+            ResponsePayload::SourceResolved(_)
+        ) | (
+            RequestKind::PlanScanRead,
+            ResponsePayload::ScanReadPlanned(_)
+        )
+    )
+}
+
+impl Runtime<ResponseBatch, PlanError> for PlanningRuntime {}

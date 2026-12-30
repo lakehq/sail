@@ -1348,6 +1348,7 @@ mod tests {
         let statistics = snapshot.pruning_stats().unwrap().statistics().unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(8));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(18));
         assert_eq!(
             statistics.column_statistics[0].null_count,
             Precision::Exact(0)
@@ -1417,11 +1418,11 @@ mod tests {
     #[test]
     #[expect(clippy::unwrap_used)]
     fn snapshot_statistics_exclude_all_null_bounds_using_the_correct_row_count() {
-        for (tight, null_count, deleted, expected_min, expected_max) in [
-            (true, 4, None, 5, 6),
-            (true, 2, Some(2), 5, 6),
-            (false, 4, Some(2), 5, 6),
-            (false, 2, Some(2), -999, 999),
+        for (tight, null_count, deleted, expected_nulls, expected_min, expected_max) in [
+            (true, 4, None, Precision::Exact(4), 5, 6),
+            (true, 2, Some(2), Precision::Exact(2), 5, 6),
+            (false, 4, Some(2), Precision::Exact(2), 5, 6),
+            (false, 2, Some(2), Precision::Absent, -999, 999),
         ] {
             let stats = serde_json::json!({
                 "numRecords": 4,
@@ -1459,6 +1460,7 @@ mod tests {
                     Precision::Inexact(value)
                 }
             };
+            assert_eq!(id.null_count, expected_nulls);
             assert_eq!(id.min_value, bound(expected_min));
             assert_eq!(id.max_value, bound(expected_max));
         }
@@ -1493,6 +1495,7 @@ mod tests {
         let id = &statistics.column_statistics[0];
 
         assert_eq!(statistics.num_rows, Precision::Exact(2));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
         assert_eq!(id.null_count, Precision::Exact(0));
         assert_eq!(id.min_value, Precision::Exact(ScalarValue::Int64(Some(10))));
         assert_eq!(id.max_value, Precision::Exact(ScalarValue::Int64(Some(20))));
@@ -1537,6 +1540,7 @@ mod tests {
         let region = &statistics.column_statistics[1];
 
         assert_eq!(region.null_count, Precision::Exact(2));
+        assert_eq!(region.distinct_count, Precision::Inexact(1));
         assert_eq!(
             region.min_value,
             Precision::Exact(ScalarValue::Utf8(Some("west".to_string())))
@@ -1573,7 +1577,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(3));
-        assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(6));
     }
 
     #[test]
@@ -2243,7 +2247,7 @@ mod tests {
             .datafusion_table_statistics_from_checksum(&crc_with_files)
             .unwrap();
         assert_eq!(all_files_stats.num_rows, Precision::Inexact(13));
-        assert_eq!(all_files_stats.total_byte_size, Precision::Inexact(20));
+        assert_eq!(all_files_stats.total_byte_size, Precision::Inexact(16));
 
         // Matching headers alone cannot prove that a table is empty.
         let empty_stats = authoritative

@@ -36,6 +36,52 @@ const REPLACE_WHERE_CHECK_CONFIG: &str =
 const ALLOW_SYNC_IDENTITY_TO_LOWER_HIGH_WATER_MARK_CONFIG: &str =
     "spark.databricks.delta.identityColumn.allowSyncIdentityToLowerHighWaterMark.enabled";
 
+const ALL_FILES_IN_CRC: [&str; 3] = [
+    "spark.databricks.delta.allFilesInCrc.enabled",
+    "spark.databricks.delta.allFilesInCrc.thresholdNumFiles",
+    "spark.databricks.delta.allFilesInCrc.thresholdIndexedCols",
+];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AllFilesInCrc {
+    pub max_files: i64,
+    pub max_indexed_cols: u64,
+}
+
+impl AllFilesInCrc {
+    pub fn from_session(config: &SessionConfig) -> datafusion_common::Result<Option<Self>> {
+        let Some(service) = config.get_extension::<SessionConfigService>() else {
+            return Ok(None);
+        };
+        let values = service.get_options(&ALL_FILES_IN_CRC)?;
+        let invalid = |i: usize| {
+            datafusion_common::DataFusionError::Plan(format!(
+                "Invalid value for {}: {}",
+                ALL_FILES_IN_CRC[i],
+                values[i].as_deref().unwrap_or_default()
+            ))
+        };
+        if !values[0]
+            .as_deref()
+            .unwrap_or("false")
+            .to_ascii_lowercase()
+            .parse::<bool>()
+            .map_err(|_| invalid(0))?
+        {
+            return Ok(None);
+        }
+        let threshold = |i: usize, default: u32| {
+            values[i].as_deref().map_or(Ok(default), |raw| {
+                raw.parse::<u32>().map_err(|_| invalid(i))
+            })
+        };
+        Ok(Some(Self {
+            max_files: i64::from(threshold(1, 50)?),
+            max_indexed_cols: u64::from(threshold(2, 32)?),
+        }))
+    }
+}
+
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {
@@ -332,6 +378,9 @@ mod tests {
             {
                 return Ok(vec![None, None, None, None]);
             }
+            if keys == ALL_FILES_IN_CRC {
+                return Ok(vec![None; keys.len()]);
+            }
             assert_eq!(keys, &[self.key.unwrap_or(USER_METADATA_CONFIG)]);
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.fail {
@@ -425,6 +474,7 @@ mod tests {
             input: input.clone(),
             identity_columns_to_track: vec![],
             delta_append_predicate: None,
+            delta_retry_validation_error: None,
             sql_insert: false,
             metadata_only: false,
             mode: SinkMode::OverwriteIf {

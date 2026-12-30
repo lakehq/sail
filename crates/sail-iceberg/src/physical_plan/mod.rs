@@ -19,6 +19,7 @@ pub mod procedure_exec;
 mod rewrite_exec;
 pub mod scan_by_data_files_exec;
 pub mod statistics_exec;
+pub mod table_stats_exec;
 pub(crate) mod write_context;
 pub(crate) mod write_location;
 mod writer_exec;
@@ -40,6 +41,7 @@ pub use procedure_exec::{IcebergProcedureExec, validate_iceberg_procedure_call_i
 pub use rewrite_exec::IcebergRewriteExec;
 pub use scan_by_data_files_exec::IcebergScanByDataFilesExec;
 pub use statistics_exec::IcebergStatisticsExec;
+pub use table_stats_exec::IcebergTableStatsExec;
 pub use write_context::{
     IcebergBaseWriteContext, IcebergWriteContext, prepare_iceberg_write_context,
 };
@@ -47,4 +49,5 @@ pub use writer_exec::IcebergWriterExec;
 pub use writer_options::IcebergWriterExecOptions;
 pub use zorder_expr::IcebergZOrderExpr;
 
+pub use crate::procedure::{TableStatsColumnSpec, TableStatsPlan};
 pub use crate::row_lineage::RowLineage;

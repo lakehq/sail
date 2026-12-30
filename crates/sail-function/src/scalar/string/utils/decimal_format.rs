@@ -117,11 +117,7 @@ fn pad_integer_digits(s: &str, min_digits: usize) -> String {
     };
 
     let negative = integer_part.starts_with('-');
-    let digits = if negative {
-        &integer_part[1..]
-    } else {
-        integer_part
-    };
+    let digits = integer_part.trim_prefix('-');
 
     if digits.len() >= min_digits {
         return s.to_string();
@@ -154,11 +150,7 @@ pub fn insert_grouping(s: &str, grouping_size: usize) -> String {
     };
 
     let negative = integer_part.starts_with('-');
-    let digits = if negative {
-        &integer_part[1..]
-    } else {
-        integer_part
-    };
+    let digits = integer_part.trim_prefix('-');
 
     let mut result = String::with_capacity(s.len() + digits.len() / grouping_size);
     if negative {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -309,7 +309,14 @@ pub(in crate::procedure) fn ancestor_chain(
     metadata: &TableMetadata,
     start: i64,
 ) -> Result<Vec<&Snapshot>> {
-    let mut current = Some(snapshot(metadata, start)?);
+    let snapshots_by_id: HashMap<i64, &Snapshot> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+    let mut current = Some(snapshots_by_id.get(&start).copied().ok_or_else(|| {
+        DataFusionError::Plan(format!("Cannot find Iceberg snapshot with id {start}"))
+    })?);
     let mut visited = HashSet::new();
     let mut ancestors = Vec::new();
     while let Some(current_snapshot) = current {
@@ -318,12 +325,9 @@ pub(in crate::procedure) fn ancestor_chain(
             return plan_err!("Cycle detected in Iceberg snapshot ancestry at {snapshot_id}");
         }
         // Expiration may remove a parent while retaining its descendants.
-        current = current_snapshot.parent_snapshot_id().and_then(|parent| {
-            metadata
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.snapshot_id() == parent)
-        });
+        current = current_snapshot
+            .parent_snapshot_id()
+            .and_then(|parent| snapshots_by_id.get(&parent).copied());
         ancestors.push(current_snapshot);
     }
     Ok(ancestors)

@@ -143,9 +143,13 @@ def _check_parquet_pages(path, add, *, v2):
     return parquet.read().to_pylist()
 
 
-def _paths(rows):
+def _local_path(uri: str) -> str:
     # Hadoop Path strings are physical paths; preserve literal percent escapes during OS conversion.
-    return {os.path.normpath(url2pathname(quote(row.path.removeprefix("file:"), safe="/:"))) for row in rows}
+    return os.path.normpath(url2pathname(quote(uri.removeprefix("file:"), safe="/:")))
+
+
+def _paths(rows):
+    return {_local_path(row.path) for row in rows}
 
 
 _TABLE_NOT_VIEW = (

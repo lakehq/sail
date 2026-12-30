@@ -46,6 +46,12 @@ impl Truth {
     fn not(self) -> Self {
         Self(((self.0 & 1) << 1) | ((self.0 & 2) >> 1) | (self.0 & 4))
     }
+    /// Widen a necessary condition `Q` (`P => Q`) into possible outcomes of `P`:
+    /// `Q = TRUE` permits `P` to be `TRUE` or `FALSE`, while `Q = FALSE` forces `FALSE`
+    /// and `Q = NULL` forces `NULL`.
+    fn necessary(self) -> Self {
+        Self(self.0 | if self.0 & 1 != 0 { 2 } else { 0 })
+    }
     fn boolean(value: bool) -> Self {
         if value { Self::TRUE } else { Self::FALSE }
     }
@@ -89,6 +95,14 @@ pub(crate) enum Predicate {
     Not(Box<Self>),
     IsTrue(Box<Self>),
     IsNull(Box<Self>),
+    /// Necessary-only approximation (`P => inner`): can prune files/manifests when
+    /// `inner` cannot match, but never proves `all_match` or claims exact pushdown.
+    Necessary(Box<Self>),
+    /// Simplified `CASE cond WHEN true THEN then_value ELSE NULL END` (e.g. `col LIKE '%'`).
+    CaseTrue {
+        cond: Box<Self>,
+        then_value: bool,
+    },
     Leaf {
         id: i32,
         primitive: PrimitiveType,
@@ -295,24 +309,32 @@ impl Predicate {
                     [_, Expr::Literal(value, _)]
                         if function.func.inner().is::<StartsWithFunc>() =>
                     {
-                        scalar_string(value)
-                            .map(|prefix| {
-                                Self::schema_leaf(
-                                    schema,
-                                    field.id,
-                                    primitive,
-                                    Operation::StartsWith(prefix.to_string()),
-                                )
-                            })
-                            .unwrap_or(Self::Unknown)
+                        if value.is_null() {
+                            Self::Constant(None)
+                        } else {
+                            scalar_string(value)
+                                .map(|prefix| {
+                                    Self::schema_leaf(
+                                        schema,
+                                        field.id,
+                                        primitive,
+                                        Operation::StartsWith(prefix.to_string()),
+                                    )
+                                })
+                                .unwrap_or(Self::Unknown)
+                        }
                     }
                     _ => Self::Unknown,
                 }
             }
-            Expr::Like(like) if !like.case_insensitive => {
-                let (Some(field), Expr::Literal(value, _)) =
-                    (source_field(schema, &like.expr), like.pattern.as_ref())
-                else {
+            Expr::Like(like) => {
+                let Expr::Literal(value, _) = like.pattern.as_ref() else {
+                    return Self::Unknown;
+                };
+                if value.is_null() {
+                    return Self::Constant(None);
+                }
+                let Some(field) = source_field(schema, &like.expr) else {
                     return Self::Unknown;
                 };
                 let Type::Primitive(primitive @ PrimitiveType::String) = field.field_type.as_ref()
@@ -322,25 +344,98 @@ impl Predicate {
                 let Some(pattern) = scalar_string(value) else {
                     return Self::Unknown;
                 };
-                let Some(prefix) = pattern.strip_suffix('%') else {
-                    return Self::Unknown;
+                let predicate = if like.case_insensitive {
+                    if pattern.is_empty() {
+                        Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::Eq(PrimitiveLiteral::String(String::new())),
+                        )
+                    } else if pattern.chars().all(|c| c == '%') {
+                        Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::StartsWith(String::new()),
+                        )
+                    } else {
+                        Self::Necessary(Box::new(Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::StartsWith(String::new()),
+                        )))
+                    }
+                } else {
+                    match parse_like_pattern(pattern, like.escape_char.unwrap_or('\\')) {
+                        LikePattern::Exact(literal) => Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::Eq(PrimitiveLiteral::String(literal)),
+                        ),
+                        LikePattern::Prefix(prefix) => Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::StartsWith(prefix),
+                        ),
+                        LikePattern::MatchAllNonNull => Self::schema_leaf(
+                            schema,
+                            field.id,
+                            primitive,
+                            Operation::StartsWith(String::new()),
+                        ),
+                        LikePattern::EscapedExact(literal) => {
+                            Self::Necessary(Box::new(Self::schema_leaf(
+                                schema,
+                                field.id,
+                                primitive,
+                                Operation::Eq(PrimitiveLiteral::String(literal)),
+                            )))
+                        }
+                        LikePattern::NecessaryPrefix(prefix) => {
+                            Self::Necessary(Box::new(Self::schema_leaf(
+                                schema,
+                                field.id,
+                                primitive,
+                                Operation::StartsWith(prefix),
+                            )))
+                        }
+                        LikePattern::NecessaryNonNull => {
+                            Self::Necessary(Box::new(Self::schema_leaf(
+                                schema,
+                                field.id,
+                                primitive,
+                                Operation::StartsWith(String::new()),
+                            )))
+                        }
+                    }
                 };
-                if prefix
-                    .chars()
-                    .any(|c| c == '%' || c == '_' || c == like.escape_char.unwrap_or('\\'))
-                {
-                    return Self::Unknown;
-                }
-                let predicate = Self::schema_leaf(
-                    schema,
-                    field.id,
-                    primitive,
-                    Operation::StartsWith(prefix.to_string()),
-                );
                 if like.negated {
                     predicate.negate()
                 } else {
                     predicate
+                }
+            }
+            Expr::Case(case) => {
+                if case.else_expr.is_none()
+                    && let Some(cond) = &case.expr
+                    && let [(when_expr, then_expr)] = case.when_then_expr.as_slice()
+                    && matches!(
+                        when_expr.as_ref(),
+                        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+                    )
+                    && let Expr::Literal(ScalarValue::Boolean(Some(then_value)), _) =
+                        then_expr.as_ref()
+                {
+                    Self::CaseTrue {
+                        cond: Box::new(Self::new(schema, cond)),
+                        then_value: *then_value,
+                    }
+                } else {
+                    Self::Unknown
                 }
             }
             Expr::Column(_) | Expr::Cast(_) => Self::boolean_field(schema, expr),
@@ -393,9 +488,10 @@ impl Predicate {
 
     pub(crate) fn supported(&self) -> bool {
         match self {
-            Self::Unknown => false,
+            Self::Unknown | Self::Necessary(_) => false,
             Self::And(predicates) | Self::Or(predicates) => predicates.iter().all(Self::supported),
             Self::Not(value) | Self::IsTrue(value) | Self::IsNull(value) => value.supported(),
+            Self::CaseTrue { cond, .. } => cond.supported(),
             _ => true,
         }
     }
@@ -422,6 +518,16 @@ impl Predicate {
             Self::IsNull(value) => {
                 let truth = value.evaluate(leaf);
                 Truth(if truth.0 & 4 != 0 { 1 } else { 0 } | if truth.0 & 3 != 0 { 2 } else { 0 })
+            }
+            Self::Necessary(value) => value.evaluate(leaf).necessary(),
+            Self::CaseTrue { cond, then_value } => {
+                let truth = cond.evaluate(leaf);
+                let matched = if *then_value {
+                    truth.0 & 1
+                } else {
+                    (truth.0 & 1) << 1
+                };
+                Truth(matched | if truth.0 & 6 != 0 { 4 } else { 0 })
             }
             Self::Leaf {
                 id,
@@ -498,6 +604,65 @@ impl Predicate {
                 Some(Domain::summary(summaries.get(index)?, &result_type))
             })
         })
+    }
+}
+
+enum LikePattern {
+    Exact(String),
+    Prefix(String),
+    MatchAllNonNull,
+    EscapedExact(String),
+    NecessaryPrefix(String),
+    NecessaryNonNull,
+}
+
+fn parse_like_pattern(pattern: &str, escape: char) -> LikePattern {
+    if escape != '\\' {
+        return LikePattern::NecessaryNonNull;
+    }
+    let mut prefix = String::new();
+    let mut had_escape = false;
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == escape {
+            had_escape = true;
+            match chars.next() {
+                Some(next) => prefix.push(next),
+                None => prefix.push(escape),
+            }
+        } else if ch == '%' {
+            let only_percent_remaining = chars.all(|rest| rest == '%');
+            return if only_percent_remaining {
+                if prefix.is_empty() {
+                    if had_escape {
+                        LikePattern::NecessaryNonNull
+                    } else {
+                        LikePattern::MatchAllNonNull
+                    }
+                } else if had_escape {
+                    LikePattern::NecessaryPrefix(prefix)
+                } else {
+                    LikePattern::Prefix(prefix)
+                }
+            } else if prefix.is_empty() {
+                LikePattern::NecessaryNonNull
+            } else {
+                LikePattern::NecessaryPrefix(prefix)
+            };
+        } else if ch == '_' {
+            return if prefix.is_empty() {
+                LikePattern::NecessaryNonNull
+            } else {
+                LikePattern::NecessaryPrefix(prefix)
+            };
+        } else {
+            prefix.push(ch);
+        }
+    }
+    if had_escape {
+        LikePattern::EscapedExact(prefix)
+    } else {
+        LikePattern::Exact(prefix)
     }
 }
 
@@ -831,22 +996,27 @@ impl Domain {
         let nans = raw_nans;
         // Row-level primitive fields have at most one value per row, including
         // nulls under optional structs. Repeated list/map leaves are never bound.
-        let ordinary = nulls
-            .zip(nans)
-            .is_none_or(|(nulls, nans)| nulls.saturating_add(nans) < file.record_count);
+        let null =
+            !all_nan && (nulls != Some(0) || value_count.is_some_and(|vc| vc < file.record_count));
+        let nan = !all_null && nans != Some(0);
+        let ordinary = !all_null
+            && !all_nan
+            && nulls
+                .zip(nans)
+                .is_none_or(|(nulls, nans)| nulls.saturating_add(nans) < file.record_count);
         Self {
             lower: file
                 .lower_bounds
                 .get(&id)
                 .map(|d| d.literal.clone())
-                .filter(|v| !nan(v)),
+                .filter(|v| !self::nan(v)),
             upper: file
                 .upper_bounds
                 .get(&id)
                 .map(|d| d.literal.clone())
-                .filter(|v| !nan(v)),
-            null: nulls != Some(0) || value_count.is_some_and(|vc| vc < file.record_count),
-            nan: nans != Some(0),
+                .filter(|v| !self::nan(v)),
+            null,
+            nan,
             ordinary,
         }
     }
@@ -887,10 +1057,7 @@ impl Domain {
                 .and_then(|bytes| primitive.literal_from_bytes(bytes).ok()),
             null: summary.contains_null,
             nan: floating(primitive) && summary.contains_nan != Some(false),
-            ordinary: summary.lower_bound_bytes.is_some()
-                || summary.upper_bound_bytes.is_some()
-                || !summary.contains_null
-                || (floating(primitive) && summary.contains_nan != Some(false)),
+            ordinary: summary.lower_bound_bytes.is_some() || summary.upper_bound_bytes.is_some(),
         }
     }
     fn evaluate(&self, operation: &Operation, primitive: &PrimitiveType) -> Truth {
@@ -903,9 +1070,9 @@ impl Domain {
         }
         if self.nan {
             // Counts and partition equality do not preserve NaN sign/payload.
-            // Row comparisons use totalOrder, so order comparisons and NaN equality
-            // cannot exclude either outcome, whereas equality with a non-NaN value
-            // is always false.
+            // Row comparisons use totalOrder, so ordering comparisons and
+            // NaN equality stay conservative, while equality against a non-NaN
+            // value is always FALSE.
             result = result.union(match operation {
                 Operation::IsNull => Truth::FALSE,
                 Operation::IsNan => Truth::TRUE,
@@ -979,6 +1146,9 @@ impl Domain {
                     .is_none_or(|c| c.is_lt()),
             ),
             StartsWith(prefix) => {
+                if prefix.is_empty() {
+                    return Truth::TRUE;
+                }
                 let lower = match lower {
                     Some(PrimitiveLiteral::String(value)) => Some(value.as_str()),
                     _ => None,
@@ -1081,7 +1251,8 @@ fn projected_may_match(
         (GtEq(value), true) => Lt(value.clone()),
         (Eq(value), true) => {
             if let Transform::Truncate(width) = transform
-                && matches!(value, PrimitiveLiteral::String(text) if text.chars().count() < width as usize)
+                && (matches!(value, PrimitiveLiteral::String(text) if text.chars().count() < width as usize)
+                    || matches!(value, PrimitiveLiteral::Binary(bytes) if bytes.len() < width as usize))
             {
                 return !domain.evaluate(&Eq(value.clone()), primitive).all_match();
             }
@@ -1763,6 +1934,344 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn test_data_file(record_count: u64) -> DataFile {
+        serde_json::from_value(serde_json::json!({
+            "content": "DATA",
+            "file_path": "data.parquet",
+            "file_format": "PARQUET",
+            "partition": [],
+            "record_count": record_count,
+            "file_size_in_bytes": 100,
+            "partition_spec_id": 0
+        }))
+        .expect("data file")
+    }
+
+    #[test]
+    fn like_patterns_prune_soundly_and_mark_complex_as_necessary() {
+        use datafusion_expr::{Case, Like};
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "s", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .expect("schema");
+
+        let mut file_a = test_data_file(2);
+        file_a.lower_bounds.insert(
+            1,
+            crate::spec::Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("aaa".into()),
+            ),
+        );
+        file_a.upper_bounds.insert(
+            1,
+            crate::spec::Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("aab".into()),
+            ),
+        );
+        file_a.null_value_counts.insert(1, 0);
+
+        let mut file_b = test_data_file(4);
+        file_b.lower_bounds.insert(
+            1,
+            crate::spec::Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("bb%z".into()),
+            ),
+        );
+        file_b.upper_bounds.insert(
+            1,
+            crate::spec::Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("bbz".into()),
+            ),
+        );
+        file_b.null_value_counts.insert(1, 0);
+
+        let mut file_null = test_data_file(2);
+        file_null.null_value_counts.insert(1, 2);
+
+        // Simple prefix LIKE: supported, prunes A and NULL, all_match on B.
+        let simple = Predicate::new(&schema, &col("s").like(lit("bb%")));
+        assert!(simple.supported());
+        assert!(!simple.file(&file_a, None).may_match());
+        assert!(simple.file(&file_b, None).all_match());
+        assert!(!simple.file(&file_null, None).may_match());
+
+        // Complex LIKE patterns: unsupported (preserves residual), prunes A and NULL, partial on B.
+        for pattern in ["bb%z", "bb_z", "bb_", r"bb\%z", r"bb\_z", r"bb\\%"] {
+            let pred = Predicate::new(&schema, &col("s").like(lit(pattern)));
+            assert!(!pred.supported(), "{pattern}");
+            assert!(!pred.file(&file_a, None).may_match(), "{pattern}");
+            assert!(pred.file(&file_b, None).may_match(), "{pattern}");
+            assert!(!pred.file(&file_b, None).all_match(), "{pattern}");
+            assert!(!pred.file(&file_null, None).may_match(), "{pattern}");
+        }
+
+        // Leading wildcards & ILIKE: unsupported, prune NULL only.
+        for expr in [
+            col("s").like(lit("%z")),
+            col("s").like(lit("_ba")),
+            col("s").ilike(lit("BB%")),
+        ] {
+            let pred = Predicate::new(&schema, &expr);
+            assert!(!pred.supported(), "{expr}");
+            assert!(pred.file(&file_a, None).may_match(), "{expr}");
+            assert!(!pred.file(&file_a, None).all_match(), "{expr}");
+            assert!(!pred.file(&file_null, None).may_match(), "{expr}");
+        }
+
+        // Negated simple prefix vs negated complex prefix.
+        let not_simple = Predicate::new(&schema, &col("s").not_like(lit("bb%")));
+        assert!(not_simple.supported());
+        assert!(not_simple.file(&file_a, None).all_match());
+        assert!(!not_simple.file(&file_b, None).may_match());
+        assert!(!not_simple.file(&file_null, None).may_match());
+
+        let not_complex = Predicate::new(&schema, &col("s").not_like(lit("bb%z")));
+        assert!(!not_complex.supported());
+        assert!(not_complex.file(&file_a, None).may_match());
+        assert!(not_complex.file(&file_b, None).may_match());
+        assert!(!not_complex.file(&file_b, None).all_match());
+        assert!(!not_complex.file(&file_null, None).may_match());
+
+        // Match-all '%' and simplified CASE (s IS NOT NULL) WHEN true THEN true/false ELSE NULL END.
+        let match_all = Predicate::new(&schema, &col("s").like(lit("%")));
+        assert!(match_all.supported());
+        assert!(match_all.file(&file_a, None).all_match());
+        assert!(!match_all.file(&file_null, None).may_match());
+
+        let case_match_all = Expr::Case(Case::new(
+            Some(Box::new(col("s").is_not_null())),
+            vec![(Box::new(lit(true)), Box::new(lit(true)))],
+            None,
+        ));
+        let pred_case = Predicate::new(&schema, &case_match_all);
+        assert!(pred_case.supported());
+        assert!(pred_case.file(&file_a, None).all_match());
+        assert!(!pred_case.file(&file_null, None).may_match());
+
+        let case_never = Expr::Case(Case::new(
+            Some(Box::new(col("s").is_not_null())),
+            vec![(Box::new(lit(true)), Box::new(lit(false)))],
+            None,
+        ));
+        let pred_never = Predicate::new(&schema, &case_never);
+        assert!(!pred_never.file(&file_a, None).may_match());
+        assert!(!pred_never.file(&file_null, None).may_match());
+
+        // NULL pattern never matches.
+        let null_like = Expr::Like(Like::new(
+            false,
+            Box::new(col("s")),
+            Box::new(Expr::Literal(ScalarValue::Utf8(None), None)),
+            None,
+            false,
+        ));
+        assert!(
+            !Predicate::new(&schema, &null_like)
+                .file(&file_a, None)
+                .may_match()
+        );
+
+        // Serde round-trip of Necessary and CaseTrue variants.
+        for pred in [
+            Predicate::new(&schema, &col("s").like(lit("bb%z"))),
+            pred_case,
+        ] {
+            let encoded = serde_json::to_string(&pred).expect("serialize");
+            let decoded: Predicate = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded, pred);
+        }
+    }
+
+    #[test]
+    fn all_null_and_all_nan_float_files_and_summaries_prune_soundly() {
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "f", Type::Primitive(PrimitiveType::Double)).into(),
+            ])
+            .build()
+            .expect("schema");
+
+        // All-NULL double file without nan_value_counts must prune IS NOT NULL, =, !=, isnan.
+        let mut null_file = test_data_file(3);
+        null_file.null_value_counts.insert(1, 3);
+        assert!(
+            !Predicate::new(&schema, &col("f").is_not_null())
+                .file(&null_file, None)
+                .may_match()
+        );
+        assert!(
+            Predicate::new(&schema, &col("f").is_null())
+                .file(&null_file, None)
+                .all_match()
+        );
+        assert!(
+            !Predicate::new(&schema, &col("f").eq(lit(1.0)))
+                .file(&null_file, None)
+                .may_match()
+        );
+        assert!(
+            !Predicate::new(&schema, &col("f").not_eq(lit(1.0)))
+                .file(&null_file, None)
+                .may_match()
+        );
+
+        // All-NaN double file without null_value_counts must prune IS NULL and equality against ordinary values.
+        let mut nan_file = test_data_file(3);
+        nan_file.nan_value_counts.insert(1, 3);
+        assert!(
+            !Predicate::new(&schema, &col("f").is_null())
+                .file(&nan_file, None)
+                .may_match()
+        );
+        assert!(
+            Predicate::new(&schema, &col("f").is_not_null())
+                .file(&nan_file, None)
+                .all_match()
+        );
+        assert!(
+            !Predicate::new(&schema, &col("f").eq(lit(1.0)))
+                .file(&nan_file, None)
+                .may_match()
+        );
+        // Negative NaN can satisfy `< 1.0` under Arrow float total ordering, so `< 1.0` stays conservative.
+        assert!(
+            Predicate::new(&schema, &col("f").lt(lit(1.0)))
+                .file(&nan_file, None)
+                .may_match()
+        );
+
+        // All-NaN manifest summary (no nulls, has NaNs, no bounds) has ordinary = false.
+        let spec = PartitionSpec::builder()
+            .add_field_with_id(1, 1000, "f", Transform::Identity)
+            .build();
+        let summary = FieldSummary {
+            contains_null: false,
+            contains_nan: Some(true),
+            lower_bound_bytes: None,
+            upper_bound_bytes: None,
+        };
+        assert!(
+            !Predicate::new(&schema, &col("f").eq(lit(1.0)))
+                .manifest(&spec, std::slice::from_ref(&summary))
+                .may_match()
+        );
+        assert!(
+            Predicate::new(&schema, &col("f").not_eq(lit(1.0)))
+                .manifest(&spec, &[summary])
+                .may_match()
+        );
+    }
+
+    #[test]
+    fn widened_int_and_float_casts_prune_soundly() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion_expr::cast;
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "i", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "f", Type::Primitive(PrimitiveType::Float)).into(),
+            ])
+            .build()
+            .expect("schema");
+
+        let mut file = test_data_file(2);
+        file.lower_bounds.insert(
+            1,
+            crate::spec::Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(10)),
+        );
+        file.upper_bounds.insert(
+            1,
+            crate::spec::Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(20)),
+        );
+        file.null_value_counts.insert(1, 0);
+        file.lower_bounds.insert(
+            2,
+            crate::spec::Datum::new(PrimitiveType::Float, PrimitiveLiteral::Float(1.5f32.into())),
+        );
+        file.upper_bounds.insert(
+            2,
+            crate::spec::Datum::new(PrimitiveType::Float, PrimitiveLiteral::Float(2.5f32.into())),
+        );
+        file.null_value_counts.insert(2, 0);
+        file.nan_value_counts.insert(2, 0);
+
+        let cast_i = cast(col("i"), DataType::Int64);
+        assert!(
+            !Predicate::new(&schema, &cast_i.clone().eq(lit(5_i64)))
+                .file(&file, None)
+                .may_match()
+        );
+        assert!(
+            Predicate::new(&schema, &cast_i.clone().eq(lit(15_i64)))
+                .file(&file, None)
+                .may_match()
+        );
+        // Out-of-range i64 comparison against INT column.
+        assert!(
+            !Predicate::new(&schema, &cast_i.clone().gt(lit(3_000_000_000_i64)))
+                .file(&file, None)
+                .may_match()
+        );
+        assert!(
+            Predicate::new(&schema, &cast_i.lt(lit(3_000_000_000_i64)))
+                .file(&file, None)
+                .all_match()
+        );
+
+        // A widened float can only equal a double that is exactly representable as f32.
+        let cast_f = cast(col("f"), DataType::Float64);
+        assert!(
+            !Predicate::new(&schema, &cast_f.clone().eq(lit(4.0_f64)))
+                .file(&file, None)
+                .may_match()
+        );
+        // Both literals are inside the file bounds, but only the rounded one can match.
+        let inexact = Predicate::new(&schema, &cast_f.clone().eq(lit(2.1_f64)));
+        let exact = Predicate::new(&schema, &cast_f.eq(lit(f64::from(2.1_f32))));
+        assert!(exact.file(&file, None).may_match());
+        assert!(inexact.supported());
+        assert_eq!(inexact.file(&file, None), Truth::FALSE);
+        file.null_value_counts.insert(2, file.record_count);
+        assert_eq!(inexact.file(&file, None), Truth::NULL);
+    }
+
+    #[test]
+    fn compound_partition_and_metrics_predicate_prunes_combined() {
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "p", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(2, "v", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let spec = PartitionSpec::builder()
+            .add_field_with_id(1, 1000, "p", Transform::Identity)
+            .build();
+
+        let mut file3 = test_data_file(1);
+        file3.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(3)))];
+        file3.lower_bounds.insert(
+            2,
+            crate::spec::Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(30)),
+        );
+        file3.upper_bounds.insert(
+            2,
+            crate::spec::Datum::new(PrimitiveType::Int, PrimitiveLiteral::Int(30)),
+        );
+        file3.null_value_counts.insert(2, 0);
+
+        let pred = Predicate::new(&schema, &col("p").eq(lit(1)).or(col("v").eq(lit(20))));
+        assert!(!pred.file(&file3, Some(&spec)).may_match());
     }
 
     #[test]

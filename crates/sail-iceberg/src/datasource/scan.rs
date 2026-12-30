@@ -7,7 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::catalog::Session;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-use datafusion::common::{Result, ToDFSchema, plan_err};
+use datafusion::common::{Constraint, Constraints, Result, ToDFSchema, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
@@ -72,6 +72,55 @@ pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory>
     ))
 }
 
+fn identifier_constraints(schema: &Schema, rely: bool) -> Constraints {
+    if !rely {
+        return Constraints::default();
+    }
+    let identifier_ids: Vec<i32> = schema.identifier_field_ids().collect();
+    if identifier_ids.is_empty() {
+        return Constraints::default();
+    }
+    let mut indices = Vec::with_capacity(identifier_ids.len());
+    for id in identifier_ids {
+        let Some((idx, field)) = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.id == id)
+        else {
+            // Nested or missing identifier fields cannot be represented by
+            // top-level DataFusion PrimaryKey constraints; avoid dropping any
+            // component from a composite identifier.
+            return Constraints::default();
+        };
+        if !field.required
+            || !matches!(
+                field.field_type.as_ref(),
+                crate::spec::types::Type::Primitive(p)
+                    if !matches!(
+                        p,
+                        crate::spec::types::PrimitiveType::Float
+                            | crate::spec::types::PrimitiveType::Double
+                            | crate::spec::types::PrimitiveType::Unknown
+                            | crate::spec::types::PrimitiveType::Variant
+                            | crate::spec::types::PrimitiveType::Geometry { .. }
+                            | crate::spec::types::PrimitiveType::Geography { .. }
+                    )
+            )
+        {
+            return Constraints::default();
+        }
+        indices.push(idx);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() {
+        Constraints::default()
+    } else {
+        Constraints::new_unverified(vec![Constraint::PrimaryKey(indices)])
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ReadMetadata {
     file: bool,
@@ -129,10 +178,14 @@ pub struct IcebergScan {
     metadata_as_data_read: bool,
     /// Preserve physical file reads when expressions require input-file provenance.
     input_file_metadata_required: bool,
+    /// Table constraints exposed to the planner when `identifier-fields.rely` is enabled.
+    constraints: Constraints,
     /// Table statistics files (Puffin) from table metadata.
     statistics_files: Vec<crate::spec::StatisticsFile>,
     /// Partition statistics files from table metadata.
     partition_statistics_files: Vec<crate::spec::PartitionStatisticsFile>,
+    /// Snapshot history indexed by snapshot ID for ancestor Puffin fallback and drift checks.
+    snapshots: Arc<HashMap<i64, Snapshot>>,
 }
 
 impl IcebergScan {
@@ -218,6 +271,8 @@ impl IcebergScan {
             arrow_schema.fields().len()
         );
 
+        let snapshots = Arc::new(HashMap::from([(snapshot.snapshot_id(), snapshot.clone())]));
+
         Ok(Self {
             row_level_options: Default::default(),
             table_uri: table_uri_str,
@@ -236,8 +291,10 @@ impl IcebergScan {
             row_index_column_name: None,
             candidate_file_predicate: None,
             metadata_as_data_read: false,
+            constraints: Constraints::default(),
             statistics_files: Vec::new(),
             partition_statistics_files: Vec::new(),
+            snapshots,
         })
     }
 
@@ -276,8 +333,10 @@ impl IcebergScan {
             row_index_column_name: None,
             candidate_file_predicate: None,
             metadata_as_data_read: false,
+            constraints: Constraints::default(),
             statistics_files: Vec::new(),
             partition_statistics_files: Vec::new(),
+            snapshots: Arc::new(HashMap::new()),
         })
     }
 
@@ -285,6 +344,17 @@ impl IcebergScan {
     pub fn with_metadata_as_data_read(mut self, enabled: bool) -> Self {
         self.metadata_as_data_read = enabled;
         self
+    }
+
+    /// Expose Iceberg identifier fields as planner primary-key constraints when enabled.
+    pub fn with_identifier_fields_rely(mut self, rely: bool) -> Self {
+        self.constraints = identifier_constraints(&self.schema, rely);
+        self
+    }
+
+    /// Planner constraints derived from Iceberg identifier fields when relied upon.
+    pub fn constraints(&self) -> Option<&Constraints> {
+        (!self.constraints.is_empty()).then_some(&self.constraints)
     }
 
     pub(crate) fn set_table_metadata(
@@ -296,6 +366,17 @@ impl IcebergScan {
         self.row_level_options = metadata.into();
         self.statistics_files = metadata.statistics.clone();
         self.partition_statistics_files = metadata.partition_statistics.clone();
+        self.snapshots = if metadata.statistics.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(
+                metadata
+                    .snapshots
+                    .iter()
+                    .map(|s| (s.snapshot_id(), s.clone()))
+                    .collect(),
+            )
+        };
         self.name_mapping = metadata
             .properties
             .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
@@ -385,12 +466,14 @@ impl IcebergScan {
 
     pub fn with_file_column(mut self, name: &str) -> Result<Self> {
         self.file_column_name = Some(name.to_string());
+        self.constraints = Constraints::default();
         self.rebuild_output_schema()?;
         Ok(self)
     }
 
     pub fn with_row_index_column(mut self, name: &str) -> Result<Self> {
         self.row_index_column_name = Some(name.to_string());
+        self.constraints = Constraints::default();
         self.rebuild_output_schema()?;
         Ok(self)
     }
@@ -3168,6 +3251,193 @@ mod tests {
             .predicate_overwrite_paths(&context.state(), &col("k").eq(lit("a")))
             .await?;
         assert_eq!(paths, vec!["k=a/data.parquet".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn identifier_fields_rely_controls_primary_key_constraints() -> Result<()> {
+        use crate::spec::types::StructType;
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "val",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::required(
+                    3,
+                    "b",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+            ])
+            .with_identifier_field_ids([3, 1])
+            .build()
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+
+        let scan = IcebergScan::new_empty(
+            "file:///tmp/rely-constraints/",
+            schema,
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?;
+        assert!(scan.constraints().is_none());
+
+        let disabled = scan.clone().with_identifier_fields_rely(false);
+        assert!(disabled.constraints().is_none());
+
+        let enabled = scan.with_identifier_fields_rely(true);
+        assert_eq!(
+            enabled.constraints(),
+            Some(&Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                vec![0, 2]
+            )]))
+        );
+        // Row-level DML scans clear constraints.
+        assert!(
+            enabled
+                .clone()
+                .with_file_column("_file")?
+                .constraints()
+                .is_none()
+        );
+        assert!(
+            enabled
+                .with_row_index_column("_row")?
+                .constraints()
+                .is_none()
+        );
+
+        // Composite schema containing a nested identifier field must not expose partial top-level PK.
+        let nested_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "nested",
+                    Type::Struct(StructType::new(vec![Arc::new(NestedField::required(
+                        3,
+                        "key",
+                        Type::Primitive(PrimitiveType::Int),
+                    ))])),
+                )),
+            ])
+            .with_identifier_field_ids([1, 3])
+            .build()
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+        let nested_scan = IcebergScan::new_empty(
+            "file:///tmp/rely-nested/",
+            nested_schema,
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?
+        .with_identifier_fields_rely(true);
+        assert!(nested_scan.constraints().is_none());
+
+        // Deserialized schemas with unsupported identifier field types or optionality must not expose PK.
+        for field_spec in [
+            serde_json::json!({"id": 1, "name": "opt_id", "required": false, "type": "int"}),
+            serde_json::json!({"id": 1, "name": "v_id", "required": true, "type": "variant"}),
+            serde_json::json!({"id": 1, "name": "geom_id", "required": true, "type": "geometry"}),
+            serde_json::json!({"id": 1, "name": "geog_id", "required": true, "type": "geography"}),
+        ] {
+            let invalid_schema: Schema = serde_json::from_value(serde_json::json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [field_spec],
+                "identifier-field-ids": [1]
+            }))
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+            let invalid_scan = IcebergScan::new_empty(
+                "file:///tmp/rely-invalid/",
+                invalid_schema,
+                vec![PartitionSpec::unpartitioned_spec()],
+                0,
+            )?
+            .with_identifier_fields_rely(true);
+            assert!(invalid_scan.constraints().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn set_table_metadata_skips_snapshot_history_without_statistics() -> Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let snap = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1000)
+            .with_manifest_list("memory:///t/metadata/snap-1.avro".to_string())
+            .with_summary(crate::spec::Summary::new(crate::spec::Operation::Append))
+            .with_schema_id(0)
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let mut metadata = crate::spec::TableMetadata {
+            format_version: crate::spec::FormatVersion::V2,
+            table_uuid: None,
+            location: "memory:///t".to_string(),
+            last_sequence_number: 1,
+            last_updated_ms: 1000,
+            last_column_id: 1,
+            schemas: vec![schema.clone()],
+            current_schema_id: 0,
+            partition_specs: vec![PartitionSpec::unpartitioned_spec()],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(1),
+            snapshots: vec![snap.clone()],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: Some(0),
+        };
+
+        let mut scan = IcebergScan::new(
+            "memory:///t/",
+            schema.clone(),
+            snap.clone(),
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?;
+        scan.set_table_metadata(&metadata)?;
+        assert!(scan.snapshots.is_empty());
+
+        metadata.statistics.push(crate::spec::StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: "memory:///t/metadata/s1.stats".to_string(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 40,
+            key_metadata: None,
+            blob_metadata: vec![],
+        });
+        scan.set_table_metadata(&metadata)?;
+        assert_eq!(scan.snapshots.len(), 1);
+        assert!(scan.snapshots.contains_key(&1));
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ pub mod session_factory;
 pub mod session_manager;
 mod shared_cte;
 pub mod shutdown;
+pub mod unified_planner;
 
 #[cfg(test)]
 mod tests {
@@ -523,8 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cte_references_share_without_spilling() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn test_cte_sharing_with_a_memory_limit() -> Result<(), Box<dyn std::error::Error>> {
         use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use sail_common_datafusion::session::shared_cte::SharedCteConfig;
@@ -534,11 +534,11 @@ mod tests {
 
         // A memory limit without temporary files lets only the CTEs that must be evaluated
         // once be shared: the volatile CTEs and the CTEs that refer to other shared CTEs.
-        // So does a memory limit when the rows that are kept are not written to temporary
-        // files, as in cluster mode.
-        for (disk, spill) in [
+        // In cluster mode the driver memory limit does not apply to CTE rows.
+        for (disk, cluster) in [
+            (DiskManagerMode::Disabled, false),
             (DiskManagerMode::Disabled, true),
-            (DiskManagerMode::OsTmpDirectory, false),
+            (DiskManagerMode::OsTmpDirectory, true),
         ] {
             let runtime = RuntimeEnvBuilder::new()
                 .with_memory_limit(64 << 20, 1.0)
@@ -553,7 +553,7 @@ mod tests {
                 .write()
                 .config_mut()
                 .set_extension(Arc::new(
-                    SharedCteConfig::new(true).with_spills_kept_rows(spill),
+                    SharedCteConfig::new(true).with_cluster_mode(cluster),
                 ));
             let cte = |body: &str| {
                 format!("c AS (SELECT a, {body} AS b FROM VALUES (1), (2) AS t(a) GROUP BY a)")
@@ -564,7 +564,15 @@ mod tests {
                         "WITH {} SELECT x.b FROM c x JOIN c y ON x.a = y.a",
                         cte("count(*)")
                     ),
-                    0,
+                    if cluster { 2 } else { 0 },
+                ),
+                // A nested loop join on a worker is independent of driver spilling.
+                (
+                    format!(
+                        "WITH {} SELECT x.b FROM c x JOIN c y ON x.a < y.a",
+                        cte("count(*)")
+                    ),
+                    if cluster { 2 } else { 0 },
                 ),
                 (
                     format!(
@@ -797,6 +805,295 @@ mod tests {
                 "{query}\n{plan}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_planning_caches_only_the_footer_and_scan_prunes_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use sail_common_datafusion::extension::SessionExtensionAccessor;
+        use sail_data_source::formats::parquet::ParquetDataSource;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("indexed.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..100)) as datafusion::arrow::array::ArrayRef,
+        )])?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .extension::<DataSourceRegistry>()?
+            .register_data_source(Arc::new(ParquetDataSource::default()))?;
+        let sql = format!("SELECT id FROM parquet.`{}` WHERE id >= 95", path.display());
+        let plan = plan_with_shared_ctes(&session, &sql).await?;
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let entries = cache.list_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = entries.values().next().ok_or("missing footer")?;
+        assert_eq!(
+            entry
+                .value
+                .file_metadata
+                .extra_info()
+                .get("page_index")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        let result = datafusion::arrow::compute::concat_batches(&plan.schema(), &batches)?;
+        assert_eq!(
+            result.column(0).as_ref(),
+            &Int64Array::from_iter_values(95..100)
+        );
+
+        fn pruned(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            if let Some(MetricValue::PruningMetrics {
+                pruning_metrics, ..
+            }) = plan
+                .metrics()
+                .and_then(|m| m.sum_by_name("page_index_rows_pruned"))
+            {
+                return pruning_metrics.pruned();
+            }
+            plan.children().into_iter().map(pruned).sum()
+        }
+        assert_eq!(pruned(&plan), 90);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_multi_row_group_page_index_cached_once_for_predicated_scans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use sail_common_datafusion::extension::SessionExtensionAccessor;
+        use sail_data_source::formats::parquet::ParquetDataSource;
+        use sail_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("multi_rg_indexed.parquet");
+        let num_rgs = 8_usize;
+        let rows_per_rg = 2_000_usize;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(100)
+            .set_write_batch_size(100)
+            .set_dictionary_enabled(false)
+            .build();
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "k",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "payload",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+        ]));
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path)?,
+            Arc::clone(&schema),
+            Some(props),
+        )?;
+        let k_vals = Arc::new(Int64Array::from_iter_values(0..rows_per_rg as i64))
+            as datafusion::arrow::array::ArrayRef;
+        let payload_vals = Arc::new(StringArray::from_iter_values(
+            (0..rows_per_rg).map(|i| format!("payload_value_{i:06}")),
+        )) as datafusion::arrow::array::ArrayRef;
+        for _ in 0..num_rgs {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::clone(&k_vals), Arc::clone(&payload_vals)],
+            )?;
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        fn build_optimized_session(
+            enable_page_index: bool,
+        ) -> Result<SessionContext, Box<dyn std::error::Error>> {
+            let mut config = datafusion::prelude::SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(true)
+                .with_repartition_file_min_size(1);
+            config.options_mut().execution.parquet.enable_page_index = enable_page_index;
+            let mut state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_physical_optimizer_rules(get_physical_optimizers(
+                    PhysicalOptimizerOptions::default(),
+                ))
+                .with_query_planner(crate::planner::new_query_planner())
+                .build();
+            let catalogs = HashMap::from([
+                (
+                    "sail".to_string(),
+                    Arc::new(create_memory_catalog()?) as Arc<dyn CatalogProvider>,
+                ),
+                (
+                    SYSTEM_CATALOG_NAME.to_string(),
+                    Arc::new(SystemCatalogProvider) as Arc<dyn CatalogProvider>,
+                ),
+            ]);
+            let catalog_manager = CatalogManager::try_new(CatalogManagerOptions {
+                catalogs,
+                default_catalog: "sail".to_string(),
+                default_database: vec!["default".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            })?;
+            let plan_service = PlanService::new(
+                Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
+                Box::new(SparkPlanFormatter),
+            );
+            state.config_mut().set_extension(Arc::new(catalog_manager));
+            state.config_mut().set_extension(Arc::new(plan_service));
+            state
+                .config_mut()
+                .set_extension(Arc::new(DataSourceRegistry::new()));
+            let session = SessionContext::new_with_state(state);
+            session
+                .extension::<DataSourceRegistry>()?
+                .register_data_source(Arc::new(ParquetDataSource::default()))?;
+            Ok(session)
+        }
+
+        fn sum_metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+            let own = plan
+                .metrics()
+                .and_then(|m| m.sum_by_name(name))
+                .map(|v| match v {
+                    MetricValue::Count { count, .. } => count.value(),
+                    MetricValue::PruningMetrics {
+                        pruning_metrics, ..
+                    } => pruning_metrics.pruned(),
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            own + plan
+                .children()
+                .into_iter()
+                .map(|c| sum_metric(c, name))
+                .sum::<usize>()
+        }
+
+        fn cached_page_index_flag(session: &SessionContext) -> Option<String> {
+            let cache = session
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache();
+            let entries = cache.list_entries();
+            assert_eq!(entries.len(), 1);
+            entries.values().next().and_then(|e| {
+                e.value
+                    .file_metadata
+                    .extra_info()
+                    .get("page_index")
+                    .cloned()
+            })
+        }
+
+        // 1. With enable_page_index = false, predicated scans never cache page indexes.
+        let disabled_session = build_optimized_session(false)?;
+        let pred_sql = format!(
+            "SELECT count(k) FROM parquet.`{}` WHERE k = 42",
+            path.display()
+        );
+        let disabled_plan = plan_with_shared_ctes(&disabled_session, &pred_sql).await?;
+        let disabled_batches =
+            collect(Arc::clone(&disabled_plan), disabled_session.task_ctx()).await?;
+        let disabled_result =
+            datafusion::arrow::compute::concat_batches(&disabled_plan.schema(), &disabled_batches)?;
+        assert_eq!(
+            disabled_result
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?
+                .value(0),
+            num_rgs as i64
+        );
+        assert_eq!(
+            cached_page_index_flag(&disabled_session).as_deref(),
+            Some("false")
+        );
+
+        // 2. With enable_page_index = true:
+        //    - Unpredicated scan leaves FileMetadataCache footer-only.
+        let session = build_optimized_session(true)?;
+        let unpred_sql = format!("SELECT sum(k) FROM parquet.`{}`", path.display());
+        let unpred_plan = plan_with_shared_ctes(&session, &unpred_sql).await?;
+        assert_eq!(cached_page_index_flag(&session).as_deref(), Some("false"));
+        let _ = collect(Arc::clone(&unpred_plan), session.task_ctx()).await?;
+        assert_eq!(cached_page_index_flag(&session).as_deref(), Some("false"));
+
+        //    - Planning a predicated scan keeps FileMetadataCache footer-only until execution.
+        let pred_plan_1 = plan_with_shared_ctes(&session, &pred_sql).await?;
+        assert_eq!(cached_page_index_flag(&session).as_deref(), Some("false"));
+
+        //    - Executing the predicated scan upgrades FileMetadataCache once, prunes pages,
+        //      and scans only matched data pages (not R x full-file page index).
+        let batches_1 = collect(Arc::clone(&pred_plan_1), session.task_ctx()).await?;
+        let result_1 =
+            datafusion::arrow::compute::concat_batches(&pred_plan_1.schema(), &batches_1)?;
+        assert_eq!(
+            result_1
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?
+                .value(0),
+            num_rgs as i64
+        );
+        assert_eq!(cached_page_index_flag(&session).as_deref(), Some("true"));
+        let pruned_1 = sum_metric(&pred_plan_1, "page_index_rows_pruned");
+        assert!(pruned_1 > 0, "expected page-index pruning, got {pruned_1}");
+        let bytes_1 = sum_metric(&pred_plan_1, "bytes_scanned");
+
+        //    - Repeated predicated scan reuses the cached page index with identical bounded bytes_scanned.
+        let pred_plan_2 = plan_with_shared_ctes(&session, &pred_sql).await?;
+        let batches_2 = collect(Arc::clone(&pred_plan_2), session.task_ctx()).await?;
+        let result_2 =
+            datafusion::arrow::compute::concat_batches(&pred_plan_2.schema(), &batches_2)?;
+        assert_eq!(
+            result_2
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("expected Int64Array")?
+                .value(0),
+            num_rgs as i64
+        );
+        let bytes_2 = sum_metric(&pred_plan_2, "bytes_scanned");
+        assert_eq!(bytes_1, bytes_2);
+        // Each row group only matches 1 tiny Int64 page (~800 bytes), so 8 RGs should be well under 32 KiB.
+        assert!(
+            bytes_1 < 32 * 1024,
+            "expected bounded matched data-page bytes_scanned, got {bytes_1}"
+        );
         Ok(())
     }
 

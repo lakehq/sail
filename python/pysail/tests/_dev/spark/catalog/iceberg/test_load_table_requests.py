@@ -12,6 +12,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 import pytest
+import requests
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg.conftest import recording_proxy
@@ -20,6 +21,18 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 NAMESPACE = "load_table_requests"
+
+
+def _namespace_separator(endpoint: str) -> str:
+    """Returns the unquoted namespace separator advertised by the server's `/v1/config`."""
+    response = requests.get(f"{endpoint}/v1/config", timeout=30)
+    response.raise_for_status()
+    config = response.json()
+    raw = config.get("overrides", {}).get(
+        "namespace-separator",
+        config.get("defaults", {}).get("namespace-separator", "\x1f"),
+    )
+    return urllib.parse.unquote(raw)
 
 
 def _requests(records, start):
@@ -139,7 +152,8 @@ def test_read_sends_configured_access_delegation_once(spark, recording_catalog, 
 
 
 def test_metadata_table_read_loads_the_table_once(spark, recording_catalog):
-    _, records = recording_catalog
+    endpoint, records = recording_catalog
+    sep = _namespace_separator(endpoint)
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {NAMESPACE}")
     name = f"{NAMESPACE}.metadata"
     try:
@@ -150,8 +164,8 @@ def test_metadata_table_read_loads_the_table_once(spark, recording_catalog):
         assert [row.operation for row in rows] == ["append"]
         # The metadata table name is not a table or a view, so the base table is loaded.
         assert _requests(records, start) == [
-            (f"{NAMESPACE}\x1fmetadata/tables/snapshots", 404, None),
-            (f"{NAMESPACE}\x1fmetadata/views/snapshots", 404, None),
+            (f"{NAMESPACE}{sep}metadata/tables/snapshots", 404, None),
+            (f"{NAMESPACE}{sep}metadata/views/snapshots", 404, None),
             (f"{NAMESPACE}/tables/metadata", 200, None),
         ]
     finally:
@@ -421,14 +435,15 @@ def test_write_keeps_a_change_made_to_the_table_after_the_statement_is_planned(
 
 
 def test_metadata_table_shares_the_load_of_its_table(spark, recording_catalog):
-    _, records = recording_catalog
+    endpoint, records = recording_catalog
+    sep = _namespace_separator(endpoint)
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {NAMESPACE}")
     name = f"{NAMESPACE}.inspected"
     load = (f"{NAMESPACE}/tables/inspected", 200, None)
     # The name of a metadata table is looked up as a table and as a view first.
     missing = [
-        (f"{NAMESPACE}\x1finspected/tables/snapshots", 404, None),
-        (f"{NAMESPACE}\x1finspected/views/snapshots", 404, None),
+        (f"{NAMESPACE}{sep}inspected/tables/snapshots", 404, None),
+        (f"{NAMESPACE}{sep}inspected/views/snapshots", 404, None),
     ]
     try:
         spark.sql(f"CREATE TABLE {name} (id BIGINT) USING iceberg")

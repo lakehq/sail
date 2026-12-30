@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -16,6 +17,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
 use sail_plan::resolve_and_execute_plan;
 use sail_session::shutdown;
+use sail_session::unified_planner::Planner;
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
@@ -24,7 +26,7 @@ use crate::executor::{
     Executor, ExecutorBatch, ExecutorMetadata, ExecutorMode, ExecutorOutput, to_arrow_batch,
 };
 use crate::service::config_manager::handle_sql_config;
-use crate::session::SparkSession;
+use crate::session::{ExecutorAttachment, SparkSession};
 use crate::spark::connect::execute_plan_response::{
     ResponseType, ResultComplete, SqlCommandResult,
 };
@@ -39,6 +41,20 @@ use crate::spark::connect::{
     WriteStreamOperationStart, WriteStreamOperationStartResult, relation,
 };
 use crate::streaming::timeout_millis;
+
+impl ExecutorAttachment {
+    fn track(
+        self,
+        mut responses: BoxStream<'static, SparkResult<ExecutorOutput>>,
+    ) -> BoxStream<'static, SparkResult<ExecutorOutput>> {
+        Box::pin(async_stream::stream! {
+            let _attachment = self;
+            while let Some(item) = responses.next().await {
+                yield item;
+            }
+        })
+    }
+}
 
 pub struct ExecutePlanResponseStream {
     session_id: String,
@@ -137,33 +153,54 @@ async fn handle_execute_plan(
     let span = Span::root("handle_execute_plan", SpanContext::random());
     let spark = ctx.extension::<SparkSession>()?;
     let service = ctx.extension::<JobService>()?;
+    let runtime = ctx.runtime_handle();
     let operation_id = metadata.operation_id.clone();
-    let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
-        ctx.read_batch(batch)?.create_physical_plan().await?
-    } else {
-        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-            .await?
-            .0
-    };
-    let stream = {
-        let span = Span::enter_with_parent("JobRunner::execute", &span);
-        service.runner().execute(ctx, plan).in_span(span).await?
+    let (executor, mut cancel_rx) = Executor::preparing(metadata);
+    let executor = Arc::new(executor);
+    let attachment = spark.add_executor(Arc::clone(&executor), &runtime)?;
+    let guard = DropGuard::new(
+        (Arc::clone(&spark), Arc::clone(&executor)),
+        |(spark, executor)| {
+            let _ = spark.remove_executor_if_same(&executor);
+        },
+    );
+    let stream = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            return Err(SparkError::internal("operation interrupted"));
+        }
+        result = async {
+            let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
+                ctx.read_batch(batch)?.create_physical_plan().await?
+            } else {
+                match Planner::from_context(ctx).as_ref() {
+                    Planner::Legacy => {
+                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan, None).await?
+                    }
+                    Planner::Unified(unified) => unified
+                        .build_physical_plan(ctx, &plan)
+                        .await
+                        .map_err(|e| SparkError::AnalysisError(e.to_string()))?,
+                }
+            };
+            let span = Span::enter_with_parent("JobRunner::execute", &span);
+            let stream = service.runner().execute(ctx, plan).in_span(span).await?;
+            Ok::<_, SparkError>(stream)
+        } => result?,
     };
     let _guard = span.set_local_parent();
-    let executor = Executor::new(
-        metadata,
+    let rx = executor.attach_and_start(
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
-        ctx.runtime_handle(),
-    );
-    let rx = executor.start()?;
-    spark.add_executor(executor)?;
+        runtime,
+    )?;
+    DropGuard::dismiss(guard);
     Ok(ExecutePlanResponseStream::new(
         spark.session_id().to_string(),
         spark.server_session_id().to_string(),
         operation_id,
-        rx,
+        attachment.track(rx),
     ))
 }
 
@@ -287,10 +324,11 @@ pub(crate) async fn handle_execute_sql_command(
             let operation_id = metadata.operation_id.clone();
             let rx = if metadata.reattachable {
                 output.push(ExecutorOutput::complete());
-                let executor = Executor::completed(metadata, output);
+                let executor = Arc::new(Executor::completed(metadata, output));
                 let rx = executor.start()?;
-                spark.add_executor(executor)?;
-                rx
+                spark
+                    .add_executor(executor, &ctx.runtime_handle())?
+                    .track(rx)
             } else {
                 stream::iter(output.into_iter().map(Ok)).boxed()
             };
@@ -315,7 +353,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
+    let mut info = vec![];
+    let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
@@ -611,7 +650,7 @@ pub(crate) async fn handle_interrupt_all(ctx: &SessionContext) -> SparkResult<Ve
     let spark = ctx.extension::<SparkSession>()?;
     let mut results = vec![];
     for executor in spark.remove_all_executors()? {
-        executor.pause_if_running().await?;
+        executor.cancel().await?;
         results.push(executor.metadata.operation_id.clone());
     }
     Ok(results)
@@ -624,7 +663,7 @@ pub(crate) async fn handle_interrupt_tag(
     let spark = ctx.extension::<SparkSession>()?;
     let mut results = vec![];
     for executor in spark.remove_executors_by_tag(tag.as_str())? {
-        executor.pause_if_running().await?;
+        executor.cancel().await?;
         results.push(executor.metadata.operation_id.clone());
     }
     Ok(results)
@@ -637,7 +676,7 @@ pub(crate) async fn handle_interrupt_operation_id(
     let spark = ctx.extension::<SparkSession>()?;
     match spark.remove_executor(operation_id.as_str())? {
         Some(executor) => {
-            executor.pause_if_running().await?;
+            executor.cancel().await?;
             Ok(vec![executor.metadata.operation_id.clone()])
         }
         None => Ok(vec![]),
@@ -650,14 +689,7 @@ pub(crate) async fn handle_reattach_execute(
     response_id: Option<String>,
 ) -> SparkResult<ExecutePlanResponseStream> {
     let spark = ctx.extension::<SparkSession>()?;
-    let executor = spark
-        .get_executor(operation_id.as_str())?
-        .ok_or_else(|| SparkError::invalid(format!("operation not found: {operation_id}")))?;
-    if !executor.metadata.reattachable {
-        return Err(SparkError::invalid(format!(
-            "operation not reattachable: {operation_id}"
-        )));
-    }
+    let (executor, attachment) = spark.reattach_executor(&operation_id, &ctx.runtime_handle())?;
     executor.pause_if_running().await?;
     if let Some(response_id) = response_id {
         executor.release(response_id)?;
@@ -667,7 +699,7 @@ pub(crate) async fn handle_reattach_execute(
         spark.session_id().to_string(),
         spark.server_session_id().to_string(),
         operation_id,
-        rx,
+        attachment.track(rx),
     ))
 }
 
@@ -678,14 +710,13 @@ pub(crate) async fn handle_release_execute(
 ) -> SparkResult<()> {
     let spark = ctx.extension::<SparkSession>()?;
     let executor = spark.get_executor(operation_id.as_str())?;
-    // TODO: clean up non-reattachable executors which the client does not release explicitly
     let Some(executor) = executor.filter(|executor| executor.metadata.reattachable) else {
         return Ok(());
     };
     if let Some(response_id) = response_id {
         executor.release(response_id)?;
-    } else if let Some(executor) = spark.remove_executor(operation_id.as_str())? {
-        executor.pause_if_running().await?;
+    } else if spark.remove_executor_if_same(&executor)? {
+        executor.cancel().await?;
     }
     Ok(())
 }

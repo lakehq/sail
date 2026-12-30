@@ -558,6 +558,10 @@ pub enum CommandNode {
         if_exists: bool,
         operation: AlterTableOperation,
     },
+    AlterDatabase {
+        database: ObjectName,
+        operation: AlterDatabaseOperation,
+    },
     AlterView {
         view: ObjectName,
         if_exists: bool,
@@ -1505,7 +1509,16 @@ pub enum AlterTableOperation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum AlterDatabaseOperation {
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String>, if_exists: bool },
+    SetLocation { location: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AlterViewOperation {
+    RenameView { name: ObjectName },
     Unknown,
     // TODO: add all the alter view operations
 }

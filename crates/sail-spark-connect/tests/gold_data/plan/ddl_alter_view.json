@@ -38,7 +38,15 @@
                 "c"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "renameView": {
+                  "name": [
+                    "x",
+                    "y",
+                    "z"
+                  ]
+                }
+              }
             },
             "planId": null
           }

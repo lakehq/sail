@@ -16,7 +16,9 @@ mod snapshots;
 mod time;
 
 pub(crate) use kind::IcebergMetadataRelationType;
+#[cfg(test)]
 pub(crate) use provider::metadata_relation_provider;
+pub(crate) use provider::metadata_relation_provider_for_table;
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]

@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
+use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{DFSchema, Result};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, Dependency, Result, aggregate_functional_dependencies};
 use datafusion_expr::{
     Aggregate, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
     Projection, SubqueryAlias,
@@ -42,12 +43,129 @@ impl OptimizerRule for SimplifyDeduplicate {
                 .project(distinct.select_expr.clone())?
                 .distinct()?
                 .build()?;
-            return self.0.rewrite(input, config);
+            let rewritten = eliminate_redundant_distinct(input)?
+                .transform_data(|plan| self.0.rewrite(plan, config))?
+                .transform_data(preserve_grouping_key)?;
+            return Ok(Transformed::yes(rewritten.data));
         }
-        self.0
-            .rewrite(plan, config)?
-            .transform_data(remove_grouping_below_extrema)
+        eliminate_redundant_distinct(plan)?
+            .transform_data(|plan| self.0.rewrite(plan, config))?
+            .transform_data(remove_grouping_below_extrema)?
+            .transform_data(preserve_grouping_key)
     }
+}
+
+/// Intermediate rewrites can rebuild aggregate schemas after DISTINCT and
+/// join elimination. Recheck the keys before projection pruning uses them
+/// to discard grouping columns from an enclosing aggregate.
+#[derive(Debug, Default)]
+pub struct OptimizeProjectionsWithGroupingKeys(OptimizeProjections);
+
+impl OptimizerRule for OptimizeProjectionsWithGroupingKeys {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        // Avoid rebuilding plans without affected aggregates.
+        let affected = plan.apply_with_subqueries(|node| {
+            Ok(
+                if matches!(node, LogicalPlan::Aggregate(agg) if needs_grouping_key(agg)) {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                },
+            )
+        })?;
+        if affected != TreeNodeRecursion::Stop {
+            return self.0.rewrite(plan, config);
+        }
+        refresh_grouping_keys(plan)?.transform_data(|plan| self.0.rewrite(plan, config))
+    }
+}
+
+fn refresh_grouping_keys(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let children = plan
+        .map_subqueries(refresh_grouping_keys)?
+        .transform_data(|plan| plan.map_children(refresh_grouping_keys))?;
+    // Projections and aliases cache dependencies inherited from their input.
+    let plan = if children.transformed {
+        children.map_data(LogicalPlan::recompute_schema)?
+    } else {
+        children
+    };
+    plan.transform_data(preserve_grouping_key)
+}
+
+/// A join can repeat a key from one side. DataFusion 56 may promote that key
+/// back to Single after GROUP BY even when another grouping column comes from
+/// the other side. Keep only the full grouping key before a parent DISTINCT
+/// or join can rely on the inferred uniqueness.
+fn needs_grouping_key(aggregate: &Aggregate) -> bool {
+    aggregate
+        .schema
+        .functional_dependencies()
+        .iter()
+        .any(|dep| dep.source_indices.len() < aggregate.group_expr.len())
+        && aggregate
+            .input
+            .schema()
+            .functional_dependencies()
+            .iter()
+            .any(|dep| dep.mode == Dependency::Multi)
+}
+
+fn preserve_grouping_key(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Aggregate(mut aggregate) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    if needs_grouping_key(&aggregate) {
+        let count = aggregate.group_expr.len();
+        // Suppress inherited dependencies while retaining GROUP BY's NULL semantics.
+        let dependencies = aggregate_functional_dependencies(
+            aggregate.input.schema(),
+            &vec![None; count],
+            &aggregate.schema,
+        );
+        aggregate.schema = Arc::new(
+            Arc::unwrap_or_clone(aggregate.schema).with_functional_dependencies(dependencies)?,
+        );
+        return Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)));
+    }
+    Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)))
+}
+
+/// Removes `DISTINCT` when any single-valued non-empty key subset of the output
+/// schema already guarantees unique rows across NULLs (for example a relied-upon
+/// primary key projected alongside payload columns).
+///
+/// Outputs containing floating-point leaves retain `DISTINCT` so grouping still
+/// normalizes `-0.0` to `+0.0`.
+fn eliminate_redundant_distinct(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Distinct(Distinct::All(input)) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let field_count = input.schema().fields().len();
+    if field_count > 0
+        && !input
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| contains_float(field.data_type()))
+        && input.schema().functional_dependencies().iter().any(|dep| {
+            dep.mode == Dependency::Single
+                && dep.is_valid_across_nulls(input.schema())
+                && !dep.source_indices.is_empty()
+                && dep.source_indices.iter().all(|&idx| idx < field_count)
+        })
+    {
+        return Ok(Transformed::yes(Arc::unwrap_or_clone(input)));
+    }
+    Ok(Transformed::no(LogicalPlan::Distinct(Distinct::All(input))))
 }
 
 fn remove_grouping_below_extrema(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -308,7 +426,6 @@ mod tests {
     use datafusion::functions_aggregate::expr_fn::{count, sum};
     use datafusion::optimizer::{Optimizer, OptimizerContext};
     use datafusion_common::internal_err;
-    use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::expr_fn::ExprFunctionExt;
     use datafusion_expr::{AggregateUDF, Volatility, cast, col, create_udaf, grouping_set, lit};
 
@@ -726,6 +843,108 @@ mod tests {
         assert!(same_fields(plan.schema(), optimized.schema()));
         let repeated = optimizer.optimize(optimized.clone(), &config, |_, _| {})?;
         assert_eq!(optimized, repeated);
+        Ok(())
+    }
+
+    #[test]
+    fn eliminates_distinct_when_primary_key_is_subset_of_columns() -> Result<()> {
+        use datafusion_common::{Constraint, Constraints};
+        use datafusion_expr::TableSource;
+
+        struct ConstrainedTable {
+            schema: Arc<Schema>,
+            constraints: Constraints,
+        }
+
+        impl TableSource for ConstrainedTable {
+            fn schema(&self) -> Arc<Schema> {
+                Arc::clone(&self.schema)
+            }
+
+            fn constraints(&self) -> Option<&Constraints> {
+                (!self.constraints.is_empty()).then_some(&self.constraints)
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("sub_id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+
+        // Single PK (id): DISTINCT id, DISTINCT id+val, DISTINCT val+id all eliminate Aggregate.
+        let single_pk = Arc::new(ConstrainedTable {
+            schema: Arc::clone(&schema),
+            constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+        });
+        for cols in [
+            vec![col("id")],
+            vec![col("id"), col("val")],
+            vec![col("val"), col("id")],
+        ] {
+            let plan = LogicalPlanBuilder::scan("t", single_pk.clone(), None)?
+                .project(cols)?
+                .distinct()?
+                .build()?;
+            let optimized = rewrite(plan)?.data;
+            assert_eq!(aggregate_count(&optimized)?, 0);
+        }
+        // Projecting only payload column keeps Aggregate.
+        let payload_only = LogicalPlanBuilder::scan("t", single_pk, None)?
+            .project(vec![col("val")])?
+            .distinct()?
+            .build()?;
+        assert_eq!(aggregate_count(&rewrite(payload_only)?.data)?, 1);
+
+        // Composite PK (id, sub_id): full key eliminates Aggregate, partial key keeps it.
+        let composite_pk = Arc::new(ConstrainedTable {
+            schema: Arc::clone(&schema),
+            constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0, 1])]),
+        });
+        let full = LogicalPlanBuilder::scan("t", composite_pk.clone(), None)?
+            .project(vec![col("id"), col("sub_id"), col("val")])?
+            .distinct()?
+            .build()?;
+        assert_eq!(aggregate_count(&rewrite(full)?.data)?, 0);
+
+        let partial = LogicalPlanBuilder::scan("t", composite_pk, None)?
+            .project(vec![col("id"), col("val")])?
+            .distinct()?
+            .build()?;
+        assert_eq!(aggregate_count(&rewrite(partial)?.data)?, 1);
+
+        // Nullable UNIQUE key must NOT eliminate DISTINCT (multiple NULL rows must collapse).
+        let nullable_unique = Arc::new(ConstrainedTable {
+            schema,
+            constraints: Constraints::new_unverified(vec![Constraint::Unique(vec![2])]),
+        });
+        let nullable = LogicalPlanBuilder::scan("t", nullable_unique, None)?
+            .project(vec![col("val"), col("id")])?
+            .distinct()?
+            .build()?;
+        assert_eq!(aggregate_count(&rewrite(nullable)?.data)?, 1);
+
+        // Outputs containing floating-point leaves retain DISTINCT to preserve -0.0 normalization.
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("x", DataType::Float32, true)].into()),
+                true,
+            ),
+        ]));
+        let float_pk = Arc::new(ConstrainedTable {
+            schema: float_schema,
+            constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+        });
+        for cols in [vec![col("id"), col("f")], vec![col("id"), col("nested")]] {
+            let plan = LogicalPlanBuilder::scan("t", float_pk.clone(), None)?
+                .project(cols)?
+                .distinct()?
+                .build()?;
+            assert_eq!(aggregate_count(&rewrite(plan)?.data)?, 1);
+        }
         Ok(())
     }
 }

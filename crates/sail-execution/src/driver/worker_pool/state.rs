@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use sail_common::actor::ActorTimer;
 use tokio::time::Instant;
 
 use crate::id::WorkerId;
@@ -22,12 +23,16 @@ pub struct WorkerDescriptor {
 }
 
 pub enum WorkerState {
-    Pending,
+    Pending {
+        _launch_timer: ActorTimer,
+    },
     Running {
         host: String,
         port: u16,
         updated_at: Instant,
         heartbeat_at: Instant,
+        idle_timer: ActorTimer,
+        heartbeat_timer: ActorTimer,
         /// The gRPC client to communicate with the worker if the connection is established.
         client: Option<WorkerClientSet>,
     },
@@ -38,7 +43,7 @@ pub enum WorkerState {
 impl WorkerState {
     pub fn status(&self) -> &str {
         match self {
-            WorkerState::Pending => "PENDING",
+            WorkerState::Pending { .. } => "PENDING",
             WorkerState::Running { .. } => "RUNNING",
             WorkerState::Completed => "COMPLETED",
             WorkerState::Failed => "FAILED",

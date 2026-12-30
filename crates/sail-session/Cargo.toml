@@ -32,6 +32,9 @@ sail-logical-optimizer = { path = "../sail-logical-optimizer" }
 sail-physical-plan = { path = "../sail-physical-plan" }
 sail-physical-optimizer = { path = "../sail-physical-optimizer" }
 sail-plan = { path = "../sail-plan" }
+sail-plan-backend = { path = "../sail-plan-backend" }
+sail-plan-function = { path = "../sail-plan-function" }
+sail-plan-service = { path = "../sail-plan-service" }
 sail-python-udf = { path = "../sail-python-udf" }
 sail-execution = { path = "../sail-execution" }
 sail-telemetry = { path = "../sail-telemetry" }

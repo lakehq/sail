@@ -291,9 +291,9 @@ impl MetadataPredicateRewriter<'_> {
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
                 Operator::And | Operator::Or => Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(self.rewrite(*left)),
+                    Box::map(left, |expr| self.rewrite(expr)),
                     op,
-                    Box::new(self.rewrite(*right)),
+                    Box::map(right, |expr| self.rewrite(expr)),
                 )),
                 Operator::Eq
                 | Operator::NotEq

@@ -17,10 +17,7 @@ use sail_catalog::lakehouse::{
     LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{
-    CatalogProvider, VIEW_DEFAULT_CATALOG_METADATA_KEY, VIEW_DEFAULT_NAMESPACE_METADATA_KEY,
-    decode_view_default_namespace,
-};
+use sail_catalog::provider::CatalogProvider;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
@@ -33,7 +30,7 @@ use sail_common_datafusion::lakerelation::{
 };
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::rename::logical_plan::{
-    rename_logical_plan, rename_logical_plan_reusing_projection,
+    rename_logical_plan, rename_logical_plan_reusing_projection, rename_logical_plan_with_qualifier,
 };
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -126,6 +123,13 @@ impl PlanResolver<'_> {
         if let Ok(table_reference) = &table_reference
             && let Some(cte) = state.get_cte(table_reference)
         {
+            if cte.is_parameter_view()
+                && let Some((view, _)) = &state.config().persistent_view
+            {
+                return Err(PlanError::analysis(format!(
+                    "Cannot create view {view} that references temporary view: [{table_reference}]"
+                )));
+            }
             if temporal.is_some() {
                 return Err(PlanError::unsupported(
                     "SQL time travel is not supported for CTEs",
@@ -176,6 +180,17 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn qualify_catalog_read(
+        manager: &CatalogManager,
+        reference: &[String],
+        state: &PlanResolverState,
+    ) -> Result<Vec<String>, CatalogError> {
+        match &state.config().persistent_view {
+            Some((_, context)) => manager.resolve_view_dependency(context, reference),
+            None => manager.resolve_fully_qualified_object_name(reference),
+        }
+    }
+
     /// Looks up a temporary view, catalog table, or catalog view, reusing earlier lookups in
     /// the statement regardless of how the table name was qualified (`t`, `db.t`, `cat.db.t`,
     /// or case variants in case-insensitive catalogs).
@@ -184,14 +199,6 @@ impl PlanResolver<'_> {
         reference: &[String],
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
-        if let Some(view_ctx) = state.current_view_resolution_context().cloned() {
-            let table = manager.resolve_fully_qualified_object_name_with_defaults(
-                view_ctx.default_catalog.as_deref(),
-                view_ctx.default_namespace.as_deref(),
-                reference,
-            )?;
-            return Self::lookup_catalog_object(manager, table, state).await;
-        }
         let key = WrittenLookupKey::new(reference, false);
         if let Some(lookup) = state.get_written_lookup(&key) {
             return Ok(lookup);
@@ -204,7 +211,7 @@ impl PlanResolver<'_> {
                 {
                     lookup
                 } else {
-                    let table = manager.resolve_fully_qualified_object_name(reference)?;
+                    let table = Self::qualify_catalog_read(manager, reference, state)?;
                     Self::lookup_catalog_object(manager, table, state).await?
                 }
             }
@@ -245,23 +252,6 @@ impl PlanResolver<'_> {
         reference: &[String],
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
-        if let Some(view_ctx) = state.current_view_resolution_context().cloned() {
-            let table = manager.resolve_fully_qualified_object_name_with_defaults(
-                view_ctx.default_catalog.as_deref(),
-                view_ctx.default_namespace.as_deref(),
-                reference,
-            )?;
-            let lookup = match state.get_catalog_table_lookup(None, &table) {
-                Some(lookup) if lookup.1.is_some() => lookup,
-                _ => {
-                    let (status, resolved) = manager
-                        .get_lakehouse_table(&table, Self::catalog_table_lookup_request(&table))
-                        .await?;
-                    state.share_catalog_table(None, table, status, resolved)
-                }
-            };
-            return Ok(lookup);
-        }
         let key = WrittenLookupKey::new(reference, true);
         if let Some(lookup) = state.get_written_lookup(&key)
             && lookup.1.is_some()
@@ -274,7 +264,7 @@ impl PlanResolver<'_> {
             state.insert_written_lookup(key, Arc::clone(&lookup));
             return Ok(lookup);
         }
-        let table = manager.resolve_fully_qualified_object_name(reference)?;
+        let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
             _ => {
@@ -294,6 +284,16 @@ impl PlanResolver<'_> {
         required_format: Option<&str>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(context) = state.view_context() {
+            // Caller temporary views and unqualified lookup cache entries must not
+            // shadow dependencies resolved in the view's namespace.
+            let table = manager.resolve_view_dependency(context, reference)?;
+            return if required_format.is_some() {
+                Self::lookup_catalog_table(manager, &table, state).await
+            } else {
+                Self::lookup_catalog_object(manager, table, state).await
+            };
+        }
         if required_format.is_some() {
             Self::lookup_catalog_table(manager, reference, state).await
         } else {
@@ -473,33 +473,29 @@ impl PlanResolver<'_> {
             TableKind::View {
                 definition,
                 columns,
-                comment: _,
-                properties: _,
+                ..
             } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for views",
                     ));
                 }
-                let default_catalog = status
-                    .catalog_metadata_value(VIEW_DEFAULT_CATALOG_METADATA_KEY)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| status.catalog.clone());
-                let default_namespace = status
-                    .catalog_metadata_value(VIEW_DEFAULT_NAMESPACE_METADATA_KEY)
-                    .and_then(decode_view_default_namespace)
-                    .or_else(|| (!status.database.is_empty()).then(|| status.database.clone()));
+                let mut scope = state.enter_view_scope(&lookup)?;
                 self.resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
-                    default_catalog,
-                    default_namespace,
-                    state,
+                    scope.state(),
                 )
                 .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
+                if let Some((view, _)) = &state.config().persistent_view {
+                    return Err(PlanError::analysis(format!(
+                        "Cannot create view {view} that references temporary view: [{}]",
+                        reference.join(".")
+                    )));
+                }
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",
@@ -507,7 +503,7 @@ impl PlanResolver<'_> {
                 }
                 let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan(plan, &names)?;
+                let plan = rename_logical_plan_with_qualifier(plan, &names, table_reference)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);
@@ -698,23 +694,14 @@ impl PlanResolver<'_> {
         definition: String,
         columns: Vec<TableColumnStatus>,
         table_reference: TableReference,
-        default_catalog: Option<String>,
-        default_namespace: Option<Vec<String>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let ast = sail_sql_analyzer::parser::parse_one_statement(&definition)?;
         let spec_plan = sail_sql_analyzer::statement::from_ast_statement(ast)?;
-        let plan = {
-            let mut view_scope =
-                state.enter_view_resolution_scope(default_catalog, default_namespace);
-            match spec_plan {
-                spec::Plan::Query(query_plan) => {
-                    self.resolve_query_plan(query_plan, view_scope.state())
-                        .await?
-                }
-                _ => {
-                    return Err(PlanError::invalid("view definition must be a query"));
-                }
+        let plan = match spec_plan {
+            spec::Plan::Query(query_plan) => self.resolve_query_plan(query_plan, state).await?,
+            _ => {
+                return Err(PlanError::invalid("view definition must be a query"));
             }
         };
         let plan =

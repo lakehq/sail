@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -10,9 +10,11 @@ use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource,
+    TemporaryViewSource, ViewResolutionContext,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::error::{CatalogError, CatalogResult};
 
 /// Options for creating a database in a catalog.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -27,6 +29,56 @@ pub struct CreateDatabaseOptions {
 pub struct DropDatabaseOptions {
     pub if_exists: bool,
     pub cascade: bool,
+}
+
+/// Options for altering a database (namespace) in a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum AlterDatabaseOptions {
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String>, if_exists: bool },
+    SetLocation { location: String },
+}
+
+/// Only these namespace properties back case-insensitive SQL fields. All other
+/// keys must retain the catalog's exact spelling.
+pub fn namespace_property_key(key: &str) -> &str {
+    match key.trim() {
+        key if key.eq_ignore_ascii_case("comment") => "comment",
+        key if key.eq_ignore_ascii_case("location") => "location",
+        _ => key,
+    }
+}
+
+impl AlterDatabaseOptions {
+    pub fn validate(&self) -> CatalogResult<()> {
+        let check_location = |location: &str| {
+            if location.is_empty() {
+                return Err(CatalogError::InvalidArgument(
+                    "Database location cannot be empty".into(),
+                ));
+            }
+            Ok(())
+        };
+        match self {
+            Self::SetProperties { properties } => {
+                let mut seen = HashSet::new();
+                for (key, value) in properties {
+                    let key = namespace_property_key(key);
+                    if !seen.insert(key) {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "Duplicate database property key: {key}"
+                        )));
+                    }
+                    if key == "location" {
+                        check_location(value)?;
+                    }
+                }
+            }
+            Self::SetLocation { location } => check_location(location)?,
+            Self::UnsetProperties { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -185,36 +237,15 @@ pub struct DropTableOptions {
     pub purge: bool,
 }
 
-/// Internal `TableStatus.catalog_metadata` keys carrying the default catalog
-/// and JSON-encoded default namespace recorded on persistent views.
-pub const VIEW_DEFAULT_CATALOG_METADATA_KEY: &str = "view.default_catalog";
-pub const VIEW_DEFAULT_NAMESPACE_METADATA_KEY: &str = "view.default_namespace";
-
-pub fn encode_view_default_namespace(namespace: &[String]) -> Option<String> {
-    if namespace.is_empty() {
-        return None;
-    }
-    serde_json::to_string(namespace).ok()
-}
-
-pub fn decode_view_default_namespace(raw: &str) -> Option<Vec<String>> {
-    serde_json::from_str::<Vec<String>>(raw)
-        .ok()
-        .filter(|ns| !ns.is_empty())
-}
-
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateViewOptions {
+    pub resolution_context: Option<ViewResolutionContext>,
     pub columns: Vec<CreateViewColumnOptions>,
     pub definition: String,
     pub if_not_exists: bool,
     pub replace: bool,
     pub comment: Option<String>,
     pub properties: Vec<(String, String)>,
-    #[serde(default)]
-    pub default_catalog: Option<String>,
-    #[serde(default)]
-    pub default_namespace: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
