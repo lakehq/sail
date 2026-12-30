@@ -10,10 +10,14 @@ use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::logical_plan::Filter;
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, JoinType, LogicalPlan};
+use itertools::Itertools;
 use sail_function::aggregate::first_last::FirstValue;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 
-use crate::scalar_subquery_keys::{expr_contains_any_subquery, has_grouping_set, strip_aliases};
+use crate::scalar_subquery_keys::{
+    expr_contains_any_subquery, extract_lateral_subquery_ref, has_grouping_set, strip_aliases,
+};
+use crate::scalar_subquery_to_join::contains_scalar_subquery_to_rewrite;
 
 /// Extends DataFusion's filter pushdown to push deterministic outer-row predicates
 /// through row-guarded scalar subquery `Aggregate`s keyed by an ephemeral
@@ -56,6 +60,215 @@ impl OptimizerRule for PushDownFilter {
         changed |= pushed.transformed;
         Ok(Transformed::new(pushed.data, changed, tnr))
     }
+}
+
+/// Push deterministic outer-scope filters down before correlated subquery or
+/// lateral join decorrelation snapshots `outer_input` / `join.left` into an
+/// outer-domain semi-join (`__sail_domain_sq`).
+///
+/// Traversal stays within the current uncorrelated scope:
+/// - `LogicalPlan::Subquery` boundaries are not crossed so correlated inner
+///   predicates (`OuterReferenceColumn`) are never pushed into `TableScan` or
+///   `Join` nodes before `PullUpCorrelatedExpr` extracts them.
+/// - Lateral `Join` nodes only accept left-only outer predicates into
+///   `join.left`, keeping `join.right` and `join.filter` intact for lateral
+///   decorrelation.
+/// - Conjuncts referencing `Projection` columns that contain a scalar subquery
+///   to rewrite stay above that `Projection` so the subquery expression is not
+///   duplicated into a `Filter` below the `Projection`.
+pub(crate) fn push_down_scope_filters(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+    physical_uncorrelated: bool,
+) -> Result<Transformed<LogicalPlan>> {
+    plan.transform_down(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        rewrite_scope_filter_node(node, config, physical_uncorrelated)
+    })
+}
+
+fn collapse_stacked_filters(mut filter: Filter) -> Result<(Filter, bool)> {
+    let mut merged = false;
+    while matches!(filter.input.as_ref(), LogicalPlan::Filter(_)) {
+        match Arc::unwrap_or_clone(filter.input) {
+            LogicalPlan::Filter(mut child_filter) => {
+                let combined = split_conjunction_owned(child_filter.predicate)
+                    .into_iter()
+                    .chain(split_conjunction_owned(filter.predicate))
+                    .unique();
+                let Some(predicate) = conjunction(combined) else {
+                    return datafusion_common::plan_err!("at least one expression exists");
+                };
+                child_filter.predicate = predicate;
+                filter = child_filter;
+                merged = true;
+            }
+            other => {
+                filter.input = Arc::new(other);
+                break;
+            }
+        }
+    }
+    Ok((filter, merged))
+}
+
+fn rewrite_scope_filter_node(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+    physical_uncorrelated: bool,
+) -> Result<Transformed<LogicalPlan>> {
+    match plan {
+        LogicalPlan::Join(join) if extract_lateral_subquery_ref(join.right.as_ref()).is_some() => {
+            Ok(Transformed::no(LogicalPlan::Join(join)))
+        }
+        LogicalPlan::Filter(filter) => {
+            let (filter, merged_changed) = collapse_stacked_filters(filter)?;
+            let mut kept_conjuncts = Vec::new();
+            let mut candidate_conjuncts = Vec::new();
+            let subquery_proj = match filter.input.as_ref() {
+                LogicalPlan::Projection(proj)
+                    if proj
+                        .expr
+                        .iter()
+                        .any(|e| contains_scalar_subquery_to_rewrite(e, physical_uncorrelated)) =>
+                {
+                    Some(proj)
+                }
+                _ => None,
+            };
+            for conj in split_conjunction_owned(filter.predicate.clone()) {
+                let refs_subquery_proj_col = subquery_proj.is_some_and(|proj| {
+                    conj.column_refs().into_iter().any(|col| {
+                        proj.schema
+                            .index_of_column(col)
+                            .ok()
+                            .and_then(|idx| proj.expr.get(idx))
+                            .is_some_and(|e| {
+                                contains_scalar_subquery_to_rewrite(e, physical_uncorrelated)
+                            })
+                    })
+                });
+                if expr_contains_any_subquery(&conj) || refs_subquery_proj_col {
+                    kept_conjuncts.push(conj);
+                } else {
+                    candidate_conjuncts.push(conj);
+                }
+            }
+
+            let is_lateral_join = matches!(
+                filter.input.as_ref(),
+                LogicalPlan::Join(join)
+                    if extract_lateral_subquery_ref(join.right.as_ref()).is_some()
+            );
+
+            if kept_conjuncts.is_empty() {
+                let res = if is_lateral_join {
+                    push_down_lateral_join_left_filter(filter, merged_changed)?
+                } else {
+                    PushDownFilter.rewrite(LogicalPlan::Filter(filter), config)?
+                };
+                return Ok(Transformed::new(
+                    res.data,
+                    res.transformed || merged_changed,
+                    res.tnr,
+                ));
+            }
+
+            let Some(candidate_pred) = conjunction(candidate_conjuncts) else {
+                return Ok(Transformed::new_transformed(
+                    LogicalPlan::Filter(filter),
+                    merged_changed,
+                ));
+            };
+            let candidate_filter = Filter::try_new(candidate_pred, Arc::clone(&filter.input))?;
+            let pushed = if is_lateral_join {
+                push_down_lateral_join_left_filter(candidate_filter, false)?
+            } else {
+                PushDownFilter.rewrite(LogicalPlan::Filter(candidate_filter), config)?
+            };
+            if !pushed.transformed {
+                return Ok(Transformed::new_transformed(
+                    LogicalPlan::Filter(filter),
+                    merged_changed,
+                ));
+            }
+            let out = match conjunction(kept_conjuncts) {
+                Some(kept_pred) => {
+                    LogicalPlan::Filter(Filter::try_new(kept_pred, Arc::new(pushed.data))?)
+                }
+                None => pushed.data,
+            };
+            Ok(Transformed::new(out, true, pushed.tnr))
+        }
+        other => PushDownFilter.rewrite(other, config),
+    }
+}
+
+fn push_down_lateral_join_left_filter(
+    mut filter: Filter,
+    merged_changed: bool,
+) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Join(join) = filter.input.as_ref() else {
+        return Ok(Transformed::new_transformed(
+            LogicalPlan::Filter(filter),
+            merged_changed,
+        ));
+    };
+    if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
+        return Ok(Transformed::new_transformed(
+            LogicalPlan::Filter(filter),
+            merged_changed,
+        ));
+    }
+    let left_len = join.left.schema().fields().len();
+    let mut left_push = Vec::new();
+    let mut keep = Vec::new();
+    for conj in split_conjunction_owned(filter.predicate.clone()) {
+        let refs = conj.column_refs();
+        if !conj.is_volatile()
+            && !expr_contains_any_subquery(&conj)
+            && !conj.contains_outer()
+            && !refs.is_empty()
+            && refs.into_iter().all(|col| {
+                join.schema
+                    .index_of_column(col)
+                    .is_ok_and(|idx| idx < left_len)
+                    && join.left.schema().has_column(col)
+            })
+        {
+            left_push.push(conj);
+        } else {
+            keep.push(conj);
+        }
+    }
+    let Some(pushed_pred) = conjunction(left_push) else {
+        return Ok(Transformed::new_transformed(
+            LogicalPlan::Filter(filter),
+            merged_changed,
+        ));
+    };
+    let mut join = match Arc::unwrap_or_clone(filter.input) {
+        LogicalPlan::Join(join) => join,
+        other => {
+            filter.input = Arc::new(other);
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Filter(filter),
+                merged_changed,
+            ));
+        }
+    };
+    join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
+        pushed_pred,
+        join.left,
+    )?));
+    let rebuilt_join = LogicalPlan::Join(join);
+    let out = match conjunction(keep) {
+        Some(kept_pred) => LogicalPlan::Filter(Filter::try_new(kept_pred, Arc::new(rebuilt_join))?),
+        None => rebuilt_join,
+    };
+    Ok(Transformed::yes(out))
 }
 
 fn push_down_ephemeral_row_id_aggregate(keep_filter: Filter) -> Result<Transformed<LogicalPlan>> {

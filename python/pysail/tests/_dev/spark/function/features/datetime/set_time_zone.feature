@@ -3902,3 +3902,373 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         WHERE sub.flt > CAST(0.0 AS DOUBLE) AND sub.iv > 200
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    @spark-4
+    Scenario: Outer WHERE, GROUP BY HAVING, Window, JOIN, and DISTINCT guards above 2-level nested non-UTC scalar subqueries
+      Given variable outer_loc for temporary directory set_tz_nested_outer_pq
+      Given variable mid_loc for temporary directory set_tz_nested_mid_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_nested_outer_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_nested_mid_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_nested_outer_pq (
+          id INT,
+          flt DOUBLE,
+          bad_date STRING,
+          d DATE
+        ) USING parquet LOCATION {{ outer_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_nested_outer_pq VALUES
+          (1, CAST(-1.0 AS DOUBLE), 'not-a-date', DATE '2024-07-14'),
+          (2, CAST( 1.5 AS DOUBLE), '2024-07-15', DATE '2024-07-15'),
+          (3, CAST( 2.5 AS DOUBLE), '2024-07-16', DATE '2024-07-16')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_nested_mid_pq (
+          mid_id INT,
+          flt DOUBLE,
+          ts TIMESTAMP,
+          bad_int STRING,
+          d_key DATE,
+          min_v INT
+        ) USING parquet LOCATION {{ mid_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_nested_mid_pq VALUES
+          (10, CAST(-3.0 AS DOUBLE), TIMESTAMP '2024-07-16 01:30:00Z', 'not-an-int', DATE '2024-07-14', 100),
+          (12, CAST( 1.0 AS DOUBLE), TIMESTAMP '2024-07-15 02:00:00Z', '99',         DATE '2024-07-14', 100),
+          (20, CAST( 2.0 AS DOUBLE), TIMESTAMP '2024-07-16 02:30:00Z', '75',         DATE '2024-07-15', 100)
+        """
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT sub.id, CAST(sub.parsed_d AS STRING) AS ds, sub.res
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            o.parsed_d,
+            (
+              SELECT SUM(CAST(m.bad_int AS INT))
+              FROM set_tz_nested_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = o.parsed_d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM (
+            SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+            FROM set_tz_nested_outer_pq
+          ) o
+        ) sub
+        WHERE sub.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY sub.id
+        """
+      Then query result ordered
+        | id | ds         | res  |
+        | 2  | 2024-07-15 | 75   |
+        | 3  | 2024-07-16 | NULL |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT sub.flt, MAX(CAST(sub.parsed_d AS STRING)) AS ds, MAX(sub.res) AS max_res
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            o.parsed_d,
+            (
+              SELECT SUM(CAST(m.bad_int AS INT))
+              FROM set_tz_nested_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = o.parsed_d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM (
+            SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+            FROM set_tz_nested_outer_pq
+          ) o
+        ) sub
+        GROUP BY sub.flt
+        HAVING sub.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY sub.flt
+        """
+      Then query result ordered
+        | flt | ds         | max_res |
+        | 1.5 | 2024-07-15 | 75      |
+        | 2.5 | 2024-07-16 | NULL    |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        side_t AS (
+          SELECT * FROM VALUES (1), (2), (3) AS t(id)
+        )
+        SELECT w.id, CAST(w.parsed_d AS STRING) AS ds, w.res, w.rn
+        FROM (
+          SELECT
+            v.id,
+            v.flt,
+            v.parsed_d,
+            v.res,
+            ROW_NUMBER() OVER (PARTITION BY v.flt ORDER BY v.id) AS rn
+          FROM (
+            SELECT DISTINCT
+              o.id,
+              o.flt,
+              o.parsed_d,
+              (
+                SELECT SUM(CAST(m.bad_int AS INT))
+                FROM set_tz_nested_mid_pq m
+                WHERE m.flt > CAST(0.0 AS DOUBLE)
+                  AND CAST(m.ts AS DATE) = o.parsed_d
+                  AND (
+                    SELECT SUM(i.v)
+                    FROM i1_ny i
+                    WHERE CAST(i.ts AS DATE) = m.d_key
+                    GROUP BY i.ts
+                    HAVING SUM(i.v) > m.min_v
+                  ) > 50
+              ) AS res
+            FROM (
+              SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+              FROM set_tz_nested_outer_pq
+            ) o
+          ) v
+          INNER JOIN side_t s ON v.id = s.id
+        ) w
+        WHERE w.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY w.id
+        """
+      Then query result ordered
+        | id | ds         | res  | rn |
+        | 2  | 2024-07-15 | 75   | 1  |
+        | 3  | 2024-07-16 | NULL | 1  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT o.id, CAST(o.parsed_d AS STRING) AS ds, lat.res
+        FROM (
+          SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+          FROM set_tz_nested_outer_pq
+          WHERE flt > CAST(0.0 AS DOUBLE)
+        ) o
+        LEFT JOIN LATERAL (
+          SELECT SUM(CAST(m.bad_int AS INT)) AS res
+          FROM set_tz_nested_mid_pq m
+          WHERE m.flt > CAST(0.0 AS DOUBLE)
+            AND CAST(m.ts AS DATE) = o.parsed_d
+            AND (
+              SELECT SUM(i.v)
+              FROM i1_ny i
+              WHERE CAST(i.ts AS DATE) = m.d_key
+              GROUP BY i.ts
+              HAVING SUM(i.v) > m.min_v
+            ) > 50
+        ) lat ON TRUE
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | ds         | res  |
+        | 2  | 2024-07-15 | 75   |
+        | 3  | 2024-07-16 | NULL |
+
+    @sail-only
+    Scenario: Outer WHERE guards above LATERAL joins and 3-level nested non-UTC scalar subqueries
+      Given variable outer_loc for temporary directory set_tz_lat_outer_pq
+      Given variable mid_loc for temporary directory set_tz_lat_mid_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_lat_outer_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_lat_mid_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_lat_outer_pq (
+          id INT,
+          flt DOUBLE,
+          bad_date STRING
+        ) USING parquet LOCATION {{ outer_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_lat_outer_pq VALUES
+          (1, CAST(-1.0 AS DOUBLE), 'not-a-date'),
+          (2, CAST( 1.5 AS DOUBLE), '2024-07-15'),
+          (3, CAST( 2.5 AS DOUBLE), '2024-07-16')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_lat_mid_pq (
+          mid_id INT,
+          flt DOUBLE,
+          ts TIMESTAMP,
+          bad_int STRING,
+          d_key DATE,
+          min_v INT
+        ) USING parquet LOCATION {{ mid_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_lat_mid_pq VALUES
+          (10, CAST(-3.0 AS DOUBLE), TIMESTAMP '2024-07-16 01:30:00Z', 'not-an-int', DATE '2024-07-14', 100),
+          (12, CAST( 1.0 AS DOUBLE), TIMESTAMP '2024-07-15 02:00:00Z', '99',         DATE '2024-07-14', 100),
+          (20, CAST( 2.0 AS DOUBLE), TIMESTAMP '2024-07-16 02:30:00Z', '75',         DATE '2024-07-15', 100)
+        """
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        )
+        SELECT o.id, CAST(o.parsed_d AS STRING) AS ds, lat.res
+        FROM (
+          SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+          FROM set_tz_lat_outer_pq
+        ) o
+        LEFT JOIN LATERAL (
+          SELECT SUM(CAST(m.bad_int AS INT)) AS res
+          FROM set_tz_lat_mid_pq m
+          WHERE m.flt > CAST(0.0 AS DOUBLE)
+            AND CAST(m.ts AS DATE) = o.parsed_d
+            AND (
+              SELECT SUM(i.v)
+              FROM i1_ny i
+              WHERE CAST(i.ts AS DATE) = m.d_key
+              GROUP BY i.ts
+              HAVING SUM(i.v) > m.min_v
+            ) > 50
+        ) lat ON TRUE
+        WHERE o.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY o.id
+        """
+      Then query result ordered
+        | id | ds         | res  |
+        | 2  | 2024-07-15 | 75   |
+        | 3  | 2024-07-16 | NULL |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        n_tbl AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 02:00:00Z', 'bad-n-int', DATE '2024-07-14', 100),
+            (TIMESTAMP '2024-07-16 02:30:00Z', '88',        DATE '2024-07-15', 100)
+          AS t(ts, n_int, i_key, min_v)
+        )
+        SELECT sub.id, CAST(sub.parsed_d AS STRING) AS ds, sub.res
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            o.parsed_d,
+            (
+              SELECT SUM(CAST(m.bad_int AS INT))
+              FROM set_tz_lat_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = o.parsed_d
+                AND (
+                  SELECT SUM(CAST(n.n_int AS INT))
+                  FROM n_tbl n
+                  WHERE CAST(n.ts AS DATE) = m.d_key
+                    AND (
+                      SELECT SUM(i.v)
+                      FROM i1_ny i
+                      WHERE CAST(i.ts AS DATE) = n.i_key
+                      GROUP BY i.ts
+                      HAVING SUM(i.v) > n.min_v
+                    ) > 50
+                ) > 10
+            ) AS res
+          FROM (
+            SELECT id, flt, CAST(bad_date AS DATE) AS parsed_d
+            FROM set_tz_lat_outer_pq
+          ) o
+        ) sub
+        WHERE sub.flt > CAST(0.0 AS DOUBLE) AND sub.res > 50
+        ORDER BY sub.id
+        """
+      Then query result ordered
+        | id | ds         | res |
+        | 2  | 2024-07-15 | 75  |

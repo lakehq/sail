@@ -23,6 +23,7 @@ use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 
 use crate::decorrelate_lateral_join::DecorrelateLateralJoin;
 use crate::float_decimal_keys::restore_cast_keys;
+use crate::push_down_filter::push_down_scope_filters;
 use crate::scalar_subquery_keys::{
     SubqueryKind, apply_row_guarded_scalar_subquery, collect_plan_schema_names,
     collect_schema_names, expr_contains_any_subquery, expr_contains_correlated_subquery,
@@ -54,19 +55,36 @@ impl ScalarSubqueryToJoin {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
         physical_uncorrelated: bool,
+        scope_filters_pushed: bool,
     ) -> Result<Transformed<LogicalPlan>> {
+        let mut changed = false;
+        let (plan, scope_filters_pushed) = if !scope_filters_pushed {
+            if !holds_scope_outer_reference(&plan)
+                && scope_has_nested_subquery_host_to_restrict(&plan, physical_uncorrelated)
+            {
+                let pushed = push_down_scope_filters(plan, config, physical_uncorrelated)?;
+                changed |= pushed.transformed;
+                (pushed.data, true)
+            } else {
+                (plan, true)
+            }
+        } else {
+            (plan, true)
+        };
         let step1 = self.rewrite_node(plan, config, physical_uncorrelated)?;
-        let mut changed = step1.transformed;
+        changed |= step1.transformed;
         let step2 =
             self.rewrite_remaining_expr_subqueries(step1.data, config, physical_uncorrelated)?;
         changed |= step2.transformed;
+        let child_filters_pushed = scope_filters_pushed && !step1.transformed;
         let mut child_schema_changed = false;
         let step3 = step2.data.map_children(|child| {
             if !plan_contains_scalar_subquery_to_rewrite(&child, physical_uncorrelated) {
                 return Ok(Transformed::no(child));
             }
             let old_schema = Arc::clone(child.schema());
-            let res = self.rewrite_plan(child, config, physical_uncorrelated)?;
+            let res =
+                self.rewrite_plan(child, config, physical_uncorrelated, child_filters_pushed)?;
             if res.transformed && &old_schema != res.data.schema() {
                 child_schema_changed = true;
             }
@@ -276,6 +294,7 @@ impl ScalarSubqueryToJoin {
                         Arc::unwrap_or_clone(Arc::clone(&sq.subquery)),
                         config,
                         physical_uncorrelated,
+                        false,
                     )?;
                     if !inner.transformed {
                         return Ok(Transformed::no(Expr::ScalarSubquery(sq)));
@@ -305,6 +324,7 @@ impl ScalarSubqueryToJoin {
                         Arc::unwrap_or_clone(Arc::clone(&ex.subquery.subquery)),
                         config,
                         physical_uncorrelated,
+                        false,
                     )?;
                     if !inner.transformed {
                         return Ok(Transformed::no(Expr::Exists(ex)));
@@ -336,6 +356,7 @@ impl ScalarSubqueryToJoin {
                         Arc::unwrap_or_clone(Arc::clone(&insq.subquery.subquery)),
                         config,
                         physical_uncorrelated,
+                        false,
                     )?;
                     if !inner.transformed {
                         return Ok(Transformed::no(Expr::InSubquery(insq)));
@@ -368,6 +389,7 @@ impl ScalarSubqueryToJoin {
                         Arc::unwrap_or_clone(Arc::clone(&sc.subquery.subquery)),
                         config,
                         physical_uncorrelated,
+                        false,
                     )?;
                     if !inner.transformed {
                         return Ok(Transformed::no(Expr::SetComparison(sc)));
@@ -411,7 +433,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
         if !plan_contains_scalar_subquery_to_rewrite(&plan, physical_uncorrelated) {
             return Ok(Transformed::no(plan));
         }
-        self.rewrite_plan(plan, config, physical_uncorrelated)
+        self.rewrite_plan(plan, config, physical_uncorrelated, false)
     }
 
     fn name(&self) -> &str {
@@ -937,6 +959,51 @@ pub(crate) fn plan_contains_scalar_subquery_to_rewrite(
     found
 }
 
+fn scope_has_nested_subquery_host_to_restrict(
+    plan: &LogicalPlan,
+    physical_uncorrelated: bool,
+) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let LogicalPlan::Join(join) = node
+            && matches!(join.join_type, JoinType::Inner | JoinType::Left)
+            && extract_lateral_subquery_ref(join.right.as_ref()).is_some_and(|sq| {
+                (!sq.outer_ref_columns.is_empty() || holds_scope_outer_reference(&sq.subquery))
+                    && plan_contains_scalar_subquery_to_rewrite(&sq.subquery, physical_uncorrelated)
+            })
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|sub| {
+                if let Expr::ScalarSubquery(sq) = sub
+                    && (!physical_uncorrelated || !sq.outer_ref_columns.is_empty())
+                    && plan_contains_scalar_subquery_to_rewrite(&sq.subquery, physical_uncorrelated)
+                {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(if found {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
 /// Returns true if the expression contains a scalar subquery that this rule
 /// should rewrite to a join.
 ///
@@ -944,7 +1011,10 @@ pub(crate) fn plan_contains_scalar_subquery_to_rewrite(
 /// correlated scalar subqueries are rewritten — uncorrelated ones are handled
 /// by the physical planner via `ScalarSubqueryExec`. When it is false, all
 /// scalar subqueries (correlated and uncorrelated) are rewritten.
-fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool) -> bool {
+pub(crate) fn contains_scalar_subquery_to_rewrite(
+    expr: &Expr,
+    physical_uncorrelated: bool,
+) -> bool {
     expr.exists(|expr| {
         Ok(matches!(
             expr,
