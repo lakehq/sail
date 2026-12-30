@@ -163,6 +163,43 @@ def test_computed_build_payload(tmp_path, remote):
         assert spark.sql(wide).first()[0] == sum(len(str(k)) for k in range(1024)) * 512
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_shared_cte_scan_projection(tmp_path, remote, fmt):
+    # The shared producer is optimized before its consumers. The repeat
+    # expression moves into the Parquet scan, which retains input byte stats.
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        path = str(tmp_path / "keys")
+        spark.range(1024, numPartitions=1).selectExpr("id AS k", "cast(id AS STRING) AS s").write.format(fmt).save(path)
+        spark.read.format(fmt).load(path).createOrReplaceTempView("keys")
+        query = """
+            WITH expanded AS (
+                SELECT k, {columns} FROM keys ORDER BY k LIMIT 512
+            )
+            SELECT {aggregate} FROM range(0, 100000, 1, 4) a
+            JOIN (SELECT * FROM expanded UNION ALL SELECT * FROM expanded) f ON a.id = f.k
+        """
+        spark.conf.set(KEY, "64k")
+        expanded = "repeat(cast(k AS STRING), 512) AS v"
+        narrow = query.format(columns=expanded, aggregate="count(*)")
+        assert join_modes(spark, narrow) == ["CollectLeft"]
+        assert spark.sql(narrow).first()[0] == 1024
+        wide = query.format(columns=expanded, aggregate="sum(length(v))")
+        assert join_modes(spark, wide) == ["Partitioned"]
+        length = 2 * sum(len(str(k)) for k in range(512))
+        assert spark.sql(wide).first()[0] == length * 512
+
+        # A mixed scan can also add fixed-width fields to a retained string.
+        # The nine BIGINTs alone exceed 64 KiB across the two CTE references.
+        fields = ", ".join(f"k + {i} AS c{i}" for i in range(1, 9))
+        sums = ", ".join(f"sum(c{i})" for i in range(1, 9))
+        mixed = query.format(columns=f"s, {fields}", aggregate=f"sum(length(s)), {sums}")
+        assert join_modes(spark, mixed) == ["Partitioned"]
+        spark.conf.set(KEY, "512k")
+        assert join_modes(spark, mixed) == ["CollectLeft"]
+        assert tuple(spark.sql(mixed).first()) == (length, *(2 * sum(range(i, i + 512)) for i in range(1, 9)))
+
+
 def test_mixed_projection_build_size(remote):
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()

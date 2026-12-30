@@ -388,16 +388,18 @@ fn reduction_bytes(
     }
 
     let mut propagate_bytes = variable_fetch;
-    if width.is_none()
-        && let Some(projection) = node.downcast_ref::<ProjectionExec>()
-        && fixed_row_width(&node.schema()).is_none()
-    {
-        let input = projection.input();
-        let (copies, added_width) = projection_growth(projection)?;
-        if copies == 1 && added_width == 0 {
-            return Some(result);
-        }
-        let stats = get_stats(input).ok()?;
+    let (copies, added_width) = if width.is_none() {
+        projection_growth(node.as_ref())?
+    } else {
+        (1, 0)
+    };
+    if copies > 1 || added_width > 0 {
+        // A pushed projection has no separate input node. The scan's byte
+        // estimate still describes the input, before computing new fields.
+        let input = node
+            .downcast_ref::<ProjectionExec>()
+            .map(ProjectionExec::input);
+        let stats = get_stats(input.unwrap_or(node)).ok()?;
         let bytes = result
             .bytes
             .max(*stats.total_byte_size.get_value()?)
@@ -408,16 +410,20 @@ fn reduction_bytes(
             let rows = *stats.num_rows.get_value()?;
             let size = rows.checked_mul(added_width)?;
             // Apply the same pre-filter check to newly computed fixed-width fields.
-            size.max(
-                reduction_bytes(
-                    input,
-                    Some(added_width),
-                    max_bytes,
-                    get_stats,
-                    &mut HashMap::new(),
-                )?
-                .bytes,
-            )
+            if let Some(input) = input {
+                size.max(
+                    reduction_bytes(
+                        input,
+                        Some(added_width),
+                        max_bytes,
+                        get_stats,
+                        &mut HashMap::new(),
+                    )?
+                    .bytes,
+                )
+            } else {
+                size
+            }
         };
         result.bytes = bytes.checked_add(added)?;
         propagate_bytes = true;
@@ -584,11 +590,28 @@ fn join_row_bound(
 /// DataFusion carries input bytes through a mixed-width projection as Inexact.
 /// A variable-width column may hold all of that payload. Count repeated aliases
 /// and new fixed-width fields separately. Computed strings or lists have no bound.
-fn projection_growth(projection: &ProjectionExec) -> Option<(usize, usize)> {
-    let mut uses = vec![0usize; projection.input().schema().fields().len()];
+fn projection_growth(node: &dyn ExecutionPlan) -> Option<(usize, usize)> {
+    let (exprs, columns) = if let Some(p) = node.downcast_ref::<ProjectionExec>() {
+        (p.expr(), p.input().schema().fields().len())
+    } else if let Some(source) = node.downcast_ref::<DataSourceExec>()
+        && let Some(scan) = source.data_source().downcast_ref::<FileScanConfig>()
+        && let Some(projection) = scan.file_source.projection()
+    {
+        // A shared CTE's producer may already have pushed its projection
+        // into the scan before the consuming join is optimized.
+        let input = scan.file_source.table_schema().table_schema();
+        (projection.as_ref(), input.fields().len())
+    } else {
+        return Some((1, 0));
+    };
+    let schema = node.schema();
+    if fixed_row_width(&schema).is_some() {
+        return Some((1, 0));
+    }
+    let mut uses = vec![0usize; columns];
     let mut copies = 1;
     let mut added_width = 0usize;
-    for (expr, field) in projection.expr().iter().zip(projection.schema().fields()) {
+    for (expr, field) in exprs.iter().zip(schema.fields()) {
         let width = fixed_data_type_width(field.data_type());
         if let Some(column) = expr.expr.downcast_ref::<Column>() {
             let count = uses.get_mut(column.index())?;
