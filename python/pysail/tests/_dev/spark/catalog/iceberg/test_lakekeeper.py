@@ -351,6 +351,11 @@ def test_same_table_name_in_nested_namespaces(spark: SparkSession, lakekeeper_en
         joined = spark.sql(f"SELECT t.* EXCEPT (omit) FROM {left} CROSS JOIN {right}")  # noqa: S608
         assert joined.columns == ["a", "b"]
         assert joined.collect() == [(1, 2)]
+        using = spark.sql(
+            f"SELECT {left}.* EXCEPT (a) FROM (SELECT 1 AS a) AS lhs JOIN {left} USING (a)"  # noqa: S608
+        )
+        assert using.columns == ["omit"]
+        assert using.collect() == [(0,)]
         local = spark.sql(f"SELECT (SELECT t.* FROM (SELECT 9 AS local_value) AS t) FROM {left}")  # noqa: S608
         assert local.collect() == [(9,)]
     finally:

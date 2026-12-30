@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use arrow::datatypes::DataType;
 use datafusion_common::{DFSchema, DFSchemaRef};
@@ -13,6 +13,7 @@ use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::multi_expr::MultiExpr;
 
+use super::struct_comparison::struct_field_names_equal;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
@@ -24,7 +25,7 @@ impl PlanResolver<'_> {
         &self,
         target: Option<spec::ObjectName>,
         plan_id: Option<i64>,
-        wildcard_options: spec::WildcardOptions,
+        mut wildcard_options: spec::WildcardOptions,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
@@ -49,14 +50,27 @@ impl PlanResolver<'_> {
                     .map(|(q, f)| (q.cloned(), f.clone()))
                     .collect::<Vec<_>>()
             };
+            let except = wildcard_options.except_columns.take();
             let mut fields = matches(schema);
             let outer = fields.is_empty();
-            if outer && let Some(parent) = state.get_outer_query_schema() {
-                fields = matches(parent);
+            if outer {
+                // A local struct can also shadow a relation in the outer query.
+                if let Some(columns) = self.resolve_struct_wildcard(name, schema, state)? {
+                    return self.expand_qualified_columns(columns, except);
+                }
+                if let Some(parent) = state.get_outer_query_schema() {
+                    fields = matches(parent);
+                }
+                if fields.is_empty() {
+                    return Err(PlanError::analysis(format!(
+                        "cannot resolve wildcard: {name:?}"
+                    )));
+                }
             }
-            if fields
-                .iter()
-                .any(|(q, _)| q.as_ref().is_some_and(|q| state.is_multipart_relation(q)))
+            if except.is_some()
+                || fields
+                    .iter()
+                    .any(|(q, _)| q.as_ref().is_some_and(|q| state.is_multipart_relation(q)))
             {
                 let matched = DFSchemaRef::new(DFSchema::new_with_metadata(
                     fields,
@@ -69,82 +83,87 @@ impl PlanResolver<'_> {
                     produce_one_row: false,
                     schema: matched.clone(),
                 });
-                let mut names = vec![];
-                let mut expressions = vec![];
+                let mut columns = vec![];
                 for expanded in expand_wildcard(&matched, &plan, Some(&options))? {
                     let expr::Expr::Column(column) = expanded else {
                         return Err(PlanError::internal("expected column in wildcard expansion"));
                     };
                     let info = state.get_field_info(column.name())?;
-                    if info.is_metadata() || (outer && info.is_hidden()) {
+                    if info.is_metadata() {
                         continue;
                     }
-                    names.push(info.name().to_string());
-                    expressions.push(if outer {
+                    let expr = if outer {
                         let (_, field) = matched.qualified_field_from_column(&column)?;
                         expr::Expr::OuterReferenceColumn(field.clone(), column)
                     } else {
                         expr::Expr::Column(column)
-                    });
+                    };
+                    columns.push((info.name().to_string(), expr));
                 }
-                return Ok(NamedExpr::new(
-                    names,
-                    ScalarUDF::from(MultiExpr::new()).call(expressions),
-                ));
+                return self.expand_qualified_columns(columns, except);
             }
         }
-        match target {
-            Some(target) if wildcard_options == Default::default() => {
-                self.resolve_wildcard_or_nested_field_wildcard(&target, schema, state)
-            }
-            _ => {
-                let qualifier = target
-                    .map(|x| self.resolve_table_reference(&x))
-                    .transpose()?;
-                let options = self
-                    .resolve_wildcard_options(wildcard_options, schema, state)
-                    .await?;
-                Ok(NamedExpr::new(
-                    vec!["*".to_string()],
-                    #[expect(deprecated)]
-                    expr::Expr::Wildcard {
-                        qualifier,
-                        options: Box::new(options),
-                    },
-                ))
-            }
-        }
+        let qualifier = target
+            .map(|x| self.resolve_table_reference(&x))
+            .transpose()?;
+        let options = self
+            .resolve_wildcard_options(wildcard_options, schema, state)
+            .await?;
+        Ok(NamedExpr::new(
+            vec!["*".to_string()],
+            #[expect(deprecated)]
+            expr::Expr::Wildcard {
+                qualifier,
+                options: Box::new(options),
+            },
+        ))
     }
 
-    fn resolve_wildcard_or_nested_field_wildcard(
+    // EXCEPT resolves against the expanded star, including qualified USING keys.
+    fn expand_qualified_columns(
+        &self,
+        columns: Vec<(String, expr::Expr)>,
+        except: Option<Vec<spec::Identifier>>,
+    ) -> PlanResult<NamedExpr> {
+        let mut excluded = HashSet::new();
+        for name in except.into_iter().flatten() {
+            let name = name.as_ref();
+            let mut matches = columns.iter().enumerate().filter(|(_, (candidate, _))| {
+                struct_field_names_equal(candidate, name, self.config.case_sensitive)
+            });
+            let Some((index, _)) = matches.next() else {
+                return Err(PlanError::analysis(format!(
+                    "[UNRESOLVED_COLUMN] Cannot find column {name}"
+                )));
+            };
+            if matches.next().is_some() {
+                return Err(PlanError::analysis(format!(
+                    "[AMBIGUOUS_REFERENCE] Reference {name} is ambiguous"
+                )));
+            }
+            if !excluded.insert(index) {
+                return Err(PlanError::analysis(format!(
+                    "[EXCEPT_OVERLAPPING_COLUMNS] Duplicate column {name}"
+                )));
+            }
+        }
+        let (names, expressions) = columns
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, column)| (!excluded.contains(&index)).then_some(column))
+            .unzip();
+        Ok(NamedExpr::new(
+            names,
+            ScalarUDF::from(MultiExpr::new()).call(expressions),
+        ))
+    }
+
+    fn resolve_struct_wildcard(
         &self,
         name: &spec::ObjectName,
         schema: &DFSchemaRef,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<NamedExpr> {
-        for (q, remaining) in Self::generate_qualified_wildcard_candidates(name.parts()) {
-            if remaining.is_empty() {
-                let in_input = schema.iter().any(|(qualifier, _)| {
-                    qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
-                });
-                let in_outer = state.get_outer_query_schema().is_some_and(|outer_schema| {
-                    outer_schema.iter().any(|(qualifier, _)| {
-                        qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
-                    })
-                });
-                if in_input || in_outer {
-                    return Ok(NamedExpr::new(
-                        vec!["*".to_string()],
-                        #[expect(deprecated)]
-                        expr::Expr::Wildcard {
-                            qualifier: Some(self.resolve_table_reference(name)?),
-                            options: Default::default(),
-                        },
-                    ));
-                }
-            }
-        }
-
+        state: &PlanResolverState,
+    ) -> PlanResult<Option<Vec<(String, expr::Expr)>>> {
         let candidates = Self::generate_qualified_wildcard_candidates(name.parts())
             .into_iter()
             .flat_map(|(q, name)| match name {
@@ -161,9 +180,13 @@ impl PlanResolver<'_> {
                             self.config.case_sensitive,
                             state,
                         ) && !info.is_metadata()
-                            && info.matches(column.as_ref(), None)
+                            && struct_field_names_equal(
+                                info.name(),
+                                column.as_ref(),
+                                self.config.case_sensitive,
+                            )
                         {
-                            Self::resolve_nested_field_wildcard(
+                            self.resolve_nested_field_wildcard(
                                 col((qualifier, field)),
                                 field.data_type(),
                                 inner,
@@ -175,22 +198,27 @@ impl PlanResolver<'_> {
                     .collect(),
             })
             .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
         candidates
             .one()
+            .map(Some)
             .map_err(|_| PlanError::AnalysisError(format!("cannot resolve wildcard: {name:?}")))
     }
 
     fn resolve_nested_field_wildcard<T: AsRef<str>>(
+        &self,
         expr: expr::Expr,
         data_type: &DataType,
         inner: &[T],
-    ) -> Option<NamedExpr> {
+    ) -> Option<Vec<(String, expr::Expr)>> {
         let DataType::Struct(fields) = data_type else {
             return None;
         };
         match inner {
-            [] => {
-                let (names, exprs) = fields
+            [] => Some(
+                fields
                     .iter()
                     .map(|field| {
                         let name = field.name().to_string();
@@ -200,20 +228,18 @@ impl PlanResolver<'_> {
                             expr::Expr::ScalarFunction(ScalarFunction::new_udf(get_field(), args)),
                         )
                     })
-                    .unzip();
-                Some(NamedExpr::new(
-                    names,
-                    ScalarUDF::from(MultiExpr::new()).call(exprs),
-                ))
-            }
+                    .collect(),
+            ),
             [name, remaining @ ..] => fields
                 .iter()
-                .find(|x| x.name().eq_ignore_ascii_case(name.as_ref()))
+                .find(|x| {
+                    struct_field_names_equal(x.name(), name.as_ref(), self.config.case_sensitive)
+                })
                 .and_then(|field| {
                     let args = vec![expr, lit(field.name().to_string())];
                     let expr =
                         expr::Expr::ScalarFunction(ScalarFunction::new_udf(get_field(), args));
-                    Self::resolve_nested_field_wildcard(expr, field.data_type(), remaining)
+                    self.resolve_nested_field_wildcard(expr, field.data_type(), remaining)
                 }),
         }
     }

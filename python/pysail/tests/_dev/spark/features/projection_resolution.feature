@@ -413,3 +413,66 @@ Feature: Projection and alias resolution
     Then query result collected
       | a | b |
       | 1 | 2 |
+
+  Scenario Outline: Qualified EXCEPT resolves only columns of the selected alias
+    When query
+      """
+      SELECT l.* EXCEPT (ID), r.* EXCEPT (id)
+      FROM VALUES (1, 'a') AS l(id, left_value)
+      JOIN VALUES (1, 'b') AS r(id, right_value) <condition>
+      """
+    Then query result collected
+      | left_value | right_value |
+      | a          | b           |
+
+    Examples:
+      | condition    |
+      | ON l.id=r.id |
+      | USING (id)   |
+
+  Scenario: Qualified EXCEPT on an outer relation excludes the outer column
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS outer_row
+      CROSS JOIN LATERAL (
+        SELECT outer_row.* EXCEPT (id) FROM (SELECT 3 AS id) AS u
+      ) AS x
+      """
+    Then query result collected
+      | n |
+      | 2 |
+
+  Scenario Outline: A matching local struct takes precedence over an outer relation in qualified EXCEPT
+    Given config spark.sql.caseSensitive = <case_sensitive>
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS outer_row
+      CROSS JOIN LATERAL (
+        SELECT outer_row.* EXCEPT (id)
+        FROM (SELECT named_struct('v', 9, 'id', 4) AS OUTER_ROW) AS u
+      ) AS x
+      """
+    Then query result collected
+      | <column> |
+      | <value>  |
+
+    Examples:
+      | case_sensitive | column | value |
+      | false          | v      | 9     |
+      | true           | n      | 2     |
+
+  Scenario Outline: Qualified EXCEPT requires distinct unambiguous columns of the target
+    When query
+      """
+      SELECT t.* EXCEPT (<exclusions>)
+      FROM (SELECT 1 AS id, 2 AS <second>) AS t CROSS JOIN (SELECT 3 AS z) AS u
+      """
+    Then query error <error>
+
+    Examples:
+      | second | exclusions | error                      |
+      | n      | z          | UNRESOLVED_COLUMN          |
+      | n      | id, id     | EXCEPT_OVERLAPPING_COLUMNS |
+      | id     | id         | AMBIGUOUS_REFERENCE        |
