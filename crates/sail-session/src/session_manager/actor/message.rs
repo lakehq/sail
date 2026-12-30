@@ -8,7 +8,6 @@ use sail_execution::DriverId;
 use sail_execution::driver::DriverHandle;
 use sail_execution::error::ExecutionResult;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 
 use crate::error::SessionResult;
 
@@ -27,8 +26,6 @@ pub enum SessionManagerMessage {
     },
     ProbeIdleSession {
         session_id: String,
-        /// The time when the session was known to be active.
-        instant: Instant,
     },
     DeleteSession {
         client_session_id: String,
@@ -83,10 +80,7 @@ impl SpanAssociation for SessionManagerMessage {
                 driver_id: _,
                 activation: _,
             }
-            | SessionManagerMessage::ProbeIdleSession {
-                session_id,
-                instant: _,
-            }
+            | SessionManagerMessage::ProbeIdleSession { session_id }
             | SessionManagerMessage::SetSessionFailure { session_id } => {
                 p.push((SpanAttribute::SESSION_ID, session_id.to_string()));
             }

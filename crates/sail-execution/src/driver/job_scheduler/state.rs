@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
+use sail_common::actor::ActorTimer;
 use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
@@ -11,6 +13,7 @@ use sail_data_source::listing::commit::AbortedWriteCleanup;
 use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
 use crate::error::{ExecutionError, ExecutionResult};
+use crate::id::{TaskKey, WorkerId};
 use crate::job_graph::JobGraph;
 use crate::job_runner::constrain_job_context;
 use crate::worker::r#gen::JobSession;
@@ -22,6 +25,29 @@ pub struct JobAbortCleanup {
     /// Stages that stage files for this write, or empty when no known writer
     /// operator appears in the job graph (falling back to any stage).
     pub writer_stages: Vec<usize>,
+}
+
+impl JobAbortCleanup {
+    pub fn tracks_stage(&self, stage: usize) -> bool {
+        self.writer_stages.is_empty() || self.writer_stages.contains(&stage)
+    }
+}
+
+pub struct PendingWriter {
+    pub worker_id: Option<WorkerId>,
+    pub sequence: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct WorkerWriteDrain {
+    pub remaining: usize,
+    pub expiry: ActorTimer,
+}
+
+pub struct AbortedJobWrites {
+    pub workers: HashMap<WorkerId, WorkerWriteDrain>,
+    pub cleanups: Vec<JobAbortCleanup>,
+    pub pending: HashMap<TaskKey, PendingWriter>,
 }
 
 /// Tracks graph/topology and runtime state for a single job.
@@ -37,8 +63,9 @@ pub struct JobDescriptor {
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
     pub abort_cleanups: Vec<JobAbortCleanup>,
+    /// Dispatch until actual termination. A driver-side cancellation only requests a stop.
+    pub pending_writers: HashMap<TaskKey, PendingWriter>,
     pub access_cleanups: Vec<TableAccessCleanup>,
-    pub aborted: bool,
 }
 
 /// How far the driver is in finding the partitions of a range shuffle.
@@ -116,8 +143,8 @@ impl JobDescriptor {
             range_shuffles,
             state,
             abort_cleanups: vec![],
+            pending_writers: HashMap::new(),
             access_cleanups: vec![],
-            aborted: false,
         })
     }
 
@@ -231,6 +258,9 @@ impl TaskDescriptor {
 #[derive(Debug)]
 pub struct TaskAttemptDescriptor {
     pub state: TaskState,
+    pub launch_timer: ActorTimer,
+    /// Last status sequence reported by the worker for this attempt.
+    pub sequence: Option<u64>,
     pub messages: Vec<String>,
     pub cause: Option<CommonErrorCause>,
     /// Whether the task streams are fetched for the job output.

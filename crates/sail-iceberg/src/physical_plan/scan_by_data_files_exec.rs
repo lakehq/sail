@@ -33,7 +33,9 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
+use sail_cache::scope::{
+    PageIndexCacheMode, ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher,
+};
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, projection_references_input_file_metadata,
 };
@@ -264,6 +266,16 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
+        let parquet_options = crate::datasource::parquet::parquet_options(
+            &schema,
+            false,
+            self.context
+                .session_config()
+                .options()
+                .execution
+                .parquet
+                .clone(),
+        );
         let reader = Arc::new(
             ScopedParquetFileReaderFactory::new(
                 store,
@@ -274,22 +286,14 @@ impl ScanByDataFilesState {
                     .cache_manager
                     .get_file_metadata_cache(),
             )
-            .with_immutable_files(true),
-        );
-        let source = with_parquet_options(
-            ParquetSource::new(table_schema),
-            crate::datasource::parquet::parquet_options(
-                &schema,
+            .with_immutable_files(true)
+            .with_page_index_mode(PageIndexCacheMode::for_scan(
+                parquet_options.global.enable_page_index,
                 false,
-                self.context
-                    .session_config()
-                    .options()
-                    .execution
-                    .parquet
-                    .clone(),
-            ),
-        )
-        .with_parquet_file_reader_factory(reader);
+            )),
+        );
+        let source = with_parquet_options(ParquetSource::new(table_schema), parquet_options)
+            .with_parquet_file_reader_factory(reader);
         let config = FileScanConfigBuilder::new(object_store_url, Arc::new(source))
             .with_file_groups(vec![FileGroup::from(vec![partitioned])])
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
@@ -576,7 +580,11 @@ impl ScanByDataFilesState {
                 context,
                 metadata_cache,
             )
-            .with_immutable_files(true),
+            .with_immutable_files(true)
+            .with_page_index_mode(PageIndexCacheMode::for_scan(
+                parquet_options.global.enable_page_index,
+                predicate.is_some(),
+            )),
         );
         let mut parquet_source =
             with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)

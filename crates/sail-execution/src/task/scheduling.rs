@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::id::{TaskKey, WorkerId};
+use crate::id::{JobId, TaskKey, WorkerId};
 use crate::job_graph::TaskPlacement;
 
 /// A task region represents multiple task sets that should be scheduled together.
@@ -51,6 +51,12 @@ pub enum TaskOutputKind {
 impl TaskRegion {
     pub fn contains(&self, key: &TaskKey) -> bool {
         self.tasks.iter().any(|(_, set)| set.contains(key))
+    }
+
+    pub fn contains_job(&self, job_id: JobId) -> bool {
+        self.tasks
+            .iter()
+            .any(|(_, set)| set.tasks().any(|key| key.job_id == job_id))
     }
 }
 

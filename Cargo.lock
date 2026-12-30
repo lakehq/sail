@@ -6999,6 +6999,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-object-store",
  "thiserror",
+ "tokio",
  "url",
 ]
 
@@ -7521,6 +7522,7 @@ version = "0.8.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "apache-avro",
  "arrow",
  "arrow-buffer",
  "arrow-schema",
@@ -7743,6 +7745,7 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-proto",
  "log",
+ "sail-cache",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",

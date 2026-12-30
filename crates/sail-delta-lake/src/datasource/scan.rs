@@ -26,14 +26,19 @@ use datafusion::datasource::table_schema::TableSchema;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use object_store::path::Path;
 use parquet::arrow::RowNumber;
-use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
+use sail_cache::scope::{
+    PageIndexCacheMode, ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher,
+};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
-use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
+use sail_common_datafusion::scan::{
+    load_parquet_scan_metadata_with_validation, with_parquet_options,
+};
 use sail_common_datafusion::schema_evolution::{
     FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
 };
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
+use sail_data_source::formats::parquet::ParquetPayloadSizes;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
@@ -542,6 +547,7 @@ pub async fn build_file_scan_config(
     let metadata_fetcher =
         ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache))
             .with_immutable_files(true);
+    let has_predicate = params.pushdown_filter.is_some() && config.enable_parquet_pushdown;
     let scoped_reader: Arc<dyn ParquetFileReaderFactory> = Arc::new(
         ScopedParquetFileReaderFactory::new(
             Arc::clone(&store),
@@ -549,7 +555,11 @@ pub async fn build_file_scan_config(
             session,
             metadata_cache,
         )
-        .with_immutable_files(true),
+        .with_immutable_files(true)
+        .with_page_index_mode(PageIndexCacheMode::for_scan(
+            parquet_options.global.enable_page_index,
+            has_predicate,
+        )),
     );
     let reader_factory: Arc<dyn ParquetFileReaderFactory> =
         if sail_data_source::formats::parquet::schema_contains_float_or_variant(
@@ -601,7 +611,12 @@ pub async fn build_file_scan_config(
         }
     }
 
-    file_groups = load_parquet_scan_metadata(
+    let matching = match snapshot.effective_column_mapping_mode() {
+        crate::spec::ColumnMappingMode::None => StructFieldMatching::Name,
+        crate::spec::ColumnMappingMode::Name => StructFieldMatching::PhysicalName,
+        crate::spec::ColumnMappingMode::Id => StructFieldMatching::FieldId,
+    };
+    file_groups = load_parquet_scan_metadata_with_validation(
         file_groups,
         &store,
         &metadata_fetcher,
@@ -611,6 +626,11 @@ pub async fn build_file_scan_config(
             .execution
             .meta_fetch_concurrency
             .into(),
+        ParquetPayloadSizes::collector(
+            file_source.table_schema().file_schema(),
+            params.projection.map(Vec::as_slice),
+            matching,
+        ),
     )
     .await?;
 
@@ -620,13 +640,7 @@ pub async fn build_file_scan_config(
         .with_projection_indices(params.projection.cloned())?
         .with_limit(params.limit)
         .with_expr_adapter(Some(Arc::new(
-            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
-                match snapshot.effective_column_mapping_mode() {
-                    crate::spec::ColumnMappingMode::None => StructFieldMatching::Name,
-                    crate::spec::ColumnMappingMode::Name => StructFieldMatching::PhysicalName,
-                    crate::spec::ColumnMappingMode::Id => StructFieldMatching::FieldId,
-                },
-            ),
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(matching),
         )))
         .build();
 
