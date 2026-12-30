@@ -99,6 +99,7 @@ pub struct UnityCatalogProvider {
     /// Whether this provider is fixed to the legacy `/api/2.1/unity-catalog` surface
     /// (used by Unity-compatible endpoints such as OneLake that do not expose `/delta/v1`).
     use_legacy_delta_api: bool,
+    report_missing_schema_on_drop: bool,
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
     location_normalizer: Option<fn(&str) -> Option<String>>,
@@ -148,6 +149,7 @@ impl UnityCatalogProvider {
             http_client,
             user_agent,
             use_legacy_delta_api: false,
+            report_missing_schema_on_drop: false,
             location_normalizer: None,
             delta_commit_apis: Mutex::new(HashMap::new()),
             external_delta_sync_unsupported: Mutex::new(HashSet::new()),
@@ -172,6 +174,13 @@ impl UnityCatalogProvider {
     /// OneLake) that do not implement the UC Delta REST API surface.
     pub fn with_legacy_delta_api(mut self) -> Self {
         self.use_legacy_delta_api = true;
+        self
+    }
+
+    /// Let a wrapping catalog check storage when the schema is not yet discoverable.
+    /// Standalone Unity clients keep the original request error for a failed DROP.
+    pub fn with_schema_drop_not_found(mut self) -> Self {
+        self.report_missing_schema_on_drop = true;
         self
     }
 
@@ -762,7 +771,10 @@ impl CatalogProvider for UnityCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            Err(e)
+                if self.report_missing_schema_on_drop
+                    && e.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
                 Err(CatalogError::NotFound(
                     CatalogObject::Schema,
                     quote_names_if_needed(&[&catalog_name, &schema_name]),

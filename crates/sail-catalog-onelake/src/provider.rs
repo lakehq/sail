@@ -149,6 +149,7 @@ impl OneLakeCatalogProvider {
                     // OneLake exposes the `/api/2.1/unity-catalog` table surface and does
                     // not implement Unity Catalog's `/delta/v1` Delta REST API endpoints.
                     .with_legacy_delta_api()
+                    .with_schema_drop_not_found()
                     // Normalize OneLake `https://onelake.dfs.fabric.microsoft.com/...` URLs
                     // to `abfss://...` uniformly inside UnityCatalogProvider (including
                     // internal comparisons such as in-place Delta REPLACE TABLE).
@@ -3051,7 +3052,8 @@ mod tests {
             },
         )
         .unwrap()
-        .with_legacy_delta_api();
+        .with_legacy_delta_api()
+        .with_schema_drop_not_found();
         let provider = make_test_provider(
             "ws",
             "lh",
