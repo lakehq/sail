@@ -3717,3 +3717,188 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result ordered
         | id | iv  |
         | 2  | 150 |
+
+    @spark-4
+    Scenario: WHERE-hosted, GROUP BY HAVING, Window, and JOIN DOUBLE guards over row-guarded non-UTC scalar subqueries
+      Given variable outer_loc for temporary directory set_tz_row_guarded_outer_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_row_guarded_outer_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_row_guarded_outer_pq (
+          id INT,
+          flt DOUBLE,
+          bad_date STRING,
+          d_key DATE,
+          min_v INT
+        ) USING parquet LOCATION {{ outer_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_row_guarded_outer_pq VALUES
+          (1, CAST(-1.0 AS DOUBLE), 'not-a-date', DATE '2024-07-14', 120),
+          (2, CAST( 1.5 AS DOUBLE), '2024-07-15', DATE '2024-07-14', 120)
+        """
+      When query
+        """
+        WITH i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        )
+        SELECT sub.id, CAST(sub.d AS STRING) AS ds
+        FROM (
+          SELECT o1.id, o1.flt, o1.d
+          FROM (
+            SELECT id, flt, CAST(bad_date AS DATE) AS d, d_key, min_v
+            FROM set_tz_row_guarded_outer_pq
+          ) o1
+          WHERE (
+            SELECT SUM(i.v)
+            FROM i_tz i
+            WHERE CAST(i.ts AS DATE) = o1.d_key
+            GROUP BY i.ts
+            HAVING SUM(i.v) > o1.min_v
+          ) = 150
+        ) sub
+        WHERE sub.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY sub.id
+        """
+      Then query result ordered
+        | id | ds         |
+        | 2  | 2024-07-15 |
+      When query
+        """
+        WITH i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        )
+        SELECT o1.id, CAST(o1.d AS STRING) AS ds
+        FROM (
+          SELECT id, flt, CAST(bad_date AS DATE) AS d, d_key, min_v
+          FROM set_tz_row_guarded_outer_pq
+        ) o1
+        WHERE o1.flt > CAST(0.0 AS DOUBLE)
+          AND (
+            SELECT SUM(i.v)
+            FROM i_tz i
+            WHERE CAST(i.ts AS DATE) = o1.d_key
+            GROUP BY i.ts
+            HAVING SUM(i.v) > o1.min_v
+          ) = 150
+        ORDER BY o1.id
+        """
+      Then query result ordered
+        | id | ds         |
+        | 2  | 2024-07-15 |
+      When query
+        """
+        WITH i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        )
+        SELECT sub.flt, MAX(CAST(sub.d AS STRING)) AS ds, MAX(sub.iv) AS max_iv
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            CAST(o.bad_date AS DATE) AS d,
+            (
+              SELECT SUM(i.v)
+              FROM i_tz i
+              WHERE CAST(i.ts AS DATE) = o.d_key
+              GROUP BY i.ts
+              HAVING SUM(i.v) > o.min_v
+            ) AS iv
+          FROM set_tz_row_guarded_outer_pq o
+        ) sub
+        GROUP BY sub.flt
+        HAVING sub.flt > CAST(0.0 AS DOUBLE)
+        """
+      Then query result ordered
+        | flt | ds         | max_iv |
+        | 1.5 | 2024-07-15 | 150    |
+      When query
+        """
+        WITH i_tz AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 150)
+          AS t(ts, v)
+        ),
+        side_t AS (
+          SELECT * FROM VALUES (1), (2) AS t(id)
+        )
+        SELECT w.id, CAST(w.d AS STRING) AS ds, w.iv, w.rn
+        FROM (
+          SELECT
+            sub.id,
+            sub.flt,
+            sub.d,
+            sub.iv,
+            ROW_NUMBER() OVER (PARTITION BY sub.flt ORDER BY sub.id) AS rn
+          FROM (
+            SELECT
+              o.id,
+              o.flt,
+              CAST(o.bad_date AS DATE) AS d,
+              (
+                SELECT SUM(i.v)
+                FROM i_tz i
+                WHERE CAST(i.ts AS DATE) = o.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > o.min_v
+              ) AS iv
+            FROM set_tz_row_guarded_outer_pq o
+          ) sub
+          JOIN side_t s ON sub.id = s.id
+        ) w
+        WHERE w.flt > CAST(0.0 AS DOUBLE)
+        ORDER BY w.id
+        """
+      Then query result ordered
+        | id | ds         | iv  | rn |
+        | 2  | 2024-07-15 | 150 | 1  |
+      When query
+        """
+        WITH i_two AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250)
+          AS t(ts, v)
+        )
+        SELECT sub.id, CAST(sub.d AS STRING) AS ds, sub.iv
+        FROM (
+          SELECT
+            o.id,
+            o.flt,
+            CAST(o.bad_date AS DATE) AS d,
+            (
+              SELECT SUM(i.v)
+              FROM i_two i
+              WHERE CAST(i.ts AS DATE) = o.d_key
+              GROUP BY i.ts
+              HAVING SUM(i.v) > o.min_v
+            ) AS iv
+          FROM set_tz_row_guarded_outer_pq o
+        ) sub
+        WHERE sub.flt > CAST(0.0 AS DOUBLE) AND sub.iv > 200
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

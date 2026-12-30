@@ -16,7 +16,7 @@ use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion_expr::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, replace_col, strip_outer_reference,
 };
-use datafusion_expr::logical_plan::{JoinType, check_subquery_expr};
+use datafusion_expr::logical_plan::{Filter, JoinType, check_subquery_expr};
 use datafusion_expr::utils::{conjunction, find_out_reference_exprs, split_conjunction};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, lit, not, when};
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
@@ -28,8 +28,8 @@ use crate::scalar_subquery_keys::{
     collect_schema_names, expr_contains_any_subquery, expr_contains_correlated_subquery,
     extract_lateral_subquery_ref, holds_scope_outer_reference, next_unique_name, normalize_keys,
     normalize_lateral_subquery, plan_has_scope_aggregate, plan_has_volatile_expr,
-    prepare_row_guarded_scalar_subquery, push_local_filters_below_scalar_subquery_projections,
-    reserve_key_names, scalar_subquery_guarantees_single_row, scope_out_ref_exprs,
+    prepare_row_guarded_scalar_subquery, reserve_key_names, scalar_subquery_guarantees_single_row,
+    scope_out_ref_exprs,
 };
 use crate::type_coercion::TypeCoercionRewriter;
 
@@ -47,16 +47,6 @@ pub struct ScalarSubqueryToJoin {}
 impl ScalarSubqueryToJoin {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    fn rewrite_subplan(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-        physical_uncorrelated: bool,
-    ) -> Result<Transformed<LogicalPlan>> {
-        push_local_filters_below_scalar_subquery_projections(plan)?
-            .transform_data(|plan| self.rewrite_plan(plan, config, physical_uncorrelated))
     }
 
     fn rewrite_plan(
@@ -148,10 +138,16 @@ impl ScalarSubqueryToJoin {
                 collect_schema_names(&mut used_names, filter.input.schema());
                 let mut reserved = BTreeSet::new();
                 reserve_key_names(&mut reserved, filter.input.schema());
+                let domain_guards: Vec<Expr> = split_conjunction(&filter.predicate)
+                    .into_iter()
+                    .filter(|c| !c.is_volatile() && !expr_contains_any_subquery(c))
+                    .cloned()
+                    .collect();
 
                 let Some(rewrite_expr) = rewrite_expr_scalar_subqueries(
                     filter.predicate.clone(),
                     &mut cur_input,
+                    &domain_guards,
                     config,
                     physical_uncorrelated,
                     &mut used_names,
@@ -197,6 +193,7 @@ impl ScalarSubqueryToJoin {
                     let Some(rewritten) = rewrite_expr_scalar_subqueries(
                         expr.clone(),
                         &mut cur_input,
+                        &[],
                         config,
                         physical_uncorrelated,
                         &mut used_names,
@@ -275,7 +272,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_subplan(
+                    let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&sq.subquery)),
                         config,
                         physical_uncorrelated,
@@ -304,7 +301,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_subplan(
+                    let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&ex.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -335,7 +332,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_subplan(
+                    let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&insq.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -367,7 +364,7 @@ impl ScalarSubqueryToJoin {
                         physical_uncorrelated,
                     ) =>
                 {
-                    let inner = self.rewrite_subplan(
+                    let inner = self.rewrite_plan(
                         Arc::unwrap_or_clone(Arc::clone(&sc.subquery.subquery)),
                         config,
                         physical_uncorrelated,
@@ -414,7 +411,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
         if !plan_contains_scalar_subquery_to_rewrite(&plan, physical_uncorrelated) {
             return Ok(Transformed::no(plan));
         }
-        self.rewrite_subplan(plan, config, physical_uncorrelated)
+        self.rewrite_plan(plan, config, physical_uncorrelated)
     }
 
     fn name(&self) -> &str {
@@ -426,10 +423,38 @@ impl OptimizerRule for ScalarSubqueryToJoin {
     }
 }
 
+fn filter_outer_domain_with_guards(
+    outer_input: &LogicalPlan,
+    domain_guards: &[Expr],
+) -> Result<LogicalPlan> {
+    if domain_guards.is_empty() {
+        return Ok(outer_input.clone());
+    }
+    let valid_guards: Vec<Expr> = domain_guards
+        .iter()
+        .filter(|g| {
+            !g.is_volatile()
+                && !expr_contains_any_subquery(g)
+                && g.column_refs()
+                    .into_iter()
+                    .all(|col| outer_input.schema().has_column(col))
+        })
+        .cloned()
+        .collect();
+    match conjunction(valid_guards) {
+        Some(pred) => Ok(LogicalPlan::Filter(Filter::try_new(
+            pred,
+            Arc::new(outer_input.clone()),
+        )?)),
+        None => Ok(outer_input.clone()),
+    }
+}
+
 fn rewrite_single_scalar_subquery(
     subquery: datafusion_expr::logical_plan::Subquery,
     has_cardinality_wrapper: bool,
     cur_input: &mut LogicalPlan,
+    domain_guards: &[Expr],
     config: &dyn OptimizerConfig,
     physical_uncorrelated: bool,
     used_names: &mut HashSet<String>,
@@ -447,14 +472,7 @@ fn rewrite_single_scalar_subquery(
             || !scalar_subquery_guarantees_single_row(&candidate_plan)?;
         (candidate_plan, needs_guard)
     } else {
-        let raw = Arc::unwrap_or_clone(Arc::clone(&subquery.subquery));
-        let candidate_plan =
-            if plan_contains_scalar_subquery_to_rewrite(&raw, physical_uncorrelated) {
-                push_local_filters_below_scalar_subquery_projections(raw)?.data
-            } else {
-                raw
-            };
-        (candidate_plan, false)
+        (Arc::unwrap_or_clone(Arc::clone(&subquery.subquery)), false)
     };
 
     let all_outer_refs_in_scope = scope_out_ref_exprs(&candidate_plan).iter().all(|e| {
@@ -471,7 +489,7 @@ fn rewrite_single_scalar_subquery(
         if holds_scope_outer_reference(cur_input) {
             return Ok(Err(subquery));
         }
-        let outer_snapshot = cur_input.clone();
+        let outer_snapshot = filter_outer_domain_with_guards(cur_input, domain_guards)?;
         let Some(prepared) = prepare_row_guarded_scalar_subquery(
             candidate_plan,
             cur_input.schema(),
@@ -512,6 +530,7 @@ fn rewrite_single_scalar_subquery(
         let Some((optimized_subquery, compensation_exprs)) = build_join(
             &candidate_plan,
             cur_input,
+            domain_guards,
             &subqry_alias,
             physical_uncorrelated,
             has_cardinality_wrapper,
@@ -534,6 +553,7 @@ fn rewrite_single_scalar_subquery(
 fn rewrite_expr_scalar_subqueries(
     expr: Expr,
     cur_input: &mut LogicalPlan,
+    domain_guards: &[Expr],
     config: &dyn OptimizerConfig,
     physical_uncorrelated: bool,
     used_names: &mut HashSet<String>,
@@ -562,6 +582,7 @@ fn rewrite_expr_scalar_subqueries(
                     subquery,
                     true,
                     cur_input,
+                    domain_guards,
                     config,
                     physical_uncorrelated,
                     used_names,
@@ -598,6 +619,7 @@ fn rewrite_expr_scalar_subqueries(
                     subquery,
                     false,
                     cur_input,
+                    domain_guards,
                     config,
                     physical_uncorrelated,
                     used_names,
@@ -973,6 +995,7 @@ fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool)
 fn build_join(
     subquery_plan: &LogicalPlan,
     outer_input: &LogicalPlan,
+    domain_guards: &[Expr],
     subquery_alias: &str,
     physical_uncorrelated: bool,
     peel_cardinality_wrapper: bool,
@@ -994,9 +1017,10 @@ fn build_join(
         .collected_count_expr_map
         .get(&decorrelated_subquery)
         .cloned();
+    let domain_outer = filter_outer_domain_with_guards(outer_input, domain_guards)?;
     let decorrelated_subquery = restrict_nested_subquery_hosts_to_outer_domain(
         decorrelated_subquery,
-        outer_input,
+        &domain_outer,
         &pull_up.join_filters,
         physical_uncorrelated,
         peel_cardinality_wrapper,

@@ -16,11 +16,11 @@ use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion_expr::expr::{Alias, BinaryExpr, Cast, GroupingSet, ScalarFunction, TryCast};
 use datafusion_expr::expr_rewriter::{NamePreserver, strip_outer_reference};
 use datafusion_expr::logical_plan::{
-    Aggregate, Distinct, Extension, Filter, Join, Projection, Subquery, SubqueryAlias,
+    Aggregate, Distinct, Extension, Filter, Join, Projection, Subquery,
 };
 use datafusion_expr::utils::{
     can_hash, collect_subquery_cols, conjunction, enumerate_grouping_sets,
-    find_out_reference_exprs, grouping_set_to_exprlist, split_conjunction, split_conjunction_owned,
+    find_out_reference_exprs, grouping_set_to_exprlist, split_conjunction,
 };
 use datafusion_expr::{
     Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, ScalarUDF,
@@ -931,8 +931,7 @@ pub(crate) fn normalize_keys(
     reserved: &mut BTreeSet<String>,
     kind: SubqueryKind,
 ) -> Result<LiftOutcome> {
-    let normalized = normalize_user_window_keys(plan.clone())?
-        .transform_data(push_local_filters_below_scalar_subquery_projections)?;
+    let normalized = normalize_user_window_keys(plan.clone())?;
     let outcome = lift_keys(&normalized.data, aliases, reserved, kind)?;
     if outcome.plan.transformed {
         Ok(LiftOutcome {
@@ -2134,7 +2133,7 @@ fn is_reversible_strict_cast_step(from: &Field, to: &Field) -> bool {
     }
 }
 
-fn strip_aliases(mut expr: &Expr) -> &Expr {
+pub(crate) fn strip_aliases(mut expr: &Expr) -> &Expr {
     while let Expr::Alias(alias) = expr {
         expr = alias.expr.as_ref();
     }
@@ -2330,226 +2329,6 @@ fn resolve_root_column_target(
         .qualified_field_from_column(root_col)
         .ok()?;
     Some((q.cloned(), f.name().clone()))
-}
-
-/// Push non-correlated local guard filters above derived tables, views, or `DISTINCT`
-/// below any `Projection` hosting a `ScalarSubquery` before key lifting or row-guarded
-/// decorrelation wraps float/unhashable columns in `first_value` aggregates.
-pub(crate) fn push_local_filters_below_scalar_subquery_projections(
-    plan: LogicalPlan,
-) -> Result<Transformed<LogicalPlan>> {
-    if matches!(plan, LogicalPlan::Subquery(_)) {
-        return Ok(Transformed::no(plan));
-    }
-    plan.map_children(push_local_filters_below_scalar_subquery_projections)?
-        .transform_data(|plan| match plan {
-            LogicalPlan::Filter(filter) => try_push_filter_below_scalar_subquery_projection(filter),
-            other => Ok(Transformed::no(other)),
-        })
-}
-
-enum PushStep<'a> {
-    SubqueryAlias(&'a SubqueryAlias),
-    DistinctAll,
-    DistinctAggregate(&'a Aggregate),
-    Filter(&'a Filter),
-    Projection(&'a Projection),
-}
-
-fn is_pushable_filter_expr(expr: &Expr) -> bool {
-    !expr.contains_outer() && !expr.is_volatile() && !expr_contains_any_subquery(expr)
-}
-
-fn remap_conjunct_columns(expr: Expr, schema: &DFSchema, targets: &[Expr]) -> Result<Option<Expr>> {
-    if schema.fields().len() != targets.len() {
-        return Ok(None);
-    }
-    let mut ok = true;
-    let mapped = expr
-        .transform_down(|sub| {
-            if !ok {
-                return Ok(Transformed::new(sub, false, TreeNodeRecursion::Stop));
-            }
-            match sub {
-                Expr::Column(col) => {
-                    let Some(target) = schema
-                        .index_of_column(&col)
-                        .ok()
-                        .and_then(|idx| targets.get(idx))
-                        .map(strip_aliases)
-                        .filter(|t| is_pushable_filter_expr(t))
-                    else {
-                        ok = false;
-                        return Ok(Transformed::new(
-                            Expr::Column(col),
-                            false,
-                            TreeNodeRecursion::Stop,
-                        ));
-                    };
-                    Ok(Transformed::new(
-                        target.clone(),
-                        true,
-                        TreeNodeRecursion::Jump,
-                    ))
-                }
-                other => Ok(Transformed::no(other)),
-            }
-        })?
-        .data;
-    Ok(ok.then_some(mapped))
-}
-
-fn try_remap_conjunct_below_step(expr: Expr, step: &PushStep<'_>) -> Result<Option<Expr>> {
-    match step {
-        PushStep::DistinctAll | PushStep::Filter(_) => Ok(Some(expr)),
-        PushStep::SubqueryAlias(sa) => {
-            if sa.schema.fields().len() != sa.input.schema().fields().len() {
-                return Ok(None);
-            }
-            let mut ok = true;
-            let mapped = expr
-                .transform_down(|sub| {
-                    if !ok {
-                        return Ok(Transformed::new(sub, false, TreeNodeRecursion::Stop));
-                    }
-                    match sub {
-                        Expr::Column(col) => {
-                            let Ok(idx) = sa.schema.index_of_column(&col) else {
-                                ok = false;
-                                return Ok(Transformed::new(
-                                    Expr::Column(col),
-                                    false,
-                                    TreeNodeRecursion::Stop,
-                                ));
-                            };
-                            let (in_q, in_f) = sa.input.schema().qualified_field(idx);
-                            Ok(Transformed::new(
-                                Expr::Column(Column::new(in_q.cloned(), in_f.name().clone())),
-                                true,
-                                TreeNodeRecursion::Jump,
-                            ))
-                        }
-                        other => Ok(Transformed::no(other)),
-                    }
-                })?
-                .data;
-            Ok(ok.then_some(mapped))
-        }
-        PushStep::DistinctAggregate(agg) => {
-            remap_conjunct_columns(expr, &agg.schema, &agg.group_expr)
-        }
-        PushStep::Projection(proj) => remap_conjunct_columns(expr, &proj.schema, &proj.expr),
-    }
-}
-
-fn try_push_filter_below_scalar_subquery_projection(
-    filter: Filter,
-) -> Result<Transformed<LogicalPlan>> {
-    let mut steps = Vec::new();
-    let mut cur = filter.input.as_ref();
-    let target_proj = loop {
-        match cur {
-            LogicalPlan::SubqueryAlias(sa) => {
-                steps.push(PushStep::SubqueryAlias(sa));
-                cur = sa.input.as_ref();
-            }
-            LogicalPlan::Distinct(Distinct::All(inner)) => {
-                steps.push(PushStep::DistinctAll);
-                cur = inner.as_ref();
-            }
-            LogicalPlan::Aggregate(agg)
-                if !agg.group_expr.is_empty()
-                    && agg.aggr_expr.is_empty()
-                    && !has_grouping_set(&agg.group_expr) =>
-            {
-                steps.push(PushStep::DistinctAggregate(agg));
-                cur = agg.input.as_ref();
-            }
-            LogicalPlan::Filter(inner_filter) => {
-                steps.push(PushStep::Filter(inner_filter));
-                cur = inner_filter.input.as_ref();
-            }
-            LogicalPlan::Projection(proj) => {
-                if proj.expr.iter().any(expr_contains_scalar_subquery) {
-                    break proj;
-                }
-                steps.push(PushStep::Projection(proj));
-                cur = proj.input.as_ref();
-            }
-            _ => return Ok(Transformed::no(LogicalPlan::Filter(filter))),
-        }
-    };
-
-    let mut pushed = Vec::new();
-    let mut kept = Vec::new();
-    for conj in split_conjunction_owned(filter.predicate.clone()) {
-        if !is_pushable_filter_expr(&conj) {
-            kept.push(conj);
-            continue;
-        }
-        let mut cur_expr = Some(conj.clone());
-        for step in steps
-            .iter()
-            .chain(std::iter::once(&PushStep::Projection(target_proj)))
-        {
-            let Some(expr) = cur_expr else {
-                break;
-            };
-            cur_expr = try_remap_conjunct_below_step(expr, step)?;
-        }
-        match cur_expr {
-            Some(remapped) => pushed.push(remapped),
-            None => kept.push(conj),
-        }
-    }
-
-    let Some(pushed_pred) = conjunction(pushed) else {
-        return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-    };
-
-    let new_proj_input = try_push_filter_below_scalar_subquery_projection(Filter::try_new(
-        pushed_pred,
-        Arc::clone(&target_proj.input),
-    )?)?
-    .data;
-    let mut rebuilt = LogicalPlan::Projection(Projection::try_new_with_schema(
-        target_proj.expr.clone(),
-        Arc::new(new_proj_input),
-        Arc::clone(&target_proj.schema),
-    )?);
-    for step in steps.into_iter().rev() {
-        rebuilt = match step {
-            PushStep::SubqueryAlias(sa) => LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(rebuilt),
-                sa.alias.clone(),
-            )?),
-            PushStep::DistinctAll => LogicalPlan::Distinct(Distinct::All(Arc::new(rebuilt))),
-            PushStep::DistinctAggregate(agg) => {
-                LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
-                    Arc::new(rebuilt),
-                    agg.group_expr.clone(),
-                    Vec::new(),
-                    Arc::clone(&agg.schema),
-                )?)
-            }
-            PushStep::Filter(inner_filter) => LogicalPlan::Filter(Filter::try_new(
-                inner_filter.predicate.clone(),
-                Arc::new(rebuilt),
-            )?),
-            PushStep::Projection(mid_proj) => {
-                LogicalPlan::Projection(Projection::try_new_with_schema(
-                    mid_proj.expr.clone(),
-                    Arc::new(rebuilt),
-                    Arc::clone(&mid_proj.schema),
-                )?)
-            }
-        };
-    }
-    let out = match conjunction(kept) {
-        Some(kept_pred) => LogicalPlan::Filter(Filter::try_new(kept_pred, Arc::new(rebuilt))?),
-        None => rebuilt,
-    };
-    Ok(Transformed::yes(out))
 }
 
 fn rewrite_aggregate_group_exprs(
@@ -3615,7 +3394,7 @@ fn grouping_set_columns(group_expr: &[Expr]) -> Result<(Vec<Column>, HashSet<Col
     Ok((columns, always))
 }
 
-fn has_grouping_set(group_expr: &[Expr]) -> bool {
+pub(crate) fn has_grouping_set(group_expr: &[Expr]) -> bool {
     group_expr
         .iter()
         .any(|expr| matches!(expr, Expr::GroupingSet(_)))
