@@ -17,7 +17,7 @@ use datafusion_expr::utils::{
     split_conjunction,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, Volatility, bitwise_and, lit,
+    Expr, ExprSchemable, JoinType, LogicalPlan, Operator, ScalarUDF, bitwise_and, lit,
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
@@ -426,18 +426,6 @@ fn lift_keys(
                         .unwrap_or(true)
             }
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
-            Expr::ScalarFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::HigherOrderFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::AggregateFunction(function) => {
-                function.func.signature().volatility == Volatility::Volatile
-            }
-            Expr::WindowFunction(function) => {
-                function.fun.signature().volatility == Volatility::Volatile
-            }
             _ => false,
         })?;
         if let LogicalPlan::Filter(filter) = node {

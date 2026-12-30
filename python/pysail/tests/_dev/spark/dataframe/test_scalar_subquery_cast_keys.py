@@ -135,7 +135,10 @@ def test_cast_correlation_keeps_shared_dataframe_aliases_distinct(spark):
 
 @pytest.mark.spark(version=">=4", reason="Uses DataFrame.scalar")
 @pytest.mark.parametrize("ansi", [True, False])
-@pytest.mark.parametrize("boundary", ["filter", "renamed_semi", "replaced_semi", "filtered_generator", "anti"])
+@pytest.mark.parametrize(
+    "boundary",
+    ["filter", "renamed_semi", "replaced_semi", "filtered_generator", "anti", "volatile_semi", "volatile_anti"],
+)
 @pytest.mark.parametrize(
     ("target", "keys"),
     [("bigint", ("'0'", "'00'", "'1'", "'bad'")), ("decimal(10,2)", ("0.001D", "0.002D", "1D", "1e20D"))],
@@ -161,11 +164,13 @@ def test_cast_correlation_evaluates_keys_after_row_elimination(spark, target, ke
             matching = matching.alias("a").where(F.col("v") < 9)
             if boundary == "filtered_generator":
                 matching = matching.select("k", F.explode(F.array("v", F.col("v") + 1)).alias("x"))
-        elif boundary == "anti":
+        elif boundary.endswith("anti"):
             matching = matching.join(spark.sql("SELECT 9 AS w"), F.col("v") == F.col("w"), "left_anti")
         else:
             other = spark.sql("SELECT * FROM VALUES (1), (2), (2), (3) AS j(w)")
             matching = matching.join(other, F.col("v") == F.col("w"), "left_semi")
+        if boundary.startswith("volatile"):
+            matching = matching.where(F.expr("uuid() <> ''"))
         result = outer.select("id", matching.select(F.count("*")).scalar().alias("n")).orderBy(
             F.col("id").asc_nulls_first(), "n"
         )
