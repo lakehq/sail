@@ -22,6 +22,7 @@ use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use sail_data_source::formats::parquet::ParquetPayloadSizes;
+use sail_physical_plan::range::RangeExec;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
 use crate::select_semi_join_build_side::grouped_on_keys;
@@ -495,7 +496,9 @@ fn max_key_frequency(
     rows: usize,
     keys: &[usize],
 ) -> usize {
-    if grouped_on_keys(plan, keys) {
+    // A direct range ID is unique across partitions. Keep that proof local
+    // to this join since a later join may repeat the same ID.
+    if (!keys.is_empty() && plan.is::<RangeExec>()) || grouped_on_keys(plan, keys) {
         return 1;
     }
     if !matches!(stats.num_rows, Precision::Exact(_)) {

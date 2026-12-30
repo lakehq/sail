@@ -266,7 +266,7 @@ def test_join_filter_build_size(tmp_path):
         ids = query.format(other="duplicates", key="id", predicate="length(a.v) > 1")
         assert join_modes(spark, ids) == ["Partitioned", "CollectLeft"]
         assert spark.sql(ids).first()[0] == 128
-        # range supplies an exact distinct count for the same IDs.
+        # Joining directly on the range ID proves uniqueness.
         unique = query.format(other="range(128)", key="id", predicate="length(a.v) > 1")
         assert join_modes(spark, unique) == ["CollectLeft", "CollectLeft"]
         assert spark.sql(unique).first()[0] == 128
@@ -338,7 +338,8 @@ def test_skewed_join_build_size(tmp_path):
             ("wide", "wide", "", 127 * 127 + 1),
         ]:
             sql = query.format(left=left, right=right, extra=extra)
-            for threshold, mode in [(65536, "Partitioned"), (127 * 128 * 8, "CollectLeft")]:
+            bound = 127 * 128 * 8
+            for threshold, mode in [(65536, "Partitioned"), (bound - 1, "Partitioned"), (bound, "CollectLeft")]:
                 spark.conf.set(KEY, str(threshold))
                 assert join_modes(spark, sql) == [mode, "CollectLeft"]
                 assert spark.sql(sql).first()[0] == rows

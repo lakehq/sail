@@ -164,8 +164,6 @@ impl ExecutionPlan for RangeExec {
         statistics.num_rows = rows.map(Precision::Exact).unwrap_or(Precision::Absent);
         for column in &mut statistics.column_statistics {
             column.null_count = Precision::Exact(0);
-            // A nonzero step produces distinct IDs across all partitions.
-            column.distinct_count = statistics.num_rows;
         }
         Ok(Arc::new(statistics))
     }
@@ -276,15 +274,9 @@ mod tests {
                             &StatisticsArgs::new().with_partition(Some(partition)),
                         )?;
                         assert_eq!(stats.num_rows, Precision::Exact(rows));
-                        for column in &stats.column_statistics {
-                            assert_eq!(column.distinct_count, Precision::Exact(rows));
-                        }
                     }
                     let stats = StatisticsContext::new().compute(&plan, &StatisticsArgs::new())?;
                     assert_eq!(stats.num_rows, Precision::Exact(total));
-                    for column in &stats.column_statistics {
-                        assert_eq!(column.distinct_count, Precision::Exact(total));
-                    }
                 }
             }
         }
