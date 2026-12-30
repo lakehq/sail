@@ -249,9 +249,12 @@ impl ScalarUDFImpl for TimestampToTime {
     }
 }
 
-/// Spark's cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
-/// `timezone` and resolves DST gaps and overlaps like Spark.
-pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: bool) -> Expr {
+fn cast_to_ltz(
+    expression: Expr,
+    timezone: &Arc<str>,
+    is_try: bool,
+    bijective_preimage: bool,
+) -> Expr {
     let label =
         Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
     if is_fixed_zero_offset_timezone(timezone) {
@@ -266,11 +269,28 @@ pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: 
             DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
         );
     }
-    ScalarUDF::from(ConvertTz::cast(is_try).with_output_timezone(Some(label))).call(vec![
+    ScalarUDF::from(
+        ConvertTz::cast(is_try)
+            .with_bijective_preimage(bijective_preimage)
+            .with_output_timezone(Some(label)),
+    )
+    .call(vec![
         lit(timezone.to_string()),
         lit("UTC"),
         cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
     ])
+}
+
+/// Spark's cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
+/// `timezone` and resolves DST gaps and overlaps like Spark.
+pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: bool) -> Expr {
+    cast_to_ltz(expression, timezone, is_try, false)
+}
+
+/// Converts a non-`TIMESTAMP_NTZ` local wall-clock or `DATE` expression to `TIMESTAMP` in
+/// `timezone`, unwrapping comparisons only when the `timezone` preimage is 1-to-1.
+pub fn cast_local_to_ltz_bijective(expression: Expr, timezone: &Arc<str>, is_try: bool) -> Expr {
+    cast_to_ltz(expression, timezone, is_try, true)
 }
 
 /// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in

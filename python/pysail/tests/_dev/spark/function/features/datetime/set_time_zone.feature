@@ -5614,3 +5614,231 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | avg_ok | try_avg_ok | try_sum_ok |
         | true   | true       | true       |
+
+    @spark-4
+    Scenario: Midnight spring-forward DST gaps evaluate CAST(d AS TIMESTAMP) predicates accurately across Parquet tables and post-2099 years
+      Given variable loc_hav_d2ts for temporary directory set_tz_havana_date_gap_pq
+      Given variable loc_bei_d2ts for temporary directory set_tz_beirut_date_gap_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_havana_date_gap_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_beirut_date_gap_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_havana_date_gap_pq (id INT, d DATE)
+        USING parquet LOCATION {{ loc_hav_d2ts.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_havana_date_gap_pq VALUES
+          (1, DATE '2024-03-09'),
+          (2, DATE '2024-03-10'),
+          (3, DATE '2024-03-11'),
+          (4, DATE '2105-03-07'),
+          (5, DATE '2105-03-08'),
+          (6, DATE '2105-03-09')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_beirut_date_gap_pq (id INT, d DATE)
+        USING parquet LOCATION {{ loc_bei_d2ts.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_beirut_date_gap_pq VALUES
+          (1, DATE '2024-03-30'),
+          (2, DATE '2024-03-31'),
+          (3, DATE '2024-04-01')
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Havana'
+        """
+      When query
+        """
+        SELECT
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) = TIMESTAMP '2024-03-10 01:00:00' ORDER BY id)) AS eq_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) = CAST(DATE '2024-03-10' AS TIMESTAMP) ORDER BY id)) AS eq_self_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) <=> TIMESTAMP '2024-03-10 01:00:00' ORDER BY id)) AS nseq_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) != TIMESTAMP '2024-03-10 01:00:00' ORDER BY id)) AS ne_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) < TIMESTAMP '2024-03-10 01:00:00' ORDER BY id)) AS lt_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) >= TIMESTAMP '2024-03-10 01:00:00' ORDER BY id)) AS ge_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) IN (TIMESTAMP '2024-03-10 01:00:00') ORDER BY id)) AS in_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id <= 3 AND CAST(d AS TIMESTAMP) BETWEEN TIMESTAMP '2024-03-10 01:00:00' AND TIMESTAMP '2024-03-10 02:00:00' ORDER BY id)) AS btw_2024,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id >= 4 AND CAST(d AS TIMESTAMP) = TIMESTAMP '2105-03-08 01:00:00' ORDER BY id)) AS eq_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id >= 4 AND CAST(d AS TIMESTAMP) = CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS eq_self_2105,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_havana_date_gap_pq WHERE id >= 4 AND CAST(d AS TIMESTAMP) < CAST(DATE '2105-03-08' AS TIMESTAMP) ORDER BY id)) AS lt_2105
+        """
+      Then query result
+        | eq_2024 | eq_self_2024 | nseq_2024 | ne_2024 | lt_2024 | ge_2024 | in_2024 | btw_2024 | eq_2105 | eq_self_2105 | lt_2105 |
+        | [2]     | [2]          | [2]       | [1, 3]  | [1]     | [2, 3]  | [2]     | [2]      | [5]     | [5]          | [4]     |
+      When query
+        """
+        SELECT id
+        FROM set_tz_havana_date_gap_pq
+        WHERE CAST(d AS TIMESTAMP) BETWEEN TIMESTAMP '2024-03-10 01:00:00' AND TIMESTAMP '2024-03-10 02:00:00'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 2  |
+      When query
+        """
+        SELECT
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id
+              FROM (
+                SELECT id, CAST(d AS TIMESTAMP) AS ts FROM set_tz_havana_date_gap_pq WHERE id <= 3
+                UNION ALL
+                SELECT 99 AS id, TIMESTAMP '2024-03-10 01:00:00' AS ts
+              ) u
+              WHERE ts = TIMESTAMP '2024-03-10 01:00:00'
+              ORDER BY id
+            )
+          ) AS union_eq,
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id
+              FROM set_tz_havana_date_gap_pq
+              WHERE id <= 3 AND to_timestamp(d) = TIMESTAMP '2024-03-10 01:00:00'
+              ORDER BY id
+            )
+          ) AS to_ts_eq,
+          (
+            SELECT collect_list(id) FROM (
+              SELECT id
+              FROM set_tz_havana_date_gap_pq
+              WHERE id <= 3
+                AND date_trunc('day', CAST(d AS TIMESTAMP) + INTERVAL '11' HOURS) = TIMESTAMP '2024-03-10 01:00:00'
+              ORDER BY id
+            )
+          ) AS trunc_eq
+        """
+      Then query result
+        | union_eq | to_ts_eq | trunc_eq |
+        | [2, 99]  | [2]      | [2]      |
+      Given statement
+        """
+        SET TIME ZONE 'Asia/Beirut'
+        """
+      When query
+        """
+        SELECT
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_beirut_date_gap_pq WHERE CAST(d AS TIMESTAMP) = TIMESTAMP '2024-03-31 01:00:00' ORDER BY id)) AS eq_bei,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_beirut_date_gap_pq WHERE CAST(d AS TIMESTAMP) < CAST(DATE '2024-03-31' AS TIMESTAMP) ORDER BY id)) AS lt_bei,
+          (SELECT collect_list(id) FROM (SELECT id FROM set_tz_beirut_date_gap_pq WHERE CAST(d AS TIMESTAMP) >= CAST(DATE '2024-03-31' AS TIMESTAMP) ORDER BY id)) AS ge_bei
+        """
+      Then query result
+        | eq_bei | lt_bei | ge_bei |
+        | [2]    | [1]    | [2, 3] |
+
+    @spark-4
+    Scenario: Correlated scalar subqueries with ROLLUP, CUBE, GROUPING SETS, and LEFT JOIN preserve synthesized NULL groups above nested subqueries
+      Given variable loc_gs_t1 for temporary directory set_tz_gs_dom_t1_pq
+      Given variable loc_gs_t2 for temporary directory set_tz_gs_dom_t2_pq
+      Given variable loc_gs_t3 for temporary directory set_tz_gs_dom_t3_pq
+      Given variable loc_gs_r for temporary directory set_tz_gs_dom_r_pq
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_gs_dom_t1_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_gs_dom_t2_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_gs_dom_t3_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_gs_dom_r_pq
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_gs_dom_t1_pq (k INT)
+        USING parquet LOCATION {{ loc_gs_t1.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_gs_dom_t2_pq (k INT, v INT)
+        USING parquet LOCATION {{ loc_gs_t2.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_gs_dom_t3_pq (k INT, v INT)
+        USING parquet LOCATION {{ loc_gs_t3.sql }}
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_gs_dom_r_pq (k INT, rk INT)
+        USING parquet LOCATION {{ loc_gs_r.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_gs_dom_t1_pq VALUES (99), (NULL)
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_gs_dom_t2_pq VALUES (1, 10), (2, 20)
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_gs_dom_t3_pq VALUES (1, 100), (2, 200)
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_gs_dom_r_pq VALUES (1, 1)
+        """
+      When query
+        """
+        SELECT
+          t1.k,
+          (
+            SELECT SUM(t2.v)
+            FROM set_tz_gs_dom_t2_pq t2
+            WHERE (SELECT MAX(t3.v) FROM set_tz_gs_dom_t3_pq t3 WHERE t3.k = t2.k) > 0
+            GROUP BY ROLLUP(t2.k)
+            HAVING COALESCE(t2.k, 99) = t1.k
+          ) AS rollup_coalesce,
+          (
+            SELECT SUM(t2.v)
+            FROM set_tz_gs_dom_t2_pq t2
+            WHERE (SELECT MAX(t3.v) FROM set_tz_gs_dom_t3_pq t3 WHERE t3.k = t2.k) > 0
+            GROUP BY CUBE(t2.k)
+            HAVING t2.k <=> t1.k
+          ) AS cube_null_safe,
+          (
+            SELECT SUM(t2.v)
+            FROM set_tz_gs_dom_t2_pq t2
+            WHERE (SELECT MAX(t3.v) FROM set_tz_gs_dom_t3_pq t3 WHERE t3.k = t2.k) > 0
+            GROUP BY GROUPING SETS ((t2.k), ())
+            HAVING t2.k <=> t1.k
+          ) AS gsets_null_safe,
+          (
+            SELECT SUM(t2.v)
+            FROM set_tz_gs_dom_t2_pq t2
+            LEFT JOIN (
+              SELECT r.k, r.rk
+              FROM set_tz_gs_dom_r_pq r
+              WHERE (SELECT MAX(t3.v) FROM set_tz_gs_dom_t3_pq t3 WHERE t3.k = r.k) > 0
+            ) r_sub ON t2.k = r_sub.k
+            WHERE COALESCE(r_sub.rk, 99) = t1.k
+          ) AS left_join_nullable_rhs
+        FROM set_tz_gs_dom_t1_pq t1
+        ORDER BY t1.k NULLS FIRST
+        """
+      Then query result ordered
+        | k    | rollup_coalesce | cube_null_safe | gsets_null_safe | left_join_nullable_rhs |
+        | NULL | NULL            | 30             | 30              | NULL                   |
+        | 99   | 30              | NULL           | NULL            | 20                     |

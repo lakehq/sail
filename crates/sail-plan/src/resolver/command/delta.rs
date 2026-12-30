@@ -40,7 +40,7 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+    cast_local_to_ltz_bijective, cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
@@ -1816,7 +1816,10 @@ impl PlanResolver<'_> {
                 )?)
                 .call(vec![value])
             }
-            (DataType::Date32 | DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
+            (DataType::Date32, DataType::Timestamp(_, Some(_))) => {
+                cast_local_to_ltz_bijective(value, zone, legacy)
+            }
+            (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
                 cast_timestamp_ntz_to_ltz(value, zone, legacy)
             }
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {

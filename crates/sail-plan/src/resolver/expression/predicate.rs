@@ -720,7 +720,11 @@ fn coerce_case_result_values(
         .iter()
         .any(|&key| coerced_target.metadata().contains_key(key))
     {
-        Ok(cast_with_type_metadata(case_expr, &coerced_target))
+        let nullable = case_expr.nullable(schema)?;
+        Ok(cast_with_type_metadata(
+            case_expr,
+            &coerced_target.with_nullable(nullable),
+        ))
     } else {
         Ok(case_expr)
     }

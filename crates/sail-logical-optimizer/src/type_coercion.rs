@@ -1150,9 +1150,10 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .iter()
                     .any(|&key| coerced_target.metadata().contains_key(key))
                 {
+                    let nullable = case_expr.nullable(self.schema)?;
                     Ok(Transformed::yes(cast_with_type_metadata(
                         case_expr,
-                        &coerced_target,
+                        &coerced_target.with_nullable(nullable),
                     )))
                 } else {
                     Ok(Transformed::yes(case_expr))

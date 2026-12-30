@@ -22,7 +22,8 @@ use sail_function::scalar::datetime::interval::{
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_time, cast_timestamp_ntz_to_ltz,
+    TimestampToTime, cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_time,
+    cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::r#struct::struct_rename::{
     StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
@@ -523,7 +524,8 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<FloatToDecimal>()
                     || function.func.inner().is::<TimeTruncate>()
-                    || function.func.inner().is::<StructRename>() =>
+                    || function.func.inner().is::<StructRename>()
+                    || function.func.inner().is::<TimestampToTime>() =>
             {
                 function
                     .args

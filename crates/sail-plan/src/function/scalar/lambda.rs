@@ -23,7 +23,9 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_local_to_ltz_bijective, cast_timestamp_ntz_to_ltz,
+};
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
 use sail_function::scalar::map::transform_keys::TransformKeys;
@@ -677,13 +679,20 @@ fn rewrite_map_zip_with_temporal_key(
     ));
     let body = match (source_key_type, target_key_type) {
         (
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
+            DataType::Date32 | DataType::Date64,
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-        ) => cast_timestamp_ntz_to_ltz(
+        ) => cast_local_to_ltz_bijective(
             cast(key, DataType::Timestamp(TimeUnit::Microsecond, None)),
             session_timezone,
             false,
         ),
+        (DataType::Timestamp(_, None), DataType::Timestamp(TimeUnit::Microsecond, Some(_))) => {
+            cast_timestamp_ntz_to_ltz(
+                cast(key, DataType::Timestamp(TimeUnit::Microsecond, None)),
+                session_timezone,
+                false,
+            )
+        }
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Timestamp(TimeUnit::Microsecond, timezone),

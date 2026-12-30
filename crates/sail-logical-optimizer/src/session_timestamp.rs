@@ -242,6 +242,7 @@ impl Rewriter<'_> {
                     DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
                 )
             {
+                let from_date = matches!(value_leaf, DataType::Date32 | DataType::Date64);
                 let instant = self.session_timestamp(
                     cast_or_try_cast(
                         unpack_top(value),
@@ -250,6 +251,7 @@ impl Rewriter<'_> {
                     ),
                     label,
                     is_try,
+                    from_date,
                 );
                 let out = if unit == TimeUnit::Microsecond && field.metadata().is_empty() {
                     instant
@@ -298,6 +300,7 @@ impl Rewriter<'_> {
                 cast(value, types.timestamp_ntz),
                 &Arc::from(self.timezone),
                 false,
+                false,
             );
             let out = if types.timestamp_is_target && field.metadata().is_empty() {
                 instant
@@ -315,9 +318,19 @@ impl Rewriter<'_> {
     }
 
     /// The TIMESTAMP_NTZ values, which are microseconds, as TIMESTAMP in the session time zone.
-    fn session_timestamp(&self, value: Expr, label: &Arc<str>, is_try: bool) -> Expr {
-        ScalarUDF::from(ConvertTz::cast(is_try).with_output_timezone(Some(Arc::clone(label))))
-            .call(vec![lit(self.session_timezone), lit("UTC"), value])
+    fn session_timestamp(
+        &self,
+        value: Expr,
+        label: &Arc<str>,
+        is_try: bool,
+        bijective_preimage: bool,
+    ) -> Expr {
+        ScalarUDF::from(
+            ConvertTz::cast(is_try)
+                .with_bijective_preimage(bijective_preimage)
+                .with_output_timezone(Some(Arc::clone(label))),
+        )
+        .call(vec![lit(self.session_timezone), lit("UTC"), value])
     }
 
     /// Returns the TIMESTAMP_NTZ value under `cast_expr` and the wall-clock time of `constant`

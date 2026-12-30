@@ -92,8 +92,7 @@ impl PlanResolver<'_> {
                 expr
             } else {
                 let out_nullable =
-                    cast_output_nullable(input_field.as_ref(), target_field.data_type())
-                        || target_field.is_nullable();
+                    cast_output_nullable(input_field.as_ref(), target_field.data_type());
                 let cast_field = Arc::new(
                     Field::new("cast", target_field.data_type().clone(), out_nullable)
                         .with_metadata(target_field.metadata().clone()),
@@ -117,7 +116,13 @@ impl PlanResolver<'_> {
                 let synced = if out_field.metadata() != target_field.metadata()
                     || out_field.data_type() != target_field.data_type()
                 {
-                    Expr::Cast(Cast::new_from_field(Box::new(truncated), cast_field))
+                    let sync_field = Arc::new(
+                        cast_field
+                            .as_ref()
+                            .clone()
+                            .with_nullable(out_field.is_nullable()),
+                    );
+                    Expr::Cast(Cast::new_from_field(Box::new(truncated), sync_field))
                 } else {
                     truncated
                 };

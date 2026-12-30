@@ -2782,3 +2782,47 @@ def test_local_cluster_timestamp_to_time_extreme_ns_codec(tmp_path):
             (1, "05:00:00", "05:00:00.123", "05:00:00.123456", "05:00:00.123456789", "05:00:00.123456789"),
             (2, "13:32:19", "13:32:19.123", "13:32:19.123456", "13:32:19.123456789", "13:32:19.123456789"),
         ]
+
+
+def test_dataframe_timestamp_to_time_chained_cast_preserves_column_name(spark):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        for tz, exp_full, exp_sec, exp_ms in [
+            ("UTC", "12:34:56.789123", "12:34:56", datetime.time(12, 34, 56, 789000)),
+            ("America/New_York", "08:34:56.789123", "08:34:56", datetime.time(8, 34, 56, 789000)),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            df = spark.sql("SELECT TIMESTAMP '2024-07-15 12:34:56.789123Z' AS ts")
+
+            res_str = df.select(F.col("ts").cast("time").cast("string"))
+            assert res_str.columns == ["ts"]
+            assert [r.ts for r in res_str.select("ts").collect()] == [exp_full]
+
+            res_sec = df.select(F.col("ts").cast("time(0)").cast("string"))
+            assert res_sec.columns == ["ts"]
+            assert [r.ts for r in res_sec.select("ts").collect()] == [exp_sec]
+
+            res_widen = df.select(F.col("ts").cast("time(3)").cast("time(6)"))
+            assert res_widen.columns == ["ts"]
+            assert [r.ts for r in res_widen.select("ts").collect()] == [exp_ms]
+
+            res_ns = df.select(F.col("ts").cast("time(9)").cast("time(6)"))
+            assert res_ns.columns == ["ts"]
+
+            res_try = df.select(F.col("ts").try_cast("time").cast("string"))
+            assert res_try.columns == ["ts"]
+            assert [r.ts for r in res_try.select("ts").collect()] == [exp_full]
+
+            res_expr = df.selectExpr("CAST(CAST(ts AS TIME) AS STRING)")
+            assert res_expr.columns == ["ts"]
+            assert [r.ts for r in res_expr.select("ts").collect()] == [exp_full]
+
+        non_null_df = spark.sql(
+            "SELECT CAST(TIME '12:00:00.123' AS TIME(3)) AS t "
+            "UNION ALL "
+            "SELECT CAST(TIME '12:00:00.123' AS TIME(3)) AS t"
+        )
+        widened = non_null_df.to(T.StructType([T.StructField("t", T.TimeType(6), True)])).distinct()
+        assert [r.t for r in widened.collect()] == [datetime.time(12, 0, 0, 123000)]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

@@ -480,10 +480,13 @@ impl PlanResolver<'_> {
                 let normalized = if cur_field.metadata() == target_field.metadata() {
                     coerced
                 } else {
-                    expr::Expr::Cast(expr::Cast::new_from_field(
-                        Box::new(coerced),
-                        Arc::clone(&target_field),
-                    ))
+                    let cast_target = Arc::new(
+                        target_field
+                            .as_ref()
+                            .clone()
+                            .with_nullable(cur_field.is_nullable()),
+                    );
+                    expr::Expr::Cast(expr::Cast::new_from_field(Box::new(coerced), cast_target))
                 };
                 Ok(ScalarUDF::from(StructFromFields::new(vec![
                     variable_column_name.to_string(),

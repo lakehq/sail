@@ -24,7 +24,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_c
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::datetime::timestamp_cast::cast_local_to_ltz_bijective;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::{
     TypeCoercion, coerce_expr_to_target_field, coerce_union_schema,
@@ -499,7 +499,7 @@ impl PlanResolver<'_> {
             (
                 DataType::Date32 | DataType::Date64,
                 DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-            ) => cast_timestamp_ntz_to_ltz(
+            ) => cast_local_to_ltz_bijective(
                 cast(
                     value.clone(),
                     DataType::Timestamp(TimeUnit::Microsecond, None),

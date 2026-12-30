@@ -2248,3 +2248,172 @@ Feature: TIME data type support
         FROM VALUES (CAST(TIME '12:34:56.789' AS TIME(3))) AS o(t3)
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+  Rule: Non-nullable CASE WHEN and IF expressions preserve TIME(p) and interval nullability across set operations and containers
+
+    @spark-4.1
+    Scenario: Non-nullable CASE WHEN and IF with TIME(0..6) and qualified intervals work in UNION, DISTINCT, and STRUCT coercions
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT typeof(t) AS ty, CAST(t AS STRING) AS st
+        FROM (
+          SELECT CASE WHEN id = 0 THEN CAST(TIME '12:00:00.123' AS TIME(3))
+                      ELSE CAST(TIME '01:02:03.000' AS TIME(3)) END AS t
+          FROM RANGE(0, 2)
+          UNION
+          SELECT IF(id = 0, CAST(TIME '12:00:00.123' AS TIME(3)), CAST(TIME '04:05:06.000' AS TIME(3))) AS t
+          FROM RANGE(0, 2)
+        )
+        ORDER BY st
+        """
+      Then query result ordered
+        | ty      | st           |
+        | time(3) | 01:02:03     |
+        | time(3) | 04:05:06     |
+        | time(3) | 12:00:00.123 |
+      When query
+        """
+        SELECT CAST(iv AS STRING) AS s
+        FROM (
+          SELECT DISTINCT CASE WHEN id = 0 THEN INTERVAL '1' HOUR ELSE INTERVAL '2' HOUR END AS iv
+          FROM RANGE(0, 3)
+        )
+        ORDER BY s
+        """
+      Then query result ordered
+        | s                  |
+        | INTERVAL '01' HOUR |
+        | INTERVAL '02' HOUR |
+      When query
+        """
+        SELECT typeof(s) AS ty, CAST(s.t AS STRING) AS st, s.n
+        FROM (
+          SELECT NAMED_STRUCT(
+            't', CASE WHEN id = 0 THEN CAST(TIME '12:00:00.123' AS TIME(3))
+                      ELSE CAST(TIME '01:02:03.000' AS TIME(3)) END,
+            'n', 1
+          ) AS s FROM RANGE(0, 2)
+          UNION ALL
+          SELECT NAMED_STRUCT(
+            't', CAST(TIME '12:00:00.123' AS TIME(3)),
+            'n', 2L
+          ) AS s FROM RANGE(0, 1)
+        )
+        ORDER BY st, n
+        """
+      Then query result ordered
+        | ty                         | st           | n |
+        | struct<t:time(3),n:bigint> | 01:02:03     | 1 |
+        | struct<t:time(3),n:bigint> | 12:00:00.123 | 1 |
+        | struct<t:time(3),n:bigint> | 12:00:00.123 | 2 |
+      When query
+        """
+        SELECT
+          (
+            SELECT COUNT(*) FROM (
+              SELECT NAMED_STRUCT(
+                't', CASE WHEN id = 0 THEN CAST(TIME '12:00:00.123' AS TIME(3))
+                          ELSE CAST(TIME '01:02:03.000' AS TIME(3)) END,
+                'n', 1
+              ) AS s FROM RANGE(0, 2)
+              INTERSECT
+              SELECT NAMED_STRUCT('t', CAST(TIME '12:00:00.123' AS TIME(3)), 'n', 1L) AS s
+              FROM RANGE(0, 1)
+            )
+          ) AS cnt_intersect,
+          (
+            SELECT COUNT(*) FROM (
+              SELECT NAMED_STRUCT(
+                't', CASE WHEN id = 0 THEN CAST(TIME '12:00:00.123' AS TIME(3))
+                          ELSE CAST(TIME '01:02:03.000' AS TIME(3)) END,
+                'n', 1
+              ) AS s FROM RANGE(0, 2)
+              EXCEPT
+              SELECT NAMED_STRUCT('t', CAST(TIME '12:00:00.123' AS TIME(3)), 'n', 1L) AS s
+              FROM RANGE(0, 1)
+            )
+          ) AS cnt_except,
+          (
+            SELECT COUNT(*)
+            FROM (
+              SELECT NAMED_STRUCT(
+                't', IF(id = 0, CAST(TIME '12:00:00.12' AS TIME(2)), CAST(TIME '01:02:03.00' AS TIME(2))),
+                'n', 1
+              ) AS s FROM RANGE(0, 2)
+            ) l
+            JOIN (
+              SELECT NAMED_STRUCT('t', TIME '12:00:00.120000', 'n', 1L) AS s
+            ) r ON l.s = r.s
+          ) AS cnt_join,
+          (
+            SELECT COUNT(*)
+            FROM (
+              SELECT NAMED_STRUCT(
+                't', CASE WHEN id = 0 THEN CAST(TIME '12:00:00.12' AS TIME(2))
+                          ELSE CAST(TIME '01:02:03.00' AS TIME(2)) END
+              ) AS s FROM RANGE(0, 2)
+            ) q
+            WHERE q.s IN (SELECT NAMED_STRUCT('t', TIME '12:00:00.120000'))
+          ) AS cnt_in_subq
+        """
+      Then query result
+        | cnt_intersect | cnt_except | cnt_join | cnt_in_subq |
+        | 1             | 1          | 1        | 1           |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Non-nullable CASE WHEN inside STRUCT widens across TIME(2) and TIME(7) in ARRAY, MAP, and UNPIVOT
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(arr) AS arr_ty,
+          CAST(arr[0].t AS STRING) AS a0,
+          CAST(arr[1].t AS STRING) AS a1,
+          MAP(NAMED_STRUCT('t', TIME '12:00:00.1200000'), 'hit')[
+            NAMED_STRUCT(
+              't',
+              CASE WHEN id = 0 THEN CAST(TIME '12:00:00.12' AS TIME(2))
+                   ELSE CAST(TIME '01:02:03.00' AS TIME(2)) END
+            )
+          ] AS map_hit
+        FROM (
+          SELECT
+            id,
+            ARRAY(
+              NAMED_STRUCT(
+                't',
+                CASE WHEN id = 0 THEN CAST(TIME '12:00:00.12' AS TIME(2))
+                     ELSE CAST(TIME '01:02:03.00' AS TIME(2)) END
+              ),
+              NAMED_STRUCT('t', TIME '12:00:00.1234567')
+            ) AS arr
+          FROM RANGE(0, 2)
+        )
+        ORDER BY id
+        """
+      Then query result ordered
+        | arr_ty                | a0          | a1               | map_hit |
+        | array<struct<t:time(7)>> | 12:00:00.12 | 12:00:00.1234567 | hit     |
+        | array<struct<t:time(7)>> | 01:02:03    | 12:00:00.1234567 | NULL    |
+      When query
+        """
+        SELECT k, typeof(v) AS v_ty, CAST(v.t AS STRING) AS vt
+        FROM (
+          SELECT
+            NAMED_STRUCT(
+              't',
+              CASE WHEN id = 0 THEN CAST(TIME '12:00:00.12' AS TIME(2))
+                   ELSE CAST(TIME '01:02:03.00' AS TIME(2)) END
+            ) AS c1,
+            NAMED_STRUCT('t', TIME '04:05:06.1234567') AS c2
+          FROM RANGE(0, 1)
+        )
+        UNPIVOT (v FOR k IN (c1, c2))
+        ORDER BY k
+        """
+      Then query result ordered
+        | k  | v_ty              | vt               |
+        | c1 | struct<t:time(7)> | 12:00:00.12      |
+        | c2 | struct<t:time(7)> | 04:05:06.1234567 |

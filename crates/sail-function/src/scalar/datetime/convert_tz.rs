@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, MappedLocalTime, Utc};
+use chrono::{DateTime, LocalResult, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
     PrimitiveArray, StructArray, UInt64Array, new_null_array,
@@ -58,6 +58,10 @@ pub struct ConvertTz {
     classic: bool,
     /// Whether NULL rows short-circuit before parsing their time zones.
     null_short_circuit: bool,
+    /// Whether comparison preimage unwrapping requires a 1-to-1 local preimage in `from`,
+    /// preserving non-`TIMESTAMP_NTZ` preimages (such as `DATE -> TIMESTAMP` and `date_trunc`)
+    /// inside 2-to-1 post-gap windows.
+    bijective_preimage: bool,
     mode: ConvertTzMode,
     /// The time zone that labels the converted values, which makes them TIMESTAMP values.
     output_timezone: Option<Arc<str>>,
@@ -70,6 +74,7 @@ impl ConvertTz {
             signature: Signature::any(3, Volatility::Immutable),
             classic,
             null_short_circuit: false,
+            bijective_preimage: false,
             mode: ConvertTzMode::Function,
             output_timezone: None,
         }
@@ -88,6 +93,11 @@ impl ConvertTz {
             },
             ..Self::new(false)
         }
+    }
+
+    pub fn with_bijective_preimage(mut self, bijective_preimage: bool) -> Self {
+        self.bijective_preimage = bijective_preimage;
+        self
     }
 
     pub fn with_output_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
@@ -385,6 +395,13 @@ impl ScalarUDFImpl for ConvertTz {
         {
             return Ok(PreimageResult::None);
         }
+        // Non-TIMESTAMP_NTZ local-to-TIMESTAMP lowerings (such as `DATE -> TIMESTAMP` and
+        // `date_trunc`) require a 1-to-1 local preimage in `from`, so a 2-to-1 post-gap target
+        // (e.g., `01:00:00` after a midnight `00:00 -> 01:00` spring-forward gap) does not drop
+        // its `00:00:00` preimage, even after CSE hoists `value` into a temporary column.
+        if self.bijective_preimage && !has_bijective_preimage(converted, start, &from, &to) {
+            return Ok(PreimageResult::None);
+        }
         let Some(end) = start.checked_add(1) else {
             return Ok(PreimageResult::None);
         };
@@ -529,31 +546,27 @@ fn convert_cast_micros(micros: i64, from: &CastZone, to: &CastZone) -> Option<i6
     from.0.local_to_utc_micros_i128(local)
 }
 
+fn has_bijective_preimage(converted: i64, start: i64, from: &CastZone, to: &CastZone) -> bool {
+    let Some(local) = from
+        .0
+        .bijective_monotone_local_ticks(converted, TimeUnit::Microsecond)
+    else {
+        return false;
+    };
+    to.0.bijective_monotone_local_ticks(start, TimeUnit::Microsecond) == Some(local)
+}
+
 /// Whether the wall-clock time `micros` in the time zone is a single instant.
 fn is_single_local_time(micros: i64, zone: &CastZone) -> bool {
     if zone.0.fixed_offset_secs().is_some() {
         return true;
     }
-    match zone.0 {
-        SparkTimeZone::FixedOffset(_) => true,
-        SparkTimeZone::Iana(tz) => {
-            DateTime::<Utc>::from_timestamp_micros(micros).is_some_and(|datetime| {
-                matches!(
-                    datetime.naive_utc().and_local_timezone(tz),
-                    MappedLocalTime::Single(_)
-                )
-            })
-        }
-        SparkTimeZone::SystemV(std_secs) => {
-            let dst_secs = std_secs.saturating_add(3_600);
-            let local_secs = micros.div_euclid(MICROS_PER_SECOND);
-            let u_dst = local_secs.saturating_sub(i64::from(dst_secs));
-            let u_std = local_secs.saturating_sub(i64::from(std_secs));
-            let valid_dst = zone.0.offset_secs_at_utc_ticks(u_dst, TimeUnit::Second) == dst_secs;
-            let valid_std = zone.0.offset_secs_at_utc_ticks(u_std, TimeUnit::Second) == std_secs;
-            valid_dst ^ valid_std
-        }
-    }
+    DateTime::<Utc>::from_timestamp_micros(micros).is_some_and(|datetime| {
+        matches!(
+            zone.0.local_offset_secs(&datetime.naive_utc()),
+            LocalResult::Single(_)
+        )
+    })
 }
 
 /// Labels the timestamps of an array with `timezone`, which keeps their instants.
