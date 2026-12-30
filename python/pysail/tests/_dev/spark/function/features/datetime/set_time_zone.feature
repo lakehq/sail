@@ -4888,3 +4888,493 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result ordered
         | bad_1a | bad_1b |
         | 0      | 0      |
+
+    @spark-4
+    Scenario: Single-evaluation outer domain sharing across window limits, unions, ANSI casts, mark joins, and lateral joins
+      Given variable outer_loc for temporary directory set_tz_share_outer_pq
+      Given variable mid_loc for temporary directory set_tz_share_mid_pq
+      Given variable raw_loc for temporary directory set_tz_share_raw_pq
+      Given variable helper_loc for temporary directory set_tz_share_helper_pq
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_share_outer_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_share_mid_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_share_raw_pq
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_share_helper_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_share_outer_pq (
+          id INT,
+          flt DOUBLE,
+          d DATE
+        ) USING parquet LOCATION {{ outer_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_share_outer_pq VALUES
+          (1, CAST(-1.0 AS DOUBLE),   DATE '2024-07-14'),
+          (2, CAST( 1.5 AS DOUBLE),   DATE '2024-07-15'),
+          (3, CAST( 2.5 AS DOUBLE),   DATE '2024-07-16'),
+          (4, CAST( 3.5 AS DOUBLE),   DATE '2024-07-17'),
+          (5, CAST(-999.0 AS DOUBLE), DATE '2024-07-18')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_share_mid_pq (
+          mid_id INT,
+          flt DOUBLE,
+          ts TIMESTAMP,
+          val INT,
+          d_key DATE,
+          min_v INT
+        ) USING parquet LOCATION {{ mid_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_share_mid_pq VALUES
+          (12, CAST(1.0 AS DOUBLE), TIMESTAMP '2024-07-15 02:00:00Z', 99,  DATE '2024-07-14', 100),
+          (20, CAST(2.0 AS DOUBLE), TIMESTAMP '2024-07-16 02:30:00Z', 75,  DATE '2024-07-15', 100),
+          (30, CAST(3.0 AS DOUBLE), TIMESTAMP '2024-07-18 02:30:00Z', 600, DATE '2024-07-15', 100)
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_share_raw_pq (
+          id INT,
+          bad_date STRING
+        ) USING parquet LOCATION {{ raw_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_share_raw_pq VALUES
+          (1, 'NOT_A_DATE'),
+          (2, '2024-07-15')
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_share_helper_pq (
+          id INT
+        ) USING parquet LOCATION {{ helper_loc.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_share_helper_pq VALUES (1), (2), (3), (4), (5)
+        """
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v AS (
+          SELECT id, d, SUM(rand()) OVER (ORDER BY id ASC) AS rw
+          FROM VALUES
+            (99, DATE '2024-07-18'),
+            (4, DATE '2024-07-17'),
+            (2, DATE '2024-07-15')
+          AS o(id, d)
+          LIMIT 1
+        )
+        SELECT
+          v.id,
+          v.rw >= CAST(0.0 AS DOUBLE) AS rw_ok,
+          CAST(v.d AS STRING) AS ds,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = v.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res
+        FROM v
+        """
+      Then query result ordered
+        | id | rw_ok | ds         | res |
+        | 2  | true  | 2024-07-15 | 75  |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v_lim AS (
+          SELECT * FROM (
+            SELECT 2 AS id, DATE '2024-07-15' AS d
+            UNION ALL
+            SELECT 4 AS id, DATE '2024-07-17' AS d
+          ) u
+          LIMIT 1
+        ),
+        eval_lim AS (
+          SELECT
+            v_lim.id,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_share_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v_lim.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM v_lim
+        ),
+        u_mid AS (
+          SELECT 2 AS id, DATE '2024-07-15' AS d, CAST(1.0 AS DOUBLE) AS r
+          UNION ALL
+          SELECT id, d, rand() AS r
+          FROM VALUES (2, DATE '2024-07-15') AS o(id, d)
+        ),
+        v_mid AS (
+          SELECT id, d, r, monotonically_increasing_id() AS mid, spark_partition_id() AS pid
+          FROM u_mid
+        ),
+        eval_mid AS (
+          SELECT
+            v_mid.id,
+            v_mid.r >= CAST(0.0 AS DOUBLE) AS rok,
+            v_mid.mid >= 0 AS mok,
+            v_mid.pid >= 0 AS pok,
+            (
+              SELECT SUM(m.val)
+              FROM set_tz_share_mid_pq m
+              WHERE m.flt > CAST(0.0 AS DOUBLE)
+                AND CAST(m.ts AS DATE) = v_mid.d
+                AND (
+                  SELECT SUM(i.v)
+                  FROM i1_ny i
+                  WHERE CAST(i.ts AS DATE) = m.d_key
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) > 50
+            ) AS res
+          FROM v_mid
+        )
+        SELECT
+          (
+            SELECT SUM(
+              CASE
+                WHEN (id = 2 AND res = 75) OR (id = 4 AND res = 600) THEN 0
+                ELSE 1
+              END
+            )
+            FROM eval_lim
+          ) AS bad_lim,
+          (
+            SELECT SUM(
+              CASE
+                WHEN id = 2 AND rok AND mok AND pok AND res = 75 THEN 0
+                ELSE 1
+              END
+            )
+            FROM eval_mid
+          ) AS bad_mid
+        """
+      Then query result ordered
+        | bad_lim | bad_mid |
+        | 0       | 0       |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v3a AS (
+          SELECT id, CAST(bad_date AS DATE) AS parsed_d
+          FROM (
+            SELECT * FROM set_tz_share_raw_pq
+            WHERE (id + CAST(rand() * CAST(0.0 AS DOUBLE) AS INT)) > 1
+          ) sub
+        ),
+        v3c AS (
+          SELECT id, CAST(bad_date AS DATE) AS parsed_d
+          FROM (
+            SELECT * FROM set_tz_share_raw_pq
+            WHERE (id + CAST(rand() * CAST(0.0 AS DOUBLE) AS INT)) > 1
+          ) sub
+          GROUP BY id, CAST(bad_date AS DATE)
+        ),
+        v3d AS (
+          SELECT id, rn, CAST(bad_date AS DATE) AS parsed_d
+          FROM (
+            SELECT id, bad_date, ROW_NUMBER() OVER (ORDER BY id) AS rn
+            FROM set_tz_share_raw_pq
+            WHERE (id + CAST(rand() * CAST(0.0 AS DOUBLE) AS INT)) > 1
+          ) w
+          WHERE CAST(bad_date AS DATE) >= DATE '2024-01-01' AND rand() >= CAST(0.0 AS DOUBLE)
+        )
+        SELECT
+          a.id,
+          d.rn,
+          CAST(a.parsed_d AS STRING) AS ds,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = a.parsed_d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_a,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = c.parsed_d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_c,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = d.parsed_d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_d
+        FROM v3a a
+        JOIN v3c c ON a.id = c.id
+        JOIN v3d d ON a.id = d.id
+        """
+      Then query result ordered
+        | id | rn | ds         | res_a | res_c | res_d |
+        | 2  | 1  | 2024-07-15 | 75    | 75    | 75    |
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        v_r1 AS (
+          SELECT
+            o.id,
+            o.d,
+            EXISTS (
+              SELECT 1 FROM set_tz_share_helper_pq h
+              WHERE h.id = o.id AND rand() < CAST(0.5 AS DOUBLE)
+            ) AS flag
+          FROM set_tz_share_outer_pq o
+          WHERE o.flt > CAST(0.0 AS DOUBLE)
+        ),
+        v_r5 AS (
+          SELECT
+            o.id,
+            o.d,
+            EXISTS (
+              SELECT 1 FROM set_tz_share_helper_pq h
+              WHERE h.id = o.id
+            ) AS flag
+          FROM set_tz_share_outer_pq o
+          WHERE o.flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+        ),
+        v_r10 AS (
+          SELECT o.id, o.d, lat.hid
+          FROM (
+            SELECT * FROM set_tz_share_outer_pq
+            WHERE flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+          ) o
+          LEFT JOIN LATERAL (
+            SELECT h.id AS hid
+            FROM set_tz_share_helper_pq h
+            WHERE h.id = o.id
+          ) lat ON TRUE
+        ),
+        v_r11 AS (
+          SELECT o.id, o.d, lat.hid
+          FROM (
+            SELECT * FROM set_tz_share_outer_pq
+            WHERE flt > CAST(0.0 AS DOUBLE) AND rand() >= CAST(0.0 AS DOUBLE)
+          ) o
+          JOIN LATERAL (
+            SELECT h.id AS hid
+            FROM set_tz_share_helper_pq h
+            WHERE h.id = o.id
+          ) lat
+        )
+        SELECT
+          r1.id,
+          (r1.flag IS NOT NULL AND r5.flag IS NOT NULL) AS flags_ok,
+          r10.hid AS hid_left,
+          r11.hid AS hid_inner,
+          CAST(r1.d AS STRING) AS ds,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = r1.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_r1,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = r5.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_r5,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = r10.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_r10,
+          (
+            SELECT SUM(m.val)
+            FROM set_tz_share_mid_pq m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = r11.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res_r11
+        FROM v_r1 r1
+        JOIN v_r5 r5 ON r1.id = r5.id
+        JOIN v_r10 r10 ON r1.id = r10.id
+        JOIN v_r11 r11 ON r1.id = r11.id
+        ORDER BY r1.id
+        """
+      Then query result ordered
+        | id | flags_ok | hid_left | hid_inner | ds         | res_r1 | res_r5 | res_r10 | res_r11 |
+        | 2  | true     | 2        | 2         | 2024-07-15 | 75     | 75     | 75      | 75      |
+        | 3  | true     | 3        | 3         | 2024-07-16 | NULL   | NULL   | NULL    | NULL    |
+        | 4  | true     | 4        | 4         | 2024-07-17 | 600    | 600    | 600     | 600     |
+
+    @sail-only
+    Scenario: Volatile window limit prunes unmatched multi-row nested subquery groups
+      Given config spark.sql.session.timeZone = UTC
+      Given config spark.sql.ansi.enabled = true
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH i1_ny AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 01:00:00Z', 150),
+            (TIMESTAMP '2024-07-15 03:00:00Z', 250),
+            (TIMESTAMP '2024-07-16 01:00:00Z', 60),
+            (TIMESTAMP '2024-07-16 02:30:00Z', 180)
+          AS t(ts, v)
+        ),
+        m_src AS (
+          SELECT * FROM VALUES
+            (12, CAST(1.0 AS DOUBLE), TIMESTAMP '2024-07-15 02:00:00Z', 99, DATE '2024-07-14', 100),
+            (20, CAST(2.0 AS DOUBLE), TIMESTAMP '2024-07-16 02:30:00Z', 75, DATE '2024-07-15', 100)
+          AS m(mid_id, flt, ts, val, d_key, min_v)
+        ),
+        v AS (
+          SELECT id, d, SUM(rand()) OVER (ORDER BY id ASC) AS rw
+          FROM VALUES
+            (99, DATE '2024-07-14'),
+            (2, DATE '2024-07-15')
+          AS o(id, d)
+          LIMIT 1
+        )
+        SELECT
+          v.id,
+          v.rw >= CAST(0.0 AS DOUBLE) AS rw_ok,
+          CAST(v.d AS STRING) AS ds,
+          (
+            SELECT SUM(m.val)
+            FROM m_src m
+            WHERE m.flt > CAST(0.0 AS DOUBLE)
+              AND CAST(m.ts AS DATE) = v.d
+              AND (
+                SELECT SUM(i.v)
+                FROM i1_ny i
+                WHERE CAST(i.ts AS DATE) = m.d_key
+                GROUP BY i.ts
+                HAVING SUM(i.v) > m.min_v
+              ) > 50
+          ) AS res
+        FROM v
+        """
+      Then query result ordered
+        | id | rw_ok | ds         | res |
+        | 2  | true  | 2024-07-15 | 75  |

@@ -739,7 +739,7 @@ fn plan_contains_predicate_subquery(plan: &LogicalPlan) -> bool {
     found
 }
 
-fn is_shared_cached_uncorrelated_scalar_subquery(
+pub(crate) fn is_shared_cached_uncorrelated_scalar_subquery(
     sq: &datafusion_expr::logical_plan::Subquery,
     physical_uncorrelated: bool,
 ) -> bool {
@@ -783,17 +783,6 @@ fn expr_has_unreproducible_volatile_inner(
             _ => Ok(false),
         }
     })
-}
-
-pub(crate) fn expr_has_unreproducible_volatile(expr: &Expr, physical_uncorrelated: bool) -> bool {
-    expr_has_unreproducible_volatile_inner(expr, false, physical_uncorrelated).unwrap_or(true)
-}
-
-pub(crate) fn expr_has_unreproducible_volatile_in_seeded(
-    expr: &Expr,
-    physical_uncorrelated: bool,
-) -> bool {
-    expr_has_unreproducible_volatile_inner(expr, true, physical_uncorrelated).unwrap_or(true)
 }
 
 pub(crate) fn has_unreproducible_volatile_expression(

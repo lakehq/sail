@@ -22,8 +22,8 @@ use crate::scalar_subquery_keys::{
     expr_contains_correlated_subquery, next_unique_name,
 };
 use crate::scalar_subquery_to_join::{
-    filter_outer_domain_with_guards, join_left_domain_guards,
-    plan_contains_scalar_subquery_to_rewrite, restrict_nested_subquery_hosts_to_outer_domain,
+    OuterDomainHandle, join_left_domain_guards, plan_contains_scalar_subquery_to_rewrite,
+    restrict_nested_subquery_hosts_to_outer_domain,
 };
 
 /// Optimizer rule for rewriting lateral joins to joins
@@ -150,10 +150,14 @@ fn rewrite_internal(
         collect_schema_names(&mut used_names, rewritten_subquery.schema());
     }
     let effective_guards = join_left_domain_guards(&join, domain_guards);
-    let domain_left = filter_outer_domain_with_guards(&join.left, &effective_guards)?;
+    let mut domain_handle = OuterDomainHandle::try_new(
+        join.left.as_ref().clone(),
+        &effective_guards,
+        physical_uncorrelated,
+    )?;
     let rewritten_subquery = restrict_nested_subquery_hosts_to_outer_domain(
         rewritten_subquery,
-        &domain_left,
+        &mut domain_handle,
         &pull_up.join_filters,
         physical_uncorrelated,
         false,
@@ -284,7 +288,7 @@ fn rewrite_internal(
 
     let left_field_count = join.left.schema().fields().len();
     let join_left = Arc::clone(&join.left);
-    let new_plan = LogicalPlanBuilder::from(join.left)
+    let new_plan = LogicalPlanBuilder::from(domain_handle.main_input.clone())
         .join_on(right_plan, join_type, join_filter)?
         .build()?;
 
@@ -404,6 +408,7 @@ fn rewrite_internal(
         new_plan
     };
 
+    let new_plan = domain_handle.finish(new_plan)?;
     Ok(Transformed::new(new_plan, true, TreeNodeRecursion::Jump))
 }
 

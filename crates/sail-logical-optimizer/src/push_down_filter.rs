@@ -7,12 +7,14 @@ use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDow
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, Result};
-use datafusion_expr::logical_plan::{Aggregate, Filter, Join};
+use datafusion_expr::logical_plan::{Aggregate, Extension, Filter, Join};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion_expr::{Expr, JoinType, LogicalPlan};
+use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan};
 use sail_function::aggregate::first_last::FirstValue;
+use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
+use sail_logical_plan::shared_subplan::SharedSubplanNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
 use crate::scalar_subquery_keys::{
@@ -51,6 +53,23 @@ impl OptimizerRule for PushDownFilter {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Filter(filter) = &plan
+            && let LogicalPlan::Extension(ext) = filter.input.as_ref()
+            && let Some(shared) = ext.node.as_any().downcast_ref::<SharedSubplanNode>()
+        {
+            let next_input = LogicalPlan::Filter(Filter::try_new(
+                filter.predicate.clone(),
+                Arc::clone(shared.input()),
+            )?);
+            return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                node: Arc::new(SharedSubplanNode::new(
+                    shared.id(),
+                    shared.subplan_name().to_string(),
+                    Arc::new(next_input),
+                    Arc::clone(shared.subplan()),
+                )),
+            })));
+        }
         let upstream = DataFusionPushDownFilter::new().rewrite(plan, config)?;
         let mut changed = upstream.transformed;
         let tnr = upstream.tnr;
@@ -362,23 +381,43 @@ pub(crate) fn aggregate_pushable_targets(
 
     let mut has_preserved_first_value = false;
     for a_expr in &agg.aggr_expr {
-        let target = if let Some(ref preserved_indices) = ephemeral_preserved
-            && let Expr::AggregateFunction(agg_fn) = strip_aliases(a_expr)
-            && agg_fn.func.inner().is::<FirstValue>()
+        let target = if let Expr::AggregateFunction(agg_fn) = strip_aliases(a_expr)
+            && (agg_fn.func.inner().is::<FirstValue>()
+                || agg_fn
+                    .func
+                    .inner()
+                    .is::<datafusion::functions_aggregate::first_last::FirstValue>())
             && agg_fn.params.filter.is_none()
             && agg_fn.params.order_by.is_empty()
             && let [arg] = agg_fn.params.args.as_slice()
-            && let Expr::Column(col) = strip_aliases(arg)
-            && let Ok(idx) = in_schema.index_of_column(col)
-            && idx < in_schema.fields().len()
-            && preserved_indices.contains(&idx)
         {
-            has_preserved_first_value = true;
-            let (in_q, in_f) = in_schema.qualified_field(idx);
-            Some(Expr::Column(Column::new(
-                in_q.cloned(),
-                in_f.name().clone(),
-            )))
+            let stripped_arg = strip_aliases(arg);
+            if let Some(ref preserved_indices) = ephemeral_preserved
+                && let Expr::Column(col) = stripped_arg
+                && let Ok(idx) = in_schema.index_of_column(col)
+                && idx < in_schema.fields().len()
+                && preserved_indices.contains(&idx)
+            {
+                has_preserved_first_value = true;
+                let (in_q, in_f) = in_schema.qualified_field(idx);
+                Some(Expr::Column(Column::new(
+                    in_q.cloned(),
+                    in_f.name().clone(),
+                )))
+            } else if !require_ephemeral_first_value
+                && is_pure_scalar_target(stripped_arg)
+                && agg
+                    .group_expr
+                    .iter()
+                    .any(|g| strip_aliases(g) == stripped_arg)
+                && stripped_arg
+                    .get_type(in_schema)
+                    .is_ok_and(|dt| !NormalizeFloatKeys::has_float(&dt))
+            {
+                Some(stripped_arg.clone())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -487,7 +526,7 @@ fn remap_aggregate_output_columns(
 /// Columns originating from the right side of a `Left` or `Inner` join are excluded
 /// from `deterministically_preserved_field_indices` because multiple right matches can
 /// produce distinct right-side values for the same outer ephemeral row ID.
-fn ephemeral_row_id_determinants(plan: &LogicalPlan) -> Option<(usize, HashSet<usize>)> {
+pub(crate) fn ephemeral_row_id_determinants(plan: &LogicalPlan) -> Option<(usize, HashSet<usize>)> {
     match plan {
         LogicalPlan::Extension(ext) => {
             let any = ext.node.as_any();

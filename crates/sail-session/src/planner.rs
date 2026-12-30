@@ -110,7 +110,7 @@ use sail_plan::shared_cte::SharedCteBody;
 use crate::scalar_subquery::{
     ensure_scalar_subquery_nullability, share_equivalent_scalar_subqueries,
 };
-use crate::shared_cte::{SharedCtePlanner, shared_cte_bodies};
+use crate::shared_cte::{SharedCtePlanner, extract_shared_subplans, shared_cte_bodies};
 
 #[derive(Debug)]
 pub struct ExtensionQueryPlanner {}
@@ -128,24 +128,30 @@ impl QueryPlanner for ExtensionQueryPlanner {
         logical_plan: &LogicalPlan,
         session: &dyn Session,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        // A shared CTE body is planned before the plans that refer to it.
+        // A shared CTE body or shared subplan is planned before the plans that refer to it.
         let mut shared_ctes = SharedCtePlanner::default();
         let mut bodies = vec![];
         for body in shared_cte_bodies(logical_plan)? {
-            let (plan, query_partitions) = self
-                .plan_shared_cte(body.plan(), session, &shared_ctes)
+            let stripped_body = self
+                .plan_extracted_subplans(body.plan(), session, &mut shared_ctes)
                 .await?;
-            shared_ctes.add(
+            let (plan, query_partitions) = self
+                .plan_shared_cte(&stripped_body, session, &shared_ctes)
+                .await?;
+            let id = shared_ctes.add(
                 &body,
                 body.name().to_string(),
                 Arc::clone(&plan),
                 query_partitions,
             )?;
-            bodies.push((body, plan));
+            bodies.push((id, body, plan));
         }
-        let plan = self.plan(logical_plan, session, &shared_ctes).await?;
+        let stripped_root = self
+            .plan_extracted_subplans(logical_plan, session, &mut shared_ctes)
+            .await?;
+        let plan = self.plan(&stripped_root, session, &shared_ctes).await?;
         // The query is planned again when a reference is to evaluate its CTE itself.
-        if !decline_shared_ctes(session, &plan, &bodies) {
+        if !decline_shared_ctes(session, &plan, &bodies, &shared_ctes) {
             self.restrict_shared_ctes(session, &plan, &mut bodies, &mut shared_ctes)
                 .await?;
         }
@@ -160,7 +166,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
 fn decline_shared_ctes(
     session: &dyn Session,
     plan: &Arc<dyn ExecutionPlan>,
-    bodies: &[(Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
+    bodies: &[(usize, Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
+    shared_ctes: &SharedCtePlanner,
 ) -> bool {
     let runtime = session.runtime_env();
     let execution = session
@@ -177,7 +184,7 @@ fn decline_shared_ctes(
     // With a memory limit and temporary files, a nested loop join executes its build
     // side again to spill it, and a shared CTE that it reads keeps all its rows and
     // its evaluation for that.
-    let plans = || std::iter::once(plan).chain(bodies.iter().map(|(_, plan)| plan));
+    let plans = || std::iter::once(plan).chain(shared_ctes.plans());
     let read_again = if limited && spills {
         plans().flat_map(ctes_read_again).collect::<HashSet<_>>()
     } else {
@@ -187,14 +194,14 @@ fn decline_shared_ctes(
         .flat_map(ctes_read_without_holding)
         .collect::<HashSet<_>>();
     let mut declined = false;
-    for (id, (body, plan)) in bodies.iter().enumerate() {
+    for (id, body, plan) in bodies {
         // A body that returns rows before its input ends would keep up to all its rows
         // for a reference that reads it late, while each reference that evaluates the
         // body itself keeps little, unless every reference holds all the rows that it
         // reads.
-        let covered = holds_output(plan) || !streamed.contains(&id);
+        let covered = holds_output(plan) || !streamed.contains(id);
         let share =
-            body.must_share() || (retains_within_limit && covered && !read_again.contains(&id));
+            body.must_share() || (retains_within_limit && covered && !read_again.contains(id));
         if !share {
             body.inline();
             declined = true;
@@ -204,6 +211,25 @@ fn decline_shared_ctes(
 }
 
 impl ExtensionQueryPlanner {
+    async fn plan_extracted_subplans(
+        &self,
+        logical_plan: &LogicalPlan,
+        session: &dyn Session,
+        shared_ctes: &mut SharedCtePlanner,
+    ) -> datafusion::common::Result<LogicalPlan> {
+        let (stripped, subplans) = extract_shared_subplans(logical_plan)?;
+        for subplan in subplans {
+            if shared_ctes.has_subplan(subplan.id) {
+                continue;
+            }
+            let (plan, query_partitions) = self
+                .plan_shared_cte(&subplan.plan, session, shared_ctes)
+                .await?;
+            shared_ctes.add_subplan(subplan.id, subplan.name, plan, query_partitions)?;
+        }
+        Ok(stripped)
+    }
+
     async fn plan_shared_cte(
         &self,
         logical_plan: &LogicalPlan,
@@ -236,13 +262,13 @@ impl ExtensionQueryPlanner {
         &self,
         session: &dyn Session,
         plan: &Arc<dyn ExecutionPlan>,
-        bodies: &mut [(Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
+        bodies: &mut [(usize, Arc<SharedCteBody>, Arc<dyn ExecutionPlan>)],
         shared_ctes: &mut SharedCtePlanner,
     ) -> datafusion::common::Result<()> {
         let mut restrictions =
-            shared_cte_restrictions(std::iter::once(plan).chain(bodies.iter().map(|(_, x)| x)));
-        for (id, (body, plan)) in bodies.iter_mut().enumerate() {
-            let Some(references) = restrictions.remove(&id) else {
+            shared_cte_restrictions(std::iter::once(plan).chain(shared_ctes.plans()));
+        for (id, body, plan) in bodies.iter_mut() {
+            let Some(references) = restrictions.remove(id) else {
                 continue;
             };
             if body.must_share() {
@@ -252,7 +278,7 @@ impl ExtensionQueryPlanner {
                 .plan_restricted(body, references, session, shared_ctes)
                 .await?
             {
-                shared_ctes.replace(id, Arc::clone(&restricted));
+                shared_ctes.replace(*id, Arc::clone(&restricted));
                 *plan = restricted;
             }
         }
@@ -279,7 +305,8 @@ impl ExtensionQueryPlanner {
             .options_mut()
             .extensions
             .insert(restrictions.clone());
-        let plan = self.plan(body.plan(), &state, shared_ctes).await?;
+        let (stripped_body, _) = extract_shared_subplans(body.plan())?;
+        let plan = self.plan(&stripped_body, &state, shared_ctes).await?;
         Ok(restrictions.applied().then_some(plan))
     }
 
@@ -311,8 +338,8 @@ impl ExtensionQueryPlanner {
             Arc::new(ConsolePhysicalPlanner),
             Arc::new(NoopPhysicalPlanner),
             Arc::new(PythonPhysicalPlanner),
-            Arc::new(ExtensionPhysicalPlanner),
             Arc::new(shared_ctes.clone()),
+            Arc::new(ExtensionPhysicalPlanner),
         ];
         let planner = DefaultPhysicalPlanner::with_extension_planners(extension_planners);
         let plan = planner.create_physical_plan(&logical_plan, session).await?;

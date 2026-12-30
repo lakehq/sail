@@ -25,6 +25,7 @@ use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::{Range, RangeNode};
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::seeded_random::{SeededRandomColumn, SeededRandomNode};
+use sail_logical_plan::shared_subplan::{SharedSubplanNode, SharedSubplanScanNode};
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
 use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -599,6 +600,8 @@ fn is_deterministic_extension(node: &dyn UserDefinedLogicalNode) -> bool {
         || node.is::<RequiredSortNode>()
         || node.is::<SortWithinPartitionsNode>()
         || node.is::<ExplicitRepartitionNode>()
+        || node.is::<SharedSubplanNode>()
+        || node.is::<SharedSubplanScanNode>()
 }
 
 /// Returns whether calls to the volatile scalar function compute the same result for the
