@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
 use fastrace::Span;
 use fastrace::collector::SpanContext;
@@ -269,6 +271,16 @@ pub(crate) async fn handle_execute_merge_into_table_command(
     handle_execute_plan(ctx, plan, metadata, mode).await
 }
 
+fn is_sql_file_write(command: &spec::CommandPlan) -> bool {
+    match &command.node {
+        spec::CommandNode::WithRelations { root, .. } => is_sql_file_write(root),
+        spec::CommandNode::InsertInto { .. }
+        | spec::CommandNode::InsertOverwriteDirectory { .. }
+        | spec::CommandNode::CreateTableAsSelect { .. } => true,
+        _ => false,
+    }
+}
+
 /// Handles execution of a SQL command.
 /// If a string is sent over we convert it to a relation then convert it to a plan, then execute it.
 pub(crate) async fn handle_execute_sql_command(
@@ -296,8 +308,16 @@ pub(crate) async fn handle_execute_sql_command(
     match plan {
         spec::Plan::Command(command) => {
             let omit_schema = sail_sql_analyzer::statement::omit_schema_on_empty_result(&command);
+            let file_write = is_sql_file_write(&command);
             let mode = ExecutorMode::command_with_completion(move |schema, data| {
-                let mut data = concat_batches(&schema, data.iter())?;
+                // Completion runs after the commit stream has drained successfully.
+                // Spark SQL returns no rows or columns for the file sink's internal count.
+                let mut data =
+                    if file_write && schema == sail_data_source::listing::commit::count_schema() {
+                        RecordBatch::new_empty(Arc::new(Schema::empty()))
+                    } else {
+                        concat_batches(&schema, data.iter())?
+                    };
                 if omit_schema && data.num_rows() == 0 {
                     data = data.project(&[])?;
                 }

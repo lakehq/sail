@@ -54,7 +54,6 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
-use sail_data_source::listing::write::FileWriteNode;
 use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -2065,20 +2064,6 @@ impl PlanResolver<'_> {
         let plan = data_source
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
-        // File sinks return an internal UInt64 count. Drain the write and propagate
-        // commit failures before returning the empty SQL result for INSERT and CTAS.
-        let plan = if (sql_insert || !is_data_source_target)
-            && matches!(&plan, LogicalPlan::Extension(ext) if ext.node.as_any().is::<FileWriteNode>())
-        {
-            LogicalPlan::Extension(Extension {
-                node: Arc::new(BarrierNode::new(
-                    vec![Arc::new(plan)],
-                    Arc::new(LogicalPlanBuilder::empty(false).build()?),
-                )),
-            })
-        } else {
-            plan
-        };
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))

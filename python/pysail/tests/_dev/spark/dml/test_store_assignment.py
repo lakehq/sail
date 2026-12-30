@@ -21,7 +21,15 @@ def test_insert_command_result(spark, location, file_format, partition):
     # Collecting a committed write must succeed without exposing the sink row count.
     result = spark.sql("INSERT INTO assignment VALUES (1, 10), (2, 20)")
     assert result.collect() == []
+    assert result.columns == []
     assert spark.sql("SELECT * FROM assignment ORDER BY i").collect() == [(1, 10), (2, 20)]
+
+
+def test_ctas_command_result(spark, location):
+    result = spark.sql(f"CREATE TABLE assignment USING parquet LOCATION '{location}' AS SELECT 42 AS id")
+    assert result.collect() == []
+    assert result.columns == []
+    assert spark.table("assignment").collect() == [(42,)]
 
 
 def test_insert_nested_assignments(spark, location):
