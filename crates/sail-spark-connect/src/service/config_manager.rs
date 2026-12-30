@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::config::{ConfigField, ConfigOptions, Visit};
+use datafusion::common::config::{ConfigField, ConfigOptions, OptimizerOptions, Visit};
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
@@ -17,7 +17,7 @@ use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
-use crate::config::ConfigKeyValue;
+use crate::config::{ConfigKeyValue, parse_broadcast_threshold};
 use crate::error::{SparkError, SparkResult};
 use crate::service::time_zone::is_valid_time_zone;
 use crate::session::SparkSession;
@@ -317,6 +317,16 @@ fn sync_parquet_binary_as_string(ctx: &SessionContext, spark: &SparkSession) -> 
     update_config_dependent_functions(&mut state)
 }
 
+/// Includes the default for the active Spark version.
+pub(crate) fn spark_broadcast_threshold(spark: &SparkSession) -> SparkResult<usize> {
+    let value = spark
+        .get_config(vec![BROADCAST_KEY.to_string()])?
+        .pop()
+        .and_then(|kv| kv.value)
+        .ok_or_else(|| SparkError::missing(BROADCAST_KEY))?;
+    parse_broadcast_threshold(&value)
+}
+
 /// Read the Spark override under the DataFusion write lock, as for Parquet. A native
 /// RESET affects just the named option, a Spark SET or RESET updates both thresholds.
 fn sync_broadcast_threshold(
@@ -328,7 +338,20 @@ fn sync_broadcast_threshold(
     let mut state = state_ref.write();
     let initial = state.config().get_extension::<InitialConfigOptions>();
     let initial = initial.as_ref().map(|i| &i.options().optimizer);
-    let (bytes, rows) = spark.broadcast_thresholds(initial)?;
+    let value = spark.get_config_if_set(BROADCAST_KEY)?;
+    let bytes = match (&value, initial) {
+        (Some(value), _) => parse_broadcast_threshold(value)?,
+        (None, Some(initial)) => initial.hash_join_single_partition_threshold,
+        (None, None) => spark_broadcast_threshold(spark)?,
+    };
+    let rows = match initial {
+        Some(initial) if value.is_none() => initial.hash_join_single_partition_threshold_rows,
+        _ if bytes == 0 => 0,
+        Some(initial) if initial.hash_join_single_partition_threshold != 0 => {
+            initial.hash_join_single_partition_threshold_rows
+        }
+        _ => OptimizerOptions::default().hash_join_single_partition_threshold_rows,
+    };
     let optimizer = &mut state.config_mut().options_mut().optimizer;
     if native_key != Some(DATAFUSION_BROADCAST_ROWS) {
         optimizer.hash_join_single_partition_threshold = bytes;

@@ -40,8 +40,8 @@ impl From<ConfigKeyValue> for connect::KeyValue {
     }
 }
 
-/// Spark SQL byte settings use binary units, including for suffixes such as MB.
-pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<i64> {
+/// Spark uses binary units even for MB. Negative thresholds disable automatic broadcast.
+pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<usize> {
     let (sign, input) = value.strip_prefix('-').map_or((1, value), |v| (-1, v));
     let input = input.trim();
     let digits = input.bytes().take_while(u8::is_ascii_digit).count();
@@ -65,13 +65,10 @@ pub(crate) fn parse_broadcast_threshold(value: &str) -> SparkResult<i64> {
         .ok()
         .and_then(|n| n.checked_mul(unit))
         .ok_or_else(invalid)?;
-    let value = sign * bytes;
-    usize::try_from(value.max(0)).map_err(|_| invalid())?;
-    Ok(value)
+    usize::try_from((sign * bytes).max(0)).map_err(|_| invalid())
 }
 
 pub(crate) struct SparkRuntimeConfig {
-    broadcast_default: String,
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
     config: HashMap<String, String>,
@@ -103,16 +100,8 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
-        // Spark reports byte defaults in bytes, but preserves explicit values as entered.
-        let key = SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD;
-        let default = entries
-            .get(key)
-            .and_then(|entry| entry.default_value)
-            .ok_or_else(|| SparkError::missing(key))?;
-        let bytes = parse_broadcast_threshold(default)?;
         Ok(Self {
             entries,
-            broadcast_default: format!("{bytes}b"),
             config: HashMap::new(),
         })
     }
@@ -159,9 +148,6 @@ impl SparkRuntimeConfig {
         if let Some(value) = self.get_by_key(key) {
             return Ok(Some(value));
         }
-        if key == SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD {
-            return Ok(Some(&self.broadcast_default));
-        }
         let entry = self.entries.get(key);
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get(fallback);
@@ -175,7 +161,14 @@ impl SparkRuntimeConfig {
     }
 
     pub(crate) fn get_option(&self, key: &str) -> Option<&str> {
-        self.get(key).ok().flatten()
+        if let Some(value) = self.get_by_key(key) {
+            return Some(value);
+        }
+        let entry = self.entries.get(key);
+        if let Some(fallback) = entry.and_then(|x| x.fallback) {
+            return self.get_option(fallback);
+        }
+        entry.and_then(|x| x.default_value)
     }
 
     pub(crate) fn get_with_default<'a>(

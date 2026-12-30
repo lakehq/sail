@@ -36,23 +36,23 @@ def test_threshold_session_override_and_reset():
         spark_session_factory(server.remote) as sessions,
     ):
         first, second = sessions.create(), sessions.create()
-        assert first.conf.get(KEY) == "10485760b"
+        default = first.conf.get(KEY)
         assert set(stage_input_modes(first)) == {"Broadcast", "Shuffle"}
         first.conf.set(KEY, "-1")
         assert set(stage_input_modes(first)) == {"Shuffle"}
-        assert second.conf.get(KEY) == "10485760b"
+        assert second.conf.get(KEY) == default
         assert join_modes(second, QUERY) == ["CollectLeft"]
         first.conf.unset(KEY)
-        assert first.conf.get(KEY) == "10485760b"
+        assert first.conf.get(KEY) == default
         assert join_modes(first, QUERY) == ["CollectLeft"]
         first.sql(f"SET {KEY}=79")
         assert join_modes(first, QUERY) == ["Partitioned"]
         first.sql(f"RESET {KEY}")
-        assert first.conf.get(KEY) == "10485760b"
+        assert first.conf.get(KEY) == default
         assert join_modes(first, QUERY) == ["CollectLeft"]
         first.sql(f"SET {KEY}=-1")
         first.sql("RESET")
-        assert first.conf.get(KEY) == "10485760b"
+        assert first.conf.get(KEY) == default
         assert join_modes(first, QUERY) == ["CollectLeft"]
 
 
@@ -75,10 +75,21 @@ def test_collect_left_with_multi_partition_probe(parallelism, repartition):
             assert spark.sql(QUERY).first()[0] == 10
 
 
+def test_default_broadcast_threshold(remote):
+    # The supported Spark versions default to 10 MiB. Each build row retains one BIGINT.
+    rows = 10 * 1024 * 1024 // 8
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.range(2 * rows, numPartitions=4).createOrReplaceTempView("probe_side")
+        query = "SELECT sum(b.id) FROM probe_side a JOIN build_side b ON a.id = b.id"
+        for size, expected in [(rows, "CollectLeft"), (rows + 1, "Partitioned")]:
+            spark.range(size, numPartitions=4).createOrReplaceTempView("build_side")
+            assert join_modes(spark, query) == [expected]
+
+
 def test_threshold_bytes_and_validation(remote):
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
-        assert spark.conf.get(KEY) == "10485760b"
         cases = [("80", "CollectLeft"), ("79", "Partitioned"), ("0", "Partitioned"), ("-1", "Partitioned")]
         for value, expected in cases:
             spark.conf.set(KEY, value)

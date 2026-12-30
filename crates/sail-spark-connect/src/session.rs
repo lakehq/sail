@@ -5,7 +5,6 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use datafusion::common::config::OptimizerOptions;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
@@ -18,7 +17,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::config::{ConfigKeyValue, SparkRuntimeConfig, parse_broadcast_threshold};
+use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
 use crate::error::{InvalidHandle, SparkError, SparkResult, SparkThrowable};
 use crate::executor::Executor;
 use crate::spark::config::SparkConfigKey;
@@ -102,8 +101,8 @@ impl SparkSession {
             server_session_id,
             session_id,
             user_id,
-            state: Mutex::new(SparkSessionState::try_new()?),
             options,
+            state: Mutex::new(SparkSessionState::try_new()?),
         };
         extension.set_config(vec![ConfigKeyValue {
             key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
@@ -133,40 +132,6 @@ impl SparkSession {
         let mut config = PlanConfig::try_from(&state.config)?;
         config.session_user_id = self.user_id().to_string();
         Ok(Arc::new(config))
-    }
-
-    /// Read the versioned Spark default at startup. On reset, restore both
-    /// native limits from the session factory when there is no Spark override.
-    pub(crate) fn broadcast_thresholds(
-        &self,
-        initial: Option<&OptimizerOptions>,
-    ) -> SparkResult<(usize, usize)> {
-        let state = self.state.lock()?;
-        let key = SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD;
-        if let Some(initial) = initial
-            && state.config.get_with_default(key, None).is_none()
-        {
-            return Ok((
-                initial.hash_join_single_partition_threshold,
-                initial.hash_join_single_partition_threshold_rows,
-            ));
-        }
-        let value = state
-            .config
-            .get(key)?
-            .ok_or_else(|| SparkError::missing(key))?;
-        let bytes = usize::try_from(parse_broadcast_threshold(value)?.max(0))
-            .map_err(|_| SparkError::invalid("broadcast threshold exceeds usize"))?;
-        let rows = if bytes == 0 {
-            0
-        } else if let Some(initial) =
-            initial.filter(|o| o.hash_join_single_partition_threshold != 0)
-        {
-            initial.hash_join_single_partition_threshold_rows
-        } else {
-            OptimizerOptions::default().hash_join_single_partition_threshold_rows
-        };
-        Ok((bytes, rows))
     }
 
     pub(crate) fn get_config(&self, keys: Vec<String>) -> SparkResult<Vec<ConfigKeyValue>> {
