@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder, Projection};
@@ -11,6 +12,7 @@ use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_function::scalar::conversion::spark_cast::SparkCast;
 
 use crate::scalar_subquery_domain::correlated_equality_key;
+use crate::scalar_subquery_keys::reserve_key_names;
 
 /// Computes the [`SparkCast`] keys of correlated `LATERAL` aggregates as columns.
 ///
@@ -28,7 +30,12 @@ impl OptimizerRule for ProjectSparkCastKeys {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        project_cast_keys(plan, config)
+        let mut reserved = BTreeSet::new();
+        plan.apply(|node| {
+            reserve_key_names(&mut reserved, node.schema());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        project_cast_keys(plan, config, &reserved)
     }
 }
 
@@ -36,13 +43,16 @@ impl OptimizerRule for ProjectSparkCastKeys {
 ///
 /// Decorrelation pulls an equality above an aggregate only for a column or a plain cast of one.
 /// Prefer lifting: a key computed here can fail for rows that a join above the filter removes.
+/// `reserved` has the names in the plan that a generated key name could collide with.
 pub(crate) fn project_cast_keys(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
+    reserved: &BTreeSet<String>,
 ) -> Result<Transformed<LogicalPlan>> {
+    let mut keys = BTreeSet::new();
     plan.transform_down(|plan| match plan {
         LogicalPlan::Aggregate(ref aggregate) if !aggregate.aggr_expr.is_empty() => {
-            plan.map_children(|input| project_below(input, config))
+            plan.map_children(|input| project_below(input, config, reserved, &mut keys))
         }
         plan => Ok(Transformed::no(plan)),
     })
@@ -56,15 +66,17 @@ pub(crate) fn project_cast_keys(
 fn project_below(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
+    reserved: &BTreeSet<String>,
+    keys: &mut BTreeSet<String>,
 ) -> Result<Transformed<LogicalPlan>> {
-    let mut plan = plan.map_children(|input| project_below(input, config))?;
+    let mut plan = plan.map_children(|input| project_below(input, config, reserved, keys))?;
     if plan.transformed {
         plan = plan.map_data(|plan| match plan {
             LogicalPlan::Projection(mut projection) => {
-                let keys = projection.input.schema().columns().into_iter();
+                let columns = projection.input.schema().columns().into_iter();
                 projection.expr.extend(
-                    keys.filter(|column| column.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX))
-                        .filter(|column| !projection.schema.has_column(column))
+                    columns
+                        .filter(|column| keys.contains(&column.name))
                         .map(Expr::Column),
                 );
                 Projection::try_new(projection.expr, projection.input).map(LogicalPlan::Projection)
@@ -74,18 +86,23 @@ fn project_below(
     }
     plan.transform_data(|plan| match plan {
         LogicalPlan::Filter(filter) if filter.predicate.contains_outer() => {
-            project_keys(filter, config)
+            project_keys(filter, config, reserved, keys)
         }
         plan => Ok(Transformed::no(plan)),
     })
 }
 
-fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+fn project_keys(
+    filter: Filter,
+    config: &dyn OptimizerConfig,
+    reserved: &BTreeSet<String>,
+    keys: &mut BTreeSet<String>,
+) -> Result<Transformed<LogicalPlan>> {
     let (correlated, uncorrelated): (Vec<_>, Vec<_>) =
         split_conjunction_owned(filter.predicate.clone())
             .into_iter()
             .partition(Expr::contains_outer);
-    let mut keys = vec![];
+    let mut casts = vec![];
     let correlated = correlated
         .into_iter()
         .map(|predicate| {
@@ -100,17 +117,12 @@ fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transfor
                     let name = config
                         .alias_generator()
                         .next(OPTIMIZER_CORRELATION_KEY_PREFIX);
-                    if !filter
-                        .input
-                        .schema()
-                        .fields()
-                        .iter()
-                        .any(|field| field.name() == &name)
-                    {
+                    if !reserved.contains(&name) {
                         break name;
                     }
                 };
-                keys.push(side.alias(&name));
+                keys.insert(name.clone());
+                casts.push(side.alias(&name));
                 Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
                     name,
                 ))))
@@ -118,7 +130,7 @@ fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transfor
             Ok(predicate.data)
         })
         .collect::<Result<Vec<_>>>()?;
-    let Some(correlated) = conjunction(correlated).filter(|_| !keys.is_empty()) else {
+    let Some(correlated) = conjunction(correlated).filter(|_| !casts.is_empty()) else {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     };
     let columns = filter.input.schema().columns();
@@ -129,7 +141,7 @@ fn project_keys(filter: Filter, config: &dyn OptimizerConfig) -> Result<Transfor
         input = input.filter(uncorrelated)?;
     }
     input
-        .project(columns.chain(keys))?
+        .project(columns.chain(casts))?
         .filter(correlated)?
         .build()
         .map(Transformed::yes)
@@ -150,19 +162,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_name_skips_input_columns() -> Result<()> {
-        let schema = Schema::new(vec![
-            Field::new("b", DataType::Int64, true),
-            Field::new("__sail_correlation_key_1", DataType::Int64, true),
-        ]);
-        let key = ScalarUDF::from(SparkCast::new(DataType::Int32, false)).call(vec![col("i.b")]);
-        let plan = table_scan(Some("i"), &schema, None)?
-            .filter(key.eq(out_ref_col(DataType::Int32, "o.k")))?
-            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
-            .build()?;
-        // An ambiguous key name would fail the rule.
-        let result = ProjectSparkCastKeys.rewrite(plan, &OptimizerContext::new())?;
-        assert!(result.transformed);
+    fn key_name_skips_names_in_the_subquery() -> Result<()> {
+        let filter = |name: &str| {
+            let schema = Schema::new(vec![
+                Field::new("b", DataType::Int64, true),
+                Field::new(name, DataType::Int64, true),
+            ]);
+            let key = ScalarUDF::from(SparkCast::new(DataType::Int32, false));
+            table_scan(Some("i"), &schema, None)?.filter(
+                key.call(vec![col("i.b")])
+                    .eq(out_ref_col(DataType::Int32, "o.k")),
+            )
+        };
+        let used = "__sail_correlation_key_1";
+        let in_input = filter(used)?;
+        let in_projection_above = filter("v")?.project(vec![lit(5).alias(used)])?;
+        for input in [in_input, in_projection_above] {
+            let plan = input
+                .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+                .build()?;
+            let result = ProjectSparkCastKeys.rewrite(plan, &OptimizerContext::new())?;
+            let columns = result.data.inputs()[0].schema().columns();
+            assert!(columns.contains(&Column::from_name("__sail_correlation_key_2")));
+        }
         Ok(())
     }
 }

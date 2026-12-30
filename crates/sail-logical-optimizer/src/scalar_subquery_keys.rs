@@ -131,7 +131,7 @@ fn normalize_subqueries(
                     &mut reserved,
                     kind,
                 )?
-                .transform_data(|plan| project_cast_keys(plan, config))?;
+                .transform_data(|plan| project_cast_keys(plan, config, &reserved))?;
                 if result.transformed {
                     query.subquery = Arc::new(result.data);
                 }
@@ -199,7 +199,7 @@ fn expressions_exist(plan: &LogicalPlan, mut matches: impl FnMut(&Expr) -> bool)
 }
 
 /// Reserve the field names that a generated key name could collide with.
-fn reserve_key_names(reserved: &mut BTreeSet<String>, schema: &DFSchema) {
+pub(crate) fn reserve_key_names(reserved: &mut BTreeSet<String>, schema: &DFSchema) {
     reserved.extend(
         schema
             .fields()
