@@ -2152,3 +2152,99 @@ Feature: TIME data type support
         FROM VALUES (CAST(TIME '12:34:56.789' AS TIME(3)), 50) AS o(t3, min_v)
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+      When query
+        """
+        WITH t_out AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '09:00:00.000' AS TIME(3)))
+          AS t(id, t3)
+        ),
+        mid_grp AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789111' AS TIME(6)), 10)
+          AS t(t6, w)
+        ),
+        mid_agg AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3)), 150)
+          AS t(o_id, t3, min_v)
+        ),
+        t_in AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789111' AS TIME(6)), 100),
+            (CAST(TIME '12:34:56.789999' AS TIME(6)), 200)
+          AS t(t6, v)
+        ),
+        t_single AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789555' AS TIME(6)), 200)
+          AS t(t6, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.w)
+            FROM mid_grp m
+            WHERE CAST(m.t6 AS TIME(3)) = o.t3
+            GROUP BY m.t6
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM t_single i
+              WHERE CAST(i.t6 AS TIME(3)) = CAST(m.t6 AS TIME(3))
+              GROUP BY i.t6
+              HAVING SUM(i.v) > 150
+            ), 0) >= 0
+          ) AS grp_t6_having_i,
+          (
+            SELECT (
+              SELECT SUM(i.v)
+              FROM t_in i
+              WHERE CAST(i.t6 AS TIME(3)) = agg.max_t3
+              GROUP BY i.t6
+              HAVING SUM(i.v) > agg.min_v
+            )
+            FROM (
+              SELECT MAX(m.t3) AS max_t3, MIN(m.min_v) AS min_v
+              FROM mid_agg m
+              WHERE m.o_id = o.id
+            ) agg
+            WHERE agg.max_t3 IS NOT NULL
+          ) AS agg_t6_corr_having_i
+        FROM t_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | grp_t6_having_i | agg_t6_corr_having_i |
+        | 1  | 10              | 200                  |
+        | 2  | NULL            | NULL                 |
+      When query
+        """
+        WITH mid_grp AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789111' AS TIME(6)), 10),
+            (CAST(TIME '12:34:56.789999' AS TIME(6)), 25)
+          AS t(t6, w)
+        ),
+        t_single AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789555' AS TIME(6)), 200)
+          AS t(t6, v)
+        )
+        SELECT
+          (
+            SELECT SUM(m.w)
+            FROM mid_grp m
+            WHERE CAST(m.t6 AS TIME(3)) = o.t3
+            GROUP BY m.t6
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM t_single i
+              WHERE CAST(i.t6 AS TIME(3)) = CAST(m.t6 AS TIME(3))
+              GROUP BY i.t6
+              HAVING SUM(i.v) > EXTRACT(SECOND FROM m.t6)
+            ), 0) >= 0
+          ) AS boom_m_two_t6_groups
+        FROM VALUES (CAST(TIME '12:34:56.789' AS TIME(3))) AS o(t3)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

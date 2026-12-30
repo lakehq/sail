@@ -3047,3 +3047,193 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM VALUES (1) AS o(id)
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+      When query
+        """
+        WITH o_t AS (SELECT * FROM VALUES (1) AS t(id)),
+        m_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2011-12-31 00:00:00', 150, 10),
+            (1, TIMESTAMP '2012-01-01 00:00:00', 50,  30)
+          AS t(o_id, ts, min_v, w)
+        ),
+        i_t AS (
+          SELECT * FROM VALUES
+            (DATE '2011-12-31', 200),
+            (DATE '2012-01-01', 80)
+          AS t(d, v)
+        )
+        SELECT
+          (
+            SELECT SUM(m.w)
+            FROM m_t m
+            WHERE m.o_id = o.id
+            GROUP BY m.o_id, m.ts, m.min_v
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = m.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > m.min_v
+            ), 0) >= 80
+          ) AS boom_enclosing_groups
+        FROM o_t o
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH o_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-15'),
+            (2, DATE '2024-11-03'),
+            (3, DATE '2024-03-10')
+          AS t(id, d)
+        ),
+        mid_grp AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 08:00:00', 10),
+            (TIMESTAMP '2024-11-03 00:00:00', 30)
+          AS t(ts, w)
+        ),
+        mid_agg AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-15', 150),
+            (2, DATE '2024-11-03', 50)
+          AS t(o_id, d, min_v)
+        ),
+        mid_dist AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 08:00:00', DATE '2024-07-15', 150, 10),
+            (TIMESTAMP '2024-07-15 16:00:00', DATE '2024-07-15', 150, 10),
+            (TIMESTAMP '2024-11-03 01:00:00', DATE '2024-11-03', 50,  30)
+          AS t(m_ts, d, min_v, w)
+        ),
+        i_multi AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 06:00:00', 100),
+            (TIMESTAMP '2024-07-15 18:00:00', 200),
+            (TIMESTAMP '2024-11-03 12:00:00', 80)
+          AS t(ts, v)
+        ),
+        i_single AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 10:00:00', 200),
+            (TIMESTAMP '2024-11-03 12:00:00', 80)
+          AS t(ts, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.w)
+            FROM mid_grp m
+            WHERE CAST(m.ts AS DATE) = o.d
+            GROUP BY m.ts
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM i_single i
+              WHERE CAST(i.ts AS DATE) = CAST(m.ts AS DATE)
+              GROUP BY i.ts
+              HAVING SUM(i.v) > 150
+            ), 0) >= 0
+          ) AS grp_ts_having_i,
+          (
+            SELECT (
+              SELECT SUM(i.v)
+              FROM i_multi i
+              WHERE CAST(i.ts AS DATE) = agg.max_d
+              GROUP BY i.ts
+              HAVING SUM(i.v) > agg.min_v
+            )
+            FROM (
+              SELECT MAX(m.d) AS max_d, MIN(m.min_v) AS min_v
+              FROM mid_agg m
+              WHERE m.o_id = o.id
+            ) agg
+            WHERE agg.max_d IS NOT NULL
+          ) AS agg_corr_having_i,
+          (
+            SELECT (
+              SELECT SUM(i.v)
+              FROM i_single i
+              WHERE CAST(i.ts AS DATE) = agg.max_d
+              GROUP BY i.ts
+            )
+            FROM (
+              SELECT MAX(m.d) AS max_d
+              FROM mid_agg m
+              WHERE m.o_id = o.id
+            ) agg
+            WHERE agg.max_d IS NOT NULL
+          ) AS agg_no_having_i,
+          (
+            SELECT d_sub.w
+            FROM (
+              SELECT DISTINCT
+                m.w,
+                (
+                  SELECT SUM(i.v)
+                  FROM i_multi i
+                  WHERE CAST(i.ts AS DATE) = m.d
+                  GROUP BY i.ts
+                  HAVING SUM(i.v) > m.min_v
+                ) AS iv
+              FROM mid_dist m
+              WHERE CAST(m.m_ts AS DATE) = o.d
+            ) d_sub
+          ) AS distinct_scalar_m,
+          lat.w AS distinct_lat_w,
+          lat.iv AS distinct_lat_iv
+        FROM o_t o
+        LEFT JOIN LATERAL (
+          SELECT DISTINCT
+            m.w,
+            (
+              SELECT SUM(i.v)
+              FROM i_multi i
+              WHERE CAST(i.ts AS DATE) = m.d
+              GROUP BY i.ts
+              HAVING SUM(i.v) > m.min_v
+            ) AS iv
+          FROM mid_dist m
+          WHERE CAST(m.m_ts AS DATE) = o.d
+        ) lat ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | grp_ts_having_i | agg_corr_having_i | agg_no_having_i | distinct_scalar_m | distinct_lat_w | distinct_lat_iv |
+        | 1  | 10              | 200               | 200             | 10                | 10             | 200             |
+        | 2  | 30              | 80                | 80              | 30                | 30             | 80              |
+        | 3  | NULL            | NULL              | NULL            | NULL              | NULL           | NULL            |
+      When query
+        """
+        WITH m_t AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 00:00:00', 10),
+            (TIMESTAMP '2024-07-15 12:00:00', 25)
+          AS t(ts, w)
+        ),
+        i_t AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 18:00:00', 200)
+          AS t(ts, v)
+        )
+        SELECT
+          (
+            SELECT SUM(m.w)
+            FROM m_t m
+            WHERE CAST(m.ts AS DATE) = o.d
+            GROUP BY m.ts
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.ts AS DATE) = CAST(m.ts AS DATE)
+              GROUP BY i.ts
+              HAVING SUM(i.v) > EXTRACT(HOUR FROM m.ts)
+            ), 0) >= 0
+          ) AS boom_m_two_ts_groups
+        FROM VALUES (DATE '2024-07-15') AS o(d)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

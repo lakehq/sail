@@ -5,7 +5,6 @@ use std::sync::Arc;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
-use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 mod correlated_limit;
@@ -23,6 +22,7 @@ mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
+mod scalar_subquery_to_join;
 mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
@@ -41,6 +41,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+use scalar_subquery_to_join::ScalarSubqueryToJoin;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -111,7 +112,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
-            custom.push(rule);
+            custom.push(Arc::new(ScalarSubqueryToJoin::new()));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {
