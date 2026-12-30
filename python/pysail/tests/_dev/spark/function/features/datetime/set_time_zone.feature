@@ -2131,3 +2131,305 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM outer_t o
         """
       Then query error (?i)(non-correlated columns|MORE_THAN_ONE_ROW|more than one row)
+
+    @spark-4.1
+    Scenario: Correlated non-UTC DATE to TIMESTAMP upcast subqueries decorrelate with volatile and seeded outer operands
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP_SECONDS(1709971200)),
+            (2, TIMESTAMP_SECONDS(1710057600)),
+            (3, TIMESTAMP_SECONDS(1710144000))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 100),
+            (102, DATE '2024-03-09', 50),
+            (103, DATE '2024-03-10', 25)
+          AS t(id, d, v)
+        ),
+        mid_1row AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 100),
+            (103, DATE '2024-03-10', 25)
+          AS t(id, d, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand() >= 0.0 THEN o.ts ELSE o.ts END
+          ) AS agg_rand,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = IF(uuid() != '', o.ts, o.ts)
+          ) AS agg_uuid,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand(42) >= 0.0 THEN o.ts ELSE o.ts END
+          ) AS agg_rand42,
+          (
+            SELECT m.v
+            FROM mid_1row m
+            WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand() >= 0.0 THEN o.ts ELSE o.ts END
+          ) AS noagg_rand,
+          (
+            SELECT m.v
+            FROM mid_1row m
+            WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand(42) >= 0.0 THEN o.ts ELSE o.ts END
+          ) AS noagg_rand42
+        FROM outer_t o
+        WHERE EXISTS (
+          SELECT 1
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand() >= 0.0 THEN o.ts ELSE o.ts END
+          HAVING SUM(m.v) > 0
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id | agg_rand | agg_uuid | agg_rand42 | noagg_rand | noagg_rand42 |
+        | 1  | 150      | 150      | 150        | 100        | 100          |
+        | 2  | 25       | 25       | 25         | 25         | 25           |
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP_SECONDS(1709971200)),
+            (2, TIMESTAMP_SECONDS(1710057600)),
+            (3, TIMESTAMP_SECONDS(1710144000))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 100),
+            (102, DATE '2024-03-09', 50),
+            (103, DATE '2024-03-10', 25)
+          AS t(id, d, v)
+        )
+        SELECT o.id
+        FROM outer_t o
+        WHERE 150 IN (
+          SELECT SUM(m.v)
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand(42) >= 0.0 THEN o.ts ELSE o.ts END
+        )
+        ORDER BY o.id
+        """
+      Then query result
+        | id |
+        | 1  |
+
+    @spark-4.1
+    Scenario: Nested LATERAL and LEFT JOIN LATERAL subqueries decorrelate with outer non-UTC temporal cast keys
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-03-09', TIMESTAMP_SECONDS(1709971200)),
+            (2, DATE '2024-03-10', TIMESTAMP_SECONDS(1710057600)),
+            (3, DATE '2024-03-11', TIMESTAMP_SECONDS(1710144000))
+          AS t(id, d, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', TIMESTAMP '2024-03-09 00:00:00', 100),
+            (103, DATE '2024-03-10', TIMESTAMP '2024-03-10 00:00:00', 25)
+          AS t(id, d, ts, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 40),
+            (101, DATE '2024-03-09', 30),
+            (103, DATE '2024-03-10', 15)
+          AS t(m_id, d, v)
+        )
+        SELECT o.id, lat_plain.s_plain, lat_dbl.s_dbl, lat_der.s_der
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v + COALESCE(lat_i.iv, 0)) AS s_plain
+          FROM mid_t m
+          LEFT JOIN LATERAL (
+            SELECT SUM(i.v) AS iv
+            FROM inner_t i
+            WHERE i.m_id = m.id
+          ) lat_i ON TRUE
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+        ) lat_plain ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v + COALESCE(lat_i.iv, 0)) AS s_dbl
+          FROM mid_t m
+          LEFT JOIN LATERAL (
+            SELECT SUM(i.v) AS iv
+            FROM inner_t i
+            WHERE CAST(i.d AS TIMESTAMP) = m.ts
+          ) lat_i ON TRUE
+          WHERE CAST(m.ts AS DATE) = o.d
+        ) lat_dbl ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v + COALESCE(lat_i.iv, 0)) AS s_der
+          FROM (SELECT id, v FROM mid_t WHERE CAST(d AS TIMESTAMP) = o.ts) m
+          LEFT JOIN LATERAL (
+            SELECT SUM(i.v) AS iv
+            FROM inner_t i
+            WHERE i.m_id = m.id
+          ) lat_i ON TRUE
+        ) lat_der ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | s_plain | s_dbl | s_der |
+        | 1  | 170     | 170   | 170   |
+        | 2  | 40      | 40    | 40    |
+        | 3  | NULL    | NULL  | NULL  |
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-03-09', TIMESTAMP_SECONDS(1709971200)),
+            (2, DATE '2024-03-10', TIMESTAMP_SECONDS(1710057600)),
+            (3, DATE '2024-03-11', TIMESTAMP_SECONDS(1710144000))
+          AS t(id, d, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', TIMESTAMP '2024-03-09 00:00:00', 100),
+            (103, DATE '2024-03-10', TIMESTAMP '2024-03-10 00:00:00', 25)
+          AS t(id, d, ts, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 40),
+            (101, DATE '2024-03-09', 30),
+            (103, DATE '2024-03-10', 15)
+          AS t(m_id, d, v)
+        )
+        SELECT o.id, lat_plain.s_plain, lat_dbl.s_dbl
+        FROM outer_t o,
+        LATERAL (
+          SELECT SUM(m.v + COALESCE(lat_i.iv, 0)) AS s_plain
+          FROM mid_t m,
+          LATERAL (
+            SELECT SUM(i.v) AS iv
+            FROM inner_t i
+            WHERE i.m_id = m.id
+          ) lat_i
+          WHERE CAST(m.d AS TIMESTAMP) = o.ts
+        ) lat_plain,
+        LATERAL (
+          SELECT SUM(m.v + COALESCE(lat_i.iv, 0)) AS s_dbl
+          FROM mid_t m,
+          LATERAL (
+            SELECT SUM(i.v) AS iv
+            FROM inner_t i
+            WHERE CAST(i.d AS TIMESTAMP) = m.ts
+          ) lat_i
+          WHERE CAST(m.ts AS DATE) = o.d
+        ) lat_dbl
+        ORDER BY o.id
+        """
+      Then query result
+        | id | s_plain | s_dbl |
+        | 1  | 170     | 170   |
+        | 2  | 40      | 40    |
+        | 3  | NULL    | NULL  |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Correlated non-UTC DATE to TIMESTAMP upcast LATERAL and dateline-skip collisions preserve single-row aggregation
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/Los_Angeles'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP_SECONDS(1709971200)),
+            (2, TIMESTAMP_SECONDS(1710057600)),
+            (3, TIMESTAMP_SECONDS(1710144000))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2024-03-09', 100),
+            (102, DATE '2024-03-09', 50),
+            (103, DATE '2024-03-10', 25)
+          AS t(id, d, v)
+        )
+        SELECT o.id, lat_rand.s1, lat_seed.s2
+        FROM outer_t o
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v) AS s1
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand() >= 0.0 THEN o.ts ELSE o.ts END
+        ) lat_rand ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(m.v) AS s2
+          FROM mid_t m
+          WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand(42) >= 0.0 THEN o.ts ELSE o.ts END
+        ) lat_seed ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | s1   | s2   |
+        | 1  | 150  | 150  |
+        | 2  | 25   | 25   |
+        | 3  | NULL | NULL |
+      Given statement
+        """
+        SET TIME ZONE 'Pacific/Apia'
+        """
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(DATE '2011-12-30' AS TIMESTAMP)),
+            (2, CAST(DATE '2011-12-31' AS TIMESTAMP))
+          AS t(id, ts)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (101, DATE '2011-12-30', 100),
+            (102, DATE '2011-12-31', 50)
+          AS t(id, d, v)
+        )
+        SELECT
+          o.id,
+          (SELECT SUM(m.v) FROM mid_t m WHERE CAST(m.d AS TIMESTAMP) = o.ts) AS det_sum,
+          (SELECT SUM(m.v) FROM mid_t m WHERE CAST(m.d AS TIMESTAMP) = CASE WHEN rand() >= 0.0 THEN o.ts ELSE o.ts END) AS vol_sum
+        FROM outer_t o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | det_sum | vol_sum |
+        | 1  | 150     | 150     |
+        | 2  | 150     | 150     |
