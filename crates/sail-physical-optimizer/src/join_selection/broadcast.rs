@@ -24,9 +24,8 @@ use datafusion_datasource::source::DataSourceExec;
 use sail_data_source::formats::parquet::ParquetPayloadSizes;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
-use crate::statistics::{
-    column_domain_bound, estimate_join_byte_size, fixed_data_type_width, fixed_row_width,
-};
+use crate::select_semi_join_build_side::grouped_on_keys;
+use crate::statistics::{estimate_join_byte_size, fixed_data_type_width, fixed_row_width};
 
 /// A row count alone cannot bound the size of strings or nested values. Use the
 /// row threshold only as an additional cap when byte statistics are missing.
@@ -457,21 +456,23 @@ fn replayed_join_bytes(
     }
     let mut rows = *before.num_rows.get_value()?;
     let inputs: &[Arc<Statistics>; 2] = inputs.try_into().ok()?;
-    if rows > 0 && can_repeat_entire_input(on, inputs) {
-        let pairs = inputs[0]
-            .num_rows
-            .get_value()?
-            .checked_mul(*inputs[1].num_rows.get_value()?)?;
-        rows = rows.max(pairs);
+    let children = node.children();
+    let [left, right] = children.as_slice() else {
+        return None;
+    };
+    if rows > 0 {
+        rows = rows.max(join_row_bound(
+            join_type,
+            on,
+            [left, right],
+            inputs,
+            width.is_some(),
+        )?);
         Arc::make_mut(before).num_rows = Precision::Inexact(rows);
     }
     if let Some(width) = width {
         return rows.checked_mul(width);
     }
-    let children = node.children();
-    let [left, right] = children.as_slice() else {
-        return None;
-    };
     let size = estimate_join_byte_size(
         join_type,
         projection,
@@ -485,18 +486,72 @@ fn replayed_join_bytes(
     Some(size)
 }
 
-/// Without key statistics DataFusion can assume distinct keys. All pairs
-/// may match if every key component has an unknown or singleton domain on
-/// both sides. A fetch can downgrade a singleton's exact bounds to inexact.
-fn can_repeat_entire_input(on: JoinOnRef<'_>, inputs: &[Arc<Statistics>; 2]) -> bool {
-    on.iter().all(|(left, right)| {
-        [left, right].into_iter().zip(inputs).all(|(key, stats)| {
-            key.downcast_ref::<Column>()
-                .and_then(|column| stats.column_statistics.get(column.index()))
-                .and_then(column_domain_bound)
-                .is_none_or(|bound| bound <= 1)
+/// Missing key statistics can make DataFusion assume distinct keys. Even
+/// a wide min/max range can contain just two values. For d distinct values
+/// at least d - 1 rows must have a different key from the most frequent one.
+fn max_key_frequency(
+    plan: &Arc<dyn ExecutionPlan>,
+    stats: &Statistics,
+    rows: usize,
+    keys: &[usize],
+) -> usize {
+    if grouped_on_keys(plan, keys) {
+        return 1;
+    }
+    if !matches!(stats.num_rows, Precision::Exact(_)) {
+        return rows;
+    }
+    // A composite key cannot repeat more often than any of its components.
+    let distinct = keys
+        .iter()
+        .filter_map(|&i| {
+            let column = stats.column_statistics.get(i)?;
+            match (&column.min_value, &column.max_value, column.distinct_count) {
+                (_, _, Precision::Exact(n)) if n <= rows => Some(n),
+                (Precision::Exact(min), Precision::Exact(max), _) if min != max => Some(2),
+                _ => None,
+            }
         })
-    })
+        .max()
+        .unwrap_or(1);
+    rows.saturating_sub(distinct.saturating_sub(1))
+}
+
+fn join_row_bound(
+    kind: JoinType,
+    on: JoinOnRef<'_>,
+    plans: [&Arc<dyn ExecutionPlan>; 2],
+    inputs: &[Arc<Statistics>; 2],
+    fixed_width: bool,
+) -> Option<usize> {
+    let left = *inputs[0].num_rows.get_value()?;
+    let right = *inputs[1].num_rows.get_value()?;
+    // With variable-width output all payload bytes can be concentrated in
+    // the most frequent key. Keep the full product for the byte estimate.
+    let mut frequency = [left, right];
+    if fixed_width {
+        for (side, count) in frequency.iter_mut().enumerate() {
+            let keys = on
+                .iter()
+                .filter_map(|(l, r)| [l, r][side].downcast_ref::<Column>().map(Column::index))
+                .collect::<Vec<_>>();
+            *count = max_key_frequency(plans[side], &inputs[side], *count, &keys);
+        }
+    }
+    // Each preserved input row may instead have a single unmatched output.
+    let left_bound = left.checked_mul(frequency[1].max(1))?;
+    let right_bound = right.checked_mul(frequency[0].max(1))?;
+    match kind {
+        JoinType::Inner => Some(left_bound.min(right_bound)),
+        JoinType::Left => Some(left_bound.min(right_bound.checked_add(left)?)),
+        JoinType::Right => Some(right_bound.min(left_bound.checked_add(right)?)),
+        JoinType::Full => Some(
+            left_bound
+                .checked_add(right)?
+                .min(right_bound.checked_add(left)?),
+        ),
+        _ => None,
+    }
 }
 
 /// DataFusion carries input bytes through a mixed-width projection as Inexact.

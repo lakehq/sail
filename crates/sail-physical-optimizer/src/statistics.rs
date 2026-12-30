@@ -630,7 +630,7 @@ fn null_group_adjustment(col_stats: &ColumnStatistics, field: Option<&Arc<Field>
     }
 }
 
-pub(crate) fn column_domain_bound(col_stats: &ColumnStatistics) -> Option<usize> {
+fn column_domain_bound(col_stats: &ColumnStatistics) -> Option<usize> {
     if let Some(&ndv) = col_stats.distinct_count.get_value() {
         return Some(ndv.max(1));
     }

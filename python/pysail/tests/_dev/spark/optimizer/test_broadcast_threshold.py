@@ -235,7 +235,7 @@ def test_join_filter_build_size(tmp_path):
         spark.read.parquet(str(path)).createOrReplaceTempView("duplicates")
         query = """
             WITH matches AS (
-                SELECT a.id FROM duplicates a JOIN duplicates b
+                SELECT a.id FROM duplicates a JOIN {other} b
                 ON a.{key} = b.{key} AND {predicate}
             )
             SELECT count(*) FROM range(100000) r JOIN matches m ON r.id = m.id
@@ -254,16 +254,20 @@ def test_join_filter_build_size(tmp_path):
         for threshold, mode in [("64k", "Partitioned"), ("128k", "CollectLeft")]:
             spark.conf.set(KEY, threshold)
             for predicate in ["a.id + b.id >= 0", "length(a.v) > 1", "length(a.v) > 1 AND length(b.v) > 1"]:
-                duplicates = query.format(key="k", predicate=predicate)
+                duplicates = query.format(other="duplicates", key="k", predicate=predicate)
                 assert join_modes(spark, duplicates) == [mode, "CollectLeft"]
                 assert spark.sql(duplicates).first()[0] == 128 * 128
 
             assert join_modes(spark, semi) == [mode, "CollectLeft", "CollectLeft"]
             assert spark.sql(semi).first()[0] == 128 * 128
 
-        # The same filter with distinct join keys leaves just 128 matches.
+        # Parquet min/max alone cannot prove that the IDs are unique.
         spark.conf.set(KEY, "64k")
-        unique = query.format(key="id", predicate="length(a.v) > 1")
+        ids = query.format(other="duplicates", key="id", predicate="length(a.v) > 1")
+        assert join_modes(spark, ids) == ["Partitioned", "CollectLeft"]
+        assert spark.sql(ids).first()[0] == 128
+        # range supplies an exact distinct count for the same IDs.
+        unique = query.format(other="range(128)", key="id", predicate="length(a.v) > 1")
         assert join_modes(spark, unique) == ["CollectLeft", "CollectLeft"]
         assert spark.sql(unique).first()[0] == 128
 
@@ -308,6 +312,48 @@ def test_fixed_width_join_fanout(tmp_path):
             spark.conf.set(KEY, threshold)
             assert join_modes(spark, sql) == [mode, "CollectLeft"]
             assert spark.sql(sql).first()[0] == 128 * 128
+
+
+def test_skewed_join_build_size(tmp_path):
+    with (
+        spark_connect_server(
+            envs={"SAIL_OPTIMIZER__ENABLE_JOIN_REORDER": "false", "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        # Even a range as wide as the row count can hide 127 copies of a key.
+        for name, last, stats in [("skewed", 2, True), ("wide", 128, True), ("unknown_keys", 1, False)]:
+            path = tmp_path / f"{name}.parquet"
+            data = pa.table({"id": range(128), "k": [1] * 127 + [last], "k2": [1] * 128})
+            pq.write_table(data, path, write_statistics=stats)
+            spark.read.parquet(str(path)).createOrReplaceTempView(name)
+        query = """
+            WITH pairs AS (SELECT a.id FROM {left} a JOIN {right} b ON a.k = b.k {extra})
+            SELECT count(*) FROM range(0, 100000, 1, 4) r JOIN pairs p ON r.id = p.id
+        """
+        for left, right, extra, rows in [
+            ("skewed", "unknown_keys", "", 127 * 128),
+            ("unknown_keys", "wide", "AND a.k2 = b.k2", 127 * 128),
+            ("wide", "wide", "", 127 * 127 + 1),
+        ]:
+            sql = query.format(left=left, right=right, extra=extra)
+            for threshold, mode in [(65536, "Partitioned"), (127 * 128 * 8, "CollectLeft")]:
+                spark.conf.set(KEY, str(threshold))
+                assert join_modes(spark, sql) == [mode, "CollectLeft"]
+                assert spark.sql(sql).first()[0] == rows
+
+        # Only grouping on the full join key proves one match per input row.
+        grouped = """
+            WITH totals AS (SELECT k, max(id) AS m FROM unknown_keys GROUP BY {keys}),
+                 pairs AS (SELECT a.id + b.m AS id FROM unknown_keys a JOIN totals b ON a.k = b.k)
+            SELECT count(*) FROM range(0, 100000, 1, 4) r JOIN pairs p ON r.id = p.id
+        """
+        spark.conf.set(KEY, "64k")
+        for keys, mode, rows in [("k", "CollectLeft", 128), ("k, id", "Partitioned", 128 * 128)]:
+            sql = grouped.format(keys=keys)
+            assert join_modes(spark, sql) == [mode, "CollectLeft"]
+            assert spark.sql(sql).first()[0] == rows
 
 
 @pytest.mark.parametrize("limit", [True, False], ids=["topk", "repeated-alias"])
