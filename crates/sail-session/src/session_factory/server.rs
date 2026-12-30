@@ -268,13 +268,7 @@ impl ServerSessionFactory {
         optimizer.prefer_hash_join = self.config.optimizer.prefer_hash_join;
         optimizer.enable_window_topn = self.config.optimizer.enable_window_topn;
         optimizer.expand_views_at_output = self.config.optimizer.expand_views_at_output;
-        optimizer.hash_join_single_partition_threshold =
-            usize::try_from(self.config.optimizer.auto_broadcast_join_threshold.max(0)).map_err(
-                |_| datafusion::common::config_datafusion_err!("broadcast threshold exceeds usize"),
-            )?;
-        if optimizer.hash_join_single_partition_threshold == 0 {
-            optimizer.hash_join_single_partition_threshold_rows = 0;
-        }
+        optimizer.hash_join_single_partition_threshold = 10 * 1024 * 1024;
         Ok(())
     }
 }

@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use datafusion::common::config::OptimizerOptions;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
@@ -17,7 +18,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
+use crate::config::{ConfigKeyValue, SparkRuntimeConfig, parse_broadcast_threshold};
 use crate::error::{InvalidHandle, SparkError, SparkResult, SparkThrowable};
 use crate::executor::Executor;
 use crate::spark::config::SparkConfigKey;
@@ -33,7 +34,6 @@ pub(crate) struct SparkSessionOptions {
     /// `spark.sql.parquet.binaryAsString` is unset in a session without `InitialConfigOptions`
     /// attached.
     pub parquet_binary_as_string: bool,
-    pub auto_broadcast_join_threshold: i64,
 }
 
 /// A Spark session extension to the DataFusion [`SessionContext`].
@@ -102,9 +102,7 @@ impl SparkSession {
             server_session_id,
             session_id,
             user_id,
-            state: Mutex::new(SparkSessionState::try_new(
-                options.auto_broadcast_join_threshold,
-            )?),
+            state: Mutex::new(SparkSessionState::try_new()?),
             options,
         };
         extension.set_config(vec![ConfigKeyValue {
@@ -135,6 +133,40 @@ impl SparkSession {
         let mut config = PlanConfig::try_from(&state.config)?;
         config.session_user_id = self.user_id().to_string();
         Ok(Arc::new(config))
+    }
+
+    /// Read the versioned Spark default at startup. On reset, restore both
+    /// native limits from the session factory when there is no Spark override.
+    pub(crate) fn broadcast_thresholds(
+        &self,
+        initial: Option<&OptimizerOptions>,
+    ) -> SparkResult<(usize, usize)> {
+        let state = self.state.lock()?;
+        let key = SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD;
+        if let Some(initial) = initial
+            && state.config.get_with_default(key, None).is_none()
+        {
+            return Ok((
+                initial.hash_join_single_partition_threshold,
+                initial.hash_join_single_partition_threshold_rows,
+            ));
+        }
+        let value = state
+            .config
+            .get(key)?
+            .ok_or_else(|| SparkError::missing(key))?;
+        let bytes = usize::try_from(parse_broadcast_threshold(value)?.max(0))
+            .map_err(|_| SparkError::invalid("broadcast threshold exceeds usize"))?;
+        let rows = if bytes == 0 {
+            0
+        } else if let Some(initial) =
+            initial.filter(|o| o.hash_join_single_partition_threshold != 0)
+        {
+            initial.hash_join_single_partition_threshold_rows
+        } else {
+            OptimizerOptions::default().hash_join_single_partition_threshold_rows
+        };
+        Ok((bytes, rows))
     }
 
     pub(crate) fn get_config(&self, keys: Vec<String>) -> SparkResult<Vec<ConfigKeyValue>> {
@@ -547,8 +579,8 @@ struct SparkSessionState {
 }
 
 impl SparkSessionState {
-    fn try_new(broadcast_default: i64) -> SparkResult<Self> {
-        let config = SparkRuntimeConfig::try_new(broadcast_default)?;
+    fn try_new() -> SparkResult<Self> {
+        let config = SparkRuntimeConfig::try_new()?;
         Ok(Self {
             detached_executor_timeout: config
                 .get_timeout(SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT)?,

@@ -30,28 +30,30 @@ def test_threshold_session_override_and_reset():
         spark_connect_server(
             envs={
                 "SAIL_MODE": "local-cluster",
-                "SAIL_OPTIMIZER__AUTO_BROADCAST_JOIN_THRESHOLD": "-1",
                 "SAIL_EXECUTION__DEFAULT_PARALLELISM": "4",
             }
         ) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         first, second = sessions.create(), sessions.create()
-        assert first.conf.get(KEY) == "-1b"
-        assert set(stage_input_modes(first)) == {"Shuffle"}
-        first.conf.set(KEY, "1KiB")
+        assert first.conf.get(KEY) == "10485760b"
         assert set(stage_input_modes(first)) == {"Broadcast", "Shuffle"}
-        assert join_modes(second, QUERY) == ["Partitioned"]
+        first.conf.set(KEY, "-1")
+        assert set(stage_input_modes(first)) == {"Shuffle"}
+        assert second.conf.get(KEY) == "10485760b"
+        assert join_modes(second, QUERY) == ["CollectLeft"]
         first.conf.unset(KEY)
-        assert join_modes(first, QUERY) == ["Partitioned"]
-        first.sql(f"SET {KEY}=80")
+        assert first.conf.get(KEY) == "10485760b"
         assert join_modes(first, QUERY) == ["CollectLeft"]
+        first.sql(f"SET {KEY}=79")
+        assert join_modes(first, QUERY) == ["Partitioned"]
         first.sql(f"RESET {KEY}")
-        assert first.conf.get(KEY) == "-1b"
-        assert join_modes(first, QUERY) == ["Partitioned"]
-        first.sql(f"SET {KEY}=10MB")
+        assert first.conf.get(KEY) == "10485760b"
+        assert join_modes(first, QUERY) == ["CollectLeft"]
+        first.sql(f"SET {KEY}=-1")
         first.sql("RESET")
-        assert join_modes(first, QUERY) == ["Partitioned"]
+        assert first.conf.get(KEY) == "10485760b"
+        assert join_modes(first, QUERY) == ["CollectLeft"]
 
 
 @pytest.mark.parametrize(("parallelism", "repartition"), [(1, True), (4, False)])

@@ -17,7 +17,7 @@ use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::resolver::PlanResolver;
 use sail_sql_analyzer::parser::parse_native_config_value;
 
-use crate::config::{ConfigKeyValue, parse_broadcast_threshold};
+use crate::config::ConfigKeyValue;
 use crate::error::{SparkError, SparkResult};
 use crate::service::time_zone::is_valid_time_zone;
 use crate::session::SparkSession;
@@ -328,28 +328,7 @@ fn sync_broadcast_threshold(
     let mut state = state_ref.write();
     let initial = state.config().get_extension::<InitialConfigOptions>();
     let initial = initial.as_ref().map(|i| &i.options().optimizer);
-    let setting = spark
-        .get_config_if_set(BROADCAST_KEY)?
-        .as_deref()
-        .map(parse_broadcast_threshold)
-        .transpose()?;
-    let default_bytes = spark.options().auto_broadcast_join_threshold;
-    let bytes = match (setting, initial) {
-        (None, Some(initial)) => initial.hash_join_single_partition_threshold,
-        _ => usize::try_from(setting.unwrap_or(default_bytes).max(0))
-            .map_err(|_| SparkError::invalid("broadcast threshold exceeds usize"))?,
-    };
-    let rows = match (setting, initial) {
-        (None, Some(initial)) => initial.hash_join_single_partition_threshold_rows,
-        _ if bytes == 0 => 0,
-        (_, Some(initial)) if initial.hash_join_single_partition_threshold != 0 => {
-            initial.hash_join_single_partition_threshold_rows
-        }
-        _ => {
-            datafusion::common::config::OptimizerOptions::default()
-                .hash_join_single_partition_threshold_rows
-        }
-    };
+    let (bytes, rows) = spark.broadcast_thresholds(initial)?;
     let optimizer = &mut state.config_mut().options_mut().optimizer;
     if native_key != Some(DATAFUSION_BROADCAST_ROWS) {
         optimizer.hash_join_single_partition_threshold = bytes;
@@ -632,7 +611,6 @@ mod tests {
             SparkSessionOptions {
                 execution_heartbeat_interval: Duration::from_secs(60),
                 parquet_binary_as_string,
-                auto_broadcast_join_threshold: 10 * 1024 * 1024,
             },
         )?);
         let mut config = config.with_extension(spark);
@@ -685,6 +663,22 @@ mod tests {
         assert_eq!(thresholds(), (2 << 20, 4));
         handle_sql_config(&ctx, &reset_all_plan()).await?;
         assert_eq!(thresholds(), (500, 7));
+
+        // An embedding can supply independent native limits, including a
+        // nonzero row threshold while collection by bytes is disabled.
+        let ctx = test_context_with_options(
+            false,
+            &[
+                (DATAFUSION_BROADCAST_BYTES, "0"),
+                (DATAFUSION_BROADCAST_ROWS, "7"),
+            ],
+        )?;
+        handle_sql_config(&ctx, &set_native_plan(DATAFUSION_BROADCAST_ROWS, "4")).await?;
+        handle_sql_config(&ctx, &reset_plan(DATAFUSION_BROADCAST_ROWS)).await?;
+        let state = ctx.state();
+        let optimizer = &state.config_options().optimizer;
+        assert_eq!(optimizer.hash_join_single_partition_threshold, 0);
+        assert_eq!(optimizer.hash_join_single_partition_threshold_rows, 7);
         Ok(())
     }
 

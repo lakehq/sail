@@ -78,7 +78,7 @@ pub(crate) struct SparkRuntimeConfig {
 }
 
 impl SparkRuntimeConfig {
-    pub(crate) fn try_new(broadcast_default: i64) -> SparkResult<Self> {
+    pub(crate) fn try_new() -> SparkResult<Self> {
         let entries = match get_pyspark_version() {
             Ok(version) => {
                 let mut parts = version.split('.');
@@ -103,9 +103,16 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
+        // Spark reports byte defaults in bytes, but preserves explicit values as entered.
+        let key = SparkConfigKey::SPARK_SQL_AUTO_BROADCAST_JOIN_THRESHOLD;
+        let default = entries
+            .get(key)
+            .and_then(|entry| entry.default_value)
+            .ok_or_else(|| SparkError::missing(key))?;
+        let bytes = parse_broadcast_threshold(default)?;
         Ok(Self {
             entries,
-            broadcast_default: format!("{broadcast_default}b"),
+            broadcast_default: format!("{bytes}b"),
             config: HashMap::new(),
         })
     }

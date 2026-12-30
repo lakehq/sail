@@ -62,10 +62,6 @@ impl ServerSessionMutator for SparkSessionMutator {
                         self.config.spark.execution_heartbeat_interval_secs,
                     ),
                     parquet_binary_as_string: self.config.parquet.binary_as_string,
-                    auto_broadcast_join_threshold: self
-                        .config
-                        .optimizer
-                        .auto_broadcast_join_threshold,
                 },
             )
             .map_err(|e| internal_datafusion_err!("{e}"))?,
@@ -75,6 +71,12 @@ impl ServerSessionMutator for SparkSessionMutator {
             .plan_config()
             .map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut config = config;
+        let (bytes, rows) = spark
+            .broadcast_thresholds(None)
+            .map_err(|e| internal_datafusion_err!("{e}"))?;
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = bytes;
+        optimizer.hash_join_single_partition_threshold_rows = rows;
         set_spark_session_time_zone(config.options_mut(), &plan_config.session_timezone)?;
         Ok(config
             .with_extension(Arc::new(plan_service))
