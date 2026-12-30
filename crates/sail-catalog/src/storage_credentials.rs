@@ -386,9 +386,15 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             CredentialSource::Manager { manager, table },
         )
     };
+    // Non-vending providers can install environment endpoint routes too.
+    // An authoritative empty response revokes those routes for this owner.
+    let Some(action) = action else {
+        stores.remove(&owner);
+        return Ok(None);
+    };
     let s3_environment_only = matches!(
         &action,
-        Some(InstallAction::Provided(entries))
+        InstallAction::Provided(entries)
             if entries.iter().all(|entry| matches!(
                 &entry.credentials,
                 ScopedStorageCredentials::Vended(TableStorageCredentials {
@@ -405,10 +411,6 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     {
         return Ok(None);
     }
-    let Some(action) = action else {
-        stores.remove(&owner);
-        return Ok(None);
-    };
     let location = location.or(execution.table_identity.table_uri.as_deref());
     let (table_id, _binding) = if let Some((id, resolution)) = binding {
         let guard = stores
@@ -1256,7 +1258,7 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             vended_credentials: false,
         });
-        let (ctx, _manager, vended) = test_session(Arc::clone(&provider));
+        let (ctx, manager, vended) = test_session(Arc::clone(&provider));
 
         let entry = ScopedTableStorageCredentials::vended(
             LOCATION,
@@ -1282,6 +1284,27 @@ mod tests {
         .unwrap();
         assert!(provider.requests.lock().unwrap().is_empty());
         assert_eq!(vended.routes_version(), 1);
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        assert!(vended.owner_generation(&owner).is_some());
+        for update in [
+            TableStorageCredentialsUpdate::NotLoaded,
+            TableStorageCredentialsUpdate::Unchanged,
+        ] {
+            install_table_storage_credentials(&ctx, &reference, &resolved, update)
+                .await
+                .unwrap();
+            assert!(vended.owner_generation(&owner).is_some());
+        }
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::NoneIssued,
+        )
+        .await
+        .unwrap();
+        assert!(vended.owner_generation(&owner).is_none());
+        assert!(provider.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
