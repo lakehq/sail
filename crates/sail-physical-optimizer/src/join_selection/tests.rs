@@ -72,7 +72,9 @@ fn exact_file_size_is_not_a_decoded_payload_bound() -> Result<()> {
     let mut file = PartitionedFile::new("data.parquet", 1159);
     file.extensions.insert(ParquetPayloadSizes {
         rows: 32,
-        bytes: [("v".to_owned(), 32 * 4096)].into_iter().collect(),
+        bytes: [("v".to_owned(), Box::from([32 * 4096]))]
+            .into_iter()
+            .collect(),
     });
     let mut stats = Statistics::new_unknown(&schema);
     stats.num_rows = Exact(32);

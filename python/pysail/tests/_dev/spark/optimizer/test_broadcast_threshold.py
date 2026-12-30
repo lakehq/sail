@@ -271,6 +271,33 @@ def test_union_with_missing_file_column(tmp_path, remote, fmt):
             spark.sql("DROP TABLE IF EXISTS evolved_items")
 
 
+def test_shared_cte_parquet_ranges(tmp_path):
+    path = tmp_path / "items.parquet"
+    pq.write_table(
+        pa.table({"k": range(128), "v": ["x" * 256] * 128}),
+        path,
+        row_group_size=16,
+        write_statistics=False,
+    )
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__DEFAULT_PARALLELISM": "4"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql("SET datafusion.optimizer.repartition_file_min_size=1")
+        spark.read.parquet(str(path)).createOrReplaceTempView("items")
+        query = """
+            WITH t AS (SELECT k, v FROM items WHERE length(v) > 0 ORDER BY k LIMIT 128)
+            SELECT sum(length(b.v)) FROM range(0, 100000, 1, 4) a
+            JOIN (SELECT * FROM t UNION ALL SELECT * FROM t) b ON a.id = b.k
+        """
+        # Each reader contributes 32 KiB of strings, independent of the split count.
+        for threshold, mode in [("48k", "Partitioned"), ("96k", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            assert join_modes(spark, query) == [mode]
+            assert spark.sql(query).first()[0] == 2 * 128 * 256
+
+
 def test_union_with_string_partition_key(tmp_path, remote):
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()

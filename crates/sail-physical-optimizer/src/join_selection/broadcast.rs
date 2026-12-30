@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::OptimizerOptions;
+use datafusion::common::parquet_config::RowGroupRangeAssignment;
 use datafusion::common::stats::Precision;
 use datafusion::common::{JoinType, Result, Statistics};
+use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -31,6 +33,7 @@ use sail_physical_plan::range::RangeExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
+use crate::scan_partitions::selected_row_groups;
 use crate::select_semi_join_build_side::grouped_on_keys;
 use crate::statistics::{
     estimate_join_byte_size, fixed_data_type_width, fixed_row_width, window_output_bytes,
@@ -271,15 +274,43 @@ fn parquet_payload(
             scan.file_source.table_schema().table_schema(),
         )?;
     }
+    // Scan partitioning uses the first page of each row group. Keep the
+    // whole-file bound for readers with a different range assignment.
+    let by_offset = scan
+        .file_source
+        .downcast_ref::<ParquetSource>()
+        .is_some_and(|source| {
+            source
+                .table_parquet_options()
+                .global
+                .row_group_range_assignment
+                == RowGroupRangeAssignment::StartOffset
+        });
     let mut bound = PayloadBound::default();
     for file in scan.file_groups.iter().flat_map(|group| group.iter()) {
         let sizes = file.extensions.get::<ParquetPayloadSizes>();
-        let rows = if let Some(sizes) = sizes {
+        // A shared CTE may already have split a file into disjoint ranges.
+        // Charge every range occurrence, but only its own row groups.
+        let metadata = file.extensions.get::<ParquetScanMetadata>();
+        let selected = match (metadata, &file.range) {
+            (Some(metadata), Some(_)) if by_offset => {
+                Some(selected_row_groups(file, &metadata.row_groups)?)
+            }
+            _ => None,
+        };
+        let rows = if let Some(sizes) = sizes
+            && selected.is_none()
+        {
             sizes.rows
-        } else if let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() {
-            metadata.row_groups.iter().try_fold(0usize, |sum, group| {
-                sum.checked_add(usize::try_from(group.num_rows).ok()?)
-            })?
+        } else if let Some(metadata) = metadata {
+            let range = selected.clone().unwrap_or(0..metadata.row_groups.len());
+            metadata
+                .row_groups
+                .get(range)?
+                .iter()
+                .try_fold(0usize, |sum, group| {
+                    sum.checked_add(usize::try_from(group.num_rows).ok()?)
+                })?
         } else {
             // A key-only input can still repeat the other side's strings.
             let Precision::Exact(rows) = file.statistics.as_ref()?.num_rows else {
@@ -291,7 +322,13 @@ fn parquet_payload(
         for &index in &payloads {
             let fields = scan.file_schema().fields();
             let bytes = if let Some(field) = fields.get(index) {
-                *sizes?.bytes.get(field.name())?
+                let groups = sizes?.bytes.get(field.name())?;
+                let range = selected.clone().unwrap_or(0..groups.len());
+                groups
+                    .get(range)?
+                    .iter()
+                    .copied()
+                    .try_fold(0usize, usize::checked_add)?
             } else {
                 // Partition values are stored once per file but emitted on every row.
                 let value = file.partition_values.get(index - fields.len())?;

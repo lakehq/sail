@@ -67,11 +67,11 @@ pub struct ParquetReadFormat {
 }
 
 /// Planning-only bounds for the decoded payloads of projected, top-level
-/// string and binary columns, keyed by the logical file field name.
+/// string and binary columns, in footer row-group order for each logical field.
 #[derive(Debug)]
 pub struct ParquetPayloadSizes {
     pub rows: usize,
-    pub bytes: HashMap<String, usize>,
+    pub bytes: HashMap<String, Box<[usize]>>,
 }
 
 impl ParquetPayloadSizes {
@@ -141,26 +141,30 @@ fn projected_file_fields(schema: &Schema, projection: Option<&[usize]>) -> Field
     }
 }
 
-fn payload_bytes(footer: &ParquetMetaData, root: usize) -> Option<usize> {
+fn payload_bytes(footer: &ParquetMetaData, root: usize) -> Option<Box<[usize]>> {
     let schema = footer.file_metadata().schema_descr();
     let index = (0..schema.num_columns()).find(|&i| schema.get_column_root_idx(i) == root)?;
     let column = schema.column(index);
     if column.physical_type() != PhysicalType::BYTE_ARRAY || column.path().parts().len() != 1 {
         return None;
     }
-    footer.row_groups().iter().try_fold(0usize, |sum, group| {
-        let chunk = group.columns().get(index)?;
-        let bytes = match chunk.unencoded_byte_array_data_bytes() {
-            Some(bytes) => usize::try_from(bytes).ok()?,
-            // Old writers may omit the decoded size. A dictionary entry can
-            // occur in every row, so a chunk's uncompressed size alone is
-            // only a bound on one value, not on the decoded column.
-            None => usize::try_from(chunk.uncompressed_size())
-                .ok()?
-                .checked_mul(usize::try_from(group.num_rows()).ok()?)?,
-        };
-        sum.checked_add(bytes)
-    })
+    footer
+        .row_groups()
+        .iter()
+        .map(|group| {
+            let chunk = group.columns().get(index)?;
+            let bytes = match chunk.unencoded_byte_array_data_bytes() {
+                Some(bytes) => usize::try_from(bytes).ok()?,
+                // Old writers may omit the decoded size. A dictionary entry can
+                // occur in every row, so a chunk's uncompressed size alone is
+                // only a bound on one value, not on the decoded column.
+                None => usize::try_from(chunk.uncompressed_size())
+                    .ok()?
+                    .checked_mul(usize::try_from(group.num_rows()).ok()?)?,
+            };
+            Some(bytes)
+        })
+        .collect()
 }
 
 fn fail_for_encryption_factory(options: &TableParquetOptions) -> Result<()> {
