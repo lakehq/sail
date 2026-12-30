@@ -200,6 +200,24 @@ def test_shared_cte_scan_projection(tmp_path, remote, fmt):
         assert tuple(spark.sql(mixed).first()) == (length, *(2 * sum(range(i, i + 512)) for i in range(1, 9)))
 
 
+def test_unprojected_iceberg_build_size(tmp_path, remote):
+    # Reading all columns leaves the manifest's exact file size on the scan config.
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        path = str(tmp_path / "items")
+        data = spark.range(32, numPartitions=1).selectExpr("id AS k", "repeat('x', 4096) AS v")
+        data.write.format("iceberg").save(path)
+        spark.read.format("iceberg").load(path).createOrReplaceTempView("items")
+        query = """
+            SELECT sum(length(b.v)) FROM range(0, 1000000, 1, 4) a
+            JOIN items b ON a.id = b.k
+        """
+        for threshold, mode in [("64k", "Partitioned"), ("192k", "CollectLeft")]:
+            spark.conf.set(KEY, threshold)
+            assert join_modes(spark, query) == [mode]
+            assert spark.sql(query).first()[0] == 32 * 4096
+
+
 @pytest.mark.parametrize("fmt", ["parquet", "delta", "iceberg"])
 def test_union_parquet_build_size(tmp_path, remote, fmt):
     # Each dictionary-encoded string column occupies 128 KiB when decoded.

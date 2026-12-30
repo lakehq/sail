@@ -48,11 +48,13 @@ pub(crate) fn can_collect(
     }
     let width = fixed_row_width(&plan.schema());
     match stats.total_byte_size {
-        Precision::Exact(bytes) => return bytes <= max_bytes,
-        Precision::Inexact(bytes) if bytes > max_bytes => return false,
-        Precision::Inexact(_) => {
-            // A semi/anti join can estimate output bytes even when the
-            // retained scan only has per-column Parquet payload bounds.
+        Precision::Exact(bytes) if width.is_some() => return bytes <= max_bytes,
+        Precision::Exact(bytes) | Precision::Inexact(bytes) => {
+            if bytes > max_bytes {
+                return false;
+            }
+            // An exact file size can still describe encoded Parquet bytes.
+            // Check the decoded payload even through projections and wrappers.
             if width.is_none()
                 && let Some(bytes) = parquet_build_bytes(plan)
             {

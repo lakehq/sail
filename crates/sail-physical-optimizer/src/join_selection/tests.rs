@@ -55,6 +55,52 @@ fn size_evidence() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn exact_file_size_is_not_a_decoded_payload_bound() -> Result<()> {
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_datasource::source::DataSourceExec;
+    use sail_data_source::formats::parquet::ParquetPayloadSizes;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+    let mut file = PartitionedFile::new("data.parquet", 1159);
+    file.extensions.insert(ParquetPayloadSizes {
+        rows: 32,
+        bytes: [("v".to_owned(), 32 * 4096)].into_iter().collect(),
+    });
+    let mut stats = Statistics::new_unknown(&schema);
+    stats.num_rows = Exact(32);
+    stats.total_byte_size = Exact(1159);
+    let source = Arc::new(ParquetSource::new(schema));
+    let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file(file)
+        .with_statistics(stats)
+        .build();
+    let file_stats = scan.statistics();
+    let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan);
+    let wrapped: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(plan.clone()));
+    for plan in [plan, wrapped] {
+        for (threshold, expected) in [(65536, false), (131584, true)] {
+            let mut config = ConfigOptions::new();
+            config.optimizer.hash_join_single_partition_threshold = threshold;
+            let context = ConfigOnlyContext::new(&config);
+            // Pass the raw file statistics directly. An identity projection
+            // in DataFusion may already have downgraded the size to Inexact.
+            assert_eq!(
+                broadcast::can_collect(&plan, &file_stats, None, &config.optimizer, |p| get_stats(
+                    p, &context
+                )),
+                expected,
+                "{} at {threshold} bytes",
+                plan.name()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn join(
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
