@@ -23,9 +23,9 @@ use super::types::{
     StorageKind, StorageRoute, StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey,
 };
 use super::{VendedObjectStores, lock_unpoisoned, read_unpoisoned, write_unpoisoned};
-use crate::StoreWithMultipart;
-use crate::azure::{is_onelake_url, parse_onelake_url};
+use crate::azure::is_onelake_url;
 use crate::s3::validate_s3_endpoint_url;
+use crate::{StoreWithMultipart, onelake_paired_host, onelake_workspace};
 
 pub(super) type StoreKey = (String, String);
 pub(super) type SessionRouteKey = (TableOwnerKey, CanonicalPlace);
@@ -349,9 +349,9 @@ fn validate_initial_credential(credential: &StorageCredential) -> DataFusionResu
     Ok(())
 }
 
-/// OneLake manifests may address the same objects through either store. Move
+/// OneLake manifests may address the same objects via ABFS, WASB or HTTPS. Move
 /// only the workspace between authority and path, preserving literal object keys.
-fn onelake_sas_alias(entry: &ScopedRouteInstall) -> Option<ScopedRouteInstall> {
+fn onelake_sas_aliases(entry: &ScopedRouteInstall) -> Option<[ScopedRouteInstall; 2]> {
     let ScopedRouteInstallKind::Vended { initial, fetch } = &entry.kind else {
         return None;
     };
@@ -366,11 +366,8 @@ fn onelake_sas_alias(entry: &ScopedRouteInstall) -> Option<ScopedRouteInstall> {
     let host = url.host_str()?;
     let prefix = &entry.target.prefix;
     let target = match url.scheme() {
-        "abfs" | "abfss" => {
-            let workspace = parse_onelake_url(url).ok()?.container_name;
-            if workspace.is_empty() || workspace.contains(['/', '\\']) {
-                return None;
-            }
+        "abfs" | "abfss" | "wasb" | "wasbs" => {
+            let workspace = onelake_workspace(url).ok()?;
             let https = Url::parse(&format!("https://{host}/")).ok()?;
             if !https.host_str()?.eq_ignore_ascii_case(host) {
                 return None;
@@ -380,6 +377,9 @@ fn onelake_sas_alias(entry: &ScopedRouteInstall) -> Option<ScopedRouteInstall> {
         "https" if url.username().is_empty() => {
             let mut parts = prefix.parts();
             let workspace = parts.next()?;
+            if workspace.as_ref().contains('\\') {
+                return None;
+            }
             let mut abfs = Url::parse(&format!("abfss://{host}")).ok()?;
             // set_username escapes userinfo delimiters but preserves percent escapes.
             abfs.set_username(&workspace.as_ref().replace('%', "%25"))
@@ -388,11 +388,20 @@ fn onelake_sas_alias(entry: &ScopedRouteInstall) -> Option<ScopedRouteInstall> {
         }
         _ => return None,
     };
-    Some(ScopedRouteInstall::new(
-        target,
-        initial.clone(),
-        Arc::clone(fetch),
-    ))
+    let mut alternate = if url.scheme() == "https" {
+        target.clone()
+    } else {
+        entry.target.clone()
+    };
+    let scheme = match alternate.store_url.scheme() {
+        "wasb" | "wasbs" => "abfss",
+        _ => "wasbs",
+    };
+    alternate.store_url.set_scheme(scheme).ok()?;
+    Some(
+        [target, alternate]
+            .map(|target| ScopedRouteInstall::new(target, initial.clone(), Arc::clone(fetch))),
+    )
 }
 
 fn prepare_install_entries(
@@ -400,12 +409,33 @@ fn prepare_install_entries(
 ) -> DataFusionResult<Vec<PreparedEntry>> {
     let mut prepared = Vec::with_capacity(entries.len());
     let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
-    // Explicit entries follow aliases so they win at an identical canonical prefix.
-    let aliases = entries
-        .iter()
-        .filter_map(onelake_sas_alias)
-        .collect::<Vec<_>>();
-    for entry in aliases.into_iter().chain(entries) {
+    let mut paired_aliases = Vec::new();
+    let mut same_host_aliases = Vec::new();
+    for entry in &entries {
+        let Some(aliases) = onelake_sas_aliases(entry) else {
+            continue;
+        };
+        if let Some(host) = entry
+            .target
+            .store_url
+            .host_str()
+            .and_then(onelake_paired_host)
+        {
+            for route in std::iter::once(entry).chain(&aliases) {
+                let mut paired = route.clone();
+                if paired.target.store_url.set_host(Some(&host)).is_ok() {
+                    paired_aliases.push(paired);
+                }
+            }
+        }
+        same_host_aliases.extend(aliases);
+    }
+    // Last entry wins at a canonical prefix. Prefer explicit routes, then same-host aliases.
+    for entry in paired_aliases
+        .into_iter()
+        .chain(same_host_aliases)
+        .chain(entries)
+    {
         let kind = match entry.kind {
             ScopedRouteInstallKind::Vended { initial, fetch } => {
                 validate_initial_credential(&initial.credential)?;

@@ -762,6 +762,12 @@ impl CatalogProvider for UnityCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Schema,
+                    quote_names_if_needed(&[&catalog_name, &schema_name]),
+                ))
+            }
             Err(e) if is_nonempty_schema_error(&e) => Err(CatalogError::Conflict(format!(
                 "Failed to drop non-empty schema: {e}"
             ))),

@@ -21,7 +21,11 @@ See [Common Options](./index.md#common-options) for caching and other common opt
 
 The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>, or in GUID form as <code><SyntaxText raw="<workspace-id>'/'<item-id>" /></code> without `.<item-type>`.
 
-With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint). With `api="delta"`, OneLake connects through the legacy Unity Catalog table API for read-only discovery and reads.
+With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint). With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Delta tables directly to OneLake.
+In a schema-enabled Lakehouse, the default schema is `dbo`.
+Sail creates schema directories under `Tables/<schema>` and stores each Delta table under `Tables/<schema>/<table>`.
+Custom schema locations, comments, and properties are unsupported.
+A successful Delta log commit publishes the table. It may take a short time for the table to appear in catalog queries.
 
 If `bearer_token` is not specified, Sail creates credentials from environment variables, similar to how authentication is handled in [Azure storage](../storage/azure.md).
 These credentials acquire Microsoft Entra tokens for the Azure Storage audience required by OneLake.
@@ -68,7 +72,8 @@ The following environment variables are supported:
 
   Whether to use the Azure CLI to acquire an access token.
 
-Tokens are refreshed automatically before expiry.
+Sail refreshes dynamically acquired tokens before expiry. During a temporary refresh failure, Sail can reuse a valid cached token until it expires or the service rejects it.
+For externally rotated tokens, set `AZURE_STORAGE_TOKEN_FILE` or `AZURE_ACCESS_TOKEN_FILE` to the token file path. A token supplied directly as a string must be replaced by the caller.
 
 ::: warning
 Azure account keys and SAS tokens are not supported for OneLake catalog authentication. OneLake requires Microsoft Entra bearer tokens.

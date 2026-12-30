@@ -8,8 +8,9 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_common::{DataFusionError, Result};
 use futures::StreamExt;
 use object_store::ObjectStore;
-use object_store::path::Path;
+use object_store::path::{Path, PathPart};
 use percent_encoding::percent_decode_str;
+use sail_common_datafusion::catalog::is_onelake_storage_host;
 use url::{Position, Url};
 
 #[derive(Clone)]
@@ -84,6 +85,40 @@ fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
     Ok((object_store_url, prefix))
 }
 
+/// Returns the other DFS or Blob hostname for the same OneLake account and zone.
+/// Private Link hosts using the dedicated `.onelake.` service have no pair.
+pub fn onelake_paired_host(host: &str) -> Option<String> {
+    if !is_onelake_storage_host(host) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let (account, service) = host
+        .strip_suffix(".fabric.microsoft.com")?
+        .rsplit_once('.')?;
+    let paired = match service {
+        "dfs" => "blob",
+        "blob" => "dfs",
+        _ => return None,
+    };
+    Some(format!("{account}.{paired}.fabric.microsoft.com"))
+}
+
+fn valid_onelake_workspace(workspace: &str) -> bool {
+    !workspace.is_empty() && !workspace.contains('\\') && PathPart::parse(workspace).is_ok()
+}
+
+/// Returns the decoded workspace of a OneLake URL as a single object path segment.
+pub fn onelake_workspace(url: &Url) -> object_store::Result<String> {
+    let workspace = crate::azure::parse_onelake_url(url)?.container_name;
+    if !valid_onelake_workspace(&workspace) {
+        return Err(object_store::Error::Generic {
+            store: "OneLake",
+            source: "OneLake workspace must be a single path segment".into(),
+        });
+    }
+    Ok(workspace)
+}
+
 /// Iceberg table roots and credential routes use literal object keys, including Hive escapes.
 pub fn iceberg_url_to_object_path(url: &Url) -> Result<Path> {
     let raw_path = if url.scheme() == "file" && cfg!(windows) {
@@ -109,7 +144,7 @@ pub fn parse_iceberg_object_path(url: &Url, path: &str) -> Result<Path> {
         let workspace = percent_decode_str(workspace)
             .decode_utf8()
             .map_err(|e| DataFusionError::Plan(format!("Invalid OneLake workspace: {e}")))?;
-        if workspace.is_empty() || workspace.contains(['/', '\\']) {
+        if !valid_onelake_workspace(&workspace) {
             return Err(DataFusionError::Plan(
                 "OneLake workspace must be a single path segment".into(),
             ));
@@ -189,11 +224,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn onelake_host_pairs_preserve_the_account_and_private_link_zone() {
+        for account in ["onelake", "westus-onelake", "workspace.z28"] {
+            let dfs = format!("{account}.dfs.fabric.microsoft.com");
+            let blob = format!("{account}.blob.fabric.microsoft.com");
+            assert_eq!(
+                onelake_paired_host(&dfs.to_ascii_uppercase()),
+                Some(blob.clone())
+            );
+            assert_eq!(onelake_paired_host(&blob), Some(dfs));
+        }
+        for host in [
+            "workspace.z28.onelake.fabric.microsoft.com",
+            "workspace.invalid.dfs.fabric.microsoft.com",
+            "onelake.dfs.fabric.microsoft.com.example.org",
+            "account.blob.core.windows.net",
+        ] {
+            assert_eq!(onelake_paired_host(host), None);
+        }
+    }
+
+    #[test]
     fn iceberg_paths_decode_one_onelake_workspace_segment()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let base = "https://ws.z28.onelake.fabric.microsoft.com";
         for (workspace, decoded) in [("A%20B", "A B"), ("A%2520B", "A%20B")] {
             let url = Url::parse(&format!("{base}/{workspace}/lake/t%20name/key=a%2Fb/"))?;
+            assert_eq!(onelake_workspace(&url)?, decoded);
             assert_eq!(
                 iceberg_url_to_object_path(&url)?.as_ref(),
                 format!("{decoded}/lake/t%20name/key=a%2Fb")
@@ -201,6 +258,7 @@ mod tests {
         }
         for workspace in ["a%2Fb", "%2Fa", "a%5C", "%FF"] {
             let url = Url::parse(&format!("{base}/{workspace}/lake/t"))?;
+            assert!(onelake_workspace(&url).is_err());
             assert!(iceberg_url_to_object_path(&url).is_err());
         }
         let url = Url::parse("https://example.org/A%20B/lake/t")?;

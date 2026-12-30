@@ -32,6 +32,7 @@ const DEFAULT_IMDS_ENDPOINT: &str = "http://169.254.169.254/metadata/identity/oa
 const DEFAULT_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const DEFAULT_OPAQUE_FILE_TOKEN_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL: Duration = Duration::from_secs(300);
+const TOKEN_REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const TOKEN_HTTP_MAX_ATTEMPTS: usize = 3;
 const TOKEN_HTTP_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 const AUTO_IMDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -183,21 +184,54 @@ pub(crate) fn apply_onelake_url(
 struct CachedToken {
     token: String,
     credential: Arc<AzureCredential>,
-    /// When to proactively refresh the token (`None` means never expires, e.g. static token).
-    refresh_at: Option<Instant>,
+    /// Static tokens have no refresh or expiry deadline.
+    lifetime: Option<TokenLifetime>,
 }
 
 impl CachedToken {
-    fn new(token: String, refresh_at: Option<Instant>) -> Self {
+    fn new(token: String, lifetime: Option<TokenLifetime>) -> Self {
         Self {
             credential: Arc::new(AzureCredential::BearerToken(token.clone())),
             token,
-            refresh_at,
+            lifetime,
         }
     }
 
     fn is_fresh(&self, now: Instant) -> bool {
-        self.refresh_at.is_none_or(|refresh_at| now < refresh_at)
+        self.lifetime
+            .is_none_or(|lifetime| now < lifetime.refresh_at)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TokenLifetime {
+    refresh_at: Instant,
+    expires_at: Instant,
+}
+
+impl TokenLifetime {
+    fn new(now: Instant, ttl: Option<Duration>, refresh_margin: Duration) -> Self {
+        // Treat unrepresentable lifetimes like opaque tokens with unknown expiry.
+        let expires_at = ttl
+            .and_then(|ttl| now.checked_add(ttl))
+            .or_else(|| now.checked_add(DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL))
+            .unwrap_or(now);
+        let margin = refresh_margin.min(expires_at.duration_since(now) / 2);
+        Self {
+            refresh_at: expires_at - margin,
+            expires_at,
+        }
+    }
+
+    fn defer_refresh(&mut self, now: Instant) -> bool {
+        if now >= self.expires_at {
+            return false;
+        }
+        self.refresh_at = now
+            .checked_add(TOKEN_REFRESH_FAILURE_BACKOFF)
+            .unwrap_or(self.expires_at)
+            .min(self.expires_at);
+        true
     }
 }
 
@@ -405,6 +439,25 @@ fn build_http_client(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct TransientTokenError(String);
+
+fn token_request_error(message: String, transient: bool) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "MicrosoftAzure",
+        source: if transient {
+            TransientTokenError(message).into()
+        } else {
+            message.into()
+        },
+    }
+}
+
+fn is_transient_token_error(err: &object_store::Error) -> bool {
+    matches!(err, object_store::Error::Generic { source, .. } if source.is::<TransientTokenError>())
+}
+
 async fn send_token_request_with_retry<F>(
     build_req: F,
     max_attempts: usize,
@@ -418,27 +471,26 @@ where
         match build_req().send().await {
             Ok(resp) => {
                 let status = resp.status();
-                let is_retryable_status =
-                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                let is_retryable_status = status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status.is_server_error();
                 if is_retryable_status && attempt + 1 < attempts {
                     tokio::time::sleep(TOKEN_HTTP_RETRY_BASE_BACKOFF * (1u32 << attempt)).await;
                     continue;
                 }
                 // Error bodies may echo credentials or tenant identifiers.
                 if !status.is_success() {
-                    return Err(object_store::Error::Generic {
-                        store: "MicrosoftAzure",
-                        source: format!("{context} returned HTTP {status}").into(),
-                    });
+                    return Err(token_request_error(
+                        format!("{context} returned HTTP {status}"),
+                        is_retryable_status,
+                    ));
                 }
-                return resp
-                    .text()
-                    .await
-                    .map_err(|err| object_store::Error::Generic {
-                        store: "MicrosoftAzure",
-                        source: format!("{context} response read failed: {}", err.without_url())
-                            .into(),
-                    });
+                return resp.text().await.map_err(|err| {
+                    token_request_error(
+                        format!("{context} response read failed: {}", err.without_url()),
+                        true,
+                    )
+                });
             }
             Err(err) => {
                 let retryable_err = err.is_connect() || err.is_timeout();
@@ -446,10 +498,10 @@ where
                     tokio::time::sleep(TOKEN_HTTP_RETRY_BASE_BACKOFF * (1u32 << attempt)).await;
                     continue;
                 }
-                return Err(object_store::Error::Generic {
-                    store: "MicrosoftAzure",
-                    source: format!("{context} failed: {}", err.without_url()).into(),
-                });
+                return Err(token_request_error(
+                    format!("{context} failed: {}", err.without_url()),
+                    retryable_err,
+                ));
             }
         }
     }
@@ -708,9 +760,13 @@ impl OneLakeCredentialProvider {
                     if let Some(token) = bearer_token
                         && let Some(ttl) = jwt_remaining_ttl(&token, SystemTime::now())
                         && ttl > DEFAULT_REFRESH_MARGIN
-                        && let Some(refresh_at) = Instant::now().checked_add(ttl - DEFAULT_REFRESH_MARGIN)
+                        && let Some(expires_at) = Instant::now().checked_add(ttl)
                     {
-                        initial_token = Some(CachedToken::new(token, Some(refresh_at)));
+                        let lifetime = TokenLifetime {
+                            refresh_at: expires_at - DEFAULT_REFRESH_MARGIN,
+                            expires_at,
+                        };
+                        initial_token = Some(CachedToken::new(token, Some(lifetime)));
                     }
                     fabric
                 } else if let Some(token) = bearer_token
@@ -831,11 +887,26 @@ impl OneLakeCredentialProvider {
             return Ok(cached.clone());
         }
 
-        let acquired = self.acquire_token().await?;
-        let now = Instant::now();
-        let refresh_at =
-            compute_refresh_instant(now, acquired.ttl, acquired.refreshable, self.refresh_margin);
-        let entry = CachedToken::new(acquired.token, refresh_at);
+        let acquired = match self.acquire_token().await {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                // A 401 may have evicted the token while the refresh was in flight.
+                if is_transient_token_error(&err)
+                    && let Ok(mut guard) = self.cache.lock()
+                    && let Some(cached) = guard.as_mut()
+                    && let Some(lifetime) = cached.lifetime.as_mut()
+                    && lifetime.defer_refresh(Instant::now())
+                {
+                    debug!("OneLake token refresh deferred after a transient failure");
+                    return Ok(cached.clone());
+                }
+                return Err(err);
+            }
+        };
+        let lifetime = acquired
+            .refreshable
+            .then(|| TokenLifetime::new(Instant::now(), acquired.ttl, self.refresh_margin));
+        let entry = CachedToken::new(acquired.token, lifetime);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(entry.clone());
         }
@@ -916,13 +987,13 @@ impl OneLakeCredentialProvider {
                                     return Ok(token);
                                 }
                                 Err(msi_err) => {
-                                    return Err(object_store::Error::Generic {
-                                        store: "MicrosoftAzure",
-                                        source: format!(
+                                    return Err(token_request_error(
+                                        format!(
                                             "failed to acquire OneLake Entra token via Azure CLI ({cli_err}) or Managed Identity ({msi_err})"
-                                        )
-                                        .into(),
-                                    });
+                                        ),
+                                        is_transient_token_error(&cli_err)
+                                            || is_transient_token_error(&msi_err),
+                                    ));
                                 }
                             }
                         }
@@ -941,13 +1012,13 @@ impl OneLakeCredentialProvider {
                                 }
                                 Ok(token)
                             }
-                            Err(cli_err) => Err(object_store::Error::Generic {
-                                store: "MicrosoftAzure",
-                                source: format!(
+                            Err(cli_err) => Err(token_request_error(
+                                format!(
                                     "failed to acquire OneLake Entra token via Managed Identity ({msi_err}) or Azure CLI ({cli_err})"
-                                )
-                                .into(),
-                            }),
+                                ),
+                                is_transient_token_error(&msi_err)
+                                    || is_transient_token_error(&cli_err),
+                            )),
                         }
                     }
                 }
@@ -964,23 +1035,6 @@ impl CredentialProvider for OneLakeCredentialProvider {
         let cached = self.get_or_refresh_cached_token().await?;
         Ok(cached.credential)
     }
-}
-
-fn compute_refresh_instant(
-    now: Instant,
-    ttl: Option<Duration>,
-    refreshable: bool,
-    refresh_margin: Duration,
-) -> Option<Instant> {
-    if !refreshable {
-        return None;
-    }
-    let ttl = ttl.unwrap_or(DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL);
-    if ttl.is_zero() {
-        return Some(now);
-    }
-    let clamped_margin = std::cmp::min(refresh_margin, ttl / 2);
-    Some(now + ttl.saturating_sub(clamped_margin))
 }
 
 /// Extracts the remaining lifetime of a JWT from its `exp` claim, if the token is a
@@ -1359,10 +1413,7 @@ async fn acquire_azure_cli_token(cfg: &AzureCliConfig) -> object_store::Result<A
 
     let output = tokio::time::timeout(cfg.timeout, cmd.output())
         .await
-        .map_err(|_| object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: "Azure CLI token request timed out".into(),
-        })?
+        .map_err(|_| token_request_error("Azure CLI token request timed out".into(), true))?
         .map_err(|e| object_store::Error::Generic {
             store: "MicrosoftAzure",
             source: format!("failed to execute Azure CLI (`az`): {}", e.kind()).into(),
@@ -1595,14 +1646,15 @@ mod tests {
 
         // Ratio clamping ensures a short 20s token does not immediately look expired under a 300s margin.
         let instant = Instant::now();
-        let refresh_at = compute_refresh_instant(
+        let lifetime = TokenLifetime::new(
             instant,
             Some(Duration::from_secs(20)),
-            true,
             Duration::from_secs(300),
-        )
-        .unwrap();
-        assert_eq!(refresh_at.duration_since(instant), Duration::from_secs(10));
+        );
+        assert_eq!(
+            lifetime.refresh_at.duration_since(instant),
+            Duration::from_secs(10)
+        );
     }
 
     #[tokio::test]
@@ -1627,6 +1679,8 @@ mod tests {
 
         let token = provider.get_bearer_token().await.unwrap();
         assert_eq!(token, "entra-token-123");
+        let cache = provider.cache.lock().unwrap();
+        assert!(cache.as_ref().unwrap().lifetime.is_none());
     }
 
     #[cfg(unix)]
@@ -1961,6 +2015,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proactive_refresh_shares_fallback_until_invalidation() {
+        use axum::http::StatusCode;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let env = HashMap::from([("AZURE_IMDS_ENDPOINT".into(), format!("http://{addr}/token"))]);
+        let mut provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        // Count each refresh independently of HTTP retries.
+        let OneLakeTokenSource::ManagedIdentity(cfg) = &mut provider.source else {
+            unreachable!()
+        };
+        cfg.retry_on_error = false;
+        let provider = Arc::new(provider);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&calls);
+        let invalidator = Arc::clone(&provider);
+        let app = Router::new().route(
+            "/token",
+            get(move || {
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                let invalidator = Arc::clone(&invalidator);
+                async move {
+                    match n {
+                        0 => (
+                            StatusCode::OK,
+                            r#"{"access_token":"cached","expires_in":3600}"#,
+                        ),
+                        1 => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                        2 => (StatusCode::FORBIDDEN, ""),
+                        _ => {
+                            // Simulate a storage 401 during the token service request.
+                            invalidator.invalidate_if_matching("cached");
+                            (StatusCode::TOO_MANY_REQUESTS, "")
+                        }
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let initial = provider.get_credential().await.unwrap();
+        let make_refresh_due = || {
+            let mut guard = provider.cache.lock().unwrap();
+            let cached = guard.as_mut().unwrap();
+            cached.lifetime.as_mut().unwrap().refresh_at = Instant::now();
+        };
+        make_refresh_due();
+        let (catalog, storage) =
+            tokio::join!(provider.get_bearer_token(), provider.get_credential());
+        assert_eq!(catalog.unwrap(), "cached");
+        assert!(Arc::ptr_eq(&storage.unwrap(), &initial));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        make_refresh_due();
+        // A permanent error must be surfaced even before hard expiry.
+        assert!(provider.get_bearer_token().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(provider.get_bearer_token().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(provider.cache.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn token_errors_redact_service_output_and_urls() {
         let app = Router::new()
             .route(
@@ -2218,18 +2337,42 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_refresh_instant_bounds_opaque_refreshable_tokens() {
+    fn refresh_lifetime_bounds_unknown_and_overflowing_expiry() {
         let now = Instant::now();
-        // Non-refreshable static token never refreshes.
+        let response: OAuthTokenResponse =
+            serde_json::from_str(r#"{"access_token":"opaque","expires_in":18446744073709551615}"#)
+                .unwrap();
+        let overflow = extract_oauth_ttl(&response, SystemTime::now());
+        assert_eq!(overflow, Some(Duration::from_secs(u64::MAX)));
+        for ttl in [None, overflow] {
+            let lifetime = TokenLifetime::new(now, ttl, DEFAULT_REFRESH_MARGIN);
+            assert_eq!(
+                lifetime.refresh_at - now,
+                DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL / 2
+            );
+            assert_eq!(
+                lifetime.expires_at - now,
+                DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_backoff_stops_at_expiry() {
+        let now = Instant::now();
+        let mut lifetime =
+            TokenLifetime::new(now, Some(Duration::from_secs(3600)), DEFAULT_REFRESH_MARGIN);
+        let refresh_at = now + Duration::from_secs(3300);
+        let expires_at = now + Duration::from_secs(3600);
+        assert_eq!(lifetime.refresh_at, refresh_at);
+        assert!(lifetime.defer_refresh(refresh_at));
         assert_eq!(
-            compute_refresh_instant(now, None, false, DEFAULT_REFRESH_MARGIN),
-            None
+            lifetime.refresh_at,
+            refresh_at + TOKEN_REFRESH_FAILURE_BACKOFF
         );
-        // Refreshable token with unknown TTL gets a bounded refresh window rather than caching forever.
-        let refresh = compute_refresh_instant(now, None, true, DEFAULT_REFRESH_MARGIN);
-        assert!(refresh.is_some());
-        let delta = refresh.unwrap().duration_since(now);
-        assert_eq!(delta, DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL / 2);
+        assert!(lifetime.defer_refresh(expires_at - Duration::from_secs(1)));
+        assert_eq!(lifetime.refresh_at, expires_at);
+        assert!(!lifetime.defer_refresh(expires_at));
     }
 
     #[test]

@@ -14,10 +14,11 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path;
 pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
+use sail_object_store::{onelake_paired_host, onelake_workspace};
 use url::Url;
 
 use super::arguments::{optional_bool, optional_i32};
-use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext};
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext, is_onelake_location};
 use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
 use crate::spec::{
     DataContentType, Manifest, ManifestList, ManifestStatus, TableMetadata, TableRequirement,
@@ -390,7 +391,9 @@ pub(crate) fn checked_path(store: &StoreContext, table: &Url, raw: &str) -> Resu
         if url.scheme() != table.scheme()
             || url.host_str() != table.host_str()
             || url.port() != table.port()
-            || if matches!(table.scheme(), "abfs" | "abfss") {
+            || if matches!(table.scheme(), "abfs" | "abfss")
+                || (matches!(table.scheme(), "wasb" | "wasbs") && is_onelake_location(table))
+            {
                 url.username() != table.username()
             } else {
                 !url.username().is_empty()
@@ -519,6 +522,47 @@ impl Inventory {
     }
 }
 
+/// Express OneLake references in the table listing's namespace. An HTTPS store
+/// includes the decoded workspace in its keys, while ABFS and WASB bind it in the client.
+pub(super) fn onelake_orphan_path(
+    store: &StoreContext,
+    table: &Url,
+    file: &Url,
+    raw: &str,
+) -> Result<Option<Path>> {
+    if (table.scheme() == file.scheme() && table.authority() == file.authority())
+        || !is_onelake_location(table)
+        || !is_onelake_location(file)
+    {
+        return Ok(None);
+    }
+    let table_host = table.host_str().unwrap_or_default();
+    let file_host = file.host_str().unwrap_or_default();
+    let workspace = onelake_workspace(table)?;
+    if table.port().is_some()
+        || file.port().is_some()
+        || !(table_host.eq_ignore_ascii_case(file_host)
+            || onelake_paired_host(table_host)
+                .is_some_and(|host| host.eq_ignore_ascii_case(file_host)))
+        || workspace != onelake_workspace(file)?
+    {
+        return plan_err!("Cannot establish a common OneLake workspace for orphan cleanup");
+    }
+    let path = checked_path(store, file, raw)?;
+    let path = match (table.scheme() == "https", file.scheme() == "https") {
+        (true, false) => Path::parse(format!("{workspace}/{path}"))?,
+        (false, true) => {
+            let prefix = Path::parse(workspace)?;
+            let Some(parts) = path.prefix_match(&prefix) else {
+                return plan_err!("Ambiguous OneLake workspace for orphan cleanup");
+            };
+            parts.collect()
+        }
+        _ => path,
+    };
+    Ok(Some(path))
+}
+
 pub(super) struct OrphanPrefixes<'a> {
     pub(super) same_store: &'a (dyn Fn(&str, &Url) -> bool + Send + Sync),
     pub(super) matches: &'a (dyn Fn(&str, &Url) -> bool + Send + Sync),
@@ -590,6 +634,9 @@ impl InventoryScope<'_> {
                 let Some(url) = crate::utils::parse_absolute_url(raw) else {
                     return checked_path(store, table, raw);
                 };
+                if let Some(path) = onelake_orphan_path(store, table, &url, raw)? {
+                    return Ok(path);
+                }
                 if !(prefixes.same_store)(raw, &url) {
                     return plan_err!("Conflicting authorities/schemes for {raw}");
                 }
@@ -610,6 +657,9 @@ impl InventoryScope<'_> {
         };
         let external_store = match self {
             Self::Orphans(prefixes) => {
+                if let Some(path) = onelake_orphan_path(store, table, &url, raw)? {
+                    return Ok(path.into());
+                }
                 (!(prefixes.matches)(raw, &url)).then(|| Box::new(url.clone()))
             }
             Self::Expiration(_) if statistics => {

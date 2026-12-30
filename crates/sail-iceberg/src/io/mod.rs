@@ -208,6 +208,10 @@ impl StoreContext {
     }
 }
 
+pub(crate) fn is_onelake_location(url: &Url) -> bool {
+    matches!(url.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "https") && is_onelake_url(url)
+}
+
 /// Cross-authority files need their own store. OneLake also mixes workspace-bound
 /// Azure URIs and host-bound HTTPS URIs. Keep unrelated scheme mismatches on the
 /// table store for proxies and `equal_schemes` aliases.
@@ -217,11 +221,7 @@ fn use_file_store(table: &Url, file: &Url) -> bool {
     if table_scheme == file_scheme {
         return table.authority() != file.authority();
     }
-    matches!(
-        (table_scheme.as_ref(), file_scheme.as_ref()),
-        ("abfs" | "wasb", "https") | ("https", "abfs" | "wasb")
-    ) && is_onelake_url(table)
-        && is_onelake_url(file)
+    is_onelake_location(table) && is_onelake_location(file)
 }
 
 pub(crate) fn object_store_url_for_path(
@@ -625,6 +625,8 @@ mod tests {
         for path in [
             "file:///tmp/part-0.parquet",
             "https://example.org/t/part-0.parquet",
+            "wasbs://other@account.blob.core.windows.net/t/part-0.parquet",
+            "s3://onelake.blob.fabric.microsoft.com/t/part-0.parquet",
         ] {
             let (store, osu_mismatch) = object_store_url_for_path(&table_url, path)?;
             assert_eq!(store, table_url);
@@ -642,6 +644,7 @@ mod tests {
         use crate::table::cache::IcebergMetadataCache;
 
         let abfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/";
+        let wasb = "wasbs://other@onelake.blob.fabric.microsoft.com/";
         let https = "https://onelake.dfs.fabric.microsoft.com/";
         let workspace = "My%20Workspace%2520/";
         let key = "lake/t/key=a%2Fb/snap-1-01234567-89ab-cdef-0123-456789abcdef.avro";
@@ -658,6 +661,8 @@ mod tests {
                 "",
                 abfs,
             ),
+            (format!("{abfs}lake/t/"), format!("{wasb}{key}"), "", wasb),
+            (format!("{wasb}lake/t/"), format!("{abfs}{key}"), "", abfs),
         ] {
             let table = Url::parse(&table)?;
             let file_url = Url::parse(&file)?;
@@ -674,6 +679,12 @@ mod tests {
             let ctx = StoreContext::new(Arc::new(InMemory::new()), &table)?
                 .with_registry(registry)
                 .with_cache(IcebergCacheContext::for_test(Arc::clone(&cache), &table));
+            let expected_root = if table.scheme() == "https" {
+                "My Workspace%20/lake/t"
+            } else {
+                "lake/t"
+            };
+            assert_eq!(ctx.prefix_path.as_ref(), expected_root);
             let budget = ManifestReadBudget::new(u64::MAX, usize::MAX);
             assert_eq!(budget.read_bytes(&ctx, &file).await?, "manifest list");
 
