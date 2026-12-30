@@ -143,10 +143,12 @@ fn normalize_subqueries(
     })? {
         return Ok(Transformed::no(plan));
     }
-    let can_row_guard =
-        matches!(kind, SubqueryKind::Scalar) && !holds_scope_outer_reference(&outer_input);
+    let outer_has_scope_refs = holds_scope_outer_reference(&outer_input);
+    let outer_has_escaping_subqueries = matches!(kind, SubqueryKind::Scalar)
+        && !subquery_body_has_no_escaping_subqueries(&outer_input);
+    let mut extracted_outer: Option<Option<ExtractedOuterCorrelations>> = None;
     let mut used_names = HashSet::new();
-    collect_schema_names(&mut used_names, outer_input.schema());
+    collect_plan_schema_names(&mut used_names, &outer_input);
     collect_schema_names(&mut used_names, plan.schema());
     let mut row_guarded = Vec::new();
     let names = NamePreserver::new(&plan);
@@ -174,12 +176,38 @@ fn normalize_subqueries(
                 })?;
                 if outcome.needs_cardinality_guard {
                     if has_correlated_filter_above_aggregate(&result.data) {
-                        if !can_row_guard {
+                        if !matches!(kind, SubqueryKind::Scalar) || outer_has_escaping_subqueries {
                             return Ok(Transformed::no(expression));
                         }
+                        if outer_has_scope_refs {
+                            let extracted = match &extracted_outer {
+                                Some(cached) => cached.as_ref(),
+                                None => {
+                                    let computed = extract_outer_correlations_from_input(
+                                        &outer_input,
+                                        config.alias_generator(),
+                                        &mut reserved,
+                                    )?;
+                                    if let Some(ref ext) = computed {
+                                        collect_schema_names(
+                                            &mut used_names,
+                                            ext.decorrelated_input.schema(),
+                                        );
+                                    }
+                                    extracted_outer.insert(computed).as_ref()
+                                }
+                            };
+                            if extracted.is_none() {
+                                return Ok(Transformed::no(expression));
+                            }
+                        }
+                        let host_schema = match &extracted_outer {
+                            Some(Some(ext)) => ext.decorrelated_input.schema(),
+                            _ => outer_input.schema(),
+                        };
                         let Some(prepared) = prepare_row_guarded_scalar_subquery(
                             result.data,
-                            outer_input.schema(),
+                            host_schema,
                             config.alias_generator(),
                             &mut used_names,
                         )?
@@ -230,7 +258,15 @@ fn normalize_subqueries(
                     )?,
                 )));
             }
-            let mut cur_input = Arc::unwrap_or_clone(projection.input);
+            if row_guarded.is_empty() {
+                return Ok(Transformed::yes(LogicalPlan::Projection(
+                    Projection::try_new(new_exprs, projection.input)?,
+                )));
+            }
+            let (mut cur_input, outer_pred) = match extracted_outer.flatten() {
+                Some(ext) => (ext.decorrelated_input, ext.pulled_filter),
+                None => (Arc::unwrap_or_clone(projection.input), None),
+            };
             for prepared in row_guarded {
                 cur_input = apply_row_guarded_scalar_subquery(
                     cur_input,
@@ -238,6 +274,9 @@ fn normalize_subqueries(
                     config.alias_generator(),
                     &mut used_names,
                 )?;
+            }
+            if let Some(pred) = outer_pred {
+                cur_input = LogicalPlan::Filter(Filter::try_new(pred, Arc::new(cur_input))?);
             }
             Ok(Transformed::yes(LogicalPlan::Projection(
                 Projection::try_new(new_exprs, Arc::new(cur_input))?,
@@ -263,7 +302,10 @@ fn normalize_subqueries(
                 .iter()
                 .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name().clone())))
                 .collect();
-            let mut cur_input = Arc::unwrap_or_clone(filter.input);
+            let (mut cur_input, outer_pred) = match extracted_outer.flatten() {
+                Some(ext) => (ext.decorrelated_input, ext.pulled_filter),
+                None => (Arc::unwrap_or_clone(filter.input), None),
+            };
             for prepared in row_guarded {
                 cur_input = apply_row_guarded_scalar_subquery(
                     cur_input,
@@ -272,8 +314,11 @@ fn normalize_subqueries(
                     &mut used_names,
                 )?;
             }
-            let filtered =
-                LogicalPlan::Filter(Filter::try_new(rewritten.data, Arc::new(cur_input))?);
+            let predicate = match outer_pred {
+                Some(pred) => pred.and(rewritten.data),
+                None => rewritten.data,
+            };
+            let filtered = LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(cur_input))?);
             Ok(Transformed::yes(LogicalPlan::Projection(
                 Projection::try_new(orig_cols, Arc::new(filtered))?,
             )))
@@ -828,6 +873,112 @@ fn collect_schema_names(used: &mut HashSet<String>, schema: &DFSchema) {
             used.insert(q.table().to_string());
         }
     }
+}
+
+fn collect_plan_schema_names(used: &mut HashSet<String>, plan: &LogicalPlan) {
+    let _ = plan.apply(|node| {
+        collect_schema_names(used, node.schema());
+        Ok(match node {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Jump,
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+}
+
+struct ExtractedOuterCorrelations {
+    decorrelated_input: LogicalPlan,
+    pulled_filter: Option<Expr>,
+}
+
+fn try_pull_up_outer_correlations(
+    input: &LogicalPlan,
+    orig_schema: &DFSchema,
+) -> Result<Option<ExtractedOuterCorrelations>> {
+    let mut pull_up = PullUpCorrelatedExpr::new();
+    let Ok(decorrelated_tnr) = input.clone().rewrite(&mut pull_up) else {
+        return Ok(None);
+    };
+    if !pull_up.can_pull_up || pull_up.pulled_up_scalar_agg || pull_up.pull_up_having_expr.is_some()
+    {
+        return Ok(None);
+    }
+    let decorrelated = decorrelated_tnr.data;
+    if holds_scope_outer_reference(&decorrelated)
+        || !subquery_body_has_no_escaping_subqueries(&decorrelated)
+    {
+        return Ok(None);
+    }
+    let decorrelated_schema = decorrelated.schema();
+    let preserves_orig_cols = orig_schema
+        .iter()
+        .all(|(q, f)| decorrelated_schema.has_column(&Column::new(q.cloned(), f.name().clone())));
+    if !preserves_orig_cols {
+        return Ok(None);
+    }
+    let mapped_cols: HashSet<&Column> = pull_up
+        .correlated_subquery_cols_map
+        .values()
+        .flatten()
+        .collect();
+    let mut resolved_all = true;
+    let pulled_filter = match conjunction(pull_up.join_filters) {
+        Some(filter_expr) => {
+            let rewritten = filter_expr
+                .transform_up(|expr| match expr {
+                    Expr::Column(col) => {
+                        if decorrelated_schema.has_column(&col) {
+                            return Ok(Transformed::no(Expr::Column(col)));
+                        }
+                        let mut matching = decorrelated_schema.iter().filter(|(q, f)| {
+                            f.name() == &col.name
+                                && mapped_cols
+                                    .contains(&Column::new((*q).cloned(), f.name().clone()))
+                        });
+                        match (matching.next(), matching.next()) {
+                            (Some((q, f)), None) => Ok(Transformed::yes(Expr::Column(
+                                Column::new(q.cloned(), f.name().clone()),
+                            ))),
+                            _ => {
+                                resolved_all = false;
+                                Ok(Transformed::no(Expr::Column(col)))
+                            }
+                        }
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?
+                .data;
+            Some(rewritten)
+        }
+        None => None,
+    };
+    if !resolved_all {
+        return Ok(None);
+    }
+    Ok(Some(ExtractedOuterCorrelations {
+        decorrelated_input: decorrelated,
+        pulled_filter,
+    }))
+}
+
+fn extract_outer_correlations_from_input(
+    outer_input: &LogicalPlan,
+    aliases: &AliasGenerator,
+    reserved: &mut BTreeSet<String>,
+) -> Result<Option<ExtractedOuterCorrelations>> {
+    let orig_schema = outer_input.schema();
+    if let Some(extracted) = try_pull_up_outer_correlations(outer_input, orig_schema)? {
+        return Ok(Some(extracted));
+    }
+    let lifted = normalize_keys(outer_input, aliases, reserved, SubqueryKind::Lateral)?;
+    let normalized = if lifted.plan.transformed {
+        lifted.plan
+    } else {
+        restore_cast_keys(outer_input)?
+    };
+    if !normalized.transformed {
+        return Ok(None);
+    }
+    try_pull_up_outer_correlations(&normalized.data, orig_schema)
 }
 
 fn next_unique_name(aliases: &AliasGenerator, used: &mut HashSet<String>, prefix: &str) -> String {
@@ -1770,7 +1921,7 @@ fn lift_keys(
         grouping_set_ancestors: 0,
         window_only,
         kind,
-        upcast_covered_outermost_group_cols: HashSet::new(),
+        cast_covered_outermost_group_cols: HashSet::new(),
     };
     // Even without a lifted key, carrying the correlated columns partitions windows
     // and refreshes cached schemas for native pull-up.
@@ -1785,7 +1936,7 @@ fn lift_keys(
     // and scalar subqueries require all outermost grouping columns to remain correlated
     // (preserving grouped producers like DataFusion's `check_aggregation_in_scalar_subquery`).
     let (group_cols_valid, needs_cardinality_guard) = if matches!(kind, SubqueryKind::Scalar) {
-        scalar_subquery_group_columns_valid(&carried, &lift.upcast_covered_outermost_group_cols)?
+        scalar_subquery_group_columns_valid(&carried, &lift.cast_covered_outermost_group_cols)?
     } else {
         (true, false)
     };
@@ -2316,47 +2467,15 @@ fn invert_reversible_upcast_tail(
     }
 }
 
-fn is_strict_upcast_tail(current_where: &Expr, target_group: &Expr, schema: &DFSchema) -> bool {
+fn is_cast_chain_tail(current_where: &Expr, target_group: &Expr, schema: &DFSchema) -> bool {
     let current_where = strip_identity_casts(current_where, schema);
     if current_where == target_group {
         return true;
     }
-    match current_where {
-        Expr::Cast(cast) => {
-            let inner = strip_identity_casts(cast.expr.as_ref(), schema);
-            let Ok((_, inner_field)) = inner.to_field(schema) else {
-                return false;
-            };
-            is_strict_upcast_field(inner_field.as_ref(), cast.field.as_ref())
-                && is_strict_upcast_tail(inner, target_group, schema)
-        }
-        Expr::ScalarFunction(function) => {
-            let Some((child_idx, false)) = cast_chain_udf_step(function) else {
-                return false;
-            };
-            let Some(child) = function.args.get(child_idx) else {
-                return false;
-            };
-            let child = strip_identity_casts(child, schema);
-            let Ok((_, from_field)) = child.to_field(schema) else {
-                return false;
-            };
-            let Ok((_, to_field)) = current_where.to_field(schema) else {
-                return false;
-            };
-            let inner = function.func.inner();
-            let step_ok = if inner.is::<ConvertTz>() || inner.is::<StructRename>() {
-                true
-            } else if inner.is::<ToUtf8>() || inner.is::<ToLargeUtf8>() || inner.is::<ToUtf8View>()
-            {
-                is_strict_upcast_field(from_field.as_ref(), to_field.as_ref())
-            } else {
-                false
-            };
-            step_ok && is_strict_upcast_tail(child, target_group, schema)
-        }
-        _ => false,
-    }
+    let Some((child, _)) = cast_chain_step(current_where) else {
+        return false;
+    };
+    is_cast_chain_tail(child, target_group, schema)
 }
 
 impl LiftedGroupKey {
@@ -2451,7 +2570,7 @@ impl LiftedGroupKey {
         }
     }
 
-    fn matches_strict_upcast_source(&self, expr: &Expr, plan: &LogicalPlan) -> bool {
+    fn matches_cast_chain_source(&self, expr: &Expr, plan: &LogicalPlan) -> bool {
         let Some((resolved_cow, sub_plan, leaf_col)) = self.resolve_matching_leaf(expr, plan)
         else {
             return false;
@@ -2460,7 +2579,7 @@ impl LiftedGroupKey {
         let where_expr = self.cast.clone().apply(Expr::Column(leaf_col));
         let group_norm = strip_identity_casts(resolved_cow.as_ref(), schema);
         let where_norm = strip_identity_casts(&where_expr, schema);
-        is_strict_upcast_tail(where_norm, group_norm, schema)
+        is_cast_chain_tail(where_norm, group_norm, schema)
     }
 }
 
@@ -2585,7 +2704,7 @@ fn strip_scalar_outer_nodes(mut plan: &LogicalPlan) -> &LogicalPlan {
 
 fn scalar_subquery_group_columns_valid(
     plan: &LogicalPlan,
-    upcast_covered_outermost_group_cols: &HashSet<Column>,
+    cast_covered_outermost_group_cols: &HashSet<Column>,
 ) -> Result<(bool, bool)> {
     let LogicalPlan::Aggregate(agg) = strip_scalar_outer_nodes(plan) else {
         return Ok((true, false));
@@ -2624,7 +2743,7 @@ fn scalar_subquery_group_columns_valid(
         .iter()
         .flat_map(Expr::column_refs)
         .all(|col| {
-            inner_subquery_cols.contains(col) || upcast_covered_outermost_group_cols.contains(col)
+            inner_subquery_cols.contains(col) || cast_covered_outermost_group_cols.contains(col)
         });
     Ok((all_covered, all_covered))
 }
@@ -2657,9 +2776,10 @@ struct Lift<'a> {
     /// Predicate or lateral subquery with `Window` and cast/UDF equalities but no `Aggregate`.
     window_only: bool,
     kind: SubqueryKind,
-    /// Outermost plain `GROUP BY` columns whose non-reversible strict upcast was lifted as a
-    /// correlation key (e.g. `GROUP BY i.d` with `WHERE CAST(i.d AS TIMESTAMP) = o.ts`).
-    upcast_covered_outermost_group_cols: HashSet<Column>,
+    /// Outermost plain `GROUP BY` columns functionally covered by a non-reversible lifted cast or
+    /// cast-lowering UDF equality key (e.g. `GROUP BY i.ts` with `WHERE CAST(i.ts AS DATE) = o.d`),
+    /// which remain in `GROUP BY` alongside the lifted key and require a cardinality guard.
+    cast_covered_outermost_group_cols: HashSet<Column>,
 }
 
 struct CarryResult {
@@ -2869,9 +2989,9 @@ impl Lift<'_> {
                     for group_expr in &aggregate.group_expr {
                         let unaliased = strip_aliases(group_expr);
                         if group_keys.iter().any(|k| {
-                            k.matches_strict_upcast_source(unaliased, aggregate.input.as_ref())
+                            k.matches_cast_chain_source(unaliased, aggregate.input.as_ref())
                         }) {
-                            self.upcast_covered_outermost_group_cols
+                            self.cast_covered_outermost_group_cols
                                 .extend(unaliased.column_refs().into_iter().cloned());
                         }
                     }
@@ -3387,7 +3507,7 @@ mod tests {
                         grouping_set_ancestors: 0,
                         window_only: false,
                         kind: SubqueryKind::Scalar,
-                        upcast_covered_outermost_group_cols: HashSet::new(),
+                        cast_covered_outermost_group_cols: HashSet::new(),
                     };
                     let mut keys = BTreeSet::new();
                     let mut group_keys = Vec::new();

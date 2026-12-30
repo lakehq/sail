@@ -2812,3 +2812,238 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         FROM d_out o
         """
       Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    @spark-4.1
+    Scenario: Correlated scalar subqueries with non-UTC TIMESTAMP to DATE casts over GROUP BY timestamp columns
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH single_in AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 10:00:00', 100)
+          AS t(ts, v)
+        ),
+        multi_in AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 10:00:00', 100),
+            (TIMESTAMP '2024-07-15 18:00:00', 200)
+          AS t(ts, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES
+            (1, DATE '2024-07-15', 150),
+            (2, DATE '2024-07-15', 250)
+          AS t(id, d, min_v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(i.v)
+            FROM single_in i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY i.ts
+          ) AS cast_no_having,
+          (
+            SELECT SUM(i.v)
+            FROM single_in i
+            WHERE to_date(i.ts) = o.d
+            GROUP BY i.ts
+          ) AS to_date_no_having,
+          (
+            SELECT SUM(i.v)
+            FROM multi_in i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY i.ts
+            HAVING SUM(i.v) > o.min_v
+          ) AS cast_having
+        FROM d_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | cast_no_having | to_date_no_having | cast_having |
+        | 1  | 100            | 100               | 200         |
+        | 2  | 100            | 100               | NULL        |
+      When query
+        """
+        WITH multi_in AS (
+          SELECT * FROM VALUES
+            (TIMESTAMP '2024-07-15 10:00:00', 100),
+            (TIMESTAMP '2024-07-15 18:00:00', 200)
+          AS t(ts, v)
+        )
+        SELECT
+          (
+            SELECT SUM(i.v)
+            FROM multi_in i
+            WHERE CAST(i.ts AS DATE) = o.d
+            GROUP BY i.ts
+          ) AS too_many
+        FROM VALUES (DATE '2024-07-15') AS o(d)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+
+    @spark-4.1
+    Scenario: Enclosing correlated scalar and LATERAL subqueries hosting row-guarded correlated HAVING subqueries
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'Pacific/Apia'
+        """
+      When query
+        """
+        WITH o_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-31'),
+            (2, DATE '2011-12-31'),
+            (3, DATE '2012-01-01')
+          AS t(id, d)
+        ),
+        m_t AS (
+          SELECT * FROM VALUES
+            (10, 1, TIMESTAMP '2011-12-31 00:00:00', 150, 10),
+            (20, 2, TIMESTAMP '2011-12-31 00:00:00', 250, 20),
+            (30, 3, TIMESTAMP '2012-01-01 00:00:00', 50,  30)
+          AS t(m_id, o_id, ts, min_v, w)
+        ),
+        i_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200),
+            (3, DATE '2012-01-01', 80)
+          AS t(id, d, v)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT m.w + COALESCE((
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = m.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > m.min_v
+            ), -1)
+            FROM m_t m
+            WHERE m.o_id = o.id
+          ) AS scalar_m,
+          (
+            SELECT SUM(m.w)
+            FROM m_t m
+            WHERE m.o_id = o.id
+            GROUP BY m.o_id, m.ts, m.min_v
+            HAVING COALESCE((
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = m.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > m.min_v
+            ), 0) >= 80
+          ) AS grouped_having_m,
+          (
+            SELECT sub.w
+            FROM (
+              SELECT DISTINCT m.o_id, m.ts, m.min_v, m.w
+              FROM m_t m
+              WHERE m.o_id = o.id
+            ) sub
+            WHERE COALESCE((
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = sub.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > sub.min_v
+            ), 0) >= 80
+          ) AS distinct_alias_m,
+          lat.m_id AS lat_m_id,
+          lat.iv AS lat_iv
+        FROM o_t o
+        LEFT JOIN LATERAL (
+          SELECT
+            m.m_id,
+            (
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = m.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > m.min_v
+            ) AS iv
+          FROM m_t m
+          WHERE m.o_id = o.id AND CAST(m.ts AS DATE) = o.d
+        ) lat ON TRUE
+        ORDER BY o.id
+        """
+      Then query result
+        | id | scalar_m | grouped_having_m | distinct_alias_m | lat_m_id | lat_iv |
+        | 1  | 210      | 10               | 10               | 10       | 200    |
+        | 2  | 19       | NULL             | NULL             | 20       | NULL   |
+        | 3  | 110      | 30               | 30               | 30       | 80     |
+      When query
+        """
+        WITH i_t AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200)
+          AS t(id, d, v)
+        ),
+        m_t AS (
+          SELECT * FROM VALUES
+            (1, TIMESTAMP '2011-12-31 00:00:00', 50)
+          AS t(o_id, ts, min_v)
+        )
+        SELECT
+          (
+            SELECT (
+              SELECT SUM(i.v)
+              FROM i_t i
+              WHERE CAST(i.d AS TIMESTAMP) = m.ts
+              GROUP BY i.d
+              HAVING SUM(i.v) > m.min_v
+            )
+            FROM m_t m
+            WHERE m.o_id = o.id
+          ) AS boom
+        FROM VALUES (1) AS o(id)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
+      When query
+        """
+        WITH d_in AS (
+          SELECT * FROM VALUES
+            (9007199254740992L, 100),
+            (9007199254740993L, 200)
+          AS t(b, v)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(9007199254740992L AS DOUBLE), 50)
+          AS t(k, fb, min_v)
+        )
+        SELECT
+          (
+            SELECT COUNT(sub_s)
+            FROM (
+              SELECT (
+                SELECT SUM(i.v)
+                FROM d_in i
+                WHERE CAST(i.b AS DOUBLE) = m.fb
+                GROUP BY i.b
+                HAVING SUM(i.v) > m.min_v
+              ) AS sub_s
+              FROM mid_t m
+              WHERE m.k = o.id
+            ) m_proj
+          ) AS cnt
+        FROM VALUES (1) AS o(id)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

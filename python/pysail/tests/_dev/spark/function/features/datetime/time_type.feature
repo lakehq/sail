@@ -2059,3 +2059,96 @@ Feature: TIME data type support
         | 2  | NULL    | NULL    | NULL           | NULL           | NULL           | NULL           | NULL         | [c]            | 40              |
         | 3  | 40      | 40      | 01:02:03.45:40 | 01:02:03.45:40 | 01:02:03.45:40 | 01:02:03.45:40 | 40           | []             | NULL            |
         | 4  | 30      | 30      | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 30           | [b, a]         | 30              |
+
+    @spark-4.1
+    Scenario: Correlated scalar subqueries with truncating TIME(p) and TIMESTAMP to TIME(p) casts over GROUP BY columns
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'America/New_York'
+        """
+      When query
+        """
+        WITH t_in AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789111' AS TIME(6)), CAST(TIME '01:02:03.456' AS TIME(3)), TIMESTAMP '2024-07-15 12:34:56.789111', 100),
+            (2, CAST(TIME '12:34:56.789999' AS TIME(6)), CAST(TIME '02:03:04.567' AS TIME(3)), TIMESTAMP '2024-07-15 12:34:56.789999', 200)
+          AS t(id, t6, ret_t3, ts, v)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3)), 150),
+            (2, CAST(TIME '12:34:56.789' AS TIME(3)), 250)
+          AS t(o_id, t3, min_v)
+        ),
+        t_out AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3)), 150),
+            (2, CAST(TIME '12:34:56.789' AS TIME(3)), 250)
+          AS t(id, t3, min_v)
+        )
+        SELECT
+          o.id,
+          CAST((
+            SELECT MIN(i.ret_t3)
+            FROM t_in i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            GROUP BY i.t6
+            HAVING SUM(i.v) > o.min_v
+          ) AS STRING) AS ret_t3_str,
+          typeof((
+            SELECT MIN(i.ret_t3)
+            FROM t_in i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            GROUP BY i.t6
+            HAVING SUM(i.v) > o.min_v
+          )) AS ret_t3_type,
+          (
+            SELECT SUM(i.v)
+            FROM t_in i
+            WHERE CAST(i.ts AS TIME(3)) = o.t3
+            GROUP BY i.ts
+            HAVING SUM(i.v) > o.min_v
+          ) AS ts_to_t3_having,
+          (
+            SELECT (
+              SELECT SUM(i.v)
+              FROM t_in i
+              WHERE CAST(i.t6 AS TIME(3)) = m.t3
+              GROUP BY i.t6
+              HAVING SUM(i.v) > m.min_v
+            )
+            FROM mid_t m
+            WHERE m.o_id = o.id
+          ) AS nested_t6_to_t3
+        FROM t_out o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | ret_t3_str   | ret_t3_type | ts_to_t3_having | nested_t6_to_t3 |
+        | 1  | 02:03:04.567 | time(3)     | 200             | 200             |
+        | 2  | NULL         | time(3)     | NULL            | NULL            |
+      When query
+        """
+        WITH t_in AS (
+          SELECT * FROM VALUES
+            (CAST(TIME '12:34:56.789111' AS TIME(6)), 100),
+            (CAST(TIME '12:34:56.789999' AS TIME(6)), 200)
+          AS t(t6, v)
+        )
+        SELECT
+          (
+            SELECT SUM(i.v)
+            FROM t_in i
+            WHERE CAST(i.t6 AS TIME(3)) = o.t3
+            GROUP BY i.t6
+            HAVING SUM(i.v) > o.min_v
+          ) AS too_many
+        FROM VALUES (CAST(TIME '12:34:56.789' AS TIME(3)), 50) AS o(t3, min_v)
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS
