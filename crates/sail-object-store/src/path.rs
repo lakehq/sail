@@ -10,7 +10,6 @@ use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::{Path, PathPart};
 use percent_encoding::percent_decode_str;
-use sail_common_datafusion::catalog::is_onelake_storage_host;
 use url::{Position, Url};
 
 #[derive(Clone)]
@@ -83,24 +82,6 @@ fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
     let prefix = Path::from_url_path(path.as_ref())
         .map_err(|error| DataFusionError::ObjectStore(Box::new(error.into())))?;
     Ok((object_store_url, prefix))
-}
-
-/// Returns the other DFS or Blob hostname for the same OneLake account and zone.
-/// Private Link hosts using the dedicated `.onelake.` service have no pair.
-pub fn onelake_paired_host(host: &str) -> Option<String> {
-    if !is_onelake_storage_host(host) {
-        return None;
-    }
-    let host = host.to_ascii_lowercase();
-    let (account, service) = host
-        .strip_suffix(".fabric.microsoft.com")?
-        .rsplit_once('.')?;
-    let paired = match service {
-        "dfs" => "blob",
-        "blob" => "dfs",
-        _ => return None,
-    };
-    Some(format!("{account}.{paired}.fabric.microsoft.com"))
 }
 
 fn valid_onelake_workspace(workspace: &str) -> bool {
@@ -222,27 +203,6 @@ mod tests {
     use url::Url;
 
     use super::*;
-
-    #[test]
-    fn onelake_host_pairs_preserve_the_account_and_private_link_zone() {
-        for account in ["onelake", "westus-onelake", "workspace.z28"] {
-            let dfs = format!("{account}.dfs.fabric.microsoft.com");
-            let blob = format!("{account}.blob.fabric.microsoft.com");
-            assert_eq!(
-                onelake_paired_host(&dfs.to_ascii_uppercase()),
-                Some(blob.clone())
-            );
-            assert_eq!(onelake_paired_host(&blob), Some(dfs));
-        }
-        for host in [
-            "workspace.z28.onelake.fabric.microsoft.com",
-            "workspace.invalid.dfs.fabric.microsoft.com",
-            "onelake.dfs.fabric.microsoft.com.example.org",
-            "account.blob.core.windows.net",
-        ] {
-            assert_eq!(onelake_paired_host(host), None);
-        }
-    }
 
     #[test]
     fn iceberg_paths_decode_one_onelake_workspace_segment()

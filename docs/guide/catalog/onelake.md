@@ -21,11 +21,15 @@ See [Common Options](./index.md#common-options) for caching and other common opt
 
 The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>, or in GUID form as <code><SyntaxText raw="<workspace-id>'/'<item-id>" /></code> without `.<item-type>`.
 
-With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint). With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Delta tables directly to OneLake.
-In a schema-enabled Lakehouse, the default schema is `dbo`.
+With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint).
+
+With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Delta tables directly to OneLake.
 Sail creates schema directories under `Tables/<schema>` and stores each Delta table under `Tables/<schema>/<table>`.
 Custom schema locations, comments, and properties are unsupported.
 A successful Delta log commit publishes the table. It may take a short time for the table to appear in catalog queries.
+
+Switching from another catalog to a schema-enabled OneLake Lakehouse with `USE CATALOG` selects the `dbo` schema.
+If OneLake is the initial catalog, set `SAIL_CATALOG__DEFAULT_DATABASE='["dbo"]'` to start in that schema.
 
 If `bearer_token` is not specified, Sail creates credentials from environment variables, similar to how authentication is handled in [Azure storage](../storage/azure.md).
 These credentials acquire Microsoft Entra tokens for the Azure Storage audience required by OneLake.

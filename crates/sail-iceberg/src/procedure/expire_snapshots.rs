@@ -13,8 +13,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 pub(super) use sail_common_datafusion::catalog::iceberg::strip_trailing_slashes;
+use sail_common_datafusion::catalog::onelake_paired_host;
 use sail_common_datafusion::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
-use sail_object_store::{onelake_paired_host, onelake_workspace};
+use sail_object_store::onelake_workspace;
 use url::Url;
 
 use super::arguments::{optional_bool, optional_i32};

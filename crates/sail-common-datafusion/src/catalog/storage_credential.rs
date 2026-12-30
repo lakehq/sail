@@ -78,6 +78,24 @@ pub fn is_onelake_storage_host(host: &str) -> bool {
     }
 }
 
+/// Returns the other DFS or Blob hostname for the same OneLake account and zone.
+/// Private Link hosts using the dedicated `.onelake.` service have no pair.
+pub fn onelake_paired_host(host: &str) -> Option<String> {
+    if !is_onelake_storage_host(host) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let (account, service) = host
+        .strip_suffix(".fabric.microsoft.com")?
+        .rsplit_once('.')?;
+    let paired = match service {
+        "dfs" => "blob",
+        "blob" => "dfs",
+        _ => return None,
+    };
+    Some(format!("{account}.{paired}.fabric.microsoft.com"))
+}
+
 /// Returns whether `scheme` is a syntactically valid RFC 3986 URI scheme.
 pub fn is_valid_storage_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
@@ -745,8 +763,30 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use super::{
-        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, same_storage_location,
+        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, onelake_paired_host,
+        same_storage_location,
     };
+
+    #[test]
+    fn onelake_host_pairs_preserve_the_account_and_private_link_zone() {
+        for account in ["onelake", "westus-onelake", "workspace.z28"] {
+            let dfs = format!("{account}.dfs.fabric.microsoft.com");
+            let blob = format!("{account}.blob.fabric.microsoft.com");
+            assert_eq!(
+                onelake_paired_host(&dfs.to_ascii_uppercase()),
+                Some(blob.clone())
+            );
+            assert_eq!(onelake_paired_host(&blob), Some(dfs));
+        }
+        for host in [
+            "workspace.z28.onelake.fabric.microsoft.com",
+            "workspace.invalid.dfs.fabric.microsoft.com",
+            "onelake.dfs.fabric.microsoft.com.example.org",
+            "account.blob.core.windows.net",
+        ] {
+            assert_eq!(onelake_paired_host(host), None);
+        }
+    }
 
     fn normalize_storage_location(raw: &str) -> Result<String, String> {
         StorageLocationPrefix::parse_location(raw).map(|prefix| prefix.to_canonical_string())

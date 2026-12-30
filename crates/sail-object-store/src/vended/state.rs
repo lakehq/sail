@@ -12,6 +12,7 @@ use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
+    onelake_paired_host,
 };
 use url::Url;
 
@@ -25,7 +26,7 @@ use super::types::{
 use super::{VendedObjectStores, lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use crate::azure::is_onelake_url;
 use crate::s3::validate_s3_endpoint_url;
-use crate::{StoreWithMultipart, onelake_paired_host, onelake_workspace};
+use crate::{StoreWithMultipart, onelake_workspace};
 
 pub(super) type StoreKey = (String, String);
 pub(super) type SessionRouteKey = (TableOwnerKey, CanonicalPlace);

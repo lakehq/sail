@@ -9,7 +9,7 @@ use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
     S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
     StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
-    is_onelake_storage_host, is_valid_storage_scheme,
+    is_onelake_storage_host, is_valid_storage_scheme, onelake_paired_host,
 };
 
 const S3_ACCESS_KEY_ID_KEY: &str = "s3.access-key-id";
@@ -184,17 +184,18 @@ fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
         Some((container, remainder)) => (container, remainder),
         None => (path, ""),
     };
-    if container.is_empty()
-        || container == "."
-        || container == ".."
-        || container.contains(['@', ':'])
-    {
+    // Validate the workspace as a path segment before moving it to userinfo.
+    // set_username escapes delimiters such as @ and : while preserving existing escapes.
+    StorageLocationPrefix::parse_credential_prefix(trimmed).ok()?;
+    if container.is_empty() {
         return None;
     }
+    let mut root = url::Url::parse(&format!("{scheme}://{host_lower}")).ok()?;
+    root.set_username(container).ok()?;
     if remainder.is_empty() {
-        Some(format!("{scheme}://{container}@{host_lower}"))
+        Some(root.into())
     } else {
-        Some(format!("{scheme}://{container}@{host_lower}/{remainder}"))
+        Some(format!("{root}/{remainder}"))
     }
 }
 
@@ -313,48 +314,46 @@ fn exact_raw_covers(prefix: &StorageLocationPrefix, target: &StorageLocationPref
     prefix.covers(target) && target.raw_segments().starts_with(prefix.raw_segments())
 }
 
-fn alternate_fabric_endpoint_prefix(
-    prefix: &StorageLocationPrefix,
-) -> Option<StorageLocationPrefix> {
-    let auth = prefix.authority();
-    let (user, host) = auth.split_once('@')?;
-    let host_lower = host.to_ascii_lowercase();
-    let alt_host = if let Some(account) = host_lower.strip_suffix(".blob.fabric.microsoft.com") {
-        format!("{account}.dfs.fabric.microsoft.com")
-    } else {
-        let account = host_lower.strip_suffix(".dfs.fabric.microsoft.com")?;
-        format!("{account}.blob.fabric.microsoft.com")
-    };
-    let alt_url = if prefix.raw_segments().is_empty() {
-        format!("{}://{user}@{alt_host}", prefix.scheme())
-    } else {
-        format!(
-            "{}://{user}@{alt_host}/{}",
-            prefix.scheme(),
-            prefix.raw_segments().join("/")
-        )
-    };
-    StorageLocationPrefix::parse_credential_prefix(&alt_url).ok()
-}
-
+/// Compare full OneLake prefixes across Azure schemes and DFS/Blob hosts. Keep the
+/// original target for routing and prefer an exact match over an equivalent alias.
 fn location_covers_with_fabric_alias(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> bool {
-    prefix.covers(target)
-        || alternate_fabric_endpoint_prefix(prefix).is_some_and(|alt| alt.covers(target))
+    fn workspace_host(prefix: &StorageLocationPrefix) -> Option<&str> {
+        let host = prefix.host()?;
+        (matches!(prefix.scheme(), "abfs" | "wasb")
+            && !prefix.username().is_empty()
+            && prefix.authority().split_once('@')?.1 == host
+            && is_onelake_storage_host(host))
+        .then_some(host)
+    }
+
+    if prefix.covers(target) {
+        return true;
+    }
+    let (Some(host), Some(target_host)) = (workspace_host(prefix), workspace_host(target)) else {
+        return false;
+    };
+    target
+        .decoded_segments()
+        .starts_with(prefix.decoded_segments())
+        && (host.eq_ignore_ascii_case(target_host)
+            || onelake_paired_host(host)
+                .is_some_and(|paired| paired.eq_ignore_ascii_case(target_host)))
+        && percent_encoding::percent_decode_str(prefix.username())
+            .eq(percent_encoding::percent_decode_str(target.username()))
 }
 
 fn location_covers_rank(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
-    let exact_authority = prefix.covers(target);
-    if !exact_authority
-        && !alternate_fabric_endpoint_prefix(prefix).is_some_and(|alt| alt.covers(target))
-    {
+    if !location_covers_with_fabric_alias(prefix, target) {
         return None;
     }
+    let exact_authority =
+        prefix.scheme() == target.scheme() && prefix.authority() == target.authority();
     let raw_match_len = prefix
         .raw_segments()
         .iter()
@@ -578,14 +577,7 @@ fn extract_adls_credential(
 
     let host = host?;
     let host_lower = host.to_ascii_lowercase();
-    let alt_fabric_host = host_lower
-        .strip_suffix(".dfs.fabric.microsoft.com")
-        .map(|prefix| format!("{prefix}.blob.fabric.microsoft.com"))
-        .or_else(|| {
-            host_lower
-                .strip_suffix(".blob.fabric.microsoft.com")
-                .map(|prefix| format!("{prefix}.dfs.fabric.microsoft.com"))
-        });
+    let alt_fabric_host = onelake_paired_host(&host_lower);
     let short_account = host.split('.').next().unwrap_or(host);
     let (suffix, token) = sas_entries
         .iter()
@@ -1446,6 +1438,69 @@ mod tests {
             .unwrap(),
             RefreshedStorageCredential::NotFound
         );
+    }
+
+    #[test]
+    fn onelake_aliases_clamp_workspace_credentials_and_refresh_on_the_original_route() {
+        let dfs = "onelake.dfs.fabric.microsoft.com";
+        let blob = "onelake.blob.fabric.microsoft.com";
+        let config = HashMap::from([(format!("adls.sas-token.{dfs}"), "sas".to_string())]);
+        let props = HashMap::new();
+        for (table, prefix) in [
+            (
+                format!("wasbs://ws@{blob}/lh/t"),
+                format!("https://{blob}/ws/"),
+            ),
+            (
+                format!("wasbs://ws@{blob}/lh/t"),
+                format!("https://{dfs}/ws/lh"),
+            ),
+            (
+                format!("abfss://Team%40A%3AB@{dfs}/lh/t"),
+                format!("https://{blob}/Team@A:B/"),
+            ),
+            (
+                format!("https://{dfs}/Team@A/lh/t"),
+                format!("wasbs://Team%40A@{blob}/lh"),
+            ),
+            (
+                format!("https://{dfs}/Team@A/lh/t"),
+                format!("https://{dfs}/Team%40A/lh/t"),
+            ),
+        ] {
+            let entries = [crate::r#gen::StorageCredential {
+                prefix,
+                config: config.clone(),
+            }];
+            let routes = extract_table_storage_credentials_with_locations(
+                &table,
+                &[],
+                &props,
+                None,
+                Some(&entries),
+            )
+            .unwrap();
+            assert_eq!(routes.len(), 1, "{table}");
+            assert_eq!(routes[0].location, table);
+            let ScopedStorageCredentials::Vended(expected) = &routes[0].credentials else {
+                unreachable!("expected vended credentials");
+            };
+            assert_eq!(
+                select_refreshed_storage_credential(&table, &props, None, &entries, None).unwrap(),
+                RefreshedStorageCredential::Vended(expected.clone())
+            );
+            for other in [
+                format!("wasbs://other@{blob}/lh/t"),
+                format!("wasbs://ws@{blob}:8443/lh/t"),
+                "wasbs://ws@other.blob.fabric.microsoft.com/lh/t".to_string(),
+            ] {
+                assert_eq!(
+                    select_refreshed_storage_credential(&other, &props, None, &entries, None)
+                        .unwrap(),
+                    RefreshedStorageCredential::NotFound
+                );
+            }
+        }
     }
 
     #[test]
