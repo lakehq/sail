@@ -2786,7 +2786,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             NodeKind::PythonDataSourceWriteCommit(r#gen::PythonDataSourceWriteCommitExecNode {
                 pickled_writer,
-                expected_partitions,
                 input,
             }) => {
                 let input =
@@ -2794,7 +2793,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(PythonDataSourceWriteCommitExec::new(
                     input,
                     pickled_writer,
-                    expected_partitions as usize,
                 )))
             }
             NodeKind::CatalogCommand(r#gen::CatalogCommandExecNode { schema, command }) => {
@@ -4476,7 +4474,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             )?;
             NodeKind::PythonDataSourceWriteCommit(r#gen::PythonDataSourceWriteCommitExecNode {
                 pickled_writer: python_commit_exec.pickled_writer().to_vec(),
-                expected_partitions: python_commit_exec.expected_partitions() as u64,
                 input,
             })
         } else if let Some(catalog_command_exec) = node.downcast_ref::<CatalogCommandExec>() {

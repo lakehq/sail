@@ -236,6 +236,11 @@ impl DataSource for PythonDataSourceAdapter {
         Ok(provider_as_source(Arc::new(provider)))
     }
 
+    fn supports_ignore_mode(&self) -> bool {
+        // The Python data source API cannot tell whether the target exists.
+        false
+    }
+
     async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
         let SinkInfo {
             input,
@@ -380,7 +385,6 @@ impl ExtensionPlanner for PythonPhysicalPlanner {
         let executor: Arc<dyn super::executor::PythonExecutor> =
             Arc::new(InProcessExecutor::from_app_config());
         let schema = input.schema();
-        let expected_partitions = input.properties().partitioning.partition_count();
         let writer_plan = executor
             .get_writer(datasource.command(), &schema, overwrite)
             .await?;
@@ -393,11 +397,7 @@ impl ExtensionPlanner for PythonPhysicalPlanner {
             ));
 
         Ok(Some(Arc::new(
-            super::commit_exec::PythonDataSourceWriteCommitExec::new(
-                write_exec,
-                pickled_writer,
-                expected_partitions,
-            ),
+            super::commit_exec::PythonDataSourceWriteCommitExec::new(write_exec, pickled_writer),
         )))
     }
 }

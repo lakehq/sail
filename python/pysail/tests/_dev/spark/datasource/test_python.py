@@ -18,8 +18,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
+from pyspark.errors import AnalysisException
 
-from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.common import pyspark_version
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
@@ -1334,6 +1335,74 @@ def test_python_write_commit(spark, tmp_path):
     commit_messages = _read_test_state(state_path).get("commit_messages")
     assert commit_messages is not None
     assert len(commit_messages) > 0
+
+
+@pytest.fixture(scope="module")
+def local_cluster_spark():
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        yield sessions.create()
+
+
+@pytest.mark.parametrize("session_fixture", ["spark", "local_cluster_spark"])
+@pytest.mark.parametrize(
+    ("query", "expected_row_count"),
+    [
+        ("SELECT CAST(id AS STRING) AS value FROM range(0, 500000, 1, 1)", 500000),
+        ("SELECT id % 100 AS key, count(*) AS count FROM range(0, 1000, 1, 1) GROUP BY key", 100),
+    ],
+    ids=["projection", "aggregation"],
+)
+def test_python_write_commits_partitions_added_by_optimizer(
+    request, tmp_path, session_fixture, query, expected_row_count
+):
+    """The optimizer can split the input further after the write has been planned."""
+    session = request.getfixturevalue(session_fixture)
+    state_path = tmp_path / "optimizer_partitions_state.json"
+    writable_test_ds, datasource_name = _create_writable_test_datasource()
+    session.dataSource.register(writable_test_ds)
+
+    session.sql(query).write.format(datasource_name).option("writer_type", "arrow").option(
+        "state_path", str(state_path)
+    ).mode("append").save()
+
+    commit_messages = _read_test_state(state_path)["arrow_commit_messages"]
+    # The write is planned with a single partition, so more messages mean that the optimizer has split it.
+    assert len(commit_messages) > 1
+    assert sum(message["total_rows"] for message in commit_messages) == expected_row_count
+
+
+def test_python_write_ignore_mode_rejected(spark, tmp_path):
+    """A Python data source cannot tell whether its target exists, so nothing is written."""
+    state_path = tmp_path / "ignore_state.json"
+    writable_test_ds, datasource_name = _create_writable_test_datasource()
+    spark.dataSource.register(writable_test_ds)
+
+    df = spark.createDataFrame([(1, "a")], ["id", "value"])
+    with pytest.raises(AnalysisException, match='cannot be written in the "Ignore" mode'):
+        df.write.format(datasource_name).option("state_path", str(state_path)).mode("ignore").save()
+
+    assert _read_test_state(state_path) == {}
+
+
+def test_python_write_ignore_mode_for_table(spark, tmp_path):
+    """The catalog knows whether a table exists, so `ignore` creates it once and then skips the write."""
+    writable_test_ds, datasource_name = _create_writable_test_datasource()
+    spark.dataSource.register(writable_test_ds)
+    table = f"ignore_mode_{uuid4().hex}"
+    df = spark.createDataFrame([(1, "a")], ["id", "value"])
+
+    def save_as_table(state_path):
+        df.write.format(datasource_name).option("state_path", str(state_path)).mode("ignore").saveAsTable(table)
+        return _read_test_state(state_path)
+
+    try:
+        assert "row_commit_messages" in save_as_table(tmp_path / "new_table_state.json")
+        assert save_as_table(tmp_path / "existing_table_state.json") == {}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_python_write_empty_dataframe(spark, tmp_path):

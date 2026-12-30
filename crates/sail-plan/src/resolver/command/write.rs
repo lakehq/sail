@@ -1974,6 +1974,14 @@ impl PlanResolver<'_> {
             }
         }
         let data_source = registry.get_data_source(&write_format)?;
+        if is_data_source_target
+            && matches!(sink_info.mode, SinkMode::IgnoreIfExists)
+            && !data_source.supports_ignore_mode()
+        {
+            return Err(PlanError::analysis(format!(
+                "[UNSUPPORTED_DATA_SOURCE_SAVE_MODE] The data source \"{write_format}\" cannot be written in the \"Ignore\" mode. Please use either the \"Append\" or \"Overwrite\" mode instead."
+            )));
+        }
         if data_source.supports_registered_partitions() {
             let explicit_overwrite_mode = Self::take_listing_partition_overwrite_mode(
                 &mut sink_info.options,

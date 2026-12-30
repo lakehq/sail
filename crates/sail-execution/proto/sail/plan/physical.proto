@@ -1634,10 +1634,8 @@ message PythonDataSourceWriteExecNode {
 message PythonDataSourceWriteCommitExecNode {
   // Pickled Python DataSourceWriter instance used for commit()/abort().
   bytes pickled_writer = 1;
-  // Number of partition-level write results expected from the write stage.
-  uint64 expected_partitions = 2;
   // Input plan that yields per-partition write results.
-  bytes input = 3;
+  bytes input = 2;
 }
 
 message CatalogCommandExecNode {
