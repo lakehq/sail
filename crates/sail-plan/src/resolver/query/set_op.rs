@@ -344,7 +344,7 @@ impl PlanResolver<'_> {
         let left_len = left.schema().fields().len();
         let right_len = right.schema().fields().len();
         if left_len != right_len {
-            return Err(PlanError::invalid(format!(
+            return Err(PlanError::analysis(format!(
                 "set operation requires the same number of columns. Left has {left_len} columns, right has {right_len} columns."
             )));
         }

@@ -79,7 +79,9 @@ fn coerce_ansi_map_values(
         .into_iter()
         .zip(types)
         .map(|(argument, source)| {
-            if source == target {
+            // Let the array constructor handle untyped NULL. Casting it here
+            // would introduce a default interval range into the map's schema.
+            if source.is_null() || source == target {
                 return Ok(argument);
             }
             let converted = cast(argument, target.clone());

@@ -795,6 +795,11 @@ fn coerce_case_result_values(
         .zip(else_type.as_ref())
         .map(|(value, data_type)| coerce(value, data_type))
         .transpose()?;
+    // Without ELSE the result is already nullable. Inspecting WHEN predicates
+    // here would validate nested lambdas before NullType coercion can discard them.
+    if case.else_expr.is_none() || common_type.is_null() {
+        return Ok(expr::Expr::Case(case));
+    }
     // Spark includes nullable THEN values in the output schema even when
     // DataFusion can prove that their WHEN predicates cannot be true.
     let nullable_branch = case
