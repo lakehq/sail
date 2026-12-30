@@ -2887,10 +2887,9 @@ impl PlanResolver<'_> {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
-            (DataType::Timestamp(unit, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
+            (DataType::Timestamp(_, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
                 sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time(
                     expr,
-                    *unit,
                     data_type.clone(),
                     &self.config.session_timezone,
                     false,

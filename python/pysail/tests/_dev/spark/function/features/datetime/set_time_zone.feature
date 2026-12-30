@@ -2457,7 +2457,8 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
           SELECT * FROM VALUES
             (1, DATE '2024-07-14', TIMESTAMP '2024-07-15 10:00:00', TIMESTAMP '2024-07-14 22:00:00', TIMESTAMP_NTZ '2024-07-14 22:00:00', CAST(10 AS BIGINT), '2024-07-14 22:00:00'),
             (2, DATE '2024-07-15', TIMESTAMP '2024-07-16 10:00:00', TIMESTAMP '2024-07-15 16:00:00', TIMESTAMP_NTZ '2024-07-15 16:00:00', CAST(20 AS BIGINT), '2024-07-15 16:00:00'),
-            (3, DATE '2024-07-19', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP_NTZ '2024-07-19 10:00:00', CAST(99 AS BIGINT), 'missing')
+            (3, DATE '2024-07-19', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP '2024-07-19 10:00:00', TIMESTAMP_NTZ '2024-07-19 10:00:00', CAST(99 AS BIGINT), 'missing'),
+            (4, DATE '2024-07-14', TIMESTAMP '2024-07-15 10:00:00', TIMESTAMP '2024-07-14 22:00:00', TIMESTAMP_NTZ '2024-07-14 22:00:00', CAST(10 AS BIGINT), '2024-07-14 22:00:00')
           AS t(id, d, ts, ts_from_s, ntz, big_i, s)
         ),
         flag_t AS (
@@ -2547,6 +2548,7 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 1  | [b, a]    | [b, a]       | b           | [b, a]       | [b, a]    | 300      | 300   | 300           | 300           |
         | 2  | [c]       | [c]          | c           | [c]          | [c]       | 300      | 300   | 300           | 300           |
         | 3  | []        | []           | NULL        | []           | []        | NULL     | NULL  | NULL          | NULL          |
+        | 4  | [b, a]    | [b, a]       | b           | [b, a]       | [b, a]    | 300      | 300   | 300           | 300           |
       When query
         """
         WITH d_in AS (
@@ -2577,12 +2579,90 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
             WHERE CAST(i.d AS TIMESTAMP) = o.ts_midnight
             GROUP BY i.d
             HAVING i.d >= DATE '2024-07-16'
-          ) AS having_d
+          ) AS having_d,
+          (
+            SELECT CAST(s.dt AS STRING) || ':' || CAST(SUM(s.v) AS STRING)
+            FROM (SELECT d AS dt, v FROM d_in) s
+            WHERE CAST(s.dt AS TIMESTAMP) = o.ts_midnight
+            GROUP BY s.dt
+          ) AS derived_d
         FROM d_out o
         ORDER BY o.id
         """
       Then query result
-        | id | sm   | having_d       |
-        | 1  | 300  | NULL           |
-        | 2  | 300  | 2024-07-16:300 |
-        | 3  | NULL | NULL           |
+        | id | sm   | having_d       | derived_d      |
+        | 1  | 300  | NULL           | 2024-07-15:300 |
+        | 2  | 300  | 2024-07-16:300 | 2024-07-16:300 |
+        | 3  | NULL | NULL           | NULL           |
+
+    Scenario: Grouped correlated scalar subqueries preserve distinct DATE groups across skipped civil midnights in Pacific/Apia
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'Pacific/Apia'
+        """
+      When query
+        """
+        WITH d_in_30 AS (
+          SELECT * FROM VALUES (1, DATE '2011-12-30', 100) AS t(id, d, v)
+        ),
+        d_in_both AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES (1, TIMESTAMP '2011-12-31 00:00:00') AS t(id, ts)
+        )
+        SELECT
+          (
+            SELECT CAST(i.d AS STRING) || ':' || CAST(SUM(i.v) AS STRING)
+            FROM d_in_30 i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+          ) AS proj_30,
+          (
+            SELECT SUM(i.v)
+            FROM d_in_30 i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+            HAVING i.d = DATE '2011-12-30'
+          ) AS having_30,
+          (
+            SELECT CAST(s.dt AS STRING) || ':' || CAST(SUM(s.v) AS STRING)
+            FROM (SELECT d AS dt, v FROM d_in_both) s
+            WHERE CAST(s.dt AS TIMESTAMP) = o.ts
+            GROUP BY s.dt
+            HAVING s.dt > DATE '2011-12-30'
+          ) AS having_selective_31
+        FROM d_out o
+        """
+      Then query result
+        | proj_30        | having_30 | having_selective_31 |
+        | 2011-12-30:100 | 100       | 2011-12-31:200      |
+      When query
+        """
+        WITH d_in_both AS (
+          SELECT * FROM VALUES
+            (1, DATE '2011-12-30', 100),
+            (2, DATE '2011-12-31', 200)
+          AS t(id, d, v)
+        ),
+        d_out AS (
+          SELECT * FROM VALUES (1, TIMESTAMP '2011-12-31 00:00:00') AS t(id, ts)
+        )
+        SELECT
+          (
+            SELECT SUM(i.v)
+            FROM d_in_both i
+            WHERE CAST(i.d AS TIMESTAMP) = o.ts
+            GROUP BY i.d
+          ) AS two_groups
+        FROM d_out o
+        """
+      Then query error SCALAR_SUBQUERY_TOO_MANY_ROWS

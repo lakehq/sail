@@ -262,10 +262,10 @@ impl PlanResolver<'_> {
                 }
             }
             (
-                DataType::Timestamp(unit, Some(_)),
+                DataType::Timestamp(_, Some(_)),
                 to @ (DataType::Time32(_) | DataType::Time64(_)),
                 is_try,
-            ) => cast_timestamp_ltz_to_time(expr, unit, to, &self.config.session_timezone, is_try),
+            ) => cast_timestamp_ltz_to_time(expr, to, &self.config.session_timezone, is_try),
             (_, to, is_try) if expr_is_variant => {
                 let service = self.ctx.extension::<PlanService>()?;
                 let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;

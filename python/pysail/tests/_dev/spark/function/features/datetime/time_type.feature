@@ -1910,9 +1910,8 @@ Feature: TIME data type support
         | 1  | 150              | 100          | 150         |
         | 2  | NULL             | NULL         | NULL        |
 
-    @sail-only
     @spark-4.1
-    Scenario: Unliftable volatile-outer TIME(p) cast subquery with preserved join fails cleanly without stale schema error
+    Scenario: Volatile-outer TIME(p) cast equality subquery with preserved join and duplicate outer rows
       Given config spark.sql.timeType.enabled = true
       When query
         """
@@ -1934,6 +1933,40 @@ Feature: TIME data type support
             SELECT SUM(m.v)
             FROM mid_t m
             WHERE CAST(m.t6 AS TIME(3)) = CASE WHEN rand() >= 0.0 THEN o.t3 ELSE o.t3 END
+              AND EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id)
+          ) AS r
+        FROM outer_t o
+        ORDER BY o.id
+        """
+      Then query result
+        | id | r   |
+        | 1  | 100 |
+        | 2  | 100 |
+
+    @sail-only
+    @spark-4.1
+    Scenario: Unliftable non-equality TIME(p) cast subquery with preserved join fails cleanly without stale schema error
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH outer_t AS (
+          SELECT * FROM VALUES
+            (1, CAST(TIME '12:34:56.789' AS TIME(3))),
+            (2, CAST(TIME '12:34:56.789' AS TIME(3)))
+          AS t(id, t3)
+        ),
+        mid_t AS (
+          SELECT * FROM VALUES (101, 10, CAST(TIME '12:34:56.789999' AS TIME(6)), 100) AS t(id, k, t6, v)
+        ),
+        inner_t AS (
+          SELECT * FROM VALUES (101, 10) AS t(m_id, k)
+        )
+        SELECT
+          o.id,
+          (
+            SELECT SUM(m.v)
+            FROM mid_t m
+            WHERE CAST(m.t6 AS TIME(3)) >= CASE WHEN rand() >= 0.0 THEN o.t3 ELSE o.t3 END
               AND EXISTS (SELECT 1 FROM inner_t i WHERE i.m_id = m.id)
           ) AS r
         FROM outer_t o
@@ -1965,7 +1998,8 @@ Feature: TIME data type support
           SELECT * FROM VALUES
             (1, CAST(TIME '12:34:56.7800' AS TIME(4)), CAST(TIME '12:34:56.7800000' AS TIME(7)), CAST(TIME '12:34:56.78000000' AS TIME(8)), TIME '12:34:56.780000000', CAST(TIME '22:34:56.789' AS TIME(3))),
             (2, CAST(TIME '12:34:56.7801' AS TIME(4)), CAST(TIME '12:34:56.7800001' AS TIME(7)), CAST(TIME '12:34:56.78000001' AS TIME(8)), TIME '12:34:56.780000001', CAST(TIME '16:00:00.123' AS TIME(3))),
-            (3, CAST(TIME '01:02:03.4500' AS TIME(4)), CAST(TIME '01:02:03.4500000' AS TIME(7)), CAST(TIME '01:02:03.45000000' AS TIME(8)), TIME '01:02:03.450000000', CAST(TIME '09:00:00.000' AS TIME(3)))
+            (3, CAST(TIME '01:02:03.4500' AS TIME(4)), CAST(TIME '01:02:03.4500000' AS TIME(7)), CAST(TIME '01:02:03.45000000' AS TIME(8)), TIME '01:02:03.450000000', CAST(TIME '09:00:00.000' AS TIME(3))),
+            (4, CAST(TIME '12:34:56.7800' AS TIME(4)), CAST(TIME '12:34:56.7800000' AS TIME(7)), CAST(TIME '12:34:56.78000000' AS TIME(8)), TIME '12:34:56.780000000', CAST(TIME '22:34:56.789' AS TIME(3)))
           AS t(id, t4, t7, t8, t9, t3)
         )
         SELECT
@@ -1985,6 +2019,18 @@ Feature: TIME data type support
             GROUP BY CAST(i.t6_raw AS TIME(2))
           ) AS g_cast_t2_t8,
           (
+            SELECT CAST(s.tm AS STRING) || ':' || CAST(SUM(s.val) AS STRING)
+            FROM (SELECT t2 AS tm, v AS val FROM t_in) s
+            WHERE s.tm = o.t8
+            GROUP BY s.tm
+          ) AS g_derived_tm,
+          (
+            SELECT CAST(s.t_tr AS STRING) || ':' || CAST(SUM(s.v) AS STRING)
+            FROM (SELECT CAST(t6_raw AS TIME(2)) AS t_tr, v FROM t_in) s
+            WHERE s.t_tr = o.t8
+            GROUP BY s.t_tr
+          ) AS g_derived_tr,
+          (
             SELECT SUM(i.v)
             FROM t_in i
             WHERE CAST(i.t6_raw AS TIME(2)) = o.t4
@@ -1998,12 +2044,18 @@ Feature: TIME data type support
               WHERE CAST(i.ts AS TIME(3)) = o.t3
               ORDER BY i.id DESC
             ) s
-          ) AS STRING) AS ts_to_time_ord
+          ) AS STRING) AS ts_to_time_ord,
+          (
+            SELECT SUM(i.v)
+            FROM t_in i
+            WHERE CAST(i.ts AS TIME(3)) = CASE WHEN rand(42) >= 0.0 THEN o.t3 ELSE o.t3 END
+          ) AS ts_to_time_rand
         FROM t_out o
         ORDER BY o.id
         """
       Then query result
-        | id | g_t6_t9 | g_t6_t8 | g_t2_t7     | g_cast_t2_t8 | g_cast_t2_t4 | ts_to_time_ord |
-        | 1  | 30      | 30      | 12:34:56.78:30 | 12:34:56.78:30 | 30        | [b, a]         |
-        | 2  | NULL    | NULL    | NULL        | NULL         | NULL         | [c]            |
-        | 3  | 40      | 40      | 01:02:03.45:40 | 01:02:03.45:40 | 40        | []             |
+        | id | g_t6_t9 | g_t6_t8 | g_t2_t7        | g_cast_t2_t8   | g_derived_tm   | g_derived_tr   | g_cast_t2_t4 | ts_to_time_ord | ts_to_time_rand |
+        | 1  | 30      | 30      | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 30           | [b, a]         | 30              |
+        | 2  | NULL    | NULL    | NULL           | NULL           | NULL           | NULL           | NULL         | [c]            | 40              |
+        | 3  | 40      | 40      | 01:02:03.45:40 | 01:02:03.45:40 | 01:02:03.45:40 | 01:02:03.45:40 | 40           | []             | NULL            |
+        | 4  | 30      | 30      | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 12:34:56.78:30 | 30           | [b, a]         | 30              |

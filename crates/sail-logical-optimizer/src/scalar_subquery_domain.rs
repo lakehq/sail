@@ -62,16 +62,26 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 let has_window = query
                     .subquery
                     .exists(|node| Ok(matches!(node, LogicalPlan::Window(_))))?;
-                if has_window
-                    && let Some(rewritten) = bind_single_outer_row(&query.subquery, &input)?
-                {
-                    query.outer_ref_columns.clear();
-                    query.subquery = Arc::new(rewritten);
-                    return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
+                let mut can_lift_keys = None;
+                if has_window {
+                    let needs_single_row_bind =
+                        if has_unreproducible_volatile_expression(&query.subquery, false)? {
+                            true
+                        } else {
+                            let liftable = can_lift_scalar_subquery_keys(&query.subquery)?;
+                            can_lift_keys = Some(liftable);
+                            !liftable
+                        };
+                    if needs_single_row_bind
+                        && let Some(rewritten) = bind_single_outer_row(&query.subquery, &input)?
+                    {
+                        query.outer_ref_columns.clear();
+                        query.subquery = Arc::new(rewritten);
+                        return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
+                    }
                 }
                 let mut unsupported = false;
                 let mut needs_domain = false;
-                let mut can_lift_keys = None;
                 let mut aggregates = 0;
                 let mut filters = 0;
                 let mut volatile_correlation = false;
