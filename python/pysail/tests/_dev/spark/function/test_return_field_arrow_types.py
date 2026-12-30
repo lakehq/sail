@@ -366,3 +366,37 @@ def test_dictionary_arrow_type_through_udfs_and_udafs(spark, tmp_path: Path) -> 
     out_nn = _read_arrow(dst_nn)
     assert out_nn.schema.field("c_d_nn").nullable is False
     assert not out_nn.schema.field("c_d_nn").metadata
+
+
+@pytest.mark.parametrize(
+    "list_type",
+    [
+        pytest.param(pa.list_, id="list"),
+        pytest.param(pa.large_list, id="large_list"),
+        pytest.param(lambda item: pa.list_(item, 2), id="fixed_size_list"),
+        pytest.param(pa.list_view, id="list_view"),
+        pytest.param(pa.large_list_view, id="large_list_view"),
+    ],
+)
+def test_legacy_integer_cast_of_arrow_list_types(spark, tmp_path: Path, list_type) -> None:
+    table = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int32()),
+            "d": pa.array([[3e9, None], None, [-3e9, 1.5]], type=list_type(pa.float64())),
+            "n": pa.array([[[3e9], None], None, [[], [1.5]]], type=list_type(pa.large_list(pa.float64()))),
+        }
+    )
+    src = _write_arrow(tmp_path / "src", table)
+    df = spark.read.format("arrow").load(str(src)).orderBy("id")
+
+    ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    try:
+        rows = df.selectExpr("CAST(d AS ARRAY<INT>)", "CAST(n AS ARRAY<ARRAY<INT>>)").collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+    assert [tuple(row) for row in rows] == [
+        ([2147483647, None], [[2147483647], None]),
+        (None, None),
+        ([-2147483648, 1], [[], [1]]),
+    ]

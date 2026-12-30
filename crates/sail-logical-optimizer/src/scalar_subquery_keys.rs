@@ -574,7 +574,7 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// A numeric cast that Sail plans as a function converting like Spark.
+    /// Numeric cast planned as a function with Spark semantics.
     Function(FieldRef, Arc<ScalarUDF>),
 }
 
@@ -629,7 +629,7 @@ fn lifted_key<'a>(
         }
         Expr::ScalarFunction(function) => {
             let inner = function.func.inner();
-            // A form that never fails is a key like TRY_CAST, the strict form like CAST.
+            // Never-failing form: key like TRY_CAST. Strict form: key like CAST.
             let (data_type, strict) = match inner.downcast_ref::<FloatToDecimal>() {
                 Some(decimal) => (
                     DataType::Decimal128(decimal.precision(), decimal.scale()),

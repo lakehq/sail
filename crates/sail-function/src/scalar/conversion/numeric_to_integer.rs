@@ -16,12 +16,11 @@ use datafusion_functions::utils::make_scalar_function;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 
-/// Casts numeric values, or arrays of them, to an integer type the way Spark does when ANSI mode
-/// is disabled, so that a value out of range gives another value rather than an error.
+/// Spark non-ANSI cast of numbers, or arrays of numbers, to an integer type. Overflow never fails.
 ///
-/// Integers and decimals keep their low bits after dropping the fraction. FLOAT and DOUBLE values
-/// are limited to the range of BIGINT for a BIGINT target and of INT for all others, and the INT
-/// then keeps its low bits for a narrower target. NaN becomes zero.
+/// - Integers and decimals: drop fraction, keep low bits.
+/// - FLOAT and DOUBLE: clamp to BIGINT for a BIGINT target, else to INT. Narrower targets keep
+///   low bits of that INT. NaN becomes 0.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NumericToInteger {
     signature: Signature,
@@ -40,13 +39,14 @@ impl NumericToInteger {
         &self.target_type
     }
 
-    /// Whether the cast is supported and some value of the source type is out of range.
-    /// An ordinary cast gives the same result for all other supported types.
+    /// True if cast is supported and source type can hold out-of-range values.
+    /// Other supported types: ordinary cast gives same result.
     pub fn is_overflow_possible(from: &DataType, to: &DataType) -> bool {
         let (bytes, digits) = match (from, to) {
-            (DataType::List(from), DataType::List(to))
-            | (DataType::LargeList(from), DataType::LargeList(to)) => {
-                return Self::is_overflow_possible(from.data_type(), to.data_type());
+            (from, DataType::List(to) | DataType::LargeList(to)) => {
+                return list_item(from).is_some_and(|from| {
+                    Self::is_overflow_possible(from.data_type(), to.data_type())
+                });
             }
             (_, DataType::Int8) => (1, 3),
             (_, DataType::Int16) => (2, 5),
@@ -152,14 +152,31 @@ fn cast_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
     Ok(result)
 }
 
+/// Item field of any Arrow list encoding.
+fn list_item(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item) => Some(item),
+        _ => None,
+    }
+}
+
 fn cast_list<O: OffsetSizeTrait>(array: &ArrayRef, item: &FieldRef) -> Result<ArrayRef> {
-    let Some(list) = array.as_list_opt::<O>() else {
+    let Some(source_item) = list_item(array.data_type()) else {
         return Err(unsupported_data_type_exec_err(
             "spark_numeric_to_integer",
             "ARRAY",
             array.data_type(),
         ));
     };
+    // Source encoding can differ from target, e.g. LargeList from an Arrow file.
+    // Change encoding only: ordinary cast rejects out-of-range items.
+    let encoding = GenericListArray::<O>::DATA_TYPE_CONSTRUCTOR(Arc::clone(source_item));
+    let array = cast(array, &encoding)?;
+    let list = array.as_list::<O>();
     Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(item),
         list.offsets().clone(),
