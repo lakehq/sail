@@ -338,12 +338,6 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
 
     fn try_from(config: &SparkRuntimeConfig) -> SparkResult<Self> {
         let mut output = PlanConfig::new()?;
-        if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_OPTIMIZER_DISABLE_HINTS) {
-            output.disable_hints = value.trim().to_ascii_lowercase().parse()?;
-        }
-        if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_ADAPTIVE_ENABLED) {
-            output.adaptive_enabled = value.trim().to_ascii_lowercase().parse()?;
-        }
         for key in [
             SparkConfigKey::SPARK_SQL_FILES_IGNORE_MISSING_FILES,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_RETENTION_DURATION_CHECK_ENABLED,
@@ -461,6 +455,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         }
 
         for (key, option) in [
+            (
+                SparkConfigKey::SPARK_SQL_OPTIMIZER_DISABLE_HINTS,
+                &mut output.disable_hints,
+            ),
+            (
+                SparkConfigKey::SPARK_SQL_ADAPTIVE_ENABLED,
+                &mut output.adaptive_enabled,
+            ),
             (
                 SparkConfigKey::SPARK_SQL_LEGACY_CHAR_VARCHAR_AS_STRING,
                 &mut output.legacy_char_varchar_as_string,

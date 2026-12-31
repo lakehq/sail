@@ -134,6 +134,33 @@ fn resolve(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Opti
     Ok((plan, None))
 }
 
+/// Whether an equi-join strategy can build its left input.
+fn supports_build(strategy: JoinStrategy, join_type: JoinType) -> bool {
+    strategy != JoinStrategy::Broadcast
+        || matches!(
+            join_type,
+            JoinType::Inner
+                | JoinType::Right
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+                | JoinType::RightMark
+        )
+}
+
+/// Look through unary operators just as `resolve` does, stopping at the first
+/// hint or a branch whose inputs belong to a different join.
+pub(crate) fn has_applicable_hint(join: &HashJoinExec) -> bool {
+    let applies = |input: &Arc<dyn ExecutionPlan>, join_type| {
+        std::iter::successors(Some(input), |node| match node.children().as_slice() {
+            [child] => Some(*child),
+            _ => None,
+        })
+        .find_map(|node| node.downcast_ref::<JoinHintExec>())
+        .is_some_and(|hint| supports_build(hint.strategy, join_type))
+    };
+    applies(join.left(), join.join_type) || applies(join.right(), join.join_type.swap())
+}
+
 struct JoinInput {
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
@@ -235,26 +262,9 @@ impl JoinInput {
             match strategy {
                 JoinStrategy::Broadcast | JoinStrategy::ShuffleHash if !self.on.is_empty() => {
                     let broadcast = strategy == JoinStrategy::Broadcast;
-                    let can_left = !broadcast
-                        || matches!(
-                            self.join_type,
-                            JoinType::Inner
-                                | JoinType::Right
-                                | JoinType::RightSemi
-                                | JoinType::RightAnti
-                                | JoinType::RightMark
-                        );
-                    let can_right = !broadcast
-                        || matches!(
-                            self.join_type,
-                            JoinType::Inner
-                                | JoinType::Left
-                                | JoinType::LeftSemi
-                                | JoinType::LeftAnti
-                                | JoinType::LeftMark
-                        );
-                    let build_left = hinted_left && can_left;
-                    let build_right = hinted_right && can_right;
+                    let build_left = hinted_left && supports_build(strategy, self.join_type);
+                    let build_right =
+                        hinted_right && supports_build(strategy, self.join_type.swap());
                     if !build_left && !build_right {
                         warn!(
                             "Join hint {strategy:?} does not support the requested build side for {:?}",

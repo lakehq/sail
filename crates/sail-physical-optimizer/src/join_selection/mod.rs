@@ -214,6 +214,9 @@ pub(crate) fn try_collect_left(
         && (context.config_options().execution.target_partitions == 1
             || !optimizer_config.repartition_joins)
         && probe.output_partitioning().partition_count() > 1
+        // ApplyJoinHints selects the final strategy later. Coalescing here
+        // would serialize a hinted broadcast or add an extra shuffle.
+        && !crate::join_hint::has_applicable_hint(hash_join)
         && !can_collect(build)
     {
         let probe = Arc::new(CoalesceExec::new(Arc::clone(probe), 1)) as Arc<dyn ExecutionPlan>;

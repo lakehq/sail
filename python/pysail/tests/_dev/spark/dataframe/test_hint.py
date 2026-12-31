@@ -6,7 +6,7 @@ import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.errors import AnalysisException, IllegalArgumentException, ParseException
 from pyspark.sql import Row
-from pyspark.sql.types import StringType
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 from pysail.testing.spark.utils.common import is_jvm_spark
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -116,6 +116,21 @@ def test_join_hints_non_equi_and_null_safe(spark, hint_config, hint):  # noqa: A
         result = left.hint(hint).join(right, condition)
         assert result.schema == expected.schema
         assert sorted(result.collect(), key=repr) == sorted(expected.collect(), key=repr)
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_join_hint_preserves_duplicate_matches_and_unmatched_rows(spark, hint_config, hint):  # noqa: ARG001
+    result = spark.sql(
+        f"""
+        SELECT /*+ {hint}(r) */ l.x, r.y
+        FROM VALUES (NULL, 1), (1, 2), (1, 2), (1, 6), (2, 7) l(k, x)
+        LEFT JOIN VALUES (NULL, 3), (1, 4), (1, 5), (1, 0) r(k, y)
+        ON l.k <=> r.k AND l.x < r.y
+        ORDER BY l.x, r.y
+        """  # noqa: S608
+    )
+    assert result.schema == StructType([StructField("x", IntegerType(), False), StructField("y", IntegerType(), True)])
+    assert result.collect() == [(1, 3), (2, 4), (2, 4), (2, 5), (2, 5), (6, None), (7, None)]
 
 
 @pytest.mark.parametrize("parameter", [1, 1.5, True, [1, 2]])
