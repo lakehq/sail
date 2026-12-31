@@ -15,13 +15,25 @@ You can configure a OneLake catalog using the following options.
 - `name` (required): The catalog name.
 - `url` (required): The OneLake item location.
 - `api` (optional): The OneLake catalog API. Use `delta` for the Unity Catalog endpoint or `iceberg` for the Iceberg REST catalog endpoint. The default is `iceberg`.
-- `bearer_token` (optional): The bearer token for authentication.
+- `bearer_token` (optional): The bearer token for catalog requests and Delta schema directory operations.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
 The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>, or in GUID form as <code><SyntaxText raw="<workspace-id>'/'<item-id>" /></code> without `.<item-type>`.
 
-With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint). With `api="delta"`, OneLake connects through the legacy Unity Catalog table API for read-only discovery and reads.
+With `api="iceberg"` (the default), OneLake uses the Iceberg REST catalog surface (including table, view, and namespace DDL supported by the OneLake endpoint).
+When using `vended_credentials` without ambient Azure storage credentials or running Iceberg garbage-collection procedures (`expire_snapshots`, `remove_orphan_files`), prefer the GUID `url` format (`<workspace-id>/<item-id>`).
+
+With `api="delta"`, Sail uses the Unity Catalog API for discovery and writes Delta tables directly to OneLake.
+Sail creates schema directories under `Tables/<schema>` and stores each Delta table under `Tables/<schema>/<table>`.
+Custom schema locations, comments, and properties are unsupported.
+A successful Delta log commit publishes the table. It may take a short time for the table to appear in catalog queries.
+
+Configure Azure storage credentials on the driver and workers for Delta table reads and writes. OneLake Delta does not vend storage credentials.
+Wait for a newly created table to appear in the catalog before replacing it by name.
+
+Switching from another catalog to a schema-enabled OneLake Lakehouse with `USE CATALOG` selects the `dbo` schema.
+If OneLake is the initial catalog, set `SAIL_CATALOG__DEFAULT_DATABASE='["dbo"]'` to start in that schema.
 
 If `bearer_token` is not specified, Sail creates credentials from environment variables, similar to how authentication is handled in [Azure storage](../storage/azure.md).
 These credentials acquire Microsoft Entra tokens for the Azure Storage audience required by OneLake.
@@ -30,7 +42,9 @@ The following environment variables are supported:
 
 - `AZURE_STORAGE_TOKEN`, `AZURE_ACCESS_TOKEN`
 
-  The bearer token for authorizing requests.
+  `AZURE_STORAGE_TOKEN` applies to both Azure Storage and OneLake.
+  If Azure Storage uses an account key, set `AZURE_ACCESS_TOKEN` for OneLake and leave `AZURE_STORAGE_TOKEN` unset.
+  You must replace static tokens when they expire.
 
 - `AZURE_STORAGE_CLIENT_ID`, `AZURE_CLIENT_ID`
 
@@ -44,11 +58,11 @@ The following environment variables are supported:
 
   The tenant ID used in OAuth flows.
 
-- `AZURE_STORAGE_AUTHORITY_HOST`, `AZURE_AUTHORITY_HOST`
+- `AZURE_STORAGE_AUTHORITY_HOST`, `AZURE_AUTHORITY_HOST` (HTTPS only)
 
   The authority host used in OAuth flows.
 
-- `AZURE_MSI_ENDPOINT`, `AZURE_IDENTITY_ENDPOINT`
+- `IDENTITY_ENDPOINT`, `AZURE_MSI_ENDPOINT`, `AZURE_IDENTITY_ENDPOINT`
 
   The endpoint for acquiring a managed identity token.
 
@@ -66,12 +80,16 @@ The following environment variables are supported:
 
 - `AZURE_USE_AZURE_CLI`
 
-  Whether to use the Azure CLI to acquire an access token.
+  Set this to `true` to use the Azure CLI for local development.
+  Sail does not fall back to the CLI when managed identity fails.
 
-Tokens are refreshed automatically before expiry.
+The Azure provider in `object_store` acquires, caches, and refreshes dynamic tokens.
+Azure Storage and OneLake can share the same Microsoft Entra identity.
+OneLake takes its storage endpoint from the URL and ignores Azure emulator settings.
 
 ::: warning
-Azure account keys and SAS tokens are not supported for OneLake catalog authentication. OneLake requires Microsoft Entra bearer tokens.
+The OneLake catalog requires Microsoft Entra bearer tokens.
+Sail ignores account keys and SAS tokens from the environment for OneLake, but can use scoped SAS credentials returned by the Iceberg catalog to access storage.
 :::
 
 ## Examples

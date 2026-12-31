@@ -1669,7 +1669,15 @@ impl PlanResolver<'_> {
                                     .await
                                 {
                                     Ok(Some(staged)) => Some(staged),
-                                    Ok(None) if !is_replace => None,
+                                    Ok(None)
+                                        if !is_replace
+                                            || (is_iceberg_rest
+                                                && info.is_none()
+                                                && create_mode
+                                                    == CreateTableMode::CreateOrReplace) =>
+                                    {
+                                        None
+                                    }
                                     Ok(None) => {
                                         return Err(CatalogError::UnsupportedCapability(
                                             "atomic Iceberg table replacement".to_string(),
@@ -1815,6 +1823,14 @@ impl PlanResolver<'_> {
                                     skip_preconditions_on_empty_exec = info.is_some()
                                         && write_format.eq_ignore_ascii_case("delta")
                                         && is_replace;
+                                    if is_iceberg
+                                        && info.is_none()
+                                        && create_options.mode == CreateTableMode::CreateOrReplace
+                                    {
+                                        create_options.mode = CreateTableMode::Create;
+                                        table_definition_replace = None;
+                                        mode = WriteMode::ErrorIfExists;
+                                    }
                                     if info.is_none()
                                         && let Some(execution) = sink_info.lakehouse_table.as_mut()
                                     {

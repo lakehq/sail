@@ -7126,12 +7126,17 @@ name = "sail-catalog-onelake"
 version = "0.8.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "datafusion",
  "object_store",
+ "percent-encoding",
+ "reqwest 0.12.28",
  "sail-catalog",
  "sail-catalog-iceberg",
  "sail-catalog-unity",
  "sail-common",
  "sail-common-datafusion",
+ "sail-object-store",
  "tokio",
  "url",
 ]
@@ -7707,6 +7712,7 @@ dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "axum",
  "chrono",
  "dashmap",
  "datafusion",

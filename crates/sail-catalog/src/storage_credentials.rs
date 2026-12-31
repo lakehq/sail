@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
     ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
@@ -38,28 +37,11 @@ const FAILED_TTL: Duration = Duration::from_secs(15);
 /// Builds the decoupled `(store_url, prefix)` route target registered with
 /// [`VendedObjectStores`] so the route prefix matches the exact
 /// [`object_store::path::Path`] emitted by the table format's storage I/O.
-///
-/// - [`LakehouseFormat::Iceberg`]: matches `sail-iceberg`'s `url_to_object_path`
-///   verbatim, parsing `url.path()` with [`Path::parse`] without percent-decoding.
-/// - All other formats (including [`LakehouseFormat::Delta`]): converts `url.path()`
-///   with [`Path::from_url_path`].
 fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<StorageRouteTarget> {
     let url = Url::parse(location).ok()?;
     match format {
         LakehouseFormat::Iceberg => {
-            let raw_path = if url.scheme() == "file" && cfg!(windows) {
-                let mut escaped = url.clone();
-                escaped.set_path(&url.path().replace('%', "%25"));
-                escaped
-                    .to_file_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| url.path().to_string())
-            } else {
-                url.path().to_string()
-            };
-            let normalized = raw_path.replace('\\', "/");
-            let path_no_leading = normalized.trim_prefix('/');
-            let prefix = Path::parse(path_no_leading).ok()?;
+            let prefix = sail_object_store::iceberg_url_to_object_path(&url).ok()?;
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
         _ => StorageRouteTarget::from_url(&url).ok(),
@@ -75,7 +57,7 @@ pub fn storage_route_matches_prefix(
     storage_route_target(location, format).is_some_and(|target| {
         let place = target.canonical_place();
         place.scheme == prefix.scheme()
-            && place.authority == prefix.authority()
+            && place.authority == prefix.route_authority()
             && place.prefix.as_ref() == prefix.decoded_segments().join("/")
     })
 }
@@ -806,7 +788,7 @@ mod tests {
         MetadataPointerAuthority, ScanAuthority, StorageCredential, TableKind, TableLifecycle,
         TableStatus,
     };
-    use sail_object_store::{VendedRegistryTarget, VendedStoreFactory};
+    use sail_object_store::{StorageCredentialsRequest, VendedRegistryTarget, VendedStoreFactory};
 
     use super::*;
     use crate::manager::CatalogManagerOptions;
@@ -816,6 +798,37 @@ mod tests {
     };
 
     const LOCATION: &str = "memory:///warehouse/items";
+
+    #[test]
+    fn iceberg_onelake_route_decodes_only_the_workspace() {
+        let location = "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lake/t%20name/";
+        let target = storage_route_target(location, &LakehouseFormat::Iceberg).unwrap();
+        assert_eq!(
+            target.store_url.as_str(),
+            "https://onelake.dfs.fabric.microsoft.com/"
+        );
+        assert_eq!(target.prefix.as_ref(), "My Workspace/lake/t%20name");
+    }
+
+    #[test]
+    fn delta_route_matches_equivalent_onelake_authorities_only() {
+        let location = "abfss://R%26D@onelake.dfs.fabric.microsoft.com/lh/Tables/dbo/t";
+        let matches = |raw: &str| {
+            let prefix = StorageLocationPrefix::parse_credential_prefix(raw).unwrap();
+            storage_route_matches_prefix(location, &LakehouseFormat::Delta, &prefix)
+        };
+        let alias = "abfs://R&D@ONELAKE.dfs.fabric.microsoft.com/lh/Tables/dbo/t";
+        assert!(matches(alias));
+        for other in [
+            alias.replace("R&D", "r&D"),
+            alias.replace("R&D", "R%2526D"),
+            alias.replace("ONELAKE", "westus-onelake"),
+            alias.replace(".com/", ".com:8443/"),
+            format!("{alias}/child"),
+        ] {
+            assert!(!matches(&other), "{other}");
+        }
+    }
 
     fn unsupported<T>() -> CatalogResult<T> {
         Err(CatalogError::NotSupported("unused".to_string()))
@@ -1180,6 +1193,88 @@ mod tests {
         ));
         assert!(stores.is_not_issued(&owner, &target, StorageAccess::Read));
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn iceberg_create_replaces_cached_grants_and_refusals_with_provided_routes() {
+        fn grant(token: &str) -> TableStorageCredentials {
+            TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: token.into(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::ReadWrite,
+            }
+        }
+
+        let reference = vec!["default".to_string(), "items".to_string()];
+        let mut plan = LakehouseCreatePlan {
+            table: test_resolved_table(),
+            materialization: LakehouseCreateMaterialization::None,
+            staged: None,
+        };
+        plan.table.execution.operation = LakehouseOperation::Create;
+        for previously_granted in [true, false] {
+            let provider = Arc::new(TtlCatalog {
+                response: || Ok(None),
+                requests: Mutex::new(Vec::new()),
+                vended_credentials: true,
+            });
+            let (ctx, manager, stores) = test_session(Arc::clone(&provider));
+            let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+            let target = storage_route_target(LOCATION, &LakehouseFormat::Iceberg).unwrap();
+            let access = StorageAccess::ReadWrite;
+            if previously_granted {
+                let entry = ScopedTableStorageCredentials::vended(LOCATION, grant("old"));
+                install_table_storage_credentials(
+                    &ctx,
+                    &reference,
+                    &plan.table,
+                    TableStorageCredentialsUpdate::Provided(vec![entry]),
+                )
+                .await
+                .unwrap();
+                assert!(stores.contains_access(&owner, &target, access));
+            } else {
+                stores
+                    .install_not_issued(
+                        &owner,
+                        target.clone(),
+                        access,
+                        "denied".into(),
+                        Some(NOT_ISSUED_TTL),
+                    )
+                    .unwrap();
+                assert!(stores.is_not_issued(&owner, &target, access));
+            }
+
+            let entry = ScopedTableStorageCredentials::vended(LOCATION, grant("new"));
+            install_table_storage_credentials(
+                &ctx,
+                &reference,
+                &plan.table,
+                TableStorageCredentialsUpdate::Provided(vec![entry]),
+            )
+            .await
+            .unwrap();
+            let request = StorageCredentialsRequest {
+                token: Arc::from(stores.routes().unwrap().token.as_slice()),
+                owner,
+                target,
+                access,
+            };
+            assert_eq!(stores.credentials(&request).await.unwrap(), grant("new"));
+
+            install_table_storage_credentials(
+                &ctx,
+                &reference,
+                &test_resolved_table(),
+                TableStorageCredentialsUpdate::FetchOnDemand,
+            )
+            .await
+            .unwrap();
+            assert!(provider.requests.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
