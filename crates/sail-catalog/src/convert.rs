@@ -10,7 +10,7 @@ use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
-    LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
+    ConvertSource, LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
 };
 
 use crate::command::ConvertTarget;
@@ -130,8 +130,14 @@ pub(crate) async fn convert_to_delta(
         .get_lake_source("delta")?;
 
     match target {
-        ConvertTarget::Path(path) => {
+        ConvertTarget::Path { path, source } => {
+            if source == ConvertSource::Iceberg && !partition_by.is_empty() {
+                return Err(CatalogError::InvalidArgument(
+                    "Partition schema cannot be specified when converting an Iceberg table".into(),
+                ));
+            }
             let info = LakeSourceConvertToDeltaInfo {
+                source,
                 path: path.clone(),
                 collect_stats,
                 partition_columns: partition_by
@@ -168,18 +174,22 @@ pub(crate) async fn convert_to_delta(
             } = &status.kind
             else {
                 return Err(CatalogError::NotSupported(
-                    "CONVERT TO DELTA requires a stored Parquet table".into(),
+                    "CONVERT TO DELTA requires a stored Parquet or Iceberg table".into(),
                 ));
             };
 
             if format.eq_ignore_ascii_case("delta") {
                 return Ok(());
             }
-            if !format.eq_ignore_ascii_case("parquet") {
+            let source = if format.eq_ignore_ascii_case("parquet") {
+                ConvertSource::Parquet
+            } else if format.eq_ignore_ascii_case("iceberg") {
+                ConvertSource::Iceberg
+            } else {
                 return Err(CatalogError::NotSupported(format!(
-                    "CONVERT TO DELTA only supports Parquet tables, found '{format}'"
+                    "CONVERT TO DELTA only supports Parquet and Iceberg tables, found '{format}'"
                 )));
-            }
+            };
             if bucket_by.is_some() {
                 return Err(CatalogError::NotSupported(
                     "CONVERT TO DELTA does not support bucketed tables".into(),
@@ -202,6 +212,16 @@ pub(crate) async fn convert_to_delta(
                 )
             })?;
 
+            // Iceberg's current schema, partition spec and properties come from the
+            // snapshot. Do not copy catalog metadata pointers into the Delta table.
+            let (columns, catalog_partition_by, properties) = match source {
+                ConvertSource::Iceberg => (&[][..], &[][..], &[][..]),
+                ConvertSource::Parquet => (
+                    columns.as_slice(),
+                    catalog_partition_by.as_slice(),
+                    properties.as_slice(),
+                ),
+            };
             let mut resolved_partition_columns = Vec::with_capacity(catalog_partition_by.len());
             for part in catalog_partition_by {
                 if !matches!(part.transform, None | Some(PartitionTransform::Identity)) {
@@ -222,20 +242,16 @@ pub(crate) async fn convert_to_delta(
                 resolved_partition_columns.push(table_column_to_lake_column(col));
             }
 
-            let table_columns = if columns.is_empty() {
-                None
-            } else {
-                Some(columns.iter().map(table_column_to_lake_column).collect())
-            };
+            let table_columns = (!columns.is_empty())
+                .then(|| columns.iter().map(table_column_to_lake_column).collect());
             let filtered_properties = filter_catalog_properties(properties);
-
             let stage_options = CreateTableOptions {
                 columns: vec![],
                 comment: comment.clone(),
                 constraints: vec![],
                 location: Some(location.clone()),
                 format: "delta".into(),
-                partition_by: catalog_partition_by.clone(),
+                partition_by: catalog_partition_by.to_vec(),
                 cluster_by: None,
                 sort_by: vec![],
                 bucket_by: None,
@@ -264,6 +280,7 @@ pub(crate) async fn convert_to_delta(
             let mut replacement = staged.replacement;
 
             let info = LakeSourceConvertToDeltaInfo {
+                source,
                 path: location.clone(),
                 collect_stats,
                 partition_columns: resolved_partition_columns,

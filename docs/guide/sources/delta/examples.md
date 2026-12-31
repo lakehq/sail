@@ -358,6 +358,19 @@ PARTITIONED BY (year INT);
 GENERATE symlink_format_manifest FOR TABLE users;
 ```
 
+To convert the current Iceberg snapshot in place, use the table root or a Memory catalog table name. Sail creates a Delta log referencing the live Parquet files and preserves Iceberg field IDs using Delta ID column mapping.
+
+```sql
+CONVERT TO DELTA iceberg.`file:///tmp/sail/events` NO STATISTICS;
+SELECT * FROM delta.`file:///tmp/sail/events`;
+```
+
+Sail reads identity partitions from the Iceberg manifests. Omit `PARTITIONED BY`. Conversion requires a single partition spec and unencrypted Parquet files under the table root. Compact row-level deletes first. If you widened a column type in Iceberg, rewrite any live files that still use the old type before converting. Custom name mappings and column defaults are unsupported.
+
+When collecting statistics, Sail omits minimum and maximum values for Iceberg floating-point columns because Parquet bounds can exclude `NaN`.
+
+Stop Iceberg writes before conversion and use Delta for subsequent changes. Path conversion leaves Iceberg metadata and catalog registrations unchanged. The two formats share files, so Iceberg cleanup and Delta vacuum can remove files needed by the other format.
+
 ### Layout Rewrites and Write Options
 
 To rewrite file layout without emitting Change Data Feed events (and without violating append-only checks), set `dataChange` to `false`. With `replaceWhere`, the predicate must reference only partition columns. You can also control the Parquet compression codec and per-file record limit per write:

@@ -369,6 +369,14 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    async fn conversion_snapshot(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        url: Url,
+    ) -> Result<sail_common_datafusion::lakesource::ConversionSnapshot> {
+        crate::convert::snapshot(ctx, url).await
+    }
+
     fn prepare_table_cache_invalidation(
         &self,
         ctx: &datafusion::execution::TaskContext,

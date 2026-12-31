@@ -19,6 +19,7 @@ use sail_common_datafusion::catalog::{
     TableKind,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::ConvertSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -390,11 +391,19 @@ impl PlanResolver<'_> {
         let manager = self.ctx.extension::<CatalogManager>()?;
         let target = if let Some(path) = manager.format_table_path(table.parts(), "parquet").await?
         {
-            ConvertTarget::Path(path.into())
+            ConvertTarget::Path {
+                path: path.into(),
+                source: ConvertSource::Parquet,
+            }
+        } else if let Some(path) = manager.format_table_path(table.parts(), "iceberg").await? {
+            ConvertTarget::Path {
+                path: path.into(),
+                source: ConvertSource::Iceberg,
+            }
         } else if let [format, _] = table.parts()
             && matches!(
                 format.as_ref().to_ascii_lowercase().as_str(),
-                "csv" | "json" | "orc" | "avro" | "text" | "binaryfile" | "iceberg" | "delta"
+                "csv" | "json" | "orc" | "avro" | "text" | "binaryfile" | "delta"
             )
             && manager
                 .format_table_path(table.parts(), format.as_ref())
@@ -402,7 +411,7 @@ impl PlanResolver<'_> {
                 .is_some()
         {
             return Err(PlanError::unsupported(format!(
-                "CONVERT TO DELTA only supports Parquet tables, got '{}'",
+                "CONVERT TO DELTA only supports Parquet and Iceberg tables, got '{}'",
                 format.as_ref()
             )));
         } else {

@@ -123,7 +123,7 @@ HMS refers to [Hive Metastore](./hms).
 | `CREATE [OR REPLACE] TABLE ... SHALLOW CLONE`                           |     :warning:      |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 | `CONVERT TO DELTA`                                                      | :white_check_mark: |   :construction:   |   :construction:   | :construction: |   :construction:   |   :construction:   | :construction: |
 
-`DROP FEATURE`, `SYNC IDENTITY`, `SHALLOW CLONE`, and `CONVERT TO DELTA` also support path targets (`` delta.`path` ``, `` parquet.`path` ``). See [Dropping a table feature](../sources/delta/features#dropping-a-table-feature) and the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol, retention, and storage-authority requirements.
+`DROP FEATURE`, `SYNC IDENTITY`, `SHALLOW CLONE`, and `CONVERT TO DELTA` also support path targets (`` delta.`path` ``, `` parquet.`path` ``, `` iceberg.`path` ``). See [Dropping a table feature](../sources/delta/features#dropping-a-table-feature) and the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol, retention, and storage-authority requirements.
 
 Delta type widening requires `delta.enableTypeWidening=true` and a supported type
 promotion. Memory, HMS, Glue, and Unity all support nested type widening. Column

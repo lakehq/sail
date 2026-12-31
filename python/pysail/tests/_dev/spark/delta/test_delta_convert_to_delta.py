@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import json
 import uuid
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -14,6 +15,7 @@ import pytest
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+from pysail.tests._dev.spark.delta.utils import _settings
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -742,3 +744,370 @@ def test_convert_to_delta_strips_protocol_properties_and_respects_stats_config(s
         assert stats["maxValues"].get("b") == 200
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {map_table}")
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_convert_iceberg_snapshot(spark, tmp_path, collect_stats):
+    from urllib.parse import unquote
+
+    path = tmp_path / "source"
+    source = f"iceberg.`{escape_sql_identifier(str(path))}`"
+    target = _delta_identifier(path)
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, name STRING COMMENT 'description', p STRING) "
+            f"USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ('owner_note'='keep')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (0, 'old', 'x')")
+        old = set(path.rglob("*.parquet"))
+        spark.sql(f"INSERT OVERWRITE {table} VALUES (1, 'a', 'x'), (2, 'b', NULL), (3, 'c', 'a/b')")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN name TO label")
+        live = set(path.rglob("*.parquet")) - old
+        assert old
+        assert live
+        (path / "data" / "orphan.parquet").write_bytes(b"orphan")
+        before = {f: f.read_bytes() for f in path.rglob("*") if f.is_file()}
+        statement = f"CONVERT TO DELTA {source}" + ("" if collect_stats else " NO STATISTICS")
+        assert spark.sql(statement).collect() == []
+        assert {f: f.read_bytes() for f in path.rglob("*") if f.is_file() and "_delta_log" not in f.parts} == before
+        actions = _actions(path)
+        commit = next(a["commitInfo"] for a in actions if "commitInfo" in a)
+        assert commit["operation"] == "CONVERT"
+        assert commit["operationParameters"]["sourceFormat"] == "iceberg"
+        assert int(commit["operationMetrics"]["numConvertedFiles"]) == len(live)
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
+        assert metadata["partitionColumns"] == ["p"]
+        assert metadata["configuration"]["delta.columnMapping.mode"] == "id"
+        assert metadata["configuration"]["owner_note"] == "keep"
+        fields = json.loads(metadata["schemaString"])["fields"]
+        assert [(f["name"], f["metadata"]["delta.columnMapping.id"]) for f in fields] == [
+            ("id", 1),
+            ("label", 2),
+            ("p", 3),
+        ]
+        assert fields[1]["metadata"]["comment"] == "description"
+        adds = [a["add"] for a in actions if "add" in a]
+        assert {path / unquote(a["path"]) for a in adds} == live
+        assert {a["partitionValues"]["p"] for a in adds} == {"x", None, "a/b"}
+        if collect_stats:
+            assert sum(json.loads(a["stats"])["numRecords"] for a in adds) == 3
+        else:
+            assert all(a.get("stats") is None for a in adds)
+        assert spark.sql(f"SELECT * FROM {target} ORDER BY id").collect() == [
+            (1, "a", "x"),
+            (2, "b", None),
+            (3, "c", "a/b"),
+        ]
+        logs = _logs(path)
+        assert spark.sql(statement).collect() == []
+        assert _logs(path) == logs
+        spark.sql(f"INSERT INTO {target} VALUES (4, 'd', 'x')")
+        assert spark.sql(f"SELECT label FROM {target} WHERE p = 'x' ORDER BY id").collect() == [("a",), ("d",)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
+
+
+def test_convert_iceberg_evolved_struct_stats(spark, tmp_path):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, r STRUCT<metadata: STRING, v: INT, tag: INT>) "
+            f"USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('metadata', CAST(NULL AS STRING), 'v', 12, 'tag', 22))")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN r.tag TO TAG")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN r.extra STRING")
+        assert spark.sql(f"SELECT * FROM {table}").collect() == [(1, (None, 12, 22, None))]
+        spark.sql(f"CONVERT TO DELTA {table}").collect()
+        (stats,) = [json.loads(a["add"]["stats"]) for a in _actions(tmp_path) if "add" in a]
+        # A null metadata child does not imply a null struct. Only unchanged paths have footer stats.
+        assert stats["nullCount"]["r"] == {"metadata": 1, "v": 0}
+        assert stats["minValues"]["r"] == stats["maxValues"]["r"] == {"v": 12}
+        assert spark.sql(f"SELECT * FROM {table} WHERE r IS NOT NULL").collect() == [(1, (None, 12, 22, None))]
+        assert spark.sql(f"SELECT r.v FROM {table} WHERE r.metadata IS NULL").collect() == [(12,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/ConvertToDeltaSuiteBase.scala#L255-L276
+def test_convert_iceberg_float_bounds_do_not_skip_nan(spark, tmp_path):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, f FLOAT, d DOUBLE, s STRUCT<x: DOUBLE, n: INT>) "
+            f"USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(1, float('NaN'), double('NaN'), named_struct('x', double('NaN'), 'n', 10)), "
+            "(2, float(1.1), double(1.1), named_struct('x', double(1.1), 'n', 20))"
+        )
+        spark.sql(f"CONVERT TO DELTA {table}").collect()
+        (stats,) = [json.loads(a["add"]["stats"]) for a in _actions(tmp_path) if "add" in a]
+        assert stats["numRecords"] == 2
+        assert stats["minValues"] == {"id": 1, "s": {"n": 10}}
+        assert stats["maxValues"] == {"id": 2, "s": {"n": 20}}
+        assert stats["nullCount"] == {"id": 0, "f": 0, "d": 0, "s": {"x": 0, "n": 0}}
+        for column, kind in [("f", "float"), ("d", "double"), ("s.x", "double")]:
+            for predicate in (f"{column} > 100", f"{column} = {kind}('NaN')"):
+                assert spark.sql(f"SELECT id FROM {table} WHERE {predicate}").collect() == [(1,)], predicate
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_convert_iceberg_timestamp_partitions(spark, tmp_path, collect_stats):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, ts TIMESTAMP, ntz TIMESTAMP_NTZ) USING iceberg "
+            f"PARTITIONED BY (ts, ntz) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {table} VALUES "
+            "(1, TIMESTAMP '1970-01-01 00:03:01.111111+00:00', TIMESTAMP_NTZ '1969-12-31 23:45:17.111119'), "
+            "(2, NULL, NULL)"
+        )
+        spark.sql(f"CONVERT TO DELTA {table}" + ("" if collect_stats else " NO STATISTICS")).collect()
+        partitions = [a["add"]["partitionValues"] for a in _actions(tmp_path) if "add" in a]
+        assert {(p["ts"], p["ntz"]) for p in partitions} == {
+            ("1970-01-01T00:03:01.111111Z", "1969-12-31 23:45:17.111119"),
+            (None, None),
+        }
+        assert spark.sql(f"SELECT id, unix_micros(ts), ntz FROM {table} ORDER BY id").collect() == [
+            (1, 181_111_111, datetime.datetime.fromisoformat("1969-12-31 23:45:17.111119")),
+            (2, None, None),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_convert_iceberg_catalog(spark, tmp_path, empty):
+    path = tmp_path / "ice"
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, info STRUCT<v: STRING>) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        )
+        if not empty:
+            spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('v', 'one'))")
+        assert spark.sql(f"CONVERT TO DELTA {table}").collect() == []
+        assert spark.sql(f"CONVERT TO DELTA {table}").collect() == []
+        assert len(_logs(path)) == 1
+        spark.sql(f"INSERT INTO {table} VALUES (2, named_struct('v', 'two'))")
+        expected = [(2, "two")] if empty else [(1, "one"), (2, "two")]
+        for identifier in (table, _delta_identifier(path)):
+            assert spark.sql(f"SELECT id, info.v FROM {identifier} ORDER BY id").collect() == expected
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/3fabf2a2421062cf45b7822adfd3b6d874d1a5db/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/data/vectorized/parquet/TestParquetVectorizedReads.java#L536-L560
+@pytest.mark.parametrize(
+    ("original", "value", "column", "promoted", "expected"),
+    [
+        ("INT", "7", "renamed", "BIGINT", 7),
+        ("STRUCT<x: FLOAT>", "named_struct('x', float(7.5))", "renamed.x", "DOUBLE", (7.5,)),
+        ("DECIMAL(8,2)", "7.25", "renamed", "DECIMAL(12,2)", Decimal("7.25")),
+        ("ARRAY<INT>", "array(7)", "renamed.element", "BIGINT", [7]),
+        ("MAP<STRING, INT>", "map('k', 7)", "renamed.value", "BIGINT", {"k": 7}),
+    ],
+)
+def test_convert_iceberg_requires_rewrite_after_promotion(spark, tmp_path, original, value, column, promoted, expected):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (v {original}) USING iceberg LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN v TO renamed")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE {promoted}")
+        schema = spark.table(table).schema.simpleString()
+        with pytest.raises(PySparkException, match="Rewrite the data files with the current schema"):
+            spark.sql(f"CONVERT TO DELTA {table} NO STATISTICS").collect()
+        assert not _logs(tmp_path)
+        assert spark.table(table).collect() == [(expected,)]
+
+        spark.sql(f"INSERT OVERWRITE {table} VALUES ({value})")
+        spark.sql(f"CONVERT TO DELTA {table}").collect()
+        converted = spark.sql(f"SELECT * FROM {_delta_identifier(tmp_path)}")
+        assert converted.schema.simpleString() == schema
+        assert converted.collect() == [(expected,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala#L918-L951
+def test_convert_iceberg_rejects_deletes(spark, tmp_path):
+    path = tmp_path / "mor"
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
+        spark.sql(f"DELETE FROM {table} WHERE id = 1")
+        source = f"iceberg.`{escape_sql_identifier(str(path))}`"
+        with pytest.raises(PySparkException, match="Partition schema cannot be specified"):
+            spark.sql(f"CONVERT TO DELTA {source} PARTITIONED BY (id INT)").collect()
+        with pytest.raises(PySparkException, match="row-level deletes"):
+            spark.sql(f"CONVERT TO DELTA {table}").collect()
+        assert not _logs(path)
+        assert spark.sql(f"SELECT * FROM {table}").collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala#L569-L596
+@pytest.mark.parametrize("evolved", [True, False])
+def test_convert_iceberg_rejects_unsupported_partitions(spark, tmp_path, evolved):
+    table = f"ice_{uuid.uuid4().hex}"
+    partitioning = "" if evolved else "PARTITIONED BY (bucket(4, id))"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, data STRING) USING iceberg {partitioning} "
+            f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a')")
+        if evolved:
+            spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD data")
+        with pytest.raises(PySparkException, match="partition evolution" if evolved else "identity Iceberg partitions"):
+            spark.sql(f"CONVERT TO DELTA iceberg.`{escape_sql_identifier(str(tmp_path))}`").collect()
+        assert not _logs(tmp_path)
+        assert spark.sql(f"SELECT * FROM {table}").collect() == [(1, "a")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
+
+
+@pytest.mark.integration
+def test_convert_iceberg_delta_spark_interoperability(spark, delta_jvm_spark, tmp_path):
+    path = tmp_path / "ice"
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, old_name STRING, v STRING, p STRING, ts TIMESTAMP) USING iceberg "
+            f"PARTITIONED BY (p, ts) LOCATION '{escape_sql_string_literal(str(path))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {table} VALUES (1, 'one', 'original', 'a/b', TIMESTAMP '1970-01-01 00:03:01.111111+00:00')"
+        )
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN old_name TO label")
+        spark.sql(f"ALTER TABLE {table} DROP COLUMN v")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN v STRING")
+        spark.sql(f"CONVERT TO DELTA {table}").collect()
+        target = _delta_identifier(path)
+        with _settings(delta_jvm_spark, **{"spark.sql.session.timeZone": "America/Los_Angeles"}):
+            assert delta_jvm_spark.sql(f"SELECT id, label, p, unix_micros(ts) FROM {target}").collect() == [
+                (1, "one", "a/b", 181_111_111)
+            ]
+        # The Parquet predicate must not be pushed into the dropped, non-null v.
+        assert delta_jvm_spark.sql(f"SELECT id, v FROM {target} WHERE v IS NULL").collect() == [(1, None)]
+        delta_jvm_spark.sql(
+            f"INSERT INTO {target} (id, label, p, ts, v) VALUES (2, 'two', NULL, NULL, 'new')"
+        ).collect()
+        assert delta_jvm_spark.sql(f"SELECT id FROM {target} WHERE v IS NULL").collect() == [(1,)]
+        assert spark.sql(f"SELECT id, label, p, unix_micros(ts), v FROM {table} ORDER BY id").collect() == [
+            (1, "one", "a/b", 181_111_111, None),
+            (2, "two", None, None, "new"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_convert_iceberg_does_not_reuse_dropped_ids_or_stats(spark, tmp_path):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, v STRING) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'one')")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN v TO label")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN v STRING")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN unused STRING")
+        spark.sql(f"ALTER TABLE {table} DROP COLUMN unused")
+        spark.sql(f"CONVERT TO DELTA {table}").collect()
+        actions = _actions(tmp_path)
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
+        assert metadata["configuration"]["delta.columnMapping.maxColumnId"] == "4"
+        fields = json.loads(metadata["schemaString"])["fields"]
+        physical = {f["name"]: f["metadata"]["delta.columnMapping.physicalName"] for f in fields}
+        assert physical["id"] == "id"
+        assert physical["label"] == "label"
+        assert physical["v"].startswith("col-")
+        assert uuid.UUID(physical["v"][4:]).version == 4
+        stats = json.loads(next(a["add"]["stats"] for a in actions if "add" in a))
+        for key in ("minValues", "maxValues", "nullCount"):
+            assert set(stats[key]) == {"id"}
+        assert spark.sql(f"SELECT label, v FROM {table} WHERE v IS NULL").collect() == [("one", None)]
+        before = set(tmp_path.rglob("*.parquet"))
+        spark.sql(f"INSERT INTO {table} VALUES (2, 'two', 'new')")
+        (appended,) = set(tmp_path.rglob("*.parquet")) - before
+        assert pq.ParquetFile(appended).read().to_pylist() == [{"id": 2, "label": "two", physical["v"]: "new"}]
+        assert spark.sql(f"SELECT id FROM {table} WHERE v IS NULL").collect() == [(1,)]
+        assert spark.sql(f"SELECT id FROM {table} WHERE v = 'new'").collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_convert_iceberg_reused_nested_and_partition_names(spark, tmp_path, collect_stats):
+    table = f"ice_{uuid.uuid4().hex}"
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, r STRUCT<x: STRING>, v STRING, p STRING) USING iceberg "
+            f"PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, named_struct('x', 'one'), 'old', 'part')")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN r.x TO label")
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN r.X STRING")
+        spark.sql(f"ALTER TABLE {table} DROP COLUMN v")
+        spark.sql(f"ALTER TABLE {table} RENAME COLUMN p TO v")
+        spark.sql(f"CONVERT TO DELTA {table}" + ("" if collect_stats else " NO STATISTICS")).collect()
+        actions = _actions(tmp_path)
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
+        assert metadata["partitionColumns"] == ["v"]
+        fields = json.loads(metadata["schemaString"])["fields"]
+        physical = {f["name"]: f["metadata"]["delta.columnMapping.physicalName"] for f in fields}
+        assert physical["r"].startswith("col-")
+        assert physical["v"].startswith("col-")
+        assert physical["r"] != physical["v"]
+        (add,) = [a["add"] for a in actions if "add" in a]
+        assert add["partitionValues"] == {physical["v"]: "part"}
+        spark.sql(f"INSERT INTO {table} VALUES (2, named_struct('label', 'two', 'X', 'extra'), 'new')")
+        target = _delta_identifier(tmp_path)
+        assert spark.sql(f"SELECT id, r.label FROM {target} WHERE r.X IS NULL AND v = 'part'").collect() == [(1, "one")]
+        assert spark.sql(f"SELECT id, r.X FROM {target} WHERE v = 'new'").collect() == [(2, "extra")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

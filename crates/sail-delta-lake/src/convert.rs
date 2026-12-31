@@ -3,23 +3,26 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use futures::{StreamExt, TryStreamExt};
 use indexmap::IndexMap;
-use object_store::ObjectMeta;
 use object_store::path::Path;
+use object_store::{ObjectMeta, ObjectStore};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
 use percent_encoding::percent_decode_str;
-use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::identity_partition_fields;
+use sail_common_datafusion::datasource::DataSourceRegistry;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
-    LakeSourceConvertToDelta, LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
-    LakeSourceMetadata,
+    ConversionSnapshot, ConvertSource, LakeSourceConvertToDelta, LakeSourceConvertToDeltaInfo,
+    LakeSourceCreateTableColumn, LakeSourceMetadata,
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -35,12 +38,14 @@ use url::Url;
 
 use crate::DeltaTableError;
 use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt};
-use crate::schema::normalize::normalize_delta_schema;
+use crate::schema::mapping::new_physical_name;
+use crate::schema::normalize::{normalize_delta_schema, transform_nested_fields};
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
 use crate::spec::{
-    Add, ColumnMappingMode, CommitAction, DeltaOperation, StructType, TableProperties,
-    canonicalize_and_validate_table_properties, selected_stats_physical_paths,
+    Add, ColumnMappingMode, CommitAction, DataType as DeltaType, DeltaOperation,
+    SelectedStatsColumn, StructType, TableProperties, canonicalize_and_validate_table_properties,
+    selected_stats_physical_paths,
 };
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
@@ -576,6 +581,252 @@ fn build_add_action(
     }
 }
 
+async fn discover_parquet_files(
+    store: &dyn ObjectStore,
+    root: &Path,
+    partition_columns: &[LakeSourceCreateTableColumn],
+    allow_missing_dir: bool,
+    effective_time_zone: Option<&str>,
+) -> Result<Vec<DiscoveredParquetFile>> {
+    // List all candidate Parquet files under the table root.
+    let mut discovered = Vec::new();
+    let mut listing = store.list(Some(root));
+    while let Some(item) = listing.next().await {
+        let meta = match item {
+            Ok(meta) => meta,
+            Err(object_store::Error::NotFound { .. }) if allow_missing_dir => break,
+            Err(err) => return Err(err.into()),
+        };
+        let Some(relative_path) = relative_path_from_root(root, &meta.location) else {
+            continue;
+        };
+        if meta.size == 0 {
+            continue;
+        }
+        if is_ignored_relative_path(&relative_path) {
+            continue;
+        }
+        let partition_values = parse_hive_partitions(
+            &relative_path,
+            partition_columns,
+            effective_time_zone,
+            allow_missing_dir,
+        )?;
+        // Reject unpartitioned catalog Parquet tables with files in subdirectories rather than
+        // silently including files excluded by `mergeSchema=false` or skipping readable nested files.
+        if allow_missing_dir && partition_columns.is_empty() && relative_path.contains('/') {
+            return plan_err!(
+                "CONVERT TO DELTA does not support unpartitioned catalog tables with files in subdirectories: '{relative_path}'"
+            );
+        }
+        discovered.push(DiscoveredParquetFile {
+            relative_path,
+            meta,
+            partition_values,
+        });
+    }
+
+    Ok(discovered)
+}
+
+fn discover_iceberg_files(
+    snapshot: &mut ConversionSnapshot,
+    root: &Path,
+) -> Result<Vec<DiscoveredParquetFile>> {
+    let mut files = Vec::with_capacity(snapshot.files.len());
+    let mut seen = HashSet::new();
+    for file in std::mem::take(&mut snapshot.files) {
+        let relative_path =
+            relative_path_from_root(root, &file.meta.location).ok_or_else(|| {
+                DataFusionError::Plan("Iceberg data file is outside the table location".into())
+            })?;
+        if !seen.insert(file.meta.location.clone()) {
+            return plan_err!("Duplicate Iceberg data file '{relative_path}'");
+        }
+        let mut partition_values = file.partition_values;
+        for value in &mut partition_values {
+            if let ScalarValue::TimestampMicrosecond(Some(micros), Some(_)) = value {
+                // A zone-less Delta partition string is interpreted in the reader's time zone.
+                let Some(timestamp) = DateTime::from_timestamp_micros(*micros) else {
+                    return plan_err!("Iceberg partition timestamp out of range: {micros}");
+                };
+                *value =
+                    ScalarValue::Utf8(Some(timestamp.to_rfc3339_opts(SecondsFormat::Micros, true)));
+            } else if !value.is_null() && value.serialize().is_empty() {
+                return plan_err!(
+                    "Delta cannot distinguish an empty Iceberg partition string from NULL"
+                );
+            }
+        }
+        files.push(DiscoveredParquetFile {
+            relative_path,
+            meta: file.meta,
+            partition_values: snapshot
+                .partition_columns
+                .iter()
+                .cloned()
+                .zip(partition_values)
+                .collect(),
+        });
+    }
+    Ok(files)
+}
+
+// Spark pushes Parquet predicates by case-insensitive physical path even when it
+// reads columns by ID. A reused path can therefore filter on a different column.
+fn iceberg_name_conflict(current: &Field, stored: &Field) -> bool {
+    if current.metadata().get(PARQUET_FIELD_ID_META_KEY)
+        != stored.metadata().get(PARQUET_FIELD_ID_META_KEY)
+    {
+        return true;
+    }
+    match (current.data_type(), stored.data_type()) {
+        (DataType::Struct(fields), DataType::Struct(stored)) => stored.iter().any(|old| {
+            fields.iter().any(|field| {
+                spark_case_insensitive_name_eq(field.name(), old.name())
+                    && iceberg_name_conflict(field, old)
+            })
+        }),
+        (
+            DataType::List(item),
+            DataType::List(old) | DataType::LargeList(old) | DataType::FixedSizeList(old, _),
+        )
+        | (DataType::Map(item, _), DataType::Map(old, _)) => iceberg_name_conflict(item, old),
+        _ => false,
+    }
+}
+
+// Iceberg can promote a field without rewriting older files. Delta without type
+// widening requires the same primitive type in every live file, even after renames.
+fn validate_iceberg_field(
+    stored: &Field,
+    by_id: &HashMap<&String, &Field>,
+    path: &str,
+) -> Result<()> {
+    let Some(id) = stored.metadata().get(PARQUET_FIELD_ID_META_KEY) else {
+        return plan_err!(
+            "Missing Iceberg field ID for '{}' in '{path}'",
+            stored.name()
+        );
+    };
+    let Some(current) = by_id.get(id) else {
+        // Dropped fields are not part of the Delta schema.
+        return Ok(());
+    };
+    let children = match (current.data_type(), stored.data_type()) {
+        (DataType::Struct(_), DataType::Struct(fields)) => fields,
+        (DataType::List(_), DataType::List(item)) => {
+            return validate_iceberg_field(item, by_id, path);
+        }
+        (DataType::Map(_, _), DataType::Map(entries, _)) => {
+            // Only the key and value carry IDs, not the synthetic entries struct.
+            let DataType::Struct(fields) = entries.data_type() else {
+                return plan_err!("Invalid Iceberg map in '{path}'");
+            };
+            fields
+        }
+        (a, b)
+            if !a.is_nested()
+                && !b.is_nested()
+                && DeltaType::try_from(a)? == DeltaType::try_from(b)? =>
+        {
+            return Ok(());
+        }
+        (expected, actual) => {
+            return plan_err!(
+                "Cannot convert Iceberg field '{}' (ID {id}): '{path}' has type {actual}, expected {expected}. Rewrite the data files with the current schema before CONVERT TO DELTA",
+                current.name()
+            );
+        }
+    };
+    children
+        .iter()
+        .try_for_each(|field| validate_iceberg_field(field, by_id, path))
+}
+
+fn mapped_iceberg_schema(schema: &Schema, files: &[LoadedParquetFile]) -> Result<SchemaRef> {
+    let by_id = schema
+        .flattened_fields()
+        .into_iter()
+        .filter_map(|field| Some((field.metadata().get(PARQUET_FIELD_ID_META_KEY)?, field)))
+        .collect::<HashMap<_, _>>();
+    let current = schema
+        .fields()
+        .iter()
+        .map(|field| (spark_case_insensitive_name_key(field.name()), field))
+        .collect::<HashMap<_, _>>();
+    let mut conflicts = HashSet::new();
+    for file in files {
+        for stored in file.arrow_schema.fields() {
+            validate_iceberg_field(stored, &by_id, &file.relative_path)?;
+            if let Some(field) = current.get(&spark_case_insensitive_name_key(stored.name()))
+                && iceberg_name_conflict(field, stored)
+            {
+                // A fresh root also isolates all conflicting nested paths.
+                conflicts.insert(field.name());
+            }
+        }
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let physical_name = if conflicts.contains(field.name()) {
+                new_physical_name()
+            } else {
+                field.name().clone()
+            };
+            mapped_iceberg_field(field, physical_name)
+        })
+        .collect::<Fields>();
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+// The writer matches paths case-insensitively and emits the Parquet names.
+// Select exact paths only. mapped_iceberg_schema isolates names reused for different IDs.
+fn iceberg_stats_columns(
+    file: &LoadedParquetFile,
+    columns: &[SelectedStatsColumn],
+) -> Vec<SelectedStatsColumn> {
+    let root = DataType::Struct(file.arrow_schema.fields().clone());
+    columns
+        .iter()
+        .filter_map(|column| {
+            let leaf = column
+                .physical_path
+                .path()
+                .iter()
+                .try_fold(&root, |ty, name| {
+                    let DataType::Struct(fields) = ty else {
+                        return None;
+                    };
+                    fields.find(name).map(|(_, field)| field.data_type())
+                })?;
+            // Parquet bounds may omit NaN, which Spark orders above all finite values.
+            let mut column = column.clone();
+            column.collect_min_max &= !leaf.is_floating();
+            Some(column)
+        })
+        .collect()
+}
+
+fn mapped_iceberg_field(field: &Field, physical_name: String) -> Field {
+    let mut mapped = field
+        .clone()
+        .with_data_type(transform_nested_fields(field.data_type(), |child| {
+            mapped_iceberg_field(child, child.name().clone())
+        }));
+    let metadata = mapped.metadata_mut();
+    if let Some(id) = metadata.remove(PARQUET_FIELD_ID_META_KEY) {
+        metadata.insert("delta.columnMapping.id", id);
+        metadata.insert("delta.columnMapping.physicalName", physical_name);
+    }
+    if let Some(doc) = metadata.remove("doc") {
+        metadata.insert("comment", doc);
+    }
+    mapped
+}
+
 pub(crate) async fn prepare(
     ctx: &TaskContext,
     info: LakeSourceConvertToDeltaInfo,
@@ -596,7 +847,7 @@ pub(crate) async fn prepare(
         })
         .or_else(|| session_time_zone(ctx.session_config().options()))
         .map(str::to_owned);
-    let configuration =
+    let mut configuration =
         canonicalize_and_validate_table_properties(info.properties).map_err(external)?;
     validate_configuration(&configuration)?;
 
@@ -651,62 +902,32 @@ pub(crate) async fn prepare(
         Err(error) => return Err(error.into()),
     }
 
-    // List all candidate Parquet files under the table root.
-    let mut discovered = Vec::new();
-    let mut listing = store.list(Some(&root));
-    while let Some(item) = listing.next().await {
-        let meta = match item {
-            Ok(meta) => meta,
-            Err(object_store::Error::NotFound { .. }) if allow_missing_dir => break,
-            Err(err) => return Err(err.into()),
-        };
-        let Some(relative_path) = relative_path_from_root(&root, &meta.location) else {
-            continue;
-        };
-        if meta.size == 0 {
-            continue;
-        }
-        if is_ignored_relative_path(&relative_path) {
-            continue;
-        }
-        let partition_values = parse_hive_partitions(
-            &relative_path,
+    let mut snapshot = match info.source {
+        ConvertSource::Parquet => None,
+        ConvertSource::Iceberg => Some(
+            ctx.extension::<DataSourceRegistry>()?
+                .get_lake_source("iceberg")?
+                .conversion_snapshot(ctx, url.clone())
+                .await?,
+        ),
+    };
+    let mut discovered = if let Some(snapshot) = &mut snapshot {
+        discover_iceberg_files(snapshot, &root)?
+    } else {
+        discover_parquet_files(
+            store.as_ref(),
+            &root,
             &info.partition_columns,
-            effective_time_zone.as_deref(),
             allow_missing_dir,
-        )?;
-        // Reject unpartitioned catalog Parquet tables with files in subdirectories rather than
-        // silently including files excluded by `mergeSchema=false` or skipping readable nested files.
-        if info.table_columns.is_some()
-            && info.partition_columns.is_empty()
-            && relative_path.contains('/')
-        {
-            return plan_err!(
-                "CONVERT TO DELTA does not support unpartitioned catalog tables with files in subdirectories: '{relative_path}'"
-            );
-        }
-        discovered.push(DiscoveredParquetFile {
-            relative_path,
-            meta,
-            partition_values,
-        });
-    }
+            effective_time_zone.as_deref(),
+        )
+        .await?
+    };
 
     // Sort deterministically by relative path so schema merging and log ordering are stable.
     discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
-    let discovered_snapshot: Vec<(String, u64, i64)> = discovered
-        .iter()
-        .map(|f| {
-            (
-                f.relative_path.clone(),
-                f.meta.size,
-                f.meta.last_modified.timestamp_millis(),
-            )
-        })
-        .collect();
-
-    if discovered.is_empty() && info.table_columns.is_none() {
+    if discovered.is_empty() && info.table_columns.is_none() && snapshot.is_none() {
         return plan_err!(
             "No Parquet files found at '{}'; cannot infer schema for CONVERT TO DELTA",
             info.path
@@ -722,7 +943,7 @@ pub(crate) async fn prepare(
         .into();
     let session_tz: Arc<str> =
         Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
-    let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
+    let mut loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
         .map(|file| {
             let store = Arc::clone(&store);
             let session_tz = Arc::clone(&session_tz);
@@ -733,16 +954,22 @@ pub(crate) async fn prepare(
                     file.meta.size,
                     None,
                 );
-                let arrow_metadata =
-                    ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::default())
-                        .await
-                        .map_err(|e| {
-                            DataFusionError::Plan(format!(
-                                "Failed to read Parquet metadata for '{}': {e}",
-                                file.relative_path
-                            ))
-                        })?;
-                let arrow_schema = infer_parquet_file_schema(&arrow_metadata, &session_tz)?;
+                // Iceberg needs the Parquet field IDs, independent of embedded schema hints.
+                let options = ArrowReaderOptions::default()
+                    .with_skip_arrow_metadata(info.source == ConvertSource::Iceberg);
+                let arrow_metadata = ArrowReaderMetadata::load_async(&mut reader, options)
+                    .await
+                    .map_err(|e| {
+                        DataFusionError::Plan(format!(
+                            "Failed to read Parquet metadata for '{}': {e}",
+                            file.relative_path
+                        ))
+                    })?;
+                let arrow_schema = if info.source == ConvertSource::Iceberg {
+                    arrow_metadata.schema().clone()
+                } else {
+                    infer_parquet_file_schema(&arrow_metadata, &session_tz)?
+                };
                 reject_unsupported_schema(&arrow_schema)?;
                 let arrow_schema = normalize_timestamp_schema(&arrow_schema);
                 Ok::<_, DataFusionError>(LoadedParquetFile {
@@ -758,15 +985,42 @@ pub(crate) async fn prepare(
         .try_collect()
         .await?;
 
-    let file_schemas: Vec<Schema> = loaded
-        .iter()
-        .map(|f| f.arrow_schema.as_ref().clone())
-        .collect();
-    let arrow_schema = build_final_arrow_schema(
-        info.table_columns.as_deref(),
-        &info.partition_columns,
-        file_schemas,
-    )?;
+    let (arrow_schema, partition_column_names, mapping_mode) = if let Some(snapshot) = &snapshot {
+        // Source properties must not opt the new table into Delta features.
+        configuration.extend(
+            snapshot
+                .properties
+                .iter()
+                .filter(|(key, _)| !key.to_ascii_lowercase().starts_with("delta."))
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        configuration.insert("delta.columnMapping.mode".into(), "id".into());
+        configuration.insert(
+            "delta.columnMapping.maxColumnId".into(),
+            snapshot.last_column_id.to_string(),
+        );
+        (
+            mapped_iceberg_schema(&snapshot.schema, &loaded)?,
+            snapshot.partition_columns.clone(),
+            ColumnMappingMode::Id,
+        )
+    } else {
+        let file_schemas: Vec<Schema> = loaded
+            .iter()
+            .map(|f| f.arrow_schema.as_ref().clone())
+            .collect();
+        let arrow_schema = build_final_arrow_schema(
+            info.table_columns.as_deref(),
+            &info.partition_columns,
+            file_schemas,
+        )?;
+        let partitions = info
+            .partition_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        (arrow_schema, partitions, ColumnMappingMode::None)
+    };
     reject_unsupported_schema(&arrow_schema)?;
 
     let normalized_schema = normalize_delta_schema(&arrow_schema);
@@ -782,13 +1036,24 @@ pub(crate) async fn prepare(
     }
     // Delta requires case-insensitively unique names and valid unmapped column names.
     sail_common_datafusion::column_change::validate_field_names(normalized_schema.fields(), false)?;
-    crate::ddl::validate_unmapped_names(normalized_schema.fields())?;
+    if mapping_mode == ColumnMappingMode::None {
+        crate::ddl::validate_unmapped_names(normalized_schema.fields())?;
+    }
     let kernel_schema = StructType::try_from(normalized_schema.as_ref()).map_err(external)?;
-    let partition_column_names: Vec<String> = info
-        .partition_columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
+    if let Some(snapshot) = &snapshot {
+        let physical = crate::schema::resolve_physical_partition_columns(
+            &kernel_schema,
+            &partition_column_names,
+            mapping_mode,
+        )?;
+        if physical != snapshot.partition_columns {
+            for file in &mut loaded {
+                let values = std::mem::take(&mut file.partition_values);
+                file.partition_values =
+                    physical.iter().cloned().zip(values.into_values()).collect();
+            }
+        }
+    }
     let non_partition_fields = kernel_schema
         .fields()
         .filter(|field| {
@@ -818,7 +1083,7 @@ pub(crate) async fn prepare(
     let selected_stats_columns = selected_stats_physical_paths(
         &non_partition_kernel_schema,
         &table_properties,
-        ColumnMappingMode::None,
+        mapping_mode,
         &[],
     );
 
@@ -859,15 +1124,30 @@ pub(crate) async fn prepare(
     actions.push(CommitAction::Protocol(protocol));
     actions.push(CommitAction::Metadata(metadata));
     for file in &loaded {
-        actions.push(CommitAction::Add(build_add_action(
-            file,
-            selection.as_ref(),
-        )?));
+        let columns;
+        let file_selection;
+        let stats = if let (Some(_), Some(selection)) = (&snapshot, &selection) {
+            columns = iceberg_stats_columns(file, &selected_stats_columns);
+            file_selection = StatsSelection {
+                selected_stats_columns: Some(&columns),
+                ..*selection
+            };
+            Some(&file_selection)
+        } else {
+            selection.as_ref()
+        };
+        actions.push(CommitAction::Add(build_add_action(file, stats)?));
     }
 
     let operation = DeltaOperation::Convert {
+        source_format: snapshot.as_ref().map(|_| "iceberg".into()),
         num_files,
-        partition_by: partition_column_names,
+        // History records the supplied partition schema. Iceberg infers its own.
+        partition_by: if snapshot.is_some() {
+            vec![]
+        } else {
+            partition_column_names
+        },
         collect_stats: info.collect_stats,
     };
     let history_metrics: HashMap<String, serde_json::Value> = [(
@@ -887,11 +1167,21 @@ pub(crate) async fn prepare(
 
     let prepared = commit.into_prepared_commit_future().await?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let verify_path = info.path;
-    Ok(LakeSourceConvertToDelta {
-        already_delta: false,
-        metadata: result_metadata,
-        publish: Box::pin(async move {
+    let verify = if let Some(snapshot) = snapshot {
+        snapshot.verify
+    } else {
+        let verify_path = info.path;
+        let discovered_snapshot: Vec<_> = loaded
+            .into_iter()
+            .map(|f| {
+                (
+                    f.relative_path,
+                    f.meta.size,
+                    f.meta.last_modified.timestamp_millis(),
+                )
+            })
+            .collect();
+        Box::pin(async move {
             // Re-verify the directory listing under the catalog's exclusive publication lock
             // so concurrent writes that landed after discovery cannot be silently omitted from v0.
             let mut current_snapshot = Vec::new();
@@ -920,6 +1210,14 @@ pub(crate) async fn prepare(
                     "Concurrent modification detected under '{verify_path}' during CONVERT TO DELTA; please retry"
                 );
             }
+            Ok(())
+        })
+    };
+    Ok(LakeSourceConvertToDelta {
+        already_delta: false,
+        metadata: result_metadata,
+        publish: Box::pin(async move {
+            verify.await?;
             let post_commit = prepared.await?;
             let _ = sender.send(post_commit);
             Ok(())
@@ -989,6 +1287,7 @@ mod tests {
         let prepared = prepare(
             &task_ctx,
             LakeSourceConvertToDeltaInfo {
+                source: ConvertSource::Parquet,
                 path: "memory:///conv_num".to_string(),
                 partition_columns: vec![],
                 table_columns: None,
@@ -1068,6 +1367,7 @@ mod tests {
         let prepared2 = prepare(
             &task_ctx,
             LakeSourceConvertToDeltaInfo {
+                source: ConvertSource::Parquet,
                 path: "memory:///conv_cols".to_string(),
                 partition_columns: vec![],
                 table_columns: None,
@@ -1155,6 +1455,7 @@ mod tests {
         let prepared_a = prepare(
             &task_ctx,
             LakeSourceConvertToDeltaInfo {
+                source: ConvertSource::Parquet,
                 path: "memory:///conv_reordered".to_string(),
                 partition_columns: vec![],
                 table_columns: Some(vec![
@@ -1225,6 +1526,7 @@ mod tests {
         let prepared_b = prepare(
             &task_ctx,
             LakeSourceConvertToDeltaInfo {
+                source: ConvertSource::Parquet,
                 path: "memory:///conv_map".to_string(),
                 partition_columns: vec![],
                 table_columns: None,

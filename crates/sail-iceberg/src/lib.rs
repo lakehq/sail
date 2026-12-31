@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod catalog_support;
+mod convert;
 pub mod datasource;
 pub mod ddl;
 mod equality_schema;

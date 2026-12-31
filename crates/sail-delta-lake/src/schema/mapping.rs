@@ -69,10 +69,10 @@ pub(crate) fn effective_column_mapping_mode_arrow(
 /// Annotate a logical kernel schema with column mapping metadata (id + physicalName)
 /// using a sequential id assignment. Intended for new table creation (name or id mode).
 pub fn annotate_schema_for_column_mapping(schema: &StructType) -> StructType {
-    annotate_schema(schema, new_physical_name)
+    annotate_schema(schema, |_| new_physical_name())
 }
 
-fn new_physical_name(_: &StructField) -> String {
+pub(crate) fn new_physical_name() -> String {
     format!("col-{}", uuid::Uuid::new_v4())
 }
 
@@ -517,7 +517,7 @@ fn merge_struct(existing: &StructType, candidate: &StructType, counter: &AtomicI
                     metadata: merged_metadata,
                 }
             } else {
-                annotate_field(nf, counter, new_physical_name)
+                annotate_field(nf, counter, |_| new_physical_name())
             }
         })
         .collect();
