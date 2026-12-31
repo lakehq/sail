@@ -746,8 +746,9 @@ def test_convert_to_delta_strips_protocol_properties_and_respects_stats_config(s
         spark.sql(f"DROP TABLE IF EXISTS {map_table}")
 
 
-# Delta Spark ConvertIcebergToDeltaSuite (delta-io/delta@b4199811) covers
-# deleted files, column IDs, native identity partitions and NO STATISTICS.
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala
 @pytest.mark.parametrize("collect_stats", [True, False])
 def test_convert_iceberg_snapshot(spark, tmp_path, collect_stats):
     from urllib.parse import unquote
@@ -811,6 +812,9 @@ def test_convert_iceberg_snapshot(spark, tmp_path, collect_stats):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# SPDX-SnippetEnd
+
+
 def test_convert_iceberg_evolved_struct_stats(spark, tmp_path):
     table = f"ice_{uuid.uuid4().hex}"
     try:
@@ -833,9 +837,10 @@ def test_convert_iceberg_evolved_struct_stats(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/org/apache/spark/sql/delta/ConvertToDeltaSuiteBase.scala#L255-L276
 def test_convert_iceberg_float_bounds_do_not_skip_nan(spark, tmp_path):
-    # Delta Spark ConvertToDeltaSuiteBase (delta-io/delta@b4199811) covers
-    # finite Parquet footer bounds for a column that also contains NaN.
     table = f"ice_{uuid.uuid4().hex}"
     try:
         spark.sql(
@@ -858,6 +863,9 @@ def test_convert_iceberg_float_bounds_do_not_skip_nan(spark, tmp_path):
                 assert spark.sql(f"SELECT id FROM {table} WHERE {predicate}").collect() == [(1,)], predicate
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("collect_stats", [True, False])
@@ -909,8 +917,9 @@ def test_convert_iceberg_catalog(spark, tmp_path, empty):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-# Apache Iceberg TestParquetVectorizedReads.testReadsForTypePromotedColumns
-# (apache/iceberg@3fabf2a2) exercises the three promotions on existing files.
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/3fabf2a2421062cf45b7822adfd3b6d874d1a5db/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/data/vectorized/parquet/TestParquetVectorizedReads.java#L536-L560
 @pytest.mark.parametrize(
     ("original", "value", "column", "promoted", "expected"),
     [
@@ -945,6 +954,12 @@ def test_convert_iceberg_requires_rewrite_after_promotion(spark, tmp_path, origi
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala#L918-L951
 def test_convert_iceberg_rejects_deletes(spark, tmp_path):
     path = tmp_path / "mor"
     table = f"ice_{uuid.uuid4().hex}"
@@ -966,6 +981,12 @@ def test_convert_iceberg_rejects_deletes(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# SPDX-SnippetEnd
+
+
+# SPDX-SnippetBegin
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/iceberg/src/test/scala/org/apache/spark/sql/delta/ConvertIcebergToDeltaSuite.scala#L569-L596
 @pytest.mark.parametrize("evolved", [True, False])
 def test_convert_iceberg_rejects_unsupported_partitions(spark, tmp_path, evolved):
     table = f"ice_{uuid.uuid4().hex}"
@@ -984,6 +1005,9 @@ def test_convert_iceberg_rejects_unsupported_partitions(spark, tmp_path, evolved
         assert spark.sql(f"SELECT * FROM {table}").collect() == [(1, "a")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+# SPDX-SnippetEnd
 
 
 @pytest.mark.integration
