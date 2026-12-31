@@ -54,7 +54,8 @@ impl PlanResolver<'_> {
             let mut fields = matches(schema);
             let outer = fields.is_empty();
             if outer {
-                // A local struct can also shadow a relation in the outer query.
+                // Spark tries the outer query if the local star cannot expand. A local
+                // struct can supply the star, but a same-named scalar cannot.
                 if let Some(columns) = self.resolve_struct_wildcard(name, schema, state)? {
                     return self.expand_qualified_columns(columns, except);
                 }

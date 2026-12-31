@@ -517,3 +517,16 @@ Feature: Projection and alias resolution
     Then query result collected
       | v   |
       | [4] |
+
+  Scenario: A local scalar cannot supply a star and allows expansion against the outer relation
+    When query
+      """
+      SELECT x.*
+      FROM (SELECT 1 AS id, 2 AS n) AS t
+      CROSS JOIN LATERAL (
+        SELECT t.* EXCEPT (id) FROM (SELECT 5 AS t) AS u
+      ) AS x
+      """
+    Then query result collected
+      | n |
+      | 2 |
