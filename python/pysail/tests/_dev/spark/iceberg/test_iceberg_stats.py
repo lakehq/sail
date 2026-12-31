@@ -10,10 +10,13 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql.types import StringType, StructField, StructType
 
-from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
+from pysail.testing._dev.spark.steps.iceberg import _current_snapshot, _find_latest_metadata, _write_metadata
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path
+
+_COLLECT_ON_WRITE = "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE"
+_COLLECT_ON_WRITE_MIN_ROWS = "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MIN_ROWS"
 
 
 def _blobs(file):
@@ -779,7 +782,9 @@ def test_rewrite_data_files_app_config_mode_none_skips_inheritance(tmp_path):
     name = "rewrite_mode_none"
     path = tmp_path / name
     with (
-        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "none"}) as server,
+        spark_connect_server(
+            envs={_COLLECT_ON_WRITE: "true", "SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "none"}
+        ) as server,
         spark_session_factory(server.remote) as sessions,
     ):
         isolated = sessions.create()
@@ -789,12 +794,25 @@ def test_rewrite_data_files_app_config_mode_none_skips_inheritance(tmp_path):
         for i in range(2):
             isolated.sql(f"INSERT INTO {name} VALUES ({i}, 'c{i}')")
         isolated.sql(f"CALL system.compute_table_stats('{name}')").collect()
-        isolated.sql(
-            f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
-        ).collect()
+        rewrite = f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
+        isolated.sql(rewrite).collect()
         after_none = _find_latest_metadata(path)
         s_new = after_none["current-snapshot-id"]
         assert not any(f["snapshot-id"] == s_new for f in after_none["statistics"])
+
+        # Compaction discards the dropped column's values. Restoring its original
+        # nullable field ID must not resurrect the old sketch on the next append.
+        isolated.sql(f"ALTER TABLE {name} DROP COLUMN cat")
+        isolated.sql(rewrite).collect()
+        metadata = _find_latest_metadata(path)
+        metadata["current-schema-id"] = after_none["current-schema-id"]
+        _write_metadata(path, metadata)
+        isolated.sql(rewrite).collect()
+        isolated.sql(f"INSERT INTO {name} SELECT 2, 'new' FROM range(10000)")
+        assert isolated.sql(f"SELECT count(DISTINCT id), count(DISTINCT cat) FROM {name}").first() == (3, 1)
+        metadata = _find_latest_metadata(path)
+        current = next(f for f in metadata["statistics"] if f["snapshot-id"] == metadata["current-snapshot-id"])
+        assert {field: blob[0] for field, blob in _blobs(current).items()} == {1: 3}
 
 
 @pytest.mark.parametrize(
@@ -1208,3 +1226,605 @@ def test_rewrite_data_files_preserves_subset_blob_metadata_properties(spark, tmp
         assert [blob["properties"] for blob, _ in new_raw] == [blob["properties"] for blob in footer["blobs"]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.fixture
+def collect_on_write_spark():
+    with (
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        yield sessions.create()
+
+
+def test_collect_on_write_is_opt_in(spark, tmp_path):
+    path = tmp_path / "cow_default"
+    spark.sql(
+        f"CREATE TABLE cow_default USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' AS "
+        "SELECT id % 7 AS k FROM range(10000)"
+    )
+    try:
+        assert not _find_latest_metadata(path).get("statistics")
+        assert not list((path / "metadata").glob("*.stats"))
+
+        spark.sql("CALL system.compute_table_stats('cow_default')").collect()
+        [manual] = _find_latest_metadata(path)["statistics"]
+        assert _blobs(manual)[1][0] == 7
+
+        spark.sql("INSERT INTO cow_default SELECT 7 FROM range(10000)")
+        meta = _find_latest_metadata(path)
+        assert meta["current-snapshot-id"] != manual["snapshot-id"]
+        assert meta["statistics"] == [manual]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_default")
+
+
+def test_collect_on_write_ctas_rtas_overwrite_and_planner_ndv(tmp_path):
+    ctas_path = tmp_path / "cow_ctas"
+    with (
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        # 1. CTAS writes Puffin statistics atomically in the initial metadata version.
+        spark.sql(
+            f"""
+            CREATE TABLE cow_ctas USING iceberg LOCATION '{escape_sql_string_literal(str(ctas_path))}' AS
+            SELECT
+                cast(id AS INT) AS id,
+                concat('cat_', cast(id % 4 AS STRING)) AS cat,
+                (id % 2 = 0) AS flag,
+                cast((id % 10) * 1.25 AS DECIMAL(10, 2)) AS amt,
+                named_struct('x', cast(id % 3 AS INT)) AS nested
+            FROM range(0, 200, 1, 1)
+            """
+        )
+        meta_files = list((ctas_path / "metadata").glob("*.metadata.json"))
+        assert len(meta_files) == 1
+        meta = _find_latest_metadata(ctas_path)
+        s1_id = meta["current-snapshot-id"]
+        s1_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s1_id)
+        assert {k: v[0] for k, v in _blobs(s1_stats).items()} == {1: 200, 2: 4, 3: 2, 4: 10}
+
+        # Planner consumes collect-on-write Puffin NDV immediately without compute_table_stats.
+        plan = "\n".join(
+            str(r[0]) for r in spark.sql("EXPLAIN COST SELECT cat, COUNT(*) FROM cow_ctas GROUP BY cat").collect()
+        )
+        assert "Distinct=Inexact(4)" in plan
+
+        # 2. Full INSERT OVERWRITE replaces data and publishes fresh Puffin stats atomically.
+        versions_before = len(list((ctas_path / "metadata").glob("*.metadata.json")))
+        spark.sql(
+            """
+            INSERT OVERWRITE cow_ctas
+            SELECT
+                cast(id AS INT) AS id,
+                concat('new_', cast(id % 2 AS STRING)) AS cat,
+                true AS flag,
+                cast((id % 5) * 1.00 AS DECIMAL(10, 2)) AS amt,
+                named_struct('x', cast(id AS INT)) AS nested
+            FROM range(1000, 1050, 1, 1)
+            """
+        )
+        assert len(list((ctas_path / "metadata").glob("*.metadata.json"))) == versions_before + 1
+        meta = _find_latest_metadata(ctas_path)
+        s2_id = meta["current-snapshot-id"]
+        s2_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s2_id)
+        assert {k: v[0] for k, v in _blobs(s2_stats).items()} == {1: 50, 2: 2, 3: 1, 4: 5}
+
+        # 3. Empty (0-row) INSERT OVERWRITE skips Puffin; subsequent INSERT sees empty parent and builds fresh stats.
+        spark.sql("INSERT OVERWRITE cow_ctas SELECT * FROM cow_ctas WHERE false")
+        meta = _find_latest_metadata(ctas_path)
+        s3_id = meta["current-snapshot-id"]
+        assert not any(f["snapshot-id"] == s3_id for f in meta["statistics"])
+
+        spark.sql(
+            """
+            INSERT INTO cow_ctas
+            SELECT
+                cast(id AS INT),
+                concat('after_', cast(id % 3 AS STRING)),
+                (id % 2 = 0),
+                cast((id % 4) * 2.00 AS DECIMAL(10, 2)),
+                named_struct('x', cast(id AS INT))
+            FROM range(0, 30, 1, 1)
+            """
+        )
+        meta = _find_latest_metadata(ctas_path)
+        s4_id = meta["current-snapshot-id"]
+        s4_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s4_id)
+        assert {k: v[0] for k, v in _blobs(s4_stats).items()} == {1: 30, 2: 3, 3: 2, 4: 4}
+
+        # 4. CREATE OR REPLACE TABLE AS SELECT (RTAS) writes fresh Puffin stats atomically.
+        versions_before = len(list((ctas_path / "metadata").glob("*.metadata.json")))
+        spark.sql(
+            f"""
+            CREATE OR REPLACE TABLE cow_ctas USING iceberg LOCATION '{escape_sql_string_literal(str(ctas_path))}' AS
+            SELECT cast(id AS INT) AS k, concat('r', cast(id % 6 AS STRING)) AS v
+            FROM range(0, 60, 1, 1)
+            """
+        )
+        assert len(list((ctas_path / "metadata").glob("*.metadata.json"))) == versions_before + 1
+        meta = _find_latest_metadata(ctas_path)
+        s5_id = meta["current-snapshot-id"]
+        s5_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s5_id)
+        assert sorted(v[0] for v in _blobs(s5_stats).values()) == [6, 60]
+
+
+def test_collect_on_write_incremental_append_union_foreign_blobs_and_compaction_chain(tmp_path):
+    path = tmp_path / "cow_incremental"
+    with (
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"CREATE TABLE cow_inc (id INT, cat STRING, extra STRING) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        )
+        spark.sql(
+            """
+            INSERT INTO cow_inc
+            SELECT cast(id AS INT), concat('c', cast(id % 4 AS STRING)), concat('e', cast(id AS STRING))
+            FROM range(0, 50, 1, 1)
+            """
+        )
+        # Narrow parent Puffin to track only `id` (field 1) and inject an opaque lz4 foreign blob.
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s1_id = meta["current-snapshot-id"]
+        meta["statistics"] = []
+        meta_file.write_text(json.dumps(meta))
+
+        spark.sql("CALL system.compute_table_stats(table => 'cow_inc', columns => array('id'))").collect()
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s1_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s1_id)
+        stats_path = _local_file_path(s1_entry["statistics-path"])
+        content = stats_path.read_bytes()
+        start = len(content) - s1_entry["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        custom_payload = b"\x04\x22\x4d\x18opaque-lz4-cow-payload"
+        custom_descriptor = {
+            "type": "custom-lz4-v1",
+            "snapshot-id": s1_id,
+            "sequence-number": 1,
+            "fields": [],
+            "offset": len(body),
+            "length": len(custom_payload),
+            "compression-codec": "lz4",
+            "properties": {"origin": "external"},
+        }
+        footer["blobs"].append(custom_descriptor)
+        body += custom_payload
+        encoded = json.dumps(footer).encode()
+        new_content = body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1"
+        stats_path.write_bytes(new_content)
+        s1_entry["file-size-in-bytes"] = len(new_content)
+        s1_entry["file-footer-size-in-bytes"] = len(encoded) + 16
+        s1_entry["blob-metadata"].append(
+            {k: v for k, v in custom_descriptor.items() if k not in {"offset", "length", "compression-codec"}}
+        )
+        meta_file.write_text(json.dumps(meta))
+
+        # Append overlapping [25..75): only tracked `id` is unioned (NDV=75), untracked cols not fabricated,
+        # and foreign lz4 blob is preserved byte-for-byte in the same single metadata commit.
+        versions_before = len(list((path / "metadata").glob("*.metadata.json")))
+        spark.sql(
+            """
+            INSERT INTO cow_inc
+            SELECT cast(id AS INT), concat('c', cast(id % 10 AS STRING)), concat('e', cast(id AS STRING))
+            FROM range(25, 75, 1, 1)
+            """
+        )
+        assert len(list((path / "metadata").glob("*.metadata.json"))) == versions_before + 1
+        meta = _find_latest_metadata(path)
+        s2_id = meta["current-snapshot-id"]
+        s2_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s2_id)
+        s2_raw = _raw_puffin_blobs(s2_entry)
+        theta_ndvs = {
+            b["fields"][0]: int(b["properties"]["ndv"])
+            for b, _ in s2_raw
+            if b["type"] == "apache-datasketches-theta-v1"
+        }
+        assert theta_ndvs == {1: 75}
+        foreign_blobs = [(b, raw) for b, raw in s2_raw if b["type"] == "custom-lz4-v1"]
+        assert len(foreign_blobs) == 1
+        assert foreign_blobs[0][0]["compression-codec"] == "lz4"
+        assert foreign_blobs[0][1] == custom_payload
+
+        # Compact (Replace) and append again [75..100): union walks Replace chain cleanly -> NDV=100.
+        spark.sql("CALL system.rewrite_data_files(table => 'cow_inc', options => map('rewrite-all', 'true'))").collect()
+        spark.sql(
+            """
+            INSERT INTO cow_inc
+            SELECT cast(id AS INT), 'c99', 'e99'
+            FROM range(75, 100, 1, 1)
+            """
+        )
+        meta = _find_latest_metadata(path)
+        s4_id = meta["current-snapshot-id"]
+        s4_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s4_id)
+        s4_raw = _raw_puffin_blobs(s4_entry)
+        theta_ndvs = {
+            b["fields"][0]: int(b["properties"]["ndv"])
+            for b, _ in s4_raw
+            if b["type"] == "apache-datasketches-theta-v1"
+        }
+        assert theta_ndvs == {1: 100}
+        assert any(b["type"] == "custom-lz4-v1" and raw == custom_payload for b, raw in s4_raw)
+
+
+def test_collect_on_write_spark_uuid_sketch_requires_refresh(collect_on_write_spark, tmp_path):
+    spark = collect_on_write_spark
+    path = tmp_path / "cow_uuid"
+    value = "CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID)"
+    spark.sql(
+        f"CREATE TABLE cow_uuid USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' AS "
+        f"SELECT {value} AS u, 1 AS i"
+    )
+    try:
+        spark.sql("CALL system.compute_table_stats('cow_uuid')").collect()
+        meta = _find_latest_metadata(path)
+        [parent] = meta["statistics"]
+        # Spark 4.1.4 / Iceberg 1.12.0 hashes this UUID as its UTF-8 string.
+        (uuid_blob, _), (int_blob, int_data) = _raw_puffin_blobs(parent)
+        uuid_data = bytes.fromhex("01030300003acc93f27800d0cb5c8e75")
+        uuid_blob.pop("compression-codec")
+        uuid_blob["length"] = len(uuid_data)
+        uuid_blob["properties"] = parent["blob-metadata"][0]["properties"] = {"ndv": "1"}
+        int_blob["offset"] = 4 + len(uuid_data)
+        footer = json.dumps({"blobs": [uuid_blob, int_blob]}).encode()
+        content = b"PFA1" + uuid_data + int_data + b"PFA1" + footer + struct.pack("<ii", len(footer), 0) + b"PFA1"
+        _local_file_path(parent["statistics-path"]).write_bytes(content)
+        parent["file-size-in-bytes"] = len(content)
+        parent["file-footer-size-in-bytes"] = len(footer) + 16
+        _write_metadata(path, meta)
+
+        # Recomputing just i must leave the incompatible UUID sketch unmarked.
+        for column, expected in [("i", {2: 2}), ("u", {1: 1, 2: 2})]:
+            spark.sql(f"CALL system.compute_table_stats(table => 'cow_uuid', columns => array('{column}'))").collect()
+            spark.sql(f"INSERT INTO cow_uuid SELECT {value}, 2 FROM range(10000)")
+            meta = _find_latest_metadata(path)
+            current = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+            assert {field: blob[0] for field, blob in _blobs(current).items()} == expected
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_uuid")
+
+
+@pytest.mark.parametrize("max_value_bytes", [5, 6])
+def test_collect_on_write_schema_evolution_on_append(tmp_path, max_value_bytes):
+    path = tmp_path / "cow_schema_evo"
+    with (
+        spark_connect_server(
+            envs={
+                _COLLECT_ON_WRITE: "true",
+                _COLLECT_ON_WRITE_MIN_ROWS: "0",
+                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_VALUE_BYTES": str(max_value_bytes),
+            }
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"""
+            CREATE TABLE cow_evo (id INT, cat STRING, amt DECIMAL(10, 2), drop_me INT)
+            USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'
+            TBLPROPERTIES ('format-version'='3')
+            """
+        )
+        spark.sql(
+            """
+            INSERT INTO cow_evo
+            SELECT
+                cast(id AS INT),
+                CASE WHEN id % 2 = 0 THEN 'a' ELSE 'b' END,
+                CASE WHEN id % 2 = 0 THEN cast(10.50 AS DECIMAL(10, 2)) ELSE cast(20.50 AS DECIMAL(10, 2)) END,
+                cast(id % 5 AS INT)
+            FROM range(0, 20, 1, 1)
+            """
+        )
+        meta = _find_latest_metadata(path)
+        s1_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        assert {k: v[0] for k, v in _blobs(s1_stats).items()} == {1: 20, 2: 2, 3: 2, 4: 5}
+
+        spark.sql("ALTER TABLE cow_evo DROP COLUMN drop_me")
+        spark.sql("ALTER TABLE cow_evo ALTER COLUMN id TYPE BIGINT")
+        spark.sql("ALTER TABLE cow_evo ALTER COLUMN amt TYPE DECIMAL(18, 2)")
+        spark.sql("ALTER TABLE cow_evo ADD COLUMN added_null STRING")
+        spark.sql("ALTER TABLE cow_evo ADD COLUMN added_def STRING")
+        # Set V3 `initial-default` on `added_def` in the current schema so pre-existing S1 rows read as 'legacy'.
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        cur_schema = next(s for s in meta["schemas"] if s["schema-id"] == meta["current-schema-id"])
+        for field in cur_schema["fields"]:
+            if field["name"] == "added_def":
+                field["initial-default"] = "legacy"
+                field["write-default"] = "legacy"
+        meta_file.write_text(json.dumps(meta))
+
+        spark.sql(
+            """
+            INSERT INTO cow_evo
+            SELECT
+                cast(id AS BIGINT),
+                CASE WHEN id % 2 = 0 THEN 'b' ELSE 'c' END,
+                CASE WHEN id % 2 = 0 THEN cast(20.50 AS DECIMAL(18, 2)) ELSE cast(30.50 AS DECIMAL(18, 2)) END,
+                CASE WHEN id % 2 = 0 THEN 'x' ELSE 'y' END,
+                CASE WHEN id % 2 = 0 THEN 'new1' ELSE 'new2' END
+            FROM range(10, 20, 1, 1)
+            """
+        )
+        meta = _find_latest_metadata(path)
+        s2_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        ndvs = {k: v[0] for k, v in _blobs(s2_stats).items()}
+        # Field 1 (Int -> Long) dropped; Field 4 (drop_me) dropped;
+        # Field 2 (cat): {a,b,c}=3; Field 3 (widened decimal): {10.50,20.50,30.50}=3;
+        # Field 5 (added_null): {x,y}=2. Field 6 is disqualified if its V3 initial default exceeds the limit.
+        expected = {2: 3, 3: 3, 5: 2}
+        if max_value_bytes == 6:
+            expected[6] = 3  # legacy, new1, new2
+        assert ndvs == expected
+
+
+@pytest.mark.parametrize("expire", [False, True])
+@pytest.mark.parametrize("cherry_pick", [False, True])
+def test_collect_on_write_restored_nullable_field(collect_on_write_spark, tmp_path, expire, cherry_pick):
+    spark = collect_on_write_spark
+    path = tmp_path / "cow_restore"
+    spark.sql(f"CREATE TABLE cow_restore (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'")
+    try:
+        if cherry_pick:
+            spark.sql("INSERT INTO cow_restore VALUES (2)")
+            base = _find_latest_metadata(path)["current-snapshot-id"]
+        spark.sql("ALTER TABLE cow_restore ADD COLUMN tag STRING")
+        spark.sql("INSERT INTO cow_restore SELECT 1, 'old' FROM range(10000)")
+        original = _find_latest_metadata(path)
+        if cherry_pick:
+            spark.sql(f"CALL system.rollback_to_snapshot('cow_restore', {base})").collect()
+        spark.sql("ALTER TABLE cow_restore DROP COLUMN tag")
+        spark.sql("INSERT INTO cow_restore SELECT 2 FROM range(10000)")
+        if cherry_pick:
+            spark.sql(f"CALL system.cherrypick_snapshot('cow_restore', {original['current-snapshot-id']})").collect()
+            spark.sql("CALL system.compute_table_stats('cow_restore')").collect()
+        if expire:
+            spark.sql(
+                f"CALL system.expire_snapshots('cow_restore', snapshot_ids => array({original['current-snapshot-id']}L))"
+            ).collect()
+
+        # Iceberg permits rolling back a nullable field deletion by restoring the original schema.
+        meta = _find_latest_metadata(path)
+        meta["current-schema-id"] = original["current-schema-id"]
+        _write_metadata(path, meta)
+        spark.sql("INSERT INTO cow_restore SELECT 3, 'new' FROM range(10000)")
+        assert spark.sql("SELECT count(DISTINCT id), count(DISTINCT tag) FROM cow_restore").first() == (3, 2)
+        meta = _find_latest_metadata(path)
+        current = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        assert {field: blob[0] for field, blob in _blobs(current).items()} == {1: 3}
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_restore")
+
+
+def test_collect_on_write_after_expiring_promoted_column_schema(collect_on_write_spark, tmp_path):
+    spark = collect_on_write_spark
+    path = tmp_path / "cow_expired_schema"
+    spark.sql(
+        f"CREATE TABLE cow_expired_schema (id INT, tag STRING) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql("INSERT INTO cow_expired_schema SELECT int(id % 20), 'old' FROM range(0, 10000, 1, 2)")
+        original = _find_latest_metadata(path)["current-snapshot-id"]
+        spark.sql("ALTER TABLE cow_expired_schema ALTER COLUMN id TYPE BIGINT")
+        spark.sql(
+            "CALL system.rewrite_data_files(table => 'cow_expired_schema', options => map('rewrite-all', 'true'))"
+        ).collect()
+        spark.sql(
+            f"CALL system.expire_snapshots('cow_expired_schema', snapshot_ids => array({original}L), "
+            "clean_expired_metadata => true)"
+        ).collect()
+        assert len(_find_latest_metadata(path)["schemas"]) == 1
+
+        # The inherited INT hashes cannot be unioned with BIGINT hashes of the same values.
+        spark.sql("INSERT INTO cow_expired_schema SELECT id % 20, 'new' FROM range(10000)")
+        meta = _find_latest_metadata(path)
+        current = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        assert spark.sql("SELECT count(DISTINCT id), count(DISTINCT tag) FROM cow_expired_schema").first() == (20, 2)
+        assert {field: blob[0] for field, blob in _blobs(current).items()} == {2: 2}
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_expired_schema")
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_collect_on_write_initial_default_after_position_deletes(collect_on_write_spark, tmp_path, survivor):
+    spark = collect_on_write_spark
+    path = tmp_path / "cow_defaults"
+    spark.sql(
+        f"CREATE TABLE cow_defaults (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}' "
+        "TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        spark.sql(f"INSERT INTO cow_defaults VALUES (1), (3), ({2 if survivor else 5})")
+        spark.sql("DELETE FROM cow_defaults WHERE id % 2 = 1")
+        spark.sql("CALL system.compute_table_stats('cow_defaults')").collect()
+        spark.sql("ALTER TABLE cow_defaults ADD COLUMN tag STRING")
+        meta = _find_latest_metadata(path)
+        summary = _current_snapshot(meta)["summary"]
+        assert summary["total-records"] == "3"
+        assert summary["total-position-deletes"] == ("2" if survivor else "3")
+        schema = next(s for s in meta["schemas"] if s["schema-id"] == meta["current-schema-id"])
+        tag = next(field for field in schema["fields"] if field["name"] == "tag")
+        tag["initial-default"] = tag["write-default"] = "legacy"
+        _write_metadata(path, meta)
+
+        spark.sql("INSERT INTO cow_defaults SELECT 7, 'new' FROM range(10000)")
+        assert spark.sql("SELECT DISTINCT tag FROM cow_defaults ORDER BY tag").collect() == (
+            [("legacy",), ("new",)] if survivor else [("new",)]
+        )
+        meta = _find_latest_metadata(path)
+        stats = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        # Without proof of a surviving row, omit the defaulted field and keep the tracked field.
+        assert {k: v[0] for k, v in _blobs(stats).items()} == ({1: 2, 2: 2} if survivor else {1: 1})
+    finally:
+        spark.sql("DROP TABLE IF EXISTS cow_defaults")
+
+
+def test_collect_on_write_guardrails_and_non_eligible_writes(tmp_path):
+    # A. Disabled collect_on_write produces no Puffin files on CTAS / INSERT / OVERWRITE.
+    disabled_path = tmp_path / "cow_disabled"
+    with (
+        spark_connect_server(
+            envs={
+                _COLLECT_ON_WRITE: "false",
+                _COLLECT_ON_WRITE_MIN_ROWS: "0",
+            }
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"CREATE TABLE cow_off USING iceberg LOCATION '{escape_sql_string_literal(str(disabled_path))}' AS "
+            "SELECT cast(id AS INT) AS id FROM range(0, 50, 1, 1)"
+        )
+        spark.sql("INSERT INTO cow_off SELECT cast(id AS INT) FROM range(50, 100, 1, 1)")
+        spark.sql("INSERT OVERWRITE cow_off SELECT cast(id AS INT) FROM range(0, 50, 1, 1)")
+        assert _find_latest_metadata(disabled_path).get("statistics", []) == []
+
+    # B. Micro-batch min_rows, wide-table max_columns, large-value max_value_bytes, and non-eligible DML.
+    guard_path = tmp_path / "cow_guard"
+    part_path = tmp_path / "cow_part"
+    with (
+        spark_connect_server(
+            envs={
+                _COLLECT_ON_WRITE: "true",
+                _COLLECT_ON_WRITE_MIN_ROWS: "100",
+                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_COLUMNS": "2",
+                "SAIL_EXECUTION__ICEBERG_STATISTICS__COLLECT_ON_WRITE_MAX_VALUE_BYTES": "32",
+            }
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"CREATE TABLE cow_guard (c1 INT, c2 STRING, c3 INT, c4 INT) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(guard_path))}'"
+        )
+        # 1. Below min_rows (40 < 100): skips Puffin file creation.
+        spark.sql(
+            "INSERT INTO cow_guard SELECT cast(id AS INT) AS c1, concat('s', cast(id % 4 AS STRING)) AS c2, "
+            "cast(id AS INT) AS c3, cast(id AS INT) AS c4 FROM range(0, 40, 1, 1)"
+        )
+        assert _find_latest_metadata(guard_path).get("statistics", []) == []
+
+        # 2. Appending 120 rows onto a non-empty table without parent Puffin must NOT fabricate partial stats.
+        spark.sql(
+            "INSERT INTO cow_guard SELECT cast(id AS INT) AS c1, concat('s', cast(id % 4 AS STRING)) AS c2, "
+            "cast(id AS INT) AS c3, cast(id AS INT) AS c4 FROM range(40, 160, 1, 1)"
+        )
+        assert _find_latest_metadata(guard_path).get("statistics", []) == []
+
+        # 3. Full OVERWRITE with 120 rows (>= 100): creates Puffin capped to max_columns=2 (fields 1 and 2 only).
+        spark.sql(
+            "INSERT OVERWRITE cow_guard SELECT cast(id AS INT) AS c1, concat('s', cast(id % 4 AS STRING)) AS c2, "
+            "cast(id AS INT) AS c3, cast(id AS INT) AS c4 FROM range(0, 120, 1, 1)"
+        )
+        meta = _find_latest_metadata(guard_path)
+        s3_id = meta["current-snapshot-id"]
+        s3_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s3_id)
+        assert {k: v[0] for k, v in _blobs(s3_stats).items()} == {1: 120, 2: 4}
+
+        # 4. Micro-batch append of 10 rows (< 100): skips Puffin I/O (no new statistics entry).
+        spark.sql(
+            "INSERT INTO cow_guard SELECT cast(id AS INT) AS c1, 's0' AS c2, cast(id AS INT) AS c3, "
+            "cast(id AS INT) AS c4 FROM range(120, 130, 1, 1)"
+        )
+        meta = _find_latest_metadata(guard_path)
+        s4_id = meta["current-snapshot-id"]
+        assert not any(f["snapshot-id"] == s4_id for f in meta["statistics"])
+
+        # A later append cannot skip the missing batch. Refresh the parent and resume at the threshold.
+        spark.sql("INSERT INTO cow_guard SELECT int(id), 's4', 0 AS c3, 0 AS c4 FROM range(130, 230, 1, 2)")
+        meta = _find_latest_metadata(guard_path)
+        assert not any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta["statistics"])
+        # A manual refresh can track more columns than the writer's limit.
+        spark.sql("CALL system.compute_table_stats('cow_guard')").collect()
+        meta = _find_latest_metadata(guard_path)
+        refreshed = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        assert set(_blobs(refreshed)) == {1, 2, 3, 4}
+        spark.sql("INSERT INTO cow_guard SELECT int(id), 's5', 0 AS c3, 0 AS c4 FROM range(230, 330, 1, 2)")
+        meta = _find_latest_metadata(guard_path)
+        resumed = next(f for f in meta["statistics"] if f["snapshot-id"] == meta["current-snapshot-id"])
+        assert {k: v[0] for k, v in _blobs(resumed).items()} == {1: 330, 2: 6}
+        assert spark.sql("SELECT count(distinct c1), count(distinct c2) FROM cow_guard").first() == (330, 6)
+
+        # 5. Oversized value (> 32 bytes) in c2 disqualifies c2 while preserving exact NDV on c1.
+        spark.sql(
+            "INSERT OVERWRITE cow_guard SELECT cast(id AS INT) AS c1, "
+            "CASE WHEN id = 99 THEN repeat('x', 64) ELSE concat('s', cast(id % 4 AS STRING)) END AS c2, "
+            "cast(id AS INT) AS c3, cast(id AS INT) AS c4 FROM range(0, 120, 1, 1)"
+        )
+        meta = _find_latest_metadata(guard_path)
+        s5_id = meta["current-snapshot-id"]
+        s5_stats = next(f for f in meta["statistics"] if f["snapshot-id"] == s5_id)
+        assert {k: v[0] for k, v in _blobs(s5_stats).items()} == {1: 120}
+
+        # 6. CoW DELETE and UPDATE must NOT write Puffin statistics for their snapshots.
+        spark.sql("DELETE FROM cow_guard WHERE c1 < 10")
+        meta = _find_latest_metadata(guard_path)
+        assert not any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta["statistics"])
+
+        spark.sql("UPDATE cow_guard SET c1 = c1 + 1000 WHERE c1 < 20")
+        meta = _find_latest_metadata(guard_path)
+        assert not any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta["statistics"])
+
+        # 7. Dynamic partition overwrite must NOT publish partial-partition stats as full-table Puffin.
+        spark.sql(
+            f"CREATE TABLE cow_part (id INT, p STRING) USING iceberg PARTITIONED BY (p) "
+            f"LOCATION '{escape_sql_string_literal(str(part_path))}'"
+        )
+        spark.sql(
+            "INSERT INTO cow_part SELECT cast(id AS INT), CASE WHEN id < 100 THEN 'a' ELSE 'b' END "
+            "FROM range(0, 200, 1, 1)"
+        )
+        meta = _find_latest_metadata(part_path)
+        assert any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta["statistics"])
+
+        spark.sql("SELECT cast(id AS INT) AS id, 'a' AS p FROM range(1000, 1120, 1, 1)").writeTo(
+            "cow_part"
+        ).overwritePartitions()
+        meta = _find_latest_metadata(part_path)
+        assert not any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta["statistics"])
+
+
+def test_collect_on_write_branch_target_independence(tmp_path):
+    path = tmp_path / "cow_branch"
+    with (
+        spark_connect_server(envs={_COLLECT_ON_WRITE: "true", _COLLECT_ON_WRITE_MIN_ROWS: "0"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"CREATE TABLE cow_branch (id INT, cat STRING) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        )
+        spark.sql(
+            "INSERT INTO cow_branch SELECT cast(id AS INT), concat('c', cast(id % 4 AS STRING)) FROM range(0, 50, 1, 1)"
+        )
+        spark.sql("ALTER TABLE cow_branch CREATE BRANCH audit")
+
+        spark.sql(
+            "INSERT INTO cow_branch.branch_audit SELECT cast(id AS INT), concat('b', cast(id % 2 AS STRING)) "
+            "FROM range(50, 75, 1, 1)"
+        )
+        spark.sql(
+            "INSERT INTO cow_branch SELECT cast(id AS INT), concat('m', cast(id % 3 AS STRING)) "
+            "FROM range(100, 130, 1, 1)"
+        )
+
+        meta = _find_latest_metadata(path)
+        audit_snap = meta["refs"]["audit"]["snapshot-id"]
+        main_snap = meta["current-snapshot-id"]
+        assert audit_snap != main_snap
+        stats_by_snap = {f["snapshot-id"]: {k: v[0] for k, v in _blobs(f).items()} for f in meta["statistics"]}
+        assert stats_by_snap[audit_snap] == {1: 75, 2: 6}  # c0..c3 + b0..b1
+        assert stats_by_snap[main_snap] == {1: 80, 2: 7}  # c0..c3 + m0..m2
